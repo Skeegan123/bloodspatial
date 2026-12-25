@@ -1,0 +1,66 @@
+namespace spatial.sfm
+
+// Fit one incoming pose jointly with map depths. Earlier online poses
+// stay fixed, so neither the gauge nor previously emitted poses change.
+// A landmark seen in several keys has one residual per exposure, and
+// contributes the current detection only once.
+priv fn slam_refine(s: SlamMap, frame: SlamKey, matches: [RigPair], width: f64,
+                    initial: spatial.geometry.Pose, mut step: SlamStep) -> spatial.geometry.Pose needs { std.tasks.Tasks } {
+    let ids = Map.new<u64,u64>()
+    let used = Vec.filled(frame.rays.len(),false)
+    let tracks: Vec<RigTrack> = []
+    let current: Vec<u64> = []
+    let ties: Vec<RigTie> = []
+    for j in 0..matches.len() {
+        let pair = matches[j]
+        if step.tests[j].reason != "pose support" { continue }
+        let .Some(k) = slam_slot(s,pair.a) else { continue }
+        let key = s.keys[k]
+        if 4*slam_inliers(initial,slam_ties(key,frame,pair),width) < 3*step.tests[j].inliers { continue }
+        for l in pair.links {
+            let .Some(p) = key.points[l.a] else { continue }
+            let ray = frame.rays[l.b]
+            if used[l.b] || ids.contains(p.id) || !(ray_error(ray,initial.apply(p.xyz)) < width) { continue }
+            used[l.b] = true
+            ids.insert(p.id,tracks.len())
+            tracks.push(RigTrack { xyz:p.xyz,obs:[] })
+            current.push(l.b)
+            let (x,y) = tangent_rows(ray.direction)
+            ties.push(RigTie { xyz:p.xyz,ray,x,y })
+        }
+    }
+    if ties.len() < 12 { return initial }
+    let pose = initial
+    if refine_rig_pose(initial,ties,width*0.35) is .Some(p) {
+        if slam_inliers(p,ties,width)*10 >= 9*ties.len() { pose = p }
+    }
+    let frames: Vec<Frame> = []
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    for key in s.keys {
+        let index = frames.len()
+        let obs: Vec<spatial.geometry.Ray> = []
+        for i in 0..key.points.len() {
+            let .Some(m) = key.points[i] else { continue }
+            let .Some(id) = ids.lookup(m.id) else { continue }
+            let r = key.rays[i]
+            if !(ray_error(r,key.pose.apply(tracks[id].xyz)) < width) { continue }
+            tracks[id].obs.push(spatial.vision.Link { a:index,b:obs.len() })
+            obs.push(r)
+        }
+        if obs.is_empty() { continue }
+        frames.push(Frame { pose:key.pose,registered:true })
+        rays.push(move obs)
+    }
+    let n = frames.len()
+    if n < 2 { return pose }
+    frames.push(Frame { pose,registered:true })
+    rays.push([frame.rays[i] for i in current])
+    for i in 0..tracks.len() { tracks[i].obs.push(spatial.vision.Link { a:n,b:i }) }
+    tracks.retain { t => t.obs.len() >= 3 }
+    if tracks.len() < 24 { return pose }
+    let fixed = [i < n for i in 0..=n]
+    let accepted = refine_steps(mut frames,rays,mut tracks,0,1,width*0.3,6,fixed,[],[],1e-6,quiet)
+    if !accepted || slam_inliers(frames[n].pose,ties,width)*10 < 9*ties.len() { return pose }
+    step.adjusted = tracks.len()
+    frames[n].pose
+}

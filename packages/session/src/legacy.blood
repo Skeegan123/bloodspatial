@@ -1,0 +1,291 @@
+namespace spatial.session
+
+@derive(std.Json)
+priv struct SavedPaths {
+    rig: str, images: str, run: str = "", left: str = "", right: str = "", cache: str = ""
+}
+
+@derive(std.Json)
+priv struct SavedSettings {
+    kind: str, source: u64, window: Option<u64> = .None, threads: Option<u64> = .None
+    backend: Option<str> = .None, detector: Option<str> = .None
+    first: Option<u64> = .None, last: Option<u64> = .None, overlap: Option<u64> = .None, reuse: Option<bool> = .None
+    mode: Option<str> = .None, padding: Option<u64> = .None, frame: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct SavedSides { left: str = "", right: str = "" }
+
+@derive(std.Json)
+priv struct SavedJob {
+    id: u64, settings: SavedSettings, status: str, stage: str, started: f64 = 0.0, elapsed: f64 = 0.0
+    log: Vec<str> = [], progress: Map<str,Vec<u64>>, sides: SavedSides
+    run: bool = false, revision: bool = false, fingerprint: str = ""
+    registered: Option<u64> = .None, backend: Option<str> = .None
+}
+
+priv fn job_dir(root: str, id: u64) -> str {
+    let digits = "$id"
+    while digits.len() < 4 { digits = "0$digits" }
+    "$root/job-$digits"
+}
+
+priv fn kind_name(kind: Kind) -> str {
+    match kind { .Reconstruct => "rig", .Repair => "repair", .Brush => "brush", .Automask => "mask" }
+}
+
+priv fn status_name(status: Status) -> str {
+    match status {
+        .Running => "running", .Done => "done", .Partial => "partial", .Failed => "failed",
+        .Cancelled => "cancelled", .Interrupted => "interrupted",
+    }
+}
+
+priv fn saved_status(name: str) -> Status fails { spatial.storage.Invalid } {
+    let all: Vec<Status> = [.Running,.Done,.Partial,.Failed,.Cancelled,.Interrupted]
+    for value in all { if status_name(value) == name { return value } }
+    fail spatial.storage.Invalid { message:"Unknown job status $name" }
+}
+
+priv fn saved_settings(o: SavedSettings) -> Settings fails { spatial.storage.Invalid } {
+    let r = Settings { input:o.source, window:o.window ?? 5, threads:o.threads ?? 1, backend:o.backend.clone() ?? "auto",
+        detector:o.detector.clone() ?? "default", first:o.first ?? 0, last:o.last ?? 0, overlap:o.overlap ?? 5,
+        reuse:o.reuse ?? true, mode:o.mode.clone() ?? "", padding:o.padding, frame:o.frame ?? 0 }
+    let all: Vec<Kind> = [.Reconstruct,.Repair,.Brush,.Automask]
+    for kind in all { if kind_name(kind) == o.kind { r.kind = kind; return move r } }
+    fail spatial.storage.Invalid { message:"Unknown job kind ${o.kind}" }
+}
+
+priv fn job_text(job: Job) -> str {
+    let o = job.settings
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("id",job.id)
+    w.key("settings")
+    w.begin_object()
+    w.field("kind",kind_name(o.kind))
+    w.field("source",o.input)
+    match o.kind {
+        .Brush => w.field("frame",o.frame),
+        .Automask => { w.field("mode",o.mode); w.field("padding",o.padding) },
+        .Reconstruct | .Repair => {
+            w.field("window",o.window)
+            w.field("detector",o.detector)
+            w.field("threads",o.threads)
+            w.field("backend",o.backend)
+        },
+    }
+    if o.kind == .Repair {
+        w.field("first",o.first)
+        w.field("last",o.last)
+        w.field("overlap",o.overlap)
+        w.field("reuse",o.reuse)
+    }
+    w.end_object()
+    w.field("status",status_name(job.status))
+    w.field("started",job.started)
+    w.field("log",job.log)
+    w.key("sides")
+    w.begin_object()
+    if !job.left.is_empty() { w.field("left",job.left) }
+    if !job.right.is_empty() { w.field("right",job.right) }
+    w.end_object()
+    w.field("stage",job.stage)
+    w.key("progress")
+    w.begin_object()
+    for c in job.progress {
+        let pair: Vec<u64> = [c.done,c.total]
+        w.field(c.name,pair)
+    }
+    w.end_object()
+    if job.status != .Running { w.field("elapsed",job.elapsed) }
+    if job.solution.is_some() { w.field("run",true) }
+    if job.input.is_some() { w.field("revision",true); w.field("fingerprint",job.fingerprint) }
+    if job.registered is .Some(n) { w.field("registered",n) }
+    if !job.backend.is_empty() { w.field("backend",job.backend) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn save_index(s: Session) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if s.format is .Versioned { return }
+    spatial.storage.check_dir(s.root)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version",1u64)
+    w.field("name",s.name)
+    w.field("source",s.inputs[0].fingerprint)
+    w.key("jobs")
+    w.begin_array()
+    for job in s.jobs { w.raw(if job.raw.is_empty() { job_text(job) } else { job.raw.clone() })? }
+    w.end_array()
+    // Python ignores this field. It lets the native app reopen by project path.
+    w.field("paths",SavedPaths { rig:s.rig_path.clone(), images:s.images.clone(), run:s.initial.clone(),
+                                 left:s.left.clone(), right:s.right.clone(), cache:s.cache.clone() })
+    w.end_object()
+    std.sys.Fs.write_durable("${s.root}/studio.json",w.finish(),.Ordered)?
+}
+
+priv fn legacy_source(s: Session, id: u64) -> (str,str)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if id == 0 { return (s.rig.clone(),s.images.clone()) }
+    let path = "${job_dir(s.root,id)}/masked"
+    (text_of(spatial.storage.read_file("$path/rig.json",4194304)?)?,"$path/frames")
+}
+
+// Stat metadata identifies the exact inputs, as in every existing project.
+priv fn checked_source(s: Session, id: u64) -> (str,str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(i) = find_input(s,id) else { fail spatial.storage.Invalid { message:"No such mask revision" } }
+    let (text,images) = legacy_source(s,id)?
+    need(fingerprint(text,images)? == s.inputs[i].fingerprint,
+         if id == 0 { "Source changed on disk. Start a new project." } else { "Mask revision changed on disk" })?
+    (move text,move images)
+}
+
+priv fn legacy_frames(mut s: Session, id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let (text,images) = checked_source(s,id)?
+    let rig = std.json.decode<Rig>(text)?
+    s.frames = [Frame { name:f.name.clone(), images:["$images/$name" for name in f.images],
+                        masks:["$images/masks/$name" for name in f.masks] } for f in rig.frames]
+}
+
+priv fn add_legacy(mut s: Session, job: Job) {
+    if job.input is .Some(id) {
+        let label = if job.settings.kind == .Automask { "#$id · Mask people · ${job.settings.mode}" }
+                    else { "#$id · Edit mask · Frame ${job.settings.frame}" }
+        s.inputs.push(Input { id, label, fingerprint:job.fingerprint.clone() })
+    }
+    if job.solution is .Some(id) {
+        let o = job.settings
+        let label = if o.kind == .Repair { "#$id · Repair ${o.first}–${o.last}" } else { "#$id · Full reconstruction" }
+        s.solutions.push(Solution { id, label, input:o.input, location:.Run { path:"${job_dir(s.root,id)}/output" } })
+    }
+}
+
+priv fn read_jobs(mut s: Session, data: std.json.Cursor)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let rows = data.field("jobs")?
+    while rows.next_elem()? is .Some(row) {
+        let saved = row.decode<SavedJob>()?
+        let id = s.jobs.len()+1
+        need(saved.id == id,"Invalid job history")?
+        spatial.storage.check_dir(job_dir(s.root,id))?
+        let job = Job { id, settings:saved_settings(saved.settings)?, status:saved_status(saved.status)?,
+            stage:saved.stage.clone(), log:saved.log.clone(), left:saved.sides.left.clone(), right:saved.sides.right.clone(),
+            started:saved.started, elapsed:saved.elapsed, registered:saved.registered,
+            backend:saved.backend.clone() ?? "", fingerprint:saved.fingerprint.clone(), raw:text_of(row.raw()?)? }
+        for name in saved.progress.keys_view() {
+            let pair = saved.progress.get(name) ?? []
+            need(pair.len() == 2,"Invalid job progress")?
+            job.progress.push(Counter { name:name.clone(), done:pair[0], total:pair[1] })
+        }
+        if job.status == .Running {
+            job.status = .Interrupted
+            job.stage = "Studio stopped before completion"
+            job.raw = ""
+        }
+        need(find_input(s,job.settings.input).is_some(),"Job $id refers to a missing input")?
+        if saved.revision { job.input = .Some(id) }
+        if saved.run { job.solution = .Some(id) }
+        add_legacy(mut s,job)
+        s.jobs.push(move job)
+    }
+}
+
+priv fn legacy_gap(n: u64, run: str, left: str, right: str) -> Gap
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if n < 7 { return Gap { first:0, last:0, overlap:3 } }
+    let first: u64 = 0
+    let last: u64 = 0
+    if !run.is_empty() {
+        if read_header(run)?.repair is .Some(r) {
+            first = r.left_frames+1
+            last = r.left_frames+r.inserted_frames
+        }
+    }
+    if !left.is_empty() { first = read_header(left)?.views.len()+1 }
+    if !right.is_empty() {
+        let count = read_header(right)?.views.len()
+        last = if count < n { n-count } else { 0 }
+    }
+    if first > 0 && last == 0 { last = std.num.min(n-3,first+7) }
+    else if last > 0 && first == 0 { first = if last > 11 { last-7 } else { 4 } }
+    if first < 4 || last < first || last > n-3 || last-first >= 58 {
+        first = std.num.max(4u64,if n >= 8 { (n-8)/2+1 } else { 0 })
+        last = std.num.min(first+7,n-3)
+    }
+    let overlap = std.num.min(std.num.min(first-1,n-last),std.num.min(5u64,(63+first-last)/2))
+    Gap { first, last, overlap:std.num.max(3u64,overlap) }
+}
+
+priv fn overlaps(a: str, b: str) -> bool {
+    let host = std.path.host_flavor()
+    a == b || std.path.is_under_in(host,a,b) || std.path.is_under_in(host,b,a)
+}
+
+priv fn full_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if path.is_empty() { "" } else { spatial.storage.absolute(path)? }
+}
+
+priv fn compatible(h: Header, rig: Rig, shots: [Shot], detail: bool, adaptive: bool) -> bool {
+    // The solver rechecks calibration, features, geometry and boundary pixels.
+    if h.registered != shots.len() || h.suspect_scale || h.raw_tracks || h.high_detail != detail ||
+       h.adaptive != adaptive || h.threshold_deg != rig.threshold_deg || !same_shots(view_shots(h),shots,true) ||
+       !same_cameras(h,rig) { return false }
+    for view in h.views { if !view.registered || view.feature_key.len() != 64 { return false } }
+    true
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let x = std.sys.Fs.stat(a)?
+    let y = std.sys.Fs.stat(b)?
+    x.kind == .File && y.kind == .File && x.dev == y.dev && x.inode == y.inode && x.inode_hi == y.inode_hi
+}
+
+priv fn reusable(s: Session, path: str, revision: u64, input: u64, rig: Rig, images: str, shots: [Shot],
+                 detail: bool, adaptive: bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if !std.sys.Fs.exists("$path/run.json")? { return false }
+    if !compatible(read_header(path)?,rig,shots,detail,adaptive) { return false }
+    if revision != input {
+        // A new mask can keep a filename. Require the very same files.
+        let (_,previous) = checked_source(s,revision)?
+        for shot in shots {
+            for name in shot.masks {
+                if !std.sys.Fs.exists("$previous/masks/$name")? ||
+                   !same_file("$images/masks/$name","$previous/masks/$name")? { return false }
+            }
+        }
+    }
+    for i in 0..shots.len() {
+        let view = "$path/view-$i.jpg"
+        if !std.sys.Fs.exists(view)? || std.sys.Fs.stat(view)?.kind != .File { return false }
+    }
+    true
+}
+
+/// Find the newest compatible section, trying sections computed here before
+/// the ones supplied when the project was opened.
+priv fn component(s: Session, left: bool, input: u64, rig: Rig, images: str, shots: [Shot], detail: bool, adaptive: bool)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let side = if left { "left" } else { "right" }
+    for k in 0..s.jobs.len() {
+        let job = s.jobs[s.jobs.len()-1-k]
+        if (if left { job.left } else { job.right }) != "computed" { continue }
+        let path = "${job_dir(s.root,job.id)}/$side"
+        if reusable(s,path,job.settings.input,input,rig,images,shots,detail,adaptive)? { return move path }
+    }
+    let given = if left { s.left.clone() } else { s.right.clone() }
+    if !given.is_empty() && reusable(s,given,0,input,rig,images,shots,detail,adaptive)? { return move given }
+    ""
+}
+
+priv fn link_media(source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    need(std.sys.Fs.stat(source)?.kind == .File,"Expected a regular image or mask")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(source),std.path.OsPath.from_str(target)) catch {
+        std.sys.IoError { kind:.Exists, path } => fail std.sys.IoError { kind:.Exists, path },
+        _ => { let _ = std.sys.Fs.copy_file(source,target)? },
+    }
+}

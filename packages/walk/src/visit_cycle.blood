@@ -1,0 +1,101 @@
+namespace spatial.walk
+
+// A dense visit may be seen by two neighboring sections. Prefer the
+// deeper interior, with later section winning an exact margin tie.
+priv fn visit_section(slots: [u64], sections: [Section]) -> u64 fails { Invalid } {
+    require(slots.len() > 0,"Empty visit")?
+    let lo = slots[0]
+    let hi = slots[0]
+    for i in slots { lo = std.num.min(lo,i); hi = std.num.max(hi,i) }
+    let choice = sections.len()
+    let best = 0u64
+    for i in 0..sections.len() {
+        let p = sections[i]
+        if p.start > lo || hi-p.start >= p.views.len() { continue }
+        let margin = std.num.min(lo-p.start,p.views.len()-1-(hi-p.start))
+        if margin >= best { choice = i; best = margin }
+    }
+    require(choice < sections.len(),"Loop visit not contained in a section")?
+    choice
+}
+
+priv fn visit_fit(visit: Control, report: VisitReport, sections: [Section], poses: [spatial.geometry.Pose],
+                  first: u64, end: u64) -> spatial.adjust.Similarity fails { Invalid } {
+    let slots = visit.slots[first..end]
+    let part = sections[visit_section(slots,sections)?]
+    let arm = visit.views[first..end]
+    require(part.names.len() == part.views.len() && part.keys.len() == part.views.len(),"Incomplete overlap identities")?
+    for i in first..end {
+        let k = visit.slots[i]-part.start
+        require(part.names[k] == report.views[i].name && part.keys[k] == report.views[i].feature_key,
+                "Mismatched overlap exposures")?
+    }
+    let local = [part.views[k-part.start] for k in slots]
+    require(check_overlap(arm,local),"Inconsistent loop overlap")?
+    let base = [poses[k] for k in slots]
+    let .Some(fit) = spatial.adjust.fit_similarity(base,arm) else { fail Invalid { message:"Inconsistent loop fit" } }
+    move fit
+}
+
+priv fn visit_angle(a: spatial.adjust.Similarity, b: spatial.adjust.Similarity) -> f64 {
+    spatial.geometry.log_rotation(a.q.mul(b.q.transpose())).norm()*180.0/std.f64.PI
+}
+
+priv fn visit_cycle(visit: Control, report: VisitReport, sections: [Section], poses: [spatial.geometry.Pose],
+                    centers: [spatial.geometry.V3], mut info: Cycle) fails { Invalid } {
+    let n = visit.slots.len()
+    let a = visit_fit(visit,report,sections,poses,0,n/2)?
+    let b = visit_fit(visit,report,sections,poses,n/2,n)?
+    let lo = visit.slots[0]
+    let hi = visit.slots[n-1]
+    let steps = std.num.min(255u64,hi-lo)
+    let route = Vec.new<spatial.geometry.V3>()
+    for i in 0..=steps { route.push(poses[lo+i*(hi-lo)/steps].center()) }
+    let span = visit_span(route)?
+    let delta = 0.0f64
+    for c in centers { delta = delta.max(a.apply(c).sub(b.apply(c)).norm()) }
+    let shift = delta/span
+    let angle = visit_angle(a,b)
+    let ratio = (a.scale/b.scale).max(b.scale/a.scale)
+    require(shift.is_finite() && angle.is_finite() && ratio.is_finite(),"Invalid loop cycle")?
+    info.cycle_shift_over_span = shift
+    info.cycle_angle_deg = angle
+    info.scale_ratio = ratio
+    require(shift <= 0.10 && angle <= 10.0 && ratio <= 1.35,"Loop contradicts the no-loop trajectory")?
+    info.correction = .Some(section_transform(a.compose(b.inverse())))
+}
+
+priv fn visit_checks(scene: Scene, visit: Control, sections: [Section], poses: [spatial.geometry.Pose],
+                     confirmation: bool, mut output: Verification) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let n = visit.slots.len()
+    let size = if confirmation { n >= 4 && n <= 8 } else { n >= 8 && n <= 256 }
+    require(size && n%2 == 0 && n == visit.views.len() && section_valid(visit.views),"Invalid loop exposures")?
+    for i in 0..n {
+        require(visit.slots[i] < poses.len() && (i == 0 || visit.slots[i] > visit.slots[i-1]),"Invalid loop positions")?
+    }
+    let report = std.json.decode<VisitReport>(section_header(visit.path)?)?
+    require(report.views.len() == n && report.registered == n && !report.suspect_scale && !report.raw_tracks,
+            "Incomplete or unreliable loop solve")?
+    let points = section_points(visit.path)?
+    let xyz = visit_tracks(scene,visit,report,points,mut output)?
+    let centers = [p.center() for p in visit.views]
+    visit_distribution(xyz,centers,confirmation,mut output.geometry)?
+    visit_cycle(visit,report,sections,poses,centers,mut output.geometry)?
+    output.geometry.accepted = true
+    output.geometry.reason = "Verified cross-visit geometry"
+}
+
+/// Check a fresh local reconstruction against both independent section
+/// fits and the full trajectory. Measurements and transforms remain intact
+/// on every rejection, including malformed or changed inputs.
+pub fn verify_visit(scene: Scene, visit: Control, sections: [Section], poses: [spatial.geometry.Pose],
+                    confirmation: bool) -> Verification needs { std.sys.Fs } {
+    let output = Verification {}
+    try { visit_checks(scene,visit,sections,poses,confirmation,mut output)? } catch {
+        Invalid { message } => { output.geometry.reason = message.clone() },
+        std.sys.IoError { .. } => { output.geometry.reason = "Unreadable loop report" },
+        std.json.Bad { .. } => { output.geometry.reason = "Malformed loop report" },
+    }
+    move output
+}

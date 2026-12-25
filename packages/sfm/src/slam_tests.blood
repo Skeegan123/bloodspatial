@@ -1,0 +1,330 @@
+namespace spatial.sfm
+
+// Metric dual-lens case. The fixture sends only measured rays and index
+// pairs to the tracker, never camera poses, point locations or scale.
+priv fn slam_fixture(x: f64, yaw: f64) -> Vec<spatial.geometry.Ray> {
+    let c = yaw.cos()
+    let s = yaw.sin()
+    let rays: Vec<spatial.geometry.Ray> = []
+    for i in 0..96u64 {
+        let sign = if i%2 == 0 { 1.0 } else { -1.0 }
+        let origin = spatial.geometry.v(0.0,0.0,0.04*sign)
+        let u = (i%13).to_f64()*0.34-2.2-x
+        let z = sign*(2.1+(i%7).to_f64()*0.6)
+        let p = spatial.geometry.v(c*u-s*z,(i%17).to_f64()*0.2-1.6,s*u+c*z).sub(origin)
+        rays.push(spatial.geometry.Ray { origin,direction:p.scale(1.0/p.norm()) })
+    }
+    move rays
+}
+
+priv fn slam_links(a: u64, b: u64, scramble: bool = false) -> RigPair {
+    let links = [spatial.vision.Link { a:i,b:if scramble { (i*37+11)%96 } else { i } } for i in 0..96u64]
+    RigPair { a,b,links:move links }
+}
+
+test "visual bootstrap requires translation, including turns around a dual-lens center" {
+    provide { std.tasks.PoolTasks } { slam_turn_case() }
+}
+
+priv fn slam_turn_case() needs { std.tasks.Tasks } {
+    let map = SlamMap {}
+    for i in 0..5u64 {
+        let pairs: Vec<RigPair> = if i == 0 { [] } else { [slam_links(0,i)] }
+        let rays = slam_fixture(0.0,if i < 2 { 0.0 } else { 0.12*i.to_f64() })
+        let .Some(step) = map.observe(move rays,pairs,0.006) else { assert false; return }
+        assert step.state == "waiting" && step.pose.is_none() && step.active == 0
+    }
+}
+
+test "measured localization checks the older map after a gap and rejects an aliased return" {
+    provide { std.tasks.PoolTasks } { slam_return_case() }
+}
+
+priv fn slam_return_case() needs { std.tasks.Tasks } {
+    let map = SlamMap {}
+    let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+    let .Some(seed) = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004) else { assert false; return }
+    assert seed.state == "bootstrap" && seed.added > 60
+    let .Some(track) = map.observe(slam_fixture(0.65,0.13),[slam_links(1,2)],0.004) else { assert false; return }
+    let .Some(pose) = track.pose else { assert false; return }
+    assert track.state == "tracked" && track.updated >= 60
+    assert pose.center().sub(spatial.geometry.v(0.65,0.0,0.0)).norm() < 0.01
+    assert pose.r.x.sub(spatial.geometry.v(0.13f64.cos(),0.0,-0.13f64.sin())).norm() < 0.002
+    for _ in 3..260u64 {
+        let .Some(gap) = map.observe([],[],0.004) else { assert false; return }
+        assert gap.state == "lost" && gap.pose.is_none() && gap.added == 0
+    }
+    let .Some(fake) = map.observe(slam_fixture(0.10,0.02),[slam_links(0,260,true)],0.004) else { assert false; return }
+    assert fake.state == "lost" && fake.pose.is_none() && fake.tests[0].links.is_empty()
+    assert map.observe(slam_fixture(0.10,0.02),[slam_links(0,260)],0.004).is_none()
+    let .Some(back) = map.observe(slam_fixture(0.10,0.02),[slam_links(0,261)],0.004) else { assert false; return }
+    assert back.index == 261 && back.state == "recovered" && back.tests[0].links.len() > 60
+    let .Some(p) = back.pose else { assert false; return }
+    assert p.center().sub(spatial.geometry.v(0.10,0.0,0.0)).norm() < 0.01
+}
+
+test "only bounded keyframes survive a translating stream" {
+    provide { std.tasks.PoolTasks } { slam_bounds_case() }
+}
+
+priv fn slam_bounds_case() needs { std.tasks.Tasks } {
+    let map = SlamMap {}
+    for i in 0..48u64 {
+        let pairs = [slam_links(a,i) for a in map.references()]
+        let d = if i%8 < 4 { i%8 } else { 8-i%8 }
+        let x = d.to_f64()*0.25
+        let .Some(step) = map.observe(slam_fixture(x,0.2*x),pairs,0.004) else { assert false; return }
+        if i >= 2 { assert step.state == "tracked" }
+        assert step.active <= SLAM_KEYS*96 && map.keys_in_use().len() <= SLAM_KEYS
+    }
+    assert map.keys_in_use().len() == SLAM_KEYS && map.keys_in_use()[0] == 0
+}
+
+test "place recognition cannot seed from held out links or choose arbitrarily between repeated rooms" {
+    provide { std.tasks.PoolTasks } { slam_ambiguity_case() }
+}
+
+priv fn slam_ambiguity_case() needs { std.tasks.Tasks } {
+    let map = SlamMap {}
+    let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+    let _ = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004)
+    let _ = map.observe([],[],0.004)
+    let pair = slam_links(0,3)
+    let train = slam_training(map.keys[0],pair)
+    let j = 0u64
+    for l in pair.links {
+        if map.keys[0].points[l.a].is_none() { continue }
+        if j%2 == 0 { assert train.links[j/2].b == l.b }
+        j += 1
+    }
+    assert train.links.len() == (j+1)/2 && j >= 60
+    // A second place with identical appearance ten units away.
+    let copy = map.keys[0].clone()
+    copy.index = 1
+    let shift = spatial.geometry.v(10.0,0.0,0.0)
+    copy.pose.t = shift.scale(-1.0)
+    for m in mut copy.points {
+        if m is .Some(p) {
+            let r = spatial.geometry.Ray { origin:p.other.origin.add(shift),direction:p.other.direction }
+            m = .Some(Mapped { id:p.id+100,xyz:p.xyz.add(shift),other:r })
+        }
+    }
+    map.keys[1] = move copy
+    for i in 3..5u64 {
+        let pairs = [slam_links(i%2,i),slam_links(1-i%2,i)]
+        let .Some(back) = map.observe(slam_fixture(0.15,0.03),pairs,0.004) else { assert false; return }
+        assert back.reason == "ambiguous map locations" && back.pose.is_none() && back.state == "lost"
+    }
+}
+
+test "separated lens origins recover a short baseline only with observable scale" {
+    let a = slam_fixture(0.0,0.0)
+    let b = slam_fixture(0.0,0.0)
+    let r = exp_rotation(spatial.geometry.v(0.065,0.031,0.012))
+    let delta = spatial.geometry.v(0.074,0.015,0.01)
+    let seed = spatial.geometry.Pose { r,t:delta.scale(1.0/delta.norm()) }
+    let parallel = b.clone()
+    let flat = spatial.geometry.Pose { r:spatial.geometry.identity(),t:seed.t }
+    for i in 0..a.len() {
+        let p = a[i].direction.scale(1.3+(i%11).to_f64()*0.14)
+        let d = r.apply(p.add(a[i].origin)).add(delta).sub(b[i].origin)
+        b[i].direction = d.scale(1.0/d.norm())
+        let line = p.add(delta)
+        parallel[i].direction = line.scale(1.0/line.norm())
+    }
+    let pair = slam_links(0,1)
+    let trial = ScaleTrial { key:0,matches:96 }
+    let .Some(p) = fit_baseline(mut trial,a,b,pair.links,seed,0.08,0.006) else { assert false; return }
+    assert p.t.sub(delta).norm() < 1e-5
+    assert fit_baseline(mut trial,a,parallel,pair.links,flat,0.08,0.006).is_none()
+    let one = [l for l in pair.links if l.a%2 == 0]
+    assert fit_baseline(mut trial,a,b,one,seed,0.08,0.006).is_none()
+    // One observation from the first lens must not make the other 48 sufficient.
+    let unbalanced = [l for l in pair.links if l.a == 0 || l.a%2 == 1]
+    assert fit_baseline(mut trial,a,b,unbalanced,seed,0.08,0.006).is_none()
+    assert trial.primary == 1 && trial.secondary == 48
+}
+
+test "delayed calibration retains the original trajectory units after a parallel baseline" {
+    provide { std.tasks.PoolTasks } { slam_units_case() }
+}
+
+priv fn slam_units_case() needs { std.tasks.Tasks } {
+    let map = SlamMap {}
+    let _ = map.observe(slam_fixture(0.0,0.0),[],0.006)
+    let .Some(seed) = map.observe(slam_fixture(0.45,0.0),[slam_links(0,1)],0.006) else { assert false; return }
+    let .Some(first) = seed.pose else { assert false; return }
+    assert seed.units.is_none()
+    for i in 2..6u64 {
+        let x = 0.45+0.12*(i-1).to_f64()
+        let pairs = [slam_links(k,i) for k in map.references()]
+        let .Some(step) = map.observe(slam_fixture(x,0.025*(i-1).to_f64()),pairs,0.006) else { assert false; return }
+        let .Some(pose) = step.pose else { assert false; return }
+        assert (pose.center().x/first.center().x-x/0.45).abs() < 0.04
+    }
+    let .Some(units) = map.units else { assert false; return }
+    assert (units*first.center().x-0.45).abs() < 0.025
+}
+
+test "a thin preview triangulates the next baseline before its remaining landmarks disappear" {
+    provide { std.tasks.PoolTasks } {
+        for preview in [false,true] {
+            let map = if preview { SlamMap.preview(0) } else { SlamMap.new() }
+            let seed = slam_links(0,1)
+            seed.links.retain { l => l.a < 48 }
+            let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+            let .Some(first) = map.observe(slam_fixture(0.45,0.1),[seed],0.004) else { assert false; return }
+            assert first.state == "bootstrap"
+            let remaining = slam_links(1,2)
+            remaining.links.retain { l => l.a >= 24 }
+            let .Some(thin) = map.observe(slam_fixture(0.75,0.16),[remaining],0.004) else { assert false; return }
+            assert thin.state == "tracked" && thin.common == 24
+            assert thin.keyframe == preview
+            let fresh = slam_links(if preview { 2 } else { 1 },3)
+            fresh.links.retain { l => l.a >= 48 }
+            let .Some(next) = map.observe(slam_fixture(1.0,0.2),[fresh],0.004) else { assert false; return }
+            if preview {
+                assert thin.added >= 40 && next.state == "tracked" && next.updated >= 40
+                let .Some(p) = next.pose else { assert false; return }
+                assert p.center().sub(spatial.geometry.v(1.0,0.0,0.0)).norm() < 0.02
+            } else { assert thin.added == 0 && next.state == "lost" && next.pose.is_none() }
+        }
+    }
+}
+
+test "intermediate tracking requires unique measured features and independent bearing support" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+        let .Some(step) = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004) else { assert false; return }
+        let .Some(seed) = step.pose else { assert false; return }
+        let rays = slam_fixture(0.55,0.12)
+        let mapped = map.supported(1)
+        let observations = [FlowObservation { feature:i,ray:rays[i] } for i in 0..rays.len() if mapped[i]]
+        let .Some(fit) = map.locate(1,observations,seed,0.004) else { assert false; return }
+        assert fit.support >= 80 && fit.confirmed == fit.held && fit.held >= 20
+        assert fit.pose.center().sub(spatial.geometry.v(0.55,0.0,0.0)).norm() < 0.01
+        assert map.locate(2,observations,seed,0.004).is_none()
+        let wrong = observations.clone()
+        for i in 0..wrong.len() {
+            if i%4 == 0 { wrong[i].ray = observations[(i+1)%wrong.len()].ray }
+        }
+        assert map.locate(1,wrong,seed,0.004).is_none()
+        observations[2].feature = observations[1].feature
+        assert map.locate(1,observations,seed,0.004).is_none()
+        assert map.keys_in_use() == [0u64,1]
+    }
+}
+
+test "gyro prior cannot bootstrap, invent a measurement or override incompatible visual evidence" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let turn = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,-0.13,0.0))
+        let .Some(first) = map.observe_turn(slam_fixture(0.0,0.0),[],0.004,.Some(turn)) else { assert false; return }
+        assert first.pose.is_none() && !first.gyro_used
+        let _ = map.observe_turn(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004,.Some(turn))
+        let .Some(tracked) = map.observe_turn(slam_fixture(0.65,0.13),[slam_links(1,2)],0.004,.Some(turn)) else {
+            assert false
+            return
+        }
+        assert tracked.pose.is_none() && tracked.state == "lost" && !tracked.gyro_used
+        assert tracked.visual_support >= 24 && tracked.confirmed == tracked.held && tracked.held >= 6
+        assert tracked.reason == "turn disagrees with visual pose" && (tracked.gyro_error_deg ?? 0.0) > 5.0
+        let .Some(gap) = map.observe_turn([],[],0.004,.Some(turn)) else { assert false; return }
+        assert gap.pose.is_none() && gap.state == "lost" && !gap.gyro_used
+    }
+}
+
+test "recenter and metric retriangulation preserve published poses and optical bearings" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let _ = map.observe(slam_fixture(0.0,0.0),[],0.006)
+        let .Some(step) = map.observe(slam_fixture(0.45,0.0),[slam_links(0,1)],0.006) else { assert false; return }
+        let .Some(p) = step.pose else { assert false; return }
+        center_map(mut map,0.0)
+        let .Some(local) = map.last else { assert false; return }
+        assert local.center().norm() < 1e-8
+        assert reported_pose(map,local).center().sub(p.center()).norm() < 1e-8
+        let ratio = 0.45/p.center().x
+        assert map.condition_units(ratio,0.006)
+        assert !map.condition_units(ratio,0.006)
+        let .Some(updated) = map.last else { assert false; return }
+        assert reported_pose(map,updated).center().sub(p.center()).norm() < 1e-8
+        let rays = slam_fixture(0.59,0.08)
+        let mapped = map.supported(1)
+        let observed = [FlowObservation { feature:i,ray:rays[i] } for i in 0..rays.len() if mapped[i]]
+        let .Some(next) = map.locate(1,observed,p,0.006) else { assert false; return }
+        assert (next.pose.center().x*ratio-0.59).abs() < 0.01
+        assert next.support >= 80 && next.accepted.len() == next.support
+        let .Some(advance) = map.observe(move rays,[slam_links(1,2)],0.006) else { assert false; return }
+        let .Some(result) = advance.pose else { assert false; return }
+        assert result.center().sub(next.pose.center()).norm() < 0.01
+    }
+}
+
+test "preview rejects a weak local map vote even without a gyro" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+        let _ = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004)
+        let weak = slam_links(1,2)
+        weak.links.retain { l => l.a < 20 }
+        let copy = map.clone()
+        let turn = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,-0.13,0.0))
+        let .Some(trial) = copy.observe_turn(slam_fixture(0.65,0.13),[weak.clone()],0.004,.Some(turn)) else {
+            assert false
+            return
+        }
+        assert trial.visual_support == 20 && (trial.gyro_error_deg ?? 0.0) > 5.0
+        assert trial.reason == "insufficient verified landmarks" && trial.pose.is_none() && !trial.gyro_used
+        let .Some(step) = map.observe(slam_fixture(0.65,0.13),[weak],0.004) else { assert false; return }
+        assert step.state == "lost" && step.pose.is_none() && step.reason == "insufficient verified landmarks"
+        assert step.tests[0].inliers == 20 && map.keys_in_use() == [0u64,1]
+    }
+}
+
+priv fn repeated_keys_fixture(x: f64, turn: f64) -> Vec<spatial.geometry.Ray> {
+    let rays = slam_fixture(x,turn)
+    let extra = slam_fixture(x+0.17,turn)
+    rays.append_move(move extra)
+    move rays
+}
+
+test "repeated landmark identities can verify a turn without trusting either noisy match list" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let _ = map.observe(repeated_keys_fixture(0.0,0.0),[],0.004)
+        let all = [spatial.vision.Link { a:i,b:i } for i in 0..192u64]
+        let _ = map.observe(repeated_keys_fixture(0.45,0.1),[RigPair { a:0,b:1,links:move all }],0.004)
+        let pairs = Vec.new<RigPair>()
+        for k in 0..2u64 {
+            let links = Vec.new<spatial.vision.Link>()
+            for i in 0..192u64 {
+                let b = if i < 50 { i } else { 50+((i-50)*37+7+58*k)%142 }
+                links.push(spatial.vision.Link { a:i,b })
+            }
+            pairs.push(RigPair { a:k,b:2,links:move links })
+        }
+        let rays = repeated_keys_fixture(0.60,0.13)
+        let .Some(step) = map.observe(move rays,pairs,0.004) else { assert false; return }
+        assert step.reason == "verified multi-key update" && step.held >= 10 && step.confirmed == step.held
+        let .Some(pose) = step.pose else { assert false; return }
+        assert pose.center().sub(spatial.geometry.v(0.60,0.0,0.0)).norm() < 0.01
+    }
+}
+
+test "a plausible local pose must explain bearings excluded from the independent fit" {
+    provide { std.tasks.PoolTasks } {
+        let map = SlamMap.preview(0)
+        let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+        let _ = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004)
+        let rays = slam_fixture(0.65,0.13)
+        let wrong = slam_fixture(1.2,0.21)
+        for i in 0..rays.len() {
+            if i%4 == (i/4)%4 { rays[i] = wrong[i] }
+        }
+        let .Some(step) = map.observe(move rays,[slam_links(1,2)],0.004) else { assert false; return }
+        assert step.visual_support >= 48 && step.held >= 16 && step.confirmed < 6
+        assert step.pose.is_none() && step.reason == "local holdout rejected pose"
+    }
+}

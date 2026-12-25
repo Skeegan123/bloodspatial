@@ -1,0 +1,198 @@
+namespace spatial.walk
+
+// The small graph has seven free coordinates per local similarity and
+// (with IMU support) four global log-scale and vertical coordinates.
+priv struct SectionOrigin {
+    initial: spatial.adjust.Similarity
+    pivot: spatial.geometry.V3
+    offset: u64
+}
+
+priv struct SectionProblem {
+    origins: Vec<SectionOrigin>
+    gauge: spatial.adjust.MetricGauge
+    size: u64
+    backbone: bool
+}
+
+priv struct SectionLinear {
+    offsets: Vec<u64> = [0]
+    indices: Vec<u64> = []
+    values: Vec<f64> = []
+    residual: Vec<f64> = []
+    cost: f64 = 0.0
+}
+
+// Pivot on the observed part of the section. This keeps rotation updates
+// local even after many meters of cumulative travel in the common gauge.
+priv fn section_problem(initial: [spatial.adjust.Similarity], edges: [SectionEdge], fixed: u64,
+                        priors: [SectionPrior]) -> SectionProblem fails { Invalid } {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let gauge = spatial.adjust.MetricGauge { log_scale:0.0,vertical:zero }
+    if !priors.is_empty() {
+        let observations = [p.observed.clone() for p in priors]
+        let placements = [initial[p.index].clone() for p in priors]
+        let .Some(g) = spatial.adjust.metric_gauge(observations,placements) else {
+            fail Invalid { message:"Invalid section metrics" }
+        }
+        gauge = g
+    }
+    let origins = Vec.with_capacity<SectionOrigin>(initial.len())
+    let size = 0u64
+    for i in 0..initial.len() {
+        let sum = zero
+        let n = 0u64
+        for e in edges {
+            if e.left == i {
+                for p in e.pairs { sum = sum.add(p.x) }
+                n += e.pairs.len()
+            }
+        }
+        if n == 0 {
+            for e in edges {
+                if e.right == i {
+                    for p in e.pairs { sum = sum.add(p.y) }
+                    n += e.pairs.len()
+                }
+            }
+        }
+        require(n > 0,"Unlinked similarity in section fit")?
+        let pivot = sum.scale(1.0/n.to_f64())
+        let s = initial[i].clone()
+        s.d = initial[i].apply(pivot)
+        let offset = if i == fixed { std.u64.MAX } else { size }
+        origins.push(SectionOrigin { initial:move s,pivot,offset })
+        if i != fixed { size += 7 }
+    }
+    if !priors.is_empty() { size += 4 }
+    SectionProblem { origins:move origins,gauge,size,backbone:fixed != 0 }
+}
+
+priv fn section_model(o: SectionOrigin, x: [f64]) -> spatial.adjust.Similarity {
+    let k = o.offset
+    if k == std.u64.MAX { return o.initial.clone() }
+    let rotation = spatial.geometry.exp_rotation(spatial.geometry.v(x[k],x[k+1],x[k+2]))
+    let shift = spatial.geometry.v(x[k+3],x[k+4],x[k+5])
+    spatial.adjust.Similarity {
+        q:rotation.mul(o.initial.q),d:o.initial.d.add(shift),scale:o.initial.scale*x[k+6].exp()
+    }
+}
+
+priv fn section_nodes(problem: SectionProblem, x: [f64], metric: bool)
+        -> Vec<spatial.adjust.Similarity> fails { Invalid } {
+    let gain = if metric { (problem.gauge.log_scale+x[x.len()-4]).exp() } else { 1.0 }
+    let solution: Vec<spatial.adjust.Similarity> = []
+    for origin in problem.origins {
+        let s = section_model(origin,x)
+        s.d = s.d.sub(s.q.apply(origin.pivot).scale(s.scale)).scale(gain)
+        s.scale *= gain
+        require(s.scale.is_finite() && s.scale > 0.0 && s.d.finite(),"Invalid adjusted similarity")?
+        solution.push(move s)
+    }
+    move solution
+}
+
+priv fn section_error(p: SectionMatch, a: spatial.adjust.Similarity, b: spatial.adjust.Similarity,
+                      span: f64) -> [f64;6] {
+    let c = a.apply(p.x).sub(b.apply(p.y)).scale(100.0/(span*(a.scale*b.scale).sqrt()))
+    let angle = spatial.geometry.log_rotation(a.q.mul(p.relative).mul(b.q.transpose())).scale(720.0/std.f64.PI)
+    [c.x,c.y,c.z,angle.x,angle.y,angle.z]
+}
+
+priv fn section_metric(obs: spatial.adjust.SectionObservation, model: spatial.adjust.Similarity,
+                       basis: spatial.adjust.MetricGauge, x: [f64]) -> [f64;6] {
+    let i = x.len()-4
+    let gauge = spatial.adjust.MetricGauge {
+        log_scale:basis.log_scale+x[i],
+        vertical:basis.vertical.add(spatial.geometry.v(x[i+1],x[i+2],x[i+3]))
+    }
+    let (s,g) = gauge.residual(obs,model)
+    [s,g.x,g.y,g.z,0.0,0.0]
+}
+
+priv fn section_vector(mut out: SectionLinear, value: [f64;6], partials: [[f64;6]], steps: [f64],
+                       a: u64, b: u64, metric: bool, linearize: bool) {
+    // Per-coordinate soft L1. The curvature factor is (1 + f²)^(-3/2).
+    let n = if metric { 4u64 } else { 6u64 }
+    for row in 0..n {
+        let f = value[row]
+        let root = (1.0+f*f).sqrt()
+        out.cost += root-1.0
+        if !linearize { continue }
+        let w = (1.0/(root*root*root)).max(2.220446049250313e-16).sqrt()
+        for j in 0..partials.len() {
+            let k = if a != std.u64.MAX && j < 7 { a+j }
+                    else if a == std.u64.MAX { b+j } else { b+(j-7) }
+            let diff = partials[j][row]-f
+            if diff == 0.0 { continue }
+            out.indices.push(k)
+            out.values.push(w*(diff/steps[k]))
+        }
+        out.offsets.push(out.indices.len())
+        out.residual.push(f/(root*w))
+    }
+}
+
+priv fn section_objective(problem: SectionProblem, edges: [SectionEdge], priors: [SectionPrior],
+                          x: [f64], linearize: bool) -> SectionLinear {
+    let out = SectionLinear {}
+    let models = [section_model(o,x) for o in problem.origins]
+    for model in models {
+        if !(model.scale.is_finite() && model.scale > 0.0) { out.cost = std.f64.INFINITY; return move out }
+    }
+    let trial = [v for v in x]
+    let steps: Vec<f64> = []
+    let variants: Vec<spatial.adjust.Similarity> = []
+    if linearize {
+        for v in x {
+            let h = 1.4901161193847656e-8*v.abs().max(1.0)
+            let y = if v < 0.0 { v-h } else { v+h }
+            steps.push(y-v)
+        }
+        for o in problem.origins {
+            if o.offset == std.u64.MAX { continue }
+            for k in o.offset..(o.offset+7) {
+                trial[k] += steps[k]
+                variants.push(section_model(o,trial))
+                trial[k] = x[k]
+            }
+        }
+    }
+    let partials = Vec.with_capacity<[f64;6]>(14)
+    for edge in edges {
+        let a = problem.origins[edge.left]
+        let b = problem.origins[edge.right]
+        let span = (edge.sx*edge.sy).sqrt()
+        for pair in edge.pairs {
+            let p = SectionMatch { x:pair.x.sub(a.pivot),y:pair.y.sub(b.pivot),relative:pair.relative }
+            let value = section_error(p,models[edge.left],models[edge.right],span)
+            partials.clear()
+            if linearize {
+                if a.offset != std.u64.MAX {
+                    for k in a.offset..(a.offset+7) { partials.push(section_error(p,variants[k],models[edge.right],span)) }
+                }
+                if b.offset != std.u64.MAX {
+                    for k in b.offset..(b.offset+7) { partials.push(section_error(p,models[edge.left],variants[k],span)) }
+                }
+            }
+            section_vector(mut out,value,partials,steps,a.offset,b.offset,false,linearize)
+        }
+    }
+    for prior in priors {
+        let a = problem.origins[prior.index].offset
+        let value = section_metric(prior.observed,models[prior.index],problem.gauge,x)
+        partials.clear()
+        if linearize {
+            if a != std.u64.MAX {
+                for k in a..(a+7) { partials.push(section_metric(prior.observed,variants[k],problem.gauge,x)) }
+            }
+            for k in (x.len()-4)..x.len() {
+                trial[k] += steps[k]
+                partials.push(section_metric(prior.observed,models[prior.index],problem.gauge,trial))
+                trial[k] = x[k]
+            }
+        }
+        section_vector(mut out,value,partials,steps,a,x.len()-4,true,linearize)
+    }
+    move out
+}

@@ -1,0 +1,225 @@
+namespace spatial.walk
+
+pub struct Alignment {
+    pub poses: Vec<spatial.geometry.Pose>
+    pub transforms: Vec<Transform>
+    pub evidence: str
+    pub controls: Vec<Vec<u64>>
+}
+
+priv struct SectionMatch {
+    x: spatial.geometry.V3
+    y: spatial.geometry.V3
+    relative: spatial.geometry.M3
+}
+
+// Each sample is one shared exposure. X and Y are camera centers in
+// different local gauges. Relative rotations disambiguate straight paths.
+priv struct SectionEdge {
+    left: u64, right: u64
+    pairs: Vec<SectionMatch>
+    sx: f64, sy: f64
+    fit: spatial.adjust.Similarity
+}
+
+priv struct SectionPrior {
+    index: u64, observed: spatial.adjust.SectionObservation
+}
+
+priv struct SectionControl {
+    name: str
+    links: Vec<SectionEdge> = []
+    sections: Vec<u64> = []
+    rejected: Vec<ControlRejection> = []
+    center_drift: Option<bool> = .None
+    rotation_drift: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct ControlRejection {
+    section: Option<u64> = .None, join: Option<u64> = .None, reason: str
+}
+
+@derive(std.Json)
+priv struct SectionJoin {
+    left: u64, right: u64, start: u64, end: u64, cut: u64
+    shared: u64, inliers: u64, median_center_over_span: f64
+    p95_center_over_span: f64, p95_angle_deg: f64
+    max_center_over_span: f64, max_angle_deg: f64
+}
+
+priv fn section_identity() -> spatial.adjust.Similarity {
+    spatial.adjust.Similarity { q:spatial.geometry.identity(),d:spatial.geometry.v(0.0,0.0,0.0),scale:1.0 }
+}
+
+priv fn section_transform(a: spatial.adjust.Similarity) -> Transform {
+    let r = a.q
+    Transform {
+        r:[r.x.x,r.x.y,r.x.z,r.y.x,r.y.y,r.y.z,r.z.x,r.z.y,r.z.z]
+        t:[a.d.x,a.d.y,a.d.z], scale:a.scale
+    }
+}
+
+priv fn section_valid(views: [spatial.geometry.Pose]) -> bool {
+    if !spatial.adjust.valid_poses(views) { return false }
+    for p in views {
+        let e = p.r.mul(p.r.transpose()).sub(spatial.geometry.identity())
+        if e.x.x.abs() > 2e-6 || e.y.y.abs() > 2e-6 || e.z.z.abs() > 2e-6 { return false }
+    }
+    true
+}
+
+/// Geometric check on corresponding ordered exposures. The scheduler
+/// authenticates names and detector keys before pairing their poses.
+pub fn check_overlap(left: [spatial.geometry.Pose], right: [spatial.geometry.Pose]) -> bool {
+    section_valid(left) && section_valid(right) && spatial.adjust.fit_similarity(left,right).is_some()
+}
+
+priv fn section_edge(i: u64, j: u64, a: [spatial.geometry.Pose], b: [spatial.geometry.Pose]) -> Option<SectionEdge> {
+    let .Some(fit) = spatial.adjust.fit_similarity(a,b) else { return .None }
+    let x = [p.center() for p in a]
+    let y = [p.center() for p in b]
+    let .Some(sx) = spatial.adjust.span(x) else { return .None }
+    let .Some(sy) = spatial.adjust.span(y) else { return .None }
+    let pairs = [SectionMatch { x:x[k],y:y[k],relative:a[k].r.transpose().mul(b[k].r) } for k in 0..a.len()]
+    .Some(SectionEdge { left:i,right:j,pairs:move pairs,sx,sy,fit:move fit })
+}
+
+priv fn section_distinct(x: [spatial.geometry.V3], n: u64) -> bool {
+    if spatial.adjust.span(x).is_none() { return false }
+    let count = 0u64
+    for i in 0..x.len() {
+        let fresh = for j in 0..i {
+            if x[i].x == x[j].x && x[i].y == x[j].y && x[i].z == x[j].z { break false }
+        } else { true }
+        if fresh { count += 1 }
+    }
+    4*count >= 3*n
+}
+
+priv fn section_check(edge: SectionEdge, a: spatial.adjust.Similarity, b: spatial.adjust.Similarity,
+                      start: u64) -> Option<SectionJoin> {
+    let length = (a.scale*edge.sx).min(b.scale*edge.sy)
+    let centers: Vec<f64> = []
+    let angles: Vec<f64> = []
+    let x: Vec<spatial.geometry.V3> = []
+    let y: Vec<spatial.geometry.V3> = []
+    let max_c = 0.0f64
+    let max_a = 0.0f64
+    for pair in edge.pairs {
+        let c = a.apply(pair.x).sub(b.apply(pair.y)).norm()/length
+        let angle = spatial.geometry.log_rotation(a.q.mul(pair.relative).mul(b.q.transpose())).norm()*180.0/std.f64.PI
+        if !(c < 0.2 && angle < 3.0) { return .None }
+        centers.push(c)
+        angles.push(angle)
+        max_c = max_c.max(c)
+        max_a = max_a.max(angle)
+        if c < 0.03 && angle < 1.5 { x.push(pair.x); y.push(pair.y) }
+    }
+    let n = centers.len()
+    let median = spatial.adjust.percentile(centers,0.5)
+    let p95 = spatial.adjust.percentile(centers,0.95)
+    let rotation = spatial.adjust.percentile(angles,0.95)
+    if !(median < 0.03 && p95 < 0.1 && rotation < 1.5 &&
+         section_distinct(x,n) && section_distinct(y,n)) { return .None }
+    .Some(SectionJoin {
+        left:edge.left,right:edge.right,start,end:start+n,cut:start+n/2,
+        shared:n,inliers:x.len(),median_center_over_span:median,p95_center_over_span:p95,
+        p95_angle_deg:rotation,max_center_over_span:max_c,max_angle_deg:max_a
+    })
+}
+
+priv fn section_control(local: [Section], v: Control, name: str) -> SectionControl fails { Invalid } {
+    let count = local[local.len()-1].start+local[local.len()-1].views.len()
+    require(v.slots.len() == v.views.len() && v.slots.len() <= 256 && section_valid(v.views),
+            "Invalid sparse control poses")?
+    for i in 0..v.slots.len() {
+        require(v.slots[i] < count && (i == 0 || v.slots[i-1] < v.slots[i]),"Invalid sparse control exposures")?
+    }
+    let control = SectionControl { name:name.clone() }
+    for i in 0..local.len() {
+        let a: Vec<spatial.geometry.Pose> = []
+        let b: Vec<spatial.geometry.Pose> = []
+        let section = local[i]
+        for j in 0..v.slots.len() {
+            let k = v.slots[j]
+            if k >= section.start && k < section.start+section.views.len() {
+                a.push(v.views[j])
+                b.push(section.views[k-section.start])
+            }
+        }
+        if a.len() < 4 { continue }
+        if section_edge(0,i,a,b) is .Some(edge) { control.links.push(move edge) }
+        else { control.rejected.push(ControlRejection { section:.Some(i),reason:"Inconsistent local overlap" }) }
+    }
+    move control
+}
+
+// A failed broad-baseline link must not perturb a mandatory overlap.
+// Restart from the original chain after each pruning pass.
+priv fn section_fit(chain: [spatial.adjust.Similarity], adjacent: [SectionEdge], mut controls: [SectionControl],
+                    priors: [SectionPrior]) -> (Vec<spatial.adjust.Similarity>,str) fails { Invalid } {
+    loop {
+        let initial = [s.clone() for s in chain]
+        let edges = [e.clone() for e in adjacent]
+        let fixed = 0u64
+        for c in mut controls {
+            c.sections.clear()
+            for j in 0..c.links.len() { let id = c.links[j].right; c.sections.push(id) }
+            if c.links.len() < 2 { continue }
+            let node = initial.len()
+            let best = 0u64
+            for k in 0..c.links.len() {
+                if c.links[k].pairs.len() > c.links[best].pairs.len() { best = k }
+                c.links[k].left = node
+            }
+            let e = c.links[best].clone()
+            if c.name == "backbone" {
+                let gauge = e.fit.compose(initial[e.right].inverse())
+                for s in mut initial { s = gauge.compose(s) }
+                initial.push(section_identity())
+                fixed = node
+            } else {
+                let s = initial[e.right].compose(e.fit.inverse())
+                initial.push(move s)
+            }
+            for k in 0..c.links.len() { edges.push(c.links[k].clone()) }
+        }
+        let (solution,converged) = section_solve(initial,edges,fixed,priors)?
+        let retry = false
+        for c in mut controls {
+            if c.links.len() < 2 { continue }
+            let n = c.links.len()
+            for j in 0..n {
+                let k = n-1-j
+                let e = c.links[k].clone()
+                if section_check(e,solution[e.left],solution[e.right],0).is_none() {
+                    c.rejected.push(ControlRejection { section:.Some(e.right),reason:"Global fit failed overlap checks" })
+                    let _ = c.links.try_remove(k)
+                    retry = true
+                }
+            }
+        }
+        if retry { continue }
+        require(converged,"Section graph did not converge")?
+        let inconsistent = false
+        for e in adjacent {
+            if section_check(e,solution[e.left],solution[e.right],0).is_some() { continue }
+            inconsistent = true
+            for c in mut controls {
+                if c.links.len() >= 2 && c.links[0].right <= e.left && c.links[c.links.len()-1].right > e.left {
+                    c.rejected.push(ControlRejection { join:.Some(e.left),reason:"Inconsistent global join" })
+                    c.links.clear()
+                    retry = true
+                }
+            }
+        }
+        if retry { continue }
+        // Allow the caller to retry without the metric priors when those
+        // priors alone bend a required overlap beyond its acceptance gate.
+        require(!inconsistent,"Inconsistent mandatory join after global section fit")?
+        let gauge = if fixed == 0 { "first-section" } else { "backbone" }
+        if !priors.is_empty() { gauge.push("+imu-scale") }
+        return (solution.slice(0,chain.len()),move gauge)
+    }
+}

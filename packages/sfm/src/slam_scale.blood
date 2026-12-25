@@ -1,0 +1,194 @@
+namespace spatial.sfm
+
+@derive(std.Json)
+pub struct ScaleTrial {
+    pub key: u64, pub matches: u64, pub primary: u64 = 0, pub secondary: u64 = 0
+    pub ratio: f64 = 0.0, pub sigma: Option<f64> = .None
+    pub reason: str = "insufficient lens separation"
+}
+
+// Write the baseline as (D/q) u, with u unit length and D the calibrated
+// lens spacing. In the second rig frame the coplanarity residual is
+// (R a × b) · (u + q (R oa - ob)/D). Keeping q dimensionless makes the
+// nearly central limit regular. Do not bias weak fits by clamping its sign.
+priv fn fit_baseline(mut trial: ScaleTrial, a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], links: [spatial.vision.Link],
+                      seed: spatial.geometry.Pose, diameter: f64, width: f64) -> Option<spatial.geometry.Pose> {
+    if diameter < 1e-8 || seed.t.norm() < 1e-9 || links.len() < 24 { return .None }
+    let r = seed.r
+    let u = seed.t.scale(1.0/seed.t.norm())
+    let q = 0.0
+    trial.reason = "singular geometry"
+    let sigma = std.f64.INFINITY
+    for iter in 0..14u64 {
+        let (x,y) = tangent_rows(u)
+        let h: [f64;36] = [0.0;36]
+        let rhs: [f64;6] = [0.0;6]
+        let loss = if iter < 3 { width*0.65 } else { width*0.25 }
+        let noise = 0.0
+        let total = 0.0
+        let primary = 0u64
+        let secondary = 0u64
+        for l in links {
+            let p = r.apply(a[l.a].direction)
+            let v = b[l.b].direction
+            let o = r.apply(a[l.a].origin).scale(1.0/diameter)
+            let d = o.sub(b[l.b].origin.scale(1.0/diameter))
+            let n = p.cross(v)
+            let t = u.add(d.scale(q))
+            let pa = p.cross(t)
+            let pb = v.cross(t)
+            let z = pa.dot(pa)+pb.dot(pb)
+            if z < 1e-8 { continue }
+            let e = n.dot(t)
+            let w = 1.0/(z+e*e/(loss*loss))
+            let dr = p.cross(pb).add(o.cross(n).scale(q))
+            let j: [f64;6] = [dr.x,dr.y,dr.z,n.dot(x),n.dot(y),n.dot(d)]
+            for i in 0..6u64 {
+                rhs[i] -= w*j[i]*e
+                for k in 0..6u64 { h[6*i+k] += w*j[i]*j[k] }
+            }
+            noise += w*e*e
+            total += w*z
+            if e*e < loss*loss*z {
+                if a[l.a].origin.sub(a[links[0].a].origin).norm() > 0.5*diameter { secondary += 1 }
+                else { primary += 1 }
+            }
+        }
+        trial.primary = primary
+        trial.secondary = secondary
+        if primary < 8 || secondary < 8 || total < 16.0 {
+            trial.reason = "insufficient two-lens support"
+            return .None
+        }
+        // Marginalize all five pose parameters. A turn with negligible
+        // lever arm or a single effective lens cannot determine scale.
+        let normal = h
+        let column: [f64;6] = [0.0,0.0,0.0,0.0,0.0,1.0]
+        if !solve_linear(mut normal,mut column,6) || !(column[5] > 0.0) ||
+           !solve_linear(mut h,mut rhs,6) { return .None }
+        sigma = (column[5]*std.num.max(noise/(total-6.0),1e-10f64)).sqrt()
+        let rotation = spatial.geometry.v(rhs[0],rhs[1],rhs[2])
+        let direction = u.add(x.scale(rhs[3])).add(y.scale(rhs[4]))
+        trial.ratio = q+rhs[5]
+        if sigma.is_finite() { trial.sigma = .Some(sigma) }
+        if rotation.norm() > 0.1 || direction.norm() > 1.1 { trial.reason = "unstable pose"; return .None }
+        r = exp_rotation(rotation).mul(r)
+        u = direction.scale(1.0/direction.norm())
+        q += rhs[5]
+        if q.abs() > 4.0 { trial.reason = "unstable inverse baseline"; return .None }
+    }
+    if !(q > 2.5*sigma && q < 2.0) { trial.reason = "weak scale"; return .None }
+    trial.reason = "conditioned"
+    .Some(spatial.geometry.Pose { r,t:u.scale(diameter/q) })
+}
+
+// A later, better-conditioned keyframe pair can set the scale of the
+// existing map. Reconstruct each point from its original sensor rays.
+// Scaling the lens offsets along with the camera centers would preserve
+// exactly the bias the new baseline is intended to remove.
+priv fn rescale_keys(mut s: SlamMap, scale: f64, width: f64) -> bool {
+    let frames: Vec<Frame> = []
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let groups: Vec<Vec<spatial.vision.Link>> = []
+    let ids = Map.new<u64,u64>()
+    for key in s.keys {
+        let i = frames.len()
+        frames.push(Frame { pose:spatial.geometry.Pose { r:key.pose.r,t:key.pose.t.scale(scale) },registered:true })
+        rays.push(key.rays.clone())
+        for j in 0..key.points.len() {
+            let .Some(point) = key.points[j] else { continue }
+            if !ids.contains(point.id) {
+                ids.insert(point.id,groups.len())
+                groups.push([])
+            }
+            if ids.lookup(point.id) is .Some(k) { groups[k].push(spatial.vision.Link { a:i,b:j }) }
+        }
+    }
+    let replacement = [Vec.filled(k.rays.len(),Option<Mapped>.None) for k in s.keys]
+    let supported = 0u64
+    let last = frames.len()-1
+    let world: Vec<spatial.geometry.Ray> = []
+    for group in groups {
+        let .Some(seed) = rig_locate(group,rays,frames,width,group.len()) else { continue }
+        world.clear()
+        for l in group { world.push(world_ray(frames[l.a].pose,rays[l.a][l.b])) }
+        let xyz = refit_landmark(world,seed,width*0.5)
+        for i in 0..group.len() {
+            let l = group[i]
+            if !(ray_error(world[i],xyz) < width) { continue }
+            let best = 0.01
+            let other = i
+            for j in 0..group.len() {
+                let sine = world[i].direction.cross(world[j].direction).norm()
+                if sine > best && ray_error(world[j],xyz) < width { best = sine; other = j }
+            }
+            if other == i { continue }
+            let .Some(p) = s.keys[l.a].points[l.b] else { return false }
+            replacement[l.a][l.b] = .Some(Mapped { id:p.id,xyz,other:world[other] })
+            if l.a == last { supported += 1 }
+        }
+    }
+    let prior = 0u64
+    for p in s.keys[last].points { if p.is_some() { prior += 1 } }
+    if supported < 24 || 4*supported < 3*prior { return false }
+    for i in 0..frames.len() {
+        s.keys[i].pose = frames[i].pose
+        s.keys[i].points = std.mem.take(mut replacement[i])
+    }
+    s.last = .Some(frames[last].pose)
+    s.units = .Some(scale)
+    true
+}
+
+priv fn resolve_scale(mut s: SlamMap, pairs: [RigPair], width: f64, mut step: SlamStep) {
+    let frame = s.keys[s.keys.len()-1]
+    let diameter = 0.0
+    for r in frame.rays { diameter = std.num.max(diameter,r.origin.sub(frame.rays[0].origin).norm()) }
+    if diameter < 1e-8 { return }
+    let confidence = 0.0
+    let best = 0.0
+    let trial = 0u64
+    for j in 0..pairs.len() {
+        if step.tests[j].reason != "verified" { continue }
+        let pair = pairs[j]
+        let .Some(k) = slam_slot(s,pair.a) else { continue }
+        let a = s.keys[k]
+        let r = frame.pose.r.mul(a.pose.r.transpose())
+        let t = frame.pose.t.sub(r.apply(a.pose.t))
+        if t.norm() < 1e-8 { continue }
+        let seed = spatial.geometry.Pose { r,t }
+        let support = baseline_support(a.rays,frame.rays,pair.links,seed,width)
+        let estimate = ScaleTrial { key:pair.a,matches:support.len() }
+        let fit = fit_baseline(mut estimate,a.rays,frame.rays,support,seed,diameter,width)
+        if fit is .Some(p) {
+            let weight = estimate.ratio/(estimate.sigma ?? std.f64.INFINITY)
+            let trace = r.x.dot(p.r.x)+r.y.dot(p.r.y)+r.z.dot(p.r.z)
+            if trace < 1.0+2.0*0.02f64.cos() || t.dot(p.t) < 0.98*t.norm()*p.t.norm() {
+                estimate.reason = "motion disagreement"
+            } else if weight > confidence {
+                confidence = weight
+                best = p.t.norm()/t.norm()
+                trial = step.scale_trials.len()
+            }
+        }
+        step.scale_trials.push(move estimate)
+    }
+    if confidence > 0.0 {
+        step.scale_trials[trial].reason = if rescale_keys(mut s,best,width) { "accepted" } else { "weak retriangulation" }
+    }
+}
+// Fitting the relative motion and adding depth to the map have different
+// conditioning requirements. Even small parallax constrains rotation.
+// Keep forward, ray-consistent pairs here and reserve the depth threshold
+// for triangulating persistent landmarks.
+priv fn baseline_support(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], links: [spatial.vision.Link],
+                         pose: spatial.geometry.Pose, width: f64) -> Vec<spatial.vision.Link> {
+    let kept: Vec<spatial.vision.Link> = []
+    for l in links {
+        let x = spatial.geometry.Ray { origin:pose.apply(a[l.a].origin),direction:pose.r.apply(a[l.a].direction) }
+        let y = b[l.b]
+        let .Some(p) = spatial.geometry.triangulate(x,y) else { continue }
+        if ray_error(x,p) < width && ray_error(y,p) < width { kept.push(l) }
+    }
+    move kept
+}

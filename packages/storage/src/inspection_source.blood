@@ -1,0 +1,282 @@
+namespace spatial.storage
+
+// Read-only replay for the viewer. Archives and solver reports both pass the
+// same landmark gate as a new archive, including ownership across blocks.
+
+const INSPECTION_POINTS: u64 = 1024
+
+pub struct InspectionTrack { pub point: Landmark, pub strict: bool }
+
+/// Cuts are zero-based. Entry k separates position k from position k+1.
+pub struct InspectionSupport {
+    pub crossing: Vec<u64>, pub crossing3: Vec<u64>, pub strict: u64, pub cells: u64
+}
+
+pub struct InspectionSource {
+    pub root: str, pub header: str, pub revision: Option<u64>
+    priv archive: Option<Archive>, priv path: str, priv stamp: Option<std.sys.Stat>
+    priv rig: ArchiveRig, priv totals: TrackTotals
+    // The next block of an archive, or the next byte of a report.
+    priv start: u64, priv next: u64, priv state: ReportState
+}
+
+// A brush edit keeps its parent's frame set. An import or insertion starts a
+// new one, so a solution beyond it has different frame indices.
+priv fn nearest_solution(p: Project, selected: u64) -> Revision
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let (_,rev) = revision(p,selected)?
+    let capture = rev.capture.clone()
+    while rev.solution.is_none() {
+        let .Some(parent) = rev.parent else { break }
+        let (_,before) = revision(p,parent)?
+        if before.capture != capture { break }
+        rev = move before
+    }
+    require(rev.solution.is_some(),"Revision $selected has no solution on its frame set")?
+    move rev
+}
+
+/// Open the index only. Take no lock: records and objects are immutable, and
+/// the caller may already hold the project lock on another descriptor.
+pub fn inspection_project(path: str, selected: Option<u64>) -> InspectionSource
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let root = absolute(path)?
+    check_dir(root)?
+    let p = open_project(root)?
+    let rev = nearest_solution(p,selected ?? (p.index.history.len()-1))?
+    let ids = capture_ids(record(root,rev.capture)?)?
+    let a = open_archive(root,rev.solution ?? "",ids)?
+    let rig = archive_rig(a.header,ids)?
+    let totals = track_totals(rig)?
+    InspectionSource { root:move root, header:a.header.clone(), revision:.Some(rev.id), archive:.Some(move a),
+                       path:"", stamp:.None, rig:move rig, totals:move totals, start:0, next:0, state:.First }
+}
+
+// A solve that stopped before saving landmarks lists no counts per sensor.
+// Archives never contain this form. Treat an empty list as a missing one.
+priv fn drop_empty_counts(header: str) -> str fails { std.json.Bad, Invalid } {
+    let report = std.json.Cursor.new(header)
+    let views = report.field("views")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    copy_fields(mut w,report,["views"],false)?
+    w.key("views")
+    w.begin_array()
+    while views.next_elem()? is .Some(view) {
+        let empty: Vec<str> = []
+        for name in ["features_per_sensor","observations_per_sensor"] {
+            if view.get_field(name)? is .Some(value) {
+                let counts = value
+                if counts.kind()? == .Array && counts.next_elem()?.is_none() { empty.push(name.clone()) }
+            }
+        }
+        w.begin_object()
+        copy_fields(mut w,view,empty,false)?
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Open a schema 2 rig report. Its lens identities never leave this reader.
+pub fn inspection_run(path: str) -> InspectionSource
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let full = absolute(path)?
+    require(std.path.join(std.path.parent(full) ?? "","run.json") == full,"Expected a path to run.json")?
+    let fd = std.sys.Fs.open(full,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    require(stamp.kind == .File,"Expected a regular rig report")?
+    let (header,start) = report_prefix(fd)?
+    let rig = inspection_rig(header)?
+    let totals = track_totals(rig)?
+    InspectionSource { root:"", header:move header, revision:.None, archive:.None, path:move full,
+                       stamp:.Some(stamp), rig:move rig, totals:move totals, start, next:start, state:.First }
+}
+
+priv fn inspection_rig(header: str) -> ArchiveRig fails { std.json.Bad, Invalid } {
+    let report = std.json.Cursor.new(header)
+    let schema: Option<u64> = if report.get_field("schema")? is .Some(value) { .Some(value.as_u64()?) } else { .None }
+    require(schema == .Some(2) && report.field("model")?.as_str()? == "rig","Expected a schema 2 rig report")?
+    let ids: Vec<Vec<str>> = []
+    let views = report.field("views")?
+    let sensors = report.field("sensors")?
+    let lenses: u64 = 0
+    while sensors.next_elem()?.is_some() { lenses += 1 }
+    while views.next_elem()?.is_some() {
+        let row: Vec<str> = []
+        for s in 0..lenses { row.push("${ids.len()}/$s") }
+        ids.push(move row)
+    }
+    archive_rig(drop_empty_counts(header)?,ids)?
+}
+
+/// Check landmarks from an already buffered report. Unlike the resumable
+/// file reader, the caller can supply the header regardless of field order.
+pub struct ReportInspection { priv rig: ArchiveRig, priv totals: TrackTotals }
+
+pub fn inspect_report(header: str) -> ReportInspection fails { std.json.Bad, Invalid } {
+    let rig = inspection_rig(header)?
+    let totals = track_totals(rig)?
+    ReportInspection { rig:move rig, totals:move totals }
+}
+
+pub fn ReportInspection.track(mut s: ReportInspection, value: std.json.Cursor) -> InspectionTrack
+    fails { std.json.Bad, Invalid } {
+    let point = report_point(value.raw()?,s.rig.views.len())?
+    inspect_landmark(s.rig,mut s.totals,move point)?
+}
+
+/// Require agreement with any declared counts before publishing the result.
+pub fn finish_report(move s: ReportInspection) fails { Invalid } {
+    let _ = archive_metrics(s.rig,move s.totals)?
+}
+
+/// World-to-rig poses in frame order. An unregistered frame has none.
+pub fn InspectionSource.poses(s: InspectionSource) -> Vec<Option<spatial.geometry.Pose>> fails { Invalid } {
+    let out: Vec<Option<spatial.geometry.Pose>> = []
+    for view in s.rig.views { out.push(if view.registered { .Some(view_pose(view)?) } else { .None }) }
+    move out
+}
+
+pub fn InspectionSource.lenses(s: InspectionSource) -> u64 { s.rig.sensors.len() }
+
+/// Saved landmark and observation totals. A report states neither up front.
+pub fn InspectionSource.size(s: InspectionSource) -> (u64,u64) {
+    let .Some(a) = s.archive else { return (0,0) }
+    let links: u64 = 0
+    for c in a.chunks { links += c.observations }
+    (a.count,links)
+}
+
+pub fn InspectionSource.blocks(s: InspectionSource) -> u64 {
+    if s.archive is .Some(a) { a.chunks.len() } else { 0 }
+}
+
+pub fn InspectionSource.done(s: InspectionSource) -> bool {
+    if s.archive is .Some(a) { s.next == a.chunks.len() } else { s.state is .Done }
+}
+
+pub fn InspectionSource.progress(s: InspectionSource) -> f64 {
+    if s.done() { return 1.0 }
+    let end = if s.archive is .Some(a) { a.chunks.len() } else if s.stamp is .Some(f) { f.len } else { 0u64 }
+    (s.next-s.start).to_f64()/std.num.max(1u64,end-s.start).to_f64()
+}
+
+/// The floor saved with an archive, or an estimate for an older one. JSON null
+/// means that no reliable floor is available, including any solver report.
+pub fn InspectionSource.ground(s: InspectionSource) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if s.archive is .Some(a) { archive_ground(s.root,a)? } else { "null" }
+}
+
+pub fn InspectionSource.restart(mut s: InspectionSource) fails { Invalid } {
+    s.totals = track_totals(s.rig)?
+    s.next = s.start
+    s.state = .First
+}
+
+priv fn inspect_landmark(h: ArchiveRig, mut totals: TrackTotals, move point: Landmark) -> InspectionTrack
+    fails { Invalid } {
+    let before = totals.strict
+    check_landmark(h,mut totals,point)?
+    InspectionTrack { point:move point, strict:totals.strict > before }
+}
+
+/// Decode one archive block outside the sequential replay, for a preview.
+/// Feature ownership is checked within this block only.
+pub fn InspectionSource.sample(s: InspectionSource, block: u64) -> Vec<InspectionTrack>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let .Some(a) = s.archive else { fail Invalid { message:"A report has no block index" } }
+    let totals = track_totals(s.rig)?
+    let out: Vec<InspectionTrack> = []
+    let points = archive_block(s.root,a,block)?
+    for point in move points { out.push(inspect_landmark(s.rig,mut totals,move point)?) }
+    move out
+}
+
+/// Advance by one archive block, or by up to 1024 landmarks of a report. After
+/// a failure call restart before reading again.
+pub fn InspectionSource.read(mut s: InspectionSource) -> Vec<InspectionTrack>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if s.done() { return [] }
+    let out: Vec<InspectionTrack> = []
+    let points = if s.archive is .Some(a) { archive_block(s.root,a,s.next)? } else { read_landmarks(mut s)? }
+    for point in move points { out.push(inspect_landmark(s.rig,mut s.totals,move point)?) }
+    if s.archive.is_some() { s.next += 1 }
+    move out
+}
+
+// Resume at a record boundary, so no partial JSON survives between calls.
+priv fn read_landmarks(mut s: InspectionSource) -> Vec<Landmark>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let fd = std.sys.Fs.open(s.path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    require(s.stamp == .Some(std.sys.Fs.stat_fd(fd)?),"Report changed while reading")?
+    let frame = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes:.Some(META_LIMIT) })
+    let block = std.bytes.Bytes.with_capacity(262144)
+    let out: Vec<Landmark> = []
+    let offset = s.next
+    let state = s.state
+    while std.sys.Fs.read_at(fd,offset,262144,mut block)? > 0 {
+        let bytes = block.view_of()
+        let at: u64 = 0
+        while next_landmark(bytes,mut at,mut frame,mut state,s.rig.views.len())? is .Some(point) {
+            out.push(move point)
+            if out.len() == INSPECTION_POINTS {
+                s.next = offset+at
+                s.state = state
+                return move out
+            }
+        }
+        offset += block.len()
+        block.clear()
+    }
+    require(state is .Done,"Incomplete rig report")?
+    s.next = offset
+    s.state = state
+    move out
+}
+
+priv fn inspection_support(crossing: str, summary: ArchiveSummary) -> InspectionSupport fails { Invalid } {
+    let bytes = std.text.from_hex(crossing) catch { _ => fail Invalid { message:"Invalid crossing counts" } }
+    let all: Vec<u64> = []
+    for k in 0..(bytes.len()/4-1) { all.push(std.bytes.load_u32_le(bytes,4*k).to_u64()) }
+    require(summary.crossing3.len() == all.len(),"Invalid archive summary")?
+    InspectionSupport { crossing:move all, crossing3:summary.crossing3.clone(), strict:summary.strict, cells:summary.grid3 }
+}
+
+/// Saved support, available before any block is read. A report has none.
+pub fn InspectionSource.support(s: InspectionSource) -> Option<InspectionSupport> fails { std.json.Bad, Invalid } {
+    let .Some(a) = s.archive else { return .None }
+    .Some(inspection_support(a.crossing,std.json.decode<ArchiveSummary>(a.summary)?)?)
+}
+
+/// Compare the replayed totals with the header and the saved summary.
+pub fn InspectionSource.finish(mut s: InspectionSource) -> InspectionSupport fails { std.json.Bad, Invalid } {
+    require(s.done(),"Finish requires every landmark")?
+    // Release the ownership table along with the totals.
+    let totals = std.mem.replace(mut s.totals,track_totals(s.rig)?)
+    let (crossing,summary) = archive_metrics(s.rig,move totals)?
+    if s.archive is .Some(a) {
+        require(a.crossing == crossing && std.json.decode<ArchiveSummary>(a.summary)? == summary,
+                "Inconsistent archive summary")?
+    }
+    inspection_support(crossing,summary)?
+}
+
+/// Check a new export path before creating its temporary file.
+pub fn inspection_destination(root: str, output: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let path = absolute(output)?
+    require(root.is_empty() || (path != root && !std.path.is_under_in(std.path.host_flavor(),path,root)),
+            "Export outside the project")?
+    require(!std.sys.Fs.exists(path)?,"Export destination already exists")?
+    move path
+}
+
+/// Link a complete export into place without replacing a competing file.
+pub fn inspection_publish(move file: std.sys.AtomicFile, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    publish_new(move file,path)?
+}

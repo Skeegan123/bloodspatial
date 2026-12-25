@@ -1,0 +1,128 @@
+namespace spatial.sfm
+
+// Assign a contiguous band of six-row camera blocks to each job. A track
+// that crosses a boundary contributes to both bands in its original order.
+// Each matrix entry has one writer, so no locks, floating-point reductions
+// or per-worker copies of the full normal matrix are needed.
+@derive(Copy)
+priv struct BandTrack { id: u64, owner: bool }
+
+priv struct BandPlan {
+    first: u64, length: u64
+    tracks: Vec<BandTrack> = []
+    owners: u64 = 0, count: u64 = 0, longest: u64 = 0
+}
+
+priv fn plan_bands(tracks: [RigTrack], slots: [u64], free: u64, workers: u64) -> Vec<BandPlan> {
+    if workers <= 1 || tracks.len() < 2048 || free < 12 { return [] }
+    // At most 256 poses and at least four per band, hence one u64 mask.
+    let span = std.num.max(4u64,(free+2*workers-1)/(2*workers))
+    let bands: Vec<BandPlan> = []
+    for i in 0..((free+span-1)/span) {
+        bands.push(BandPlan { first: 6*i*span, length: 6*std.num.min(span,free-i*span) })
+    }
+    for i in 0..tracks.len() {
+        let mask: u64 = 0
+        let count: u64 = 0
+        for l in tracks[i].obs {
+            let k = slots[l.a]
+            if k == std.u64.MAX { continue }
+            mask = mask | (1u64 << (k/span))
+            count += 1
+        }
+        if mask == 0 { mask = 1 }
+        let owner = true
+        while mask != 0 {
+            let j = mask.trailing_zeros()
+            bands[j].tracks.push(BandTrack { id: i, owner })
+            if owner {
+                bands[j].owners += 1
+                bands[j].count += count
+                owner = false
+            } else {
+                bands[j].longest = std.num.max(bands[j].longest,count)
+            }
+            mask = mask & (mask-1)
+        }
+    }
+    move bands
+}
+
+// A bundle keeps its observation graph throughout the damping loop.
+// Reserve one set of workspaces for that graph. Workers own disjoint
+// bands and overwrite them in place, including after a rejected step.
+priv struct BandWork {
+    system: NormalSystem
+    rhs: Vec<f64>
+    deltas: Vec<spatial.geometry.V3>
+    failed: Option<u64> = .None
+}
+
+priv fn band_workspace(bands: [BandPlan], columns: u64) -> Vec<BandWork> {
+    let work = Vec.with_capacity<BandWork>(bands.len())
+    for b in bands {
+        let system = NormalSystem {
+            anchor: std.u64.MAX, lambda: 0.0, first: b.first, columns, upper: true,
+            h: Vec.filled(b.length*columns,0.0f64),
+            rows: Vec.with_capacity(b.count+b.longest), blocks: Vec.with_capacity(b.owners+1)
+        }
+        work.push(BandWork { system: move system, rhs: Vec.filled(b.length,0.0f64),
+            deltas: Vec.filled(b.owners,spatial.geometry.v(0.0,0.0,0.0)) })
+    }
+    move work
+}
+
+priv fn assemble_band(mut sys: NormalSystem, mut dc: [f64], plan: BandPlan, frames: [Frame],
+                      rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack], width: f64,
+                      quality: [Vec<u8>], slots: [u64], lambda: f64) -> Option<u64> {
+    sys.lambda = lambda
+    sys.rows.clear()
+    sys.blocks.clear()
+    for x in mut sys.h { x = 0.0 }
+    for x in mut dc { x = 0.0 }
+    for t in plan.tracks {
+        let start = sys.rows.len()
+        if !add_bearing(mut sys,mut dc,frames,rays,tracks[t.id],width,quality,slots) { return .Some(t.id) }
+        // Only the first band touching a point stores it for the
+        // independent back-substitution after solving the camera system.
+        if !t.owner {
+            sys.rows.truncate(start)
+            sys.blocks.truncate(sys.blocks.len()-1)
+        }
+    }
+    .None
+}
+
+priv fn solve_bands(plan: [BandPlan], mut work: [BandWork], mut h: Vec<f64>, frames: [Frame],
+                    rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack], width: f64,
+                    quality: [Vec<u8>], slots: [u64], pattern: [CameraRow], lambda: f64,
+                    factors: [GyroFactor], mut dc: [f64], mut xyz: [spatial.geometry.V3]) -> LinearStep needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut work,1) { i, mut chunk =>
+        let rhs = std.mem.take(mut chunk[0].rhs)
+        let failed = assemble_band(mut chunk[0].system,mut rhs,plan[i],frames,rays,tracks,width,quality,slots,lambda)
+        chunk[0].rhs = move rhs
+        chunk[0].failed = failed
+    }
+    h.clear()
+    for b in work {
+        if b.failed is .Some(track) { return .Unobservable { track } }
+        h.append_copy(b.system.h)
+        let _ = std.slice.copy_from(mut dc[b.system.first..],b.rhs)
+    }
+    add_gyro(mut h,mut dc,frames,slots,factors,lambda)
+    if !solve_cameras(mut h,mut dc,pattern) { return .Failed }
+    std.tasks.par_for_chunks_mut(mut work,1) { _, mut chunk =>
+        let deltas = std.mem.take(mut chunk[0].deltas)
+        recover_points(chunk[0].system,dc,mut deltas)
+        chunk[0].deltas = move deltas
+    }
+    for i in 0..plan.len() {
+        let j: u64 = 0
+        for t in plan[i].tracks {
+            if !t.owner { continue }
+            xyz[t.id] = tracks[t.id].xyz.add(work[i].deltas[j])
+            j += 1
+        }
+    }
+    .Solved
+}

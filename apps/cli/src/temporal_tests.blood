@@ -1,0 +1,159 @@
+namespace bsfm
+
+test "temporal preparation preserves lens order, invalid ray slots and unscheduled detections" {
+    provide { std.tasks.PoolTasks } {
+        let sensors = [spatial.camera.Sensor {
+            width:PREVIEW_SIDE,height:PREVIEW_SIDE,lens:.Equidistant { f:100.0,cx:192.0,cy:192.0,max_angle:1.5 },
+            sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,i.to_f64()) }
+        } for i in 0..2u64]
+        let tracking = PreviewMap { live:new_preview(0),sensors:move sensors,backend:0 }
+        let n = PREVIEW_SIDE*PREVIEW_SIDE
+        let left = Vec.filled(2*n,0u8)
+        let right = Vec.filled(2*n,0u8)
+        let rng = std.rand.seeded(77)
+        for i in 0..n {
+            left[i] = rng.below(256).to_u8()
+            right[i] = rng.below(256).to_u8()
+            right[n+i] = left[i]
+        }
+        let ready = temporal_prepare(tracking.sensors,left,right,[true,false],true)
+        assert ready.len() == 4 && ready[0].image.is_some() && ready[3].image.is_some()
+        assert ready[0].detection.is_some() && ready[1].detection.is_some() && ready[2].detection.is_none()
+        let pair = temporal_pair(tracking,7,mut ready[0..2],left[0..n],right[0..n])
+        let at = 0u64
+        for lens in 0..2u64 {
+            let channel = pair.image.key.channels[lens]
+            if lens == 1 { assert pair.split == at && at > 0 }
+            assert channel.indices.contains(std.u64.MAX)
+            for j in 0..channel.indices.len() {
+                if tracking.sensors[lens].ray(channel.features.pixels[j]) is .Some(ray) {
+                    assert channel.indices[j] == at
+                    assert pair.rays[at].origin.sub(ray.origin).norm() == 0.0
+                    assert pair.rays[at].direction.sub(ray.direction).norm() == 0.0
+                    at += 1
+                } else { assert channel.indices[j] == std.u64.MAX }
+            }
+        }
+        assert pair.rays.len() == at && at > pair.split
+        let fallback = temporal_pair(tracking,8,mut ready[2..4],left[n..],right[n..])
+        assert fallback.split == 0 && fallback.rays.len() == pair.split
+        assert std.bytes.eq(fallback.image.key.channels[1].features.descriptor_bytes(),
+                            pair.image.key.channels[0].features.descriptor_bytes())
+    }
+}
+
+test "temporal decoder rejects a shifted clock or interrupted second lens before mapping" {
+    provide { std.sys.MemFs } {
+        let streams = [spatial.x5.Stream { index:i,width:384,height:384,num:1,den:30000,ticks:[0,1001,2002] }
+                       for i in 0..2u64]
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("fixture"),count:3,streams:move streams }
+        let ids = [1u64,2]
+        let log = "0 1001 1/30000\n1 2002 1/30000\n"
+        let data = Vec.filled(PREVIEW_SIDE*PREVIEW_SIDE*2,0u8)
+        std.sys.Fs.create_dir("/pending")?
+        for lens in 0..2u64 {
+            std.sys.write_text("/pending/$lens.txt",log)?
+            std.sys.Fs.write_atomic("/pending/$lens.gray",data)?
+        }
+        assert temporal_collect(rec,ids,[],"/pending",true,"",1024)?
+        assert !temporal_collect(rec,ids,[],"/pending",false,"",1024)?
+        std.sys.write_text("/pending/1.txt","0 1001 1/30000\n1 2003 1/30000\n")?
+        assert !temporal_collect(rec,ids,[],"/pending",true,"",1024)?
+        std.sys.write_text("/pending/1.txt",log)?
+        std.sys.Fs.write_atomic("/pending/1.gray",data[0..data.len()-1])?
+        assert !temporal_collect(rec,ids,[],"/pending",true,"",1024)?
+    }
+}
+
+test "joint preview validates display origins and every PNG before staging either lens" {
+    provide { std.sys.MemFs } {
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("fixture"),count:5,streams:[
+            spatial.x5.Stream { index:0,width:384,height:384,num:1,den:30000,ticks:[0,1001,2002,3003,4004] },
+            spatial.x5.Stream { index:1,width:384,height:384,num:1,den:60000,ticks:[0,2002,4004,6006,8008] }
+        ] }
+        let ids = [2u64,3,4]
+        let grid = [2u64,4]
+        let left = "1 2002 1/30000\n2 3003 1/30000\n3 4004 1/30000\n"
+        let right = "0 4004 1/60000\n1 6006 1/60000\n2 8008 1/60000\n"
+        let sparse = "0 4004 1/60000\n2 8008 1/60000\n"
+        let data = Vec.filled(PREVIEW_SIDE*PREVIEW_SIDE*ids.len(),0u8)
+        // One black RGB pixel.
+        let png: Vec<u8> = [
+            137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,
+            0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,
+            96,96,96,0,0,0,4,0,1,246,23,56,85,0,0,0,0,73,69,78,68,174,
+            66,96,130]
+        std.sys.Fs.create_dir("/pending")?
+        std.sys.Fs.create_dir("/pending/grid")?
+        std.sys.Fs.create_dir("/stage")?
+        for lens in 0..2u64 {
+            std.sys.Fs.write_atomic("/pending/$lens.gray",data)?
+            std.sys.Fs.write_atomic("/pending/grid/$lens-00000000.png",png)?
+        }
+        std.sys.write_text("/pending/0.txt",left)?
+        std.sys.write_text("/pending/1.txt",right)?
+        std.sys.write_text("/pending/grid/0.txt","1 2002 1/30000\n3 4004 1/30000\n")?
+        std.sys.write_text("/pending/grid/1.txt",sparse)?
+        std.sys.Fs.write_atomic("/pending/grid/0-00000001.png",png)?
+        let last = "/pending/grid/1-00000001.png"
+        assert !temporal_collect(rec,ids,grid,"/pending",true,"/stage",1)?
+        let plan = Selection { single_decode:true }
+        assert temporal_accept(mut plan,rec,ids,grid,"/pending",true,"/stage",1)?
+        assert !plan.single_decode && plan.decode_fallback.contains("separate color extraction")
+        assert std.sys.Fs.list("/stage")?.is_empty()
+        std.sys.Fs.write_atomic(last,png[0..png.len()-1])?
+        assert !temporal_collect(rec,ids,grid,"/pending",true,"/stage",1)?
+        std.sys.Fs.write_atomic(last,png)?
+        // Correct ticks and spacing, but a different seek origin on lens 1.
+        let drift = "1 4004 1/60000\n3 8008 1/60000\n"
+        assert x5_log_matches(drift,rec.streams[1],grid,true)
+        std.sys.write_text("/pending/grid/1.txt",drift)?
+        assert !temporal_collect(rec,ids,grid,"/pending",true,"/stage",1)?
+        std.sys.write_text("/pending/grid/1.txt",sparse.replace("8008","8009"))?
+        assert !temporal_collect(rec,ids,grid,"/pending",true,"/stage",1)?
+        std.sys.write_text("/pending/grid/1.txt",sparse)?
+        assert !temporal_collect(rec,ids,grid,"/pending",false,"/stage",1)?
+        assert std.sys.Fs.list("/stage")?.is_empty()
+        // A later child can have a complete PNG set even though its
+        // predecessor disabled staging. Both gray clocks still matter.
+        assert !temporal_accept(mut plan,rec,ids,grid,"/pending",false,"/stage",1)?
+        assert temporal_accept(mut plan,rec,ids,grid,"/pending",true,"/stage",1)?
+        assert std.sys.Fs.list("/stage")?.is_empty()
+        assert temporal_collect(rec,ids,grid,"/pending",true,"/stage",1)?
+        assert std.sys.Fs.list("/stage")?.len() == 4
+        for id in grid {
+            let name = spatial.storage.video_name(id)
+            for lens in 0..2u64 { assert std.sys.Fs.exists("/stage/$name-$lens.png")? }
+        }
+    }
+}
+
+test "a packed preview has one absolute display origin without a seek" {
+    provide { std.sys.MemFs } {
+        let stream = spatial.x5.Stream { index:0,width:768,height:384,num:1,den:24,ticks:[0,1,2] }
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("packed"),count:3,streams:[move stream] }
+        std.sys.Fs.create_dir("/packed")?
+        std.sys.write_text("/packed/0.txt","1 1 1/24\n2 2 1/24\n")?
+        std.sys.write_text("/packed/1.txt","0 1 1/24\n1 2 1/24\n")?
+        assert x5_origins(rec,[1,2],"/packed",true).is_none()
+        assert x5_origins(rec,[1,2],"/packed",false).is_none()
+        std.sys.write_text("/packed/1.txt","1 1 1/24\n2 2 1/24\n")?
+        assert x5_origins(rec,[1,2],"/packed",false).is_some()
+    }
+}
+
+test "two decoder slots partition an absolute irregular extraction grid through a short tail" {
+    let stream = spatial.x5.Stream { index:0,width:768,height:384,num:1,den:30000,
+        ticks:[(i*1001).to_i64() for i in 0..784u64] }
+    let rec = spatial.storage.Recording { source:spatial.storage.digest("slots"),count:784,streams:[move stream] }
+    let all = walk_slots(11,784,1)
+    let grid = [11u64,13,394,395,778,779,783]
+    let a = temporal_slot(rec,all,grid,"work",0,0,true)
+    let b = temporal_slot(rec,all,grid,"work",a.end,a.next,true)
+    let c = temporal_slot(rec,all,grid,"work",b.end,b.next,true)
+    assert a.seek && a.first == 0 && a.end == 384 && a.start == 0 && a.next == 3 && a.dir == "work/0"
+    assert b.seek && b.first == 384 && b.end == 768 && b.start == 3 && b.next == 5 && b.dir == "work/384"
+    assert c.seek && c.first == 768 && c.end == all.len() && c.start == 5 && c.next == grid.len()
+    let gray = temporal_slot(rec,all,grid,"work",b.end,b.next,false)
+    assert gray.start == gray.next && gray.first == c.first && gray.end == c.end
+}

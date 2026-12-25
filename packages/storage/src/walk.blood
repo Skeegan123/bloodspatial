@@ -1,0 +1,158 @@
+namespace spatial.storage
+
+/// A solve runs under the project directory lock. Recheck the manifest,
+/// measurements and solver before publishing even when all sections hit cache.
+pub struct WalkJob {
+    pub root: str, pub spec: str, pub images: str, pub capture: str
+    pub id: u64, pub binary: str, pub hash: str, pub budget: u64
+    priv original: str, priv constraints: str
+}
+
+pub fn walk_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    check_dir(root)?
+    let fd = std.sys.Fs.open(root,.ReadNonBlockNoFollow)?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.lock(fd,.ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind:.WouldBlock, .. } => fail Invalid { message:"This project is already open" },
+            _ => ?,
+        }
+    }
+    move fd
+}
+
+pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions) -> WalkJob
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    check_options(o)?
+    let p = open_project(root)?
+    let s = snapshot(p,selected ?? (p.index.history.len()-1))?
+    let images = checked_images(root,s.capture,s.constraints,.Images)?
+    let spec = solver_input(s,capture_ids(s.capture)?,o.detector,false)?
+    let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
+    let binary = absolute(o.binary)?
+    let hash = file_hash(binary)?
+    if budget > 0 { ensure_dir("$root/cache")? }
+    check_dir("$root/masks")?
+    ensure_dir("$root/scratch")?
+    WalkJob { root:root.clone(),spec,images,capture:move s.capture,id:s.rev.id,binary,hash,budget,
+              original:move p.original,constraints:move s.constraints }
+}
+
+pub fn solve_short(job: WalkJob, o: SolveOptions) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p = open_project(job.root)?
+    require(p.original == job.original,"Project changed during solve")?
+    solve(p,snapshot(p,job.id)?,o)?
+}
+
+/// Only complete, revalidated sections reach this boundary. Each fusion
+/// file is consumed independently so the full cloud never needs to fit in RAM.
+pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, lineage: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p = open_project(job.root)?
+    require(p.original == job.original,"Project changed during reconstruction")?
+    let s = snapshot(p,job.id)?
+    require(s.capture == job.capture && s.constraints == job.constraints,"Changed solve inputs")?
+    let ids = capture_ids(s.capture)?
+    compatible_report(header,job.spec)?
+    let h = archive_rig(header,ids)?
+    require(count >= 2 && count <= ids.len() && h.registered == .Set(ids.len()) && !h.suspect_scale &&
+            !h.raw_tracks,"Invalid fused model")?
+    let totals = track_totals(h)?
+    let w = BlockWriter {}
+    let objects = "${job.root}/objects"
+    for i in 0..count {
+        check_dir(folder)?
+        let shard = fusion_shard(folder,i)
+        loop {
+            let points = fusion_page<Landmark>(mut shard)?
+            if points.is_empty() { break }
+            for point in points {
+                check_landmark(h,mut totals,point)?
+                write_record(mut w,objects,h.sensors.len(),point)?
+            }
+        }
+    }
+    flush_block(mut w,objects)?
+    require(totals.points > 0 && totals.points == std.json.Cursor.new(lineage).field("points")?.as_u64()?,
+            "Different fused landmark count")?
+    let key = finish_archive(job.root,move header,h,ids,move totals,move w.chunks)?
+    require(checked_images(p.root,s.capture,s.constraints,.Full)? == job.images,"Image directory changed during solve")?
+    require(file_hash(job.binary)? == job.hash,"Solver changed during reconstruction")?
+    let rev = next_revision(p,"rig",.Some(job.id),s.rev.capture,s.rev.constraints)
+    rev.solution = .Some(move key)
+    append(p,rev,lineage)?
+}
+
+@derive(std.Json)
+pub struct Omission {
+    pub frame: u64, pub slot: u64, pub left: u64, pub right: u64, pub reason: str
+    pub attempt: u64
+}
+
+/// Keep the entire parent capture available. A later solution must still
+/// demonstrate a direct measured bridge across every skipped exposure.
+pub fn omit(root: str, parent: u64, omitted: [Omission]) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let lock = walk_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let p = open_project(root)?
+    require(parent+1 == p.index.history.len() && !omitted.is_empty(),"Unexpected omission parent")?
+    let s = snapshot(p,parent)?
+    check_capture(root,s.capture,s.constraints,.Offline)?
+    let cap = std.json.decode<SavedCapture>(s.capture)?
+    let masks = std.json.decode<Map<str,str>>(s.constraints)?
+    let spec = std.json.Cursor.new(s.capture).field("spec")?.decode<Map<str,std.json.Value>>()?
+    let frames = std.json.Cursor.new(s.capture).field("spec")?.field("frames")?.decode<Vec<std.json.Value>>()?
+    for j in 0..omitted.len() {
+        let k = omitted.len()-1-j
+        let o = omitted[k]
+        let i = o.slot
+        require(i > 0 && i < cap.lenses.len()-1 && (k == 0 || (i > 2 && omitted[k-1].slot < i-2)) &&
+                cap.lenses[i][0].frame == .Some(o.frame) && cap.lenses[i-1][0].frame == .Some(o.left) &&
+                cap.lenses[i+1][0].frame == .Some(o.right),"Expected isolated interior exposures")?
+        for lens in cap.lenses[i] {
+            let _ = masks.remove(lens.id)
+            let _ = cap.hashes.remove(lens.image)
+        }
+        let _ = cap.lenses.try_remove(i)
+        let _ = frames.try_remove(i)
+    }
+    spec.insert("frames",std.json.decode<std.json.Value>(std.json.encode(frames))?)
+    let text = capture_text(std.json.encode(spec),cap.images,cap.hashes,cap.lenses,cap.video)?
+    let constraints = std.json.encode(masks)
+    check_capture(root,text,constraints,.Offline)?
+    let rev = next_revision(p,"omit",.Some(parent),store_record(root,text)?,store_record(root,constraints)?)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("omitted")
+    w.begin_array()
+    for entry in omitted { w.value(entry) }
+    w.end_array()
+    w.end_object()
+    append(p,rev,w.finish())?
+}
+
+/// Return the nearest ancestor's accepted sampling contract. An edit can
+/// branch from an old solve while newer revisions have unrelated windows.
+pub fn previous_walk(job: WalkJob) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p = open_project(job.root)?
+    let id = job.id
+    loop {
+        let (text,rev) = revision(p,id)?
+        if rev.solution.is_some() {
+            let data = std.json.Cursor.new(text)
+            if data.opt_field("walk_plan")? is .Some(plan) { return utf8(plan.raw()?)? }
+            return ""
+        }
+        let .Some(parent) = rev.parent else { return "" }
+        id = parent
+    }
+}
+
+pub fn published_walk(job: WalkJob, text: str) -> Archive
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let key = std.json.Cursor.new(text).field("solution")?.as_str()?
+    open_archive(job.root,key,capture_ids(job.capture)?)?
+}

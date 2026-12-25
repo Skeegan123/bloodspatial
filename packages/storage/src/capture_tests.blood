@@ -1,0 +1,203 @@
+namespace spatial.storage
+
+test "selected lenses retain v1 identities and exact clocks in rig order" {
+    let rig = std.json.decode<PreparedRig>("""
+        {"width":32,"height":32,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+        {"name":"frame-00000003","images":["frame-00000003-0.png","frame-00000003-1.png"]},
+        {"name":"frame-00000002","images":["frame-00000002-0.png","frame-00000002-1.png"]}]}
+        """)?
+    // Synthetic v1 fixture. The two time bases denote the same instants beyond exact f64 ticks.
+    let sidecar = """
+        {"version":1,"source":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","clocks":{
+        "frame-00000003":[[0,9007199254740996,[1,90000]],[1,18014398509481992,[1,180000]]],
+        "frame-00000001":[[0,9007199254740994,[1,90000]],[1,18014398509481988,[1,180000]]],
+        "frame-00000002":[[0,9007199254740995,[1,90000]],[1,18014398509481990,[1,180000]]]},
+        "sha256":"ac646d17f38bbb60a59976dabe6eeda053961355221937490bd84909c784a569"}
+        """
+    let rows = sidecar_samples(rig,sidecar)?
+    validate_lenses(rig,rows)?
+    assert rows[0][0].id == "05006e6f3987ae7ed0d01d30e3598db2179f2c2cdba46267efde55d4e64be260"
+    assert rows[1][0].pts == .Some(9007199254740995)
+    rows[1][1].pts = .Some(18014398509481991)
+    let shifted: Option<()> = try validate_lenses(rig,rows)
+    assert shifted.is_none()
+    let changed = sidecar.replace("9007199254740994","9007199254740993")
+    let damaged: Option<Vec<Vec<LensSample>>> = try sidecar_samples(rig,changed)
+    assert damaged.is_none()
+}
+
+test "insertion preserves split still identities and rejects rebinding old pixels" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let rig = """
+            {"width":32,"height":32,"sensors":[{"model":"mei"}],"frames":[
+            {"name":"hall.insp","images":["0.png"]},
+            {"name":"kitchen.insp","images":["1.png"]}]}
+            """
+        std.sys.Fs.make_dir_all("/frames")?
+        std.sys.write_text("/frames/0.png","hall")?
+        std.sys.write_text("/frames/1.png","kitchen")?
+        std.sys.write_text("/rig.json",rig)?
+        let input = CaptureInput { rig:"/rig.json", images:"/frames", video:"", old:"", previous:"" }
+        let before = import_capture("/project",input)?
+        let ids = capture_ids(before.capture)?
+        assert ids[1][0] == "c8592dd09cb62a109a3bbe7ce66ab6eabbf27eccb97bb5a3d9ce769a7adc2c45"
+        input.old = move before.capture
+        input.previous = move before.constraints
+        let denser = rig.replace("1.png","2.png").replace(r#"{"name":"kitchen.insp""#,
+            r#"{"name":"entry.insp","images":["1.png"]},{"name":"kitchen.insp""#)
+        std.sys.write_text("/rig.json",denser)?
+        std.sys.write_text("/frames/1.png","entry")?
+        std.sys.write_text("/frames/2.png","kitchen")?
+        let after = import_capture("/project",input)?
+        assert after.added == 1 && capture_ids(after.capture)?[2] == ids[1]
+        let cap = std.json.decode<SavedCapture>(after.capture)?
+        let _ = cap.hashes.remove("2.png")
+        let missing: Option<()> = try inspect_capture("/project",cap,Map.new(),.Offline)
+        assert missing.is_none()
+        std.sys.write_text("/frames/2.png","other")?
+        let rebound: Option<Imported> = try import_capture("/project",input)
+        assert rebound.is_none()
+    }
+}
+
+test "cached clocks must agree with the original even with a valid sidecar digest" {
+    let rec = Recording { source:digest("synthetic"), count:3, streams:[
+        spatial.x5.Stream { index:0, width:64, height:64, num:1, den:30000, ticks:[0,1001,2002] },
+        spatial.x5.Stream { index:1, width:64, height:64, num:1, den:60000, ticks:[0,2002,4004] }] }
+    let spec = """
+        {"width":64,"height":64,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+        {"name":"frame-00000000","images":["frame-00000000-0.png","frame-00000000-1.png"]},
+        {"name":"frame-00000002","images":["frame-00000002-0.png","frame-00000002-1.png"]}]}
+        """
+    let sensors = r#"[{"model":"mei"},{"model":"mei"}]"#
+    let sidecar = exposure_data(rec,[0,2])?.sidecar
+    assert check_exposures(rec,spec,sidecar,sensors,64,false)? == [0,2]
+    rec.streams[0].ticks[2] += 1
+    let skew: Option<ExposureData> = try exposure_data(rec,[0,2])
+    assert skew.is_none()
+    rec.streams[1].ticks[2] += 2
+    let stale: Option<Vec<u64>> = try check_exposures(rec,spec,sidecar,sensors,64,false)
+    assert stale.is_none()
+}
+
+priv fn import_problem(src: Prepared) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let _ = initialize("/scene",src,"",0) catch {
+        Invalid { message } => return move message,
+        std.sys.IoError { kind:.NotFound,path } => return "missing $path",
+        _ => ?,
+    }
+    ""
+}
+
+priv fn keyed_mask(last: u8) -> std.bytes.Bytes {
+    let pixels = Vec.filled(1024u64,255u8)
+    pixels[1023] = last
+    let png = mask_png(32,32,pixels)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(png.view_range(0,33))
+    png_chunk(mut out,"tRNS",[0,0])
+    out.push_bytes(png.view_range(33,png.len()))
+    move out
+}
+
+test "import reports errors in rig order and binds only fully checked masks to lenses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images/masks")?
+        for name in ["a","b","c","d","e","f","g","h","i"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":32,"height":32,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+            {"name":"one","images":["a","b"],"masks":["light","dark"]},
+            {"name":"two","images":["c","d"],"masks":["dark","light"]},
+            {"name":"three","images":["e","f"],"masks":["light","dark"]},
+            {"name":"four","images":["g","h"],"masks":["dark","light"]},
+            {"name":"five","images":["i","j"],"masks":["light","last"]}]}
+            """)?
+        let src = Prepared { rig:"/rig.json",images:"/images" }
+        let light = keyed_mask(255)
+        let dark = mask_png(32,32,Vec.filled(1024u64,0u8))
+        std.sys.write_text("/images/masks/light","")?
+        std.sys.Fs.write_atomic("/images/masks/dark",dark)?
+        assert import_problem(src)? == "Expected a regular mask up to 256 MiB"
+        std.sys.Fs.write_atomic("/images/masks/light",light)?
+        assert import_problem(src)? == "missing /images/j"
+        std.sys.write_text("/images/j","")?
+        assert import_problem(src)? == "Expected a regular image up to 256 MiB"
+        std.sys.write_text("/images/j","j")?
+        std.sys.Fs.write_atomic("/images/masks/last",keyed_mask(0))?
+        assert import_problem(src)? == "Expected an opaque PNG mask"
+        std.sys.Fs.write_atomic("/images/masks/last",light.view_range(0,light.len()-1))?
+        assert import_problem(src)? == "Malformed mask PNG"
+        std.sys.Fs.write_atomic("/images/masks/last",mask_png(16,64,Vec.filled(1024u64,0u8)))?
+        assert import_problem(src)? == "Mask dimensions differ from the lens"
+        assert !std.sys.Fs.exists("/scene")?
+        std.sys.Fs.write_atomic("/images/masks/last",dark)?
+        let _ = initialize("/scene",src,"",0)?
+        let s = snapshot(open_project("/scene")?,0)?
+        let ids = capture_ids(s.capture)?
+        let masks = std.json.Cursor.new(s.constraints)
+        for i in 0..ids.len() {
+            assert masks.field(ids[i][i%2])?.as_str()? == digest(light)
+            assert masks.field(ids[i][1-i%2])?.as_str()? == digest(dark)
+        }
+        assert checked_images("/scene",s.capture,s.constraints,.Images)? == "/images"
+        std.sys.write_text("/images/j","changed")?
+        let stale: Option<str> = try checked_images("/scene",s.capture,s.constraints,.Images)
+        assert stale.is_none()
+    }
+}
+
+test "insertion rechecks later groups and preserves inherited mask keys" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images/masks")?
+        std.sys.Fs.make_dir_all("/scene/masks")?
+        let rig = r#"{"width":32,"height":32,"sensors":[{"model":"mei"}],"frames":[]}"#
+        let input = CaptureInput { rig:"/rig.json",images:"/images",video:"",old:"",previous:"" }
+        let frames = Vec.new<RigFrame>()
+        for i in 0..9u64 {
+            std.sys.write_text("/images/$i","photo $i")?
+            frames.push(RigFrame { name:"frame $i",images:["$i"],masks:["mask"] })
+        }
+        let light = keyed_mask(255)
+        let dark = mask_png(32,32,Vec.filled(1024u64,0u8))
+        std.sys.Fs.write_atomic("/images/masks/mask",light)?
+        std.sys.write_text("/rig.json",rig.replace("[]",std.json.encode(frames)))?
+        let prior = import_capture("/scene",input)?
+        input.old = move prior.capture
+        input.previous = move prior.constraints
+        frames.push(RigFrame { name:"next",images:["new"],masks:["mask"] })
+        std.sys.write_text("/images/new","new")?
+        std.sys.write_text("/rig.json",rig.replace("[]",std.json.encode(frames)))?
+        std.sys.Fs.write_atomic("/images/masks/mask",dark)?
+        let next = import_capture("/scene",input)?
+        let ids = capture_ids(next.capture)?
+        let keys = std.json.Cursor.new(next.constraints)
+        assert next.added == 1 && ids.len() == 10
+        assert keys.field(ids[8][0])?.as_str()? == digest(light)
+        assert keys.field(ids[9][0])?.as_str()? == digest(dark)
+        std.sys.write_text("/images/8","changed")?
+        let rebound: Option<Imported> = try import_capture("/scene",input)
+        assert rebound.is_none()
+    }
+}
+
+priv fn row_mask(depth: u8, color: u8, row: [u8]) -> std.bytes.Bytes {
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([137,80,78,71,13,10,26,10])
+    png_chunk(mut png,"IHDR",[0,0,0,3,0,0,0,1,depth,color,0,0,0])
+    png_chunk(mut png,"IDAT",std.compress.deflate.deflate_zlib(row))
+    png_chunk(mut png,"IEND",[])
+    move png
+}
+
+test "editing retains packed grayscale and rounded RGB values and rejects alpha formats" {
+    let bits = row_mask(1,0,[0,160])
+    let rgb = row_mask(8,2,[0,255,0,0,0,255,0,0,0,255])
+    let rgba = row_mask(8,6,Vec.filled(13u64,0u8))
+    assert mask_pixels(bits,3,1)? == [255u8,0,255]
+    assert mask_pixels(rgb,3,1)? == [77u8,149,29]
+    let wrong: Option<Vec<u8>> = try mask_pixels(rgba,3,1)
+    let over: Option<Vec<u8>> = try mask_pixels(rgb,2,1)
+    let alpha: Option<Vec<u8>> = try mask_pixels(keyed_mask(0),32,32)
+    assert wrong.is_none() && over.is_none() && alpha.is_none()
+}

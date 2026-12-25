@@ -1,0 +1,118 @@
+namespace spatial.sfm
+
+// Alternately face forward and backward. A quarter of the descriptors
+// point at the wrong feature. Frame 2 is connected only through frame 1.
+priv fn translated_walk(stereo: bool, stationary: bool) -> RigSolution needs { std.tasks.Tasks } {
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let pairs: Vec<RigPair> = []
+    let yaw = spatial.geometry.M3 {
+        x: spatial.geometry.v(0.96, 0.0, 0.28),
+        y: spatial.geometry.v(0.0, 1.0, 0.0),
+        z: spatial.geometry.v(-0.28, 0.0, 0.96)
+    }
+    let r = spatial.geometry.identity()
+    let rng = std.rand.seeded(519)
+    for f in 0..3u64 {
+        let features: Vec<spatial.geometry.Ray> = []
+        let center = spatial.geometry.v(if stationary { 0.0 } else { f.to_f64()*0.5 },0.0,0.0)
+        let links: Vec<spatial.vision.Link> = []
+        for i in 0..160u64 {
+            let sign: f64 = if i%2 == 0 { 1.0 } else { -1.0 }
+            let origin = spatial.geometry.v(0.0,0.0,if stereo { 0.1*sign } else { 0.0 })
+            let x = (i%17).to_f64()*0.7-5.3
+            let y = (i%13).to_f64()*0.4-2.5
+            let z = sign*(2.0+(i%7).to_f64()*0.4)
+            let point = spatial.geometry.v(x,y,z)
+            let noise = spatial.geometry.v(rng.normal(),rng.normal(),rng.normal()).scale(0.0001)
+            let q = r.apply(point.sub(center)).sub(origin).add(noise)
+            features.push(spatial.geometry.Ray { origin, direction: q.scale(1.0/q.norm()) })
+            links.push(spatial.vision.Link { a: i, b: if i%8 < 2 { (i+8)%160 } else { i } })
+        }
+        rays.push(move features)
+        r = yaw.mul(r)
+        if f > 0 { pairs.push(RigPair { a: f-1, b: f, links: move links }) }
+    }
+    solve_rig_parallel(rays, pairs, 0.001, 3571)
+}
+
+test "spherical walk registers both hemispheres, preserves the lens baseline and rejects pure rotation" {
+    for stereo in [false,true] {
+        let model = provide { std.tasks.PoolTasks } { translated_walk(stereo, false) }
+        assert model.tracks.len() >= 108
+        let step = if stereo { 0.5 } else { 1.0 }
+        for i in 0..3u64 {
+            assert model.frames[i].registered
+            let center = model.frames[i].pose.center().sub(model.frames[0].pose.center())
+            let expected = model.frames[0].pose.r.transpose().apply(spatial.geometry.v(i.to_f64()*step,0.0,0.0))
+            assert center.sub(expected).norm() < 0.035
+        }
+        let rel = model.frames[1].pose.r.mul(model.frames[0].pose.r.transpose())
+        assert rel.x.sub(spatial.geometry.v(0.96,0.0,0.28)).norm() < 0.005
+        let front: u64 = 0
+        let rear: u64 = 0
+        for track in model.tracks {
+            assert track.obs.len() >= 2
+            for link in track.obs {
+                let z = model.frames[link.a].pose.apply(track.xyz).z
+                if link.a == 0 {
+                    if z > 0.0 { front += 1 } else { rear += 1 }
+                }
+            }
+        }
+        assert front >= 50 && rear >= 50
+    }
+    let still = provide { std.tasks.PoolTasks } { translated_walk(false, true) }
+    assert still.tracks.is_empty() && !still.frames[0].registered
+}
+
+test "a rig track can cross four mask words without admitting two features from one frame" {
+    // Frames 0 and 64 have the same bit within their respective words.
+    // A second chain reaches a different feature of frame 64 via frame 255.
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let origin = spatial.geometry.v(0.0,0.0,0.0)
+    let ray = spatial.geometry.Ray { origin, direction: spatial.geometry.v(0.0,0.0,1.0) }
+    for i in 0..256u64 {
+        let features: Vec<spatial.geometry.Ray> = []
+        if i == 0 || i == 64 || i == 255 { features.push(ray) }
+        if i == 64 { features.push(ray) }
+        rays.push(move features)
+    }
+    let pose = spatial.geometry.Pose { r: spatial.geometry.identity(), t: origin }
+    let edges: Vec<Edge> = [
+        Edge { a: 0, b: 64, pose, parallax: 0.1, links: [spatial.vision.Link { a: 0, b: 0 }] },
+        Edge { a: 64, b: 255, pose, parallax: 0.1, links: [spatial.vision.Link { a: 1, b: 0 }] },
+        Edge { a: 0, b: 255, pose, parallax: 0.1, links: [spatial.vision.Link { a: 0, b: 0 }] }
+    ]
+    let groups = rig_groups(rays,edges,[true,true,true])
+    assert groups.len() == 2
+    for group in groups {
+        assert group.len() == 2 && group[0].a != group[1].a
+    }
+}
+
+test "a strong isolated seed cannot hide or be spliced into a longer measured component" {
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let origin = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..65u64 {
+        let row: Vec<spatial.geometry.Ray> = []
+        if i < 5 {
+            for k in 0..32u64 {
+                let p = spatial.geometry.v((k%5).to_f64()-i.to_f64(),(k%7).to_f64()-3.0,3.0+(k%3).to_f64())
+                row.push(spatial.geometry.Ray { origin, direction:p.scale(1.0/p.norm()) })
+            }
+        }
+        rays.push(move row)
+    }
+    let edges: Vec<Edge> = []
+    for i in [0u64,2,3] {
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(-1.0,0.0,0.0) }
+        let count = if i == 0 { 32u64 } else { 16u64 }
+        edges.push(Edge { a:i, b:i+1, pose, parallax:0.2, links:[spatial.vision.Link { a:k,b:k } for k in 0..count] })
+    }
+    let result = provide { std.tasks.Tasks.Deterministic } { map_rig(rays,move edges,0.005,quiet) }
+    for i in 0..65u64 {
+        assert result.frames[i].registered == (i >= 2 && i <= 4)
+    }
+    assert result.tracks.len() == 16
+    assert result.frames[4].pose.center().sub(spatial.geometry.v(2.0,0.0,0.0)).norm() < 1e-7
+}

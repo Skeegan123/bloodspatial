@@ -1,0 +1,193 @@
+namespace spatial.walk
+
+priv const SCOUT: u64 = 320
+priv const AREA: u64 = SCOUT*SCOUT
+
+@derive(Copy)
+priv struct Interval { first: u64, end: u64, weight: u64 }
+
+// BOX filtering in two passes, rounding each 8-bit intermediate as in the
+// reference thumbnail. Tiny images use the nearest source pixel instead.
+priv fn intervals(n: u64) -> Vec<Interval> {
+    let steps = Vec.with_capacity<Interval>(SCOUT)
+    for i in 0..SCOUT {
+        let a = if n < SCOUT { (2*i+1)*n/(2*SCOUT) } else { (i*n+SCOUT/2)/SCOUT }
+        let b = if n < SCOUT { a+1 } else { ((i+1)*n+SCOUT/2)/SCOUT }
+        steps.push(Interval { first:a, end:b, weight:((1<<22)+(b-a)/2)/(b-a) })
+    }
+    move steps
+}
+
+priv fn thumbnail(im: image.Image, mask: bool) -> Vec<u8> {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let xs = intervals(w)
+    let ys = intervals(h)
+    let row = Vec.filled(w,0u8)
+    let sum = Vec.filled(SCOUT,0u64)
+    let out = Vec.with_capacity<u8>(AREA)
+    for sy in ys {
+        for i in 0..SCOUT { sum[i] = 0 }
+        for y in sy.first..sy.end {
+            for x in 0..w {
+                let k = 4*(y*w+x)
+                let r = im.pixels[k].to_u32()
+                let g = im.pixels[k+1].to_u32()
+                let b = im.pixels[k+2].to_u32()
+                row[x] = if mask {
+                    if 77*r+150*g+29*b+128 >= 32768 { 255u8 } else { 0u8 }
+                } else { ((19595*r+38470*g+7471*b+32768)>>16).to_u8() }
+            }
+            for x in 0..SCOUT {
+                let sx = xs[x]
+                let s = 0u64
+                for i in sx.first..sx.end { s += row[i].to_u64() }
+                sum[x] += (s*sx.weight+(1<<21))>>22
+            }
+        }
+        for s in sum { out.push(((s*sy.weight+(1<<21))>>22).to_u8()) }
+    }
+    move out
+}
+
+priv fn scout_load(path: str, width: u64, height: u64, mask: bool) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,268435456)?
+    let im = image.decode(raw,image.Caps.default()) catch {
+        image.Error.Malformed => fail Invalid { message:"Malformed scout image" },
+        image.Error.Unsupported => fail Invalid { message:"Unsupported scout image" },
+        image.Error.PixelLimit { .. } => fail Invalid { message:"Scout image exceeds pixel limit" }
+    }
+    require(im.w.to_u64() == width && im.h.to_u64() == height,"Scout image dimensions differ from rig")?
+    thumbnail(im,mask)
+}
+
+// Radius three and sigma 0.8. Only the interior is required. The gradient,
+// structure tensor and maximum windows fit inside the masked 25 × 25 area.
+priv fn scout_gradients(image: [u8]) -> (Vec<f32>,Vec<f32>) {
+    let w = [(-0.5*(i*i).to_f64()/(0.8*0.8)).exp() for i in 0..4u64]
+    let total = w[0]+2.0*(w[1]+w[2]+w[3])
+    for a in mut w { a /= total }
+    let y = Vec.filled(AREA,0.0f32)
+    let xy = Vec.filled(AREA,0.0f32)
+    for p in 3*SCOUT..(AREA-3*SCOUT) {
+        let v = image[p].to_f64()*w[0]
+        for k in 1..4u64 {
+            let d = SCOUT*k
+            v += (image[p-d].to_f64()+image[p+d].to_f64())*w[k]
+        }
+        y[p] = v.to_f32()
+    }
+    for p in (3*SCOUT+3)..(AREA-3*SCOUT-3) {
+        let v = y[p].to_f64()*w[0]
+        for k in 1..4u64 { v += (y[p-k].to_f64()+y[p+k].to_f64())*w[k] }
+        xy[p] = v.to_f32()
+    }
+    let dy = Vec.filled(AREA,0.0f32)
+    for p in 4*SCOUT..(AREA-4*SCOUT) {
+        y[p] = (xy[p+1]-xy[p-1])*0.5
+        dy[p] = (xy[p+SCOUT]-xy[p-SCOUT])*0.5
+    }
+    (move y,move dy)
+}
+
+priv fn scout_tensor(a: [f32], b: [f32]) -> Vec<f32> {
+    let y = Vec.filled(AREA,0.0f32)
+    for j in 6..(SCOUT-6) {
+        for i in 4..(SCOUT-4) {
+            let p = (j-2)*SCOUT+i
+            let s = 0.0f64
+            for k in 0..5u64 {
+                let q = p+k*SCOUT
+                s += (a[q]*b[q]).to_f64()
+            }
+            y[j*SCOUT+i] = (s/5.0).to_f32()
+        }
+    }
+    let xy = Vec.filled(AREA,0.0f32)
+    for p in (6*SCOUT+2)..(AREA-6*SCOUT-2) {
+        let s = y[p-2].to_f64()+y[p-1].to_f64()+y[p].to_f64()+y[p+1].to_f64()+y[p+2].to_f64()
+        xy[p] = (s/5.0).to_f32()
+    }
+    move xy
+}
+
+@derive(Copy)
+priv struct Corner { x: u64, y: u64, strength: f32 }
+
+priv fn scout_peak(scores: [f32], p: u64) -> bool {
+    let first = p-5*SCOUT-5
+    for j in 0..11u64 {
+        let q = first+SCOUT*j
+        for i in 0..11u64 { if scores[q+i] > scores[p] { return false } }
+    }
+    true
+}
+
+priv fn scout_corners(dx: [f32], dy: [f32], mask: [u8]) -> Vec<Corner> {
+    let score = scout_tensor(dx,dx)
+    let yy = scout_tensor(dy,dy)
+    let xy = scout_tensor(dx,dy)
+    for p in 0..AREA {
+        let delta = score[p]-yy[p]
+        let d = 2.0*xy[p]
+        score[p] = (score[p]+yy[p]-(delta*delta+d*d).sqrt())*0.5
+    }
+    let peaks = Vec.new<Corner>()
+    let blocked = Vec.filled(SCOUT,0u64)
+    for y in 0..SCOUT {
+        for x in 0..SCOUT {
+            if mask[y*SCOUT+x] < 255 { blocked[x] += 1 }
+            if y >= 25 && mask[(y-25)*SCOUT+x] < 255 { blocked[x] -= 1 }
+        }
+        if y < 24 { continue }
+        let count = 0u64
+        for x in 0..SCOUT {
+            count += blocked[x]
+            if x >= 25 { count -= blocked[x-25] }
+            if x < 24 || count > 0 { continue }
+            let p = (y-12)*SCOUT+x-12
+            if score[p] > 6.0 && scout_peak(score,p) {
+                peaks.push(Corner { x:x-12, y:y-12, strength:score[p] })
+            }
+        }
+    }
+    peaks.sort_by { a,b =>
+        if a.strength != b.strength { b.strength.cmp(a.strength) }
+        else { (a.y*SCOUT+a.x).cmp(b.y*SCOUT+b.x) }
+    }
+    move peaks
+}
+
+priv fn scout_features(pixels: [u8], mask: [u8]) -> Patches {
+    let (dx,dy) = scout_gradients(pixels)
+    let corners = scout_corners(dx,dy,mask)
+    let patches = Patches {}
+    for i in 0..std.num.min(corners.len(),96u64) {
+        let p = corners[i]
+        patches.x.push(p.x)
+        patches.y.push(p.y)
+        let desc: [f32;128] = [0.0;128]
+        for y in 0..16u64 {
+            for x in 0..16u64 {
+                let k = (p.y-8+y)*SCOUT+p.x-8+x
+                let a = dx[k]
+                let b = dy[k]
+                let votes: [f32;4] = [a,(a+b)*0.70710678,b,(b-a)*0.70710678]
+                let cell = 8*(4*(y/4)+x/4)
+                for j in 0..4u64 {
+                    let v = votes[j]
+                    if v > 0.0 { desc[cell+j] += v } else { desc[cell+j+4] -= v }
+                }
+            }
+        }
+        let norm = 0.0f32
+        for j in 0..128u64 {
+            desc[j] = desc[j].pow(0.65)
+            norm += desc[j]*desc[j]
+        }
+        let denominator = norm.sqrt().max(1e-6)
+        for j in 0..128u64 { patches.desc.push(desc[j]/denominator) }
+    }
+    move patches
+}

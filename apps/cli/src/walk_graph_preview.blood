@@ -1,0 +1,86 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct GraphViews { views: Vec<FusionPose> }
+
+priv fn graph_conflict(r: Walk, visits: [FusionVisit], poses: [spatial.geometry.Pose]) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    for i in 0..visits.len() {
+        let v = visits[i]
+        let views = std.json.decode<GraphViews>(spatial.storage.section_header(v.path)?)?
+        let c = spatial.walk.Control { slots:v.slots.clone(),path:v.path.clone(),views:[] }
+        for p in views.views { c.views.push(spatial.storage.archive_pose(p.r,p.t)?) }
+        let check = spatial.walk.verify_visit(r.scene,c,r.local,poses,false)
+        if !check.geometry.accepted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn graph_supported(before: FusionSummary, after: FusionSummary) -> bool {
+    if before.joins.len() != after.joins.len() || before.visits.len() != after.visits.len() ||
+       after.observations < before.observations-before.observations/100 ||
+       after.tracks3 < before.tracks3-before.tracks3/100 { return false }
+    for j in after.joins { if j.support < 20 { return false } }
+    let old = 0u64
+    let new_count = 0u64
+    for v in before.visits { if v.accepted { old += 1 } }
+    for v in after.visits { if v.accepted { new_count += 1 } }
+    new_count >= old
+}
+
+priv fn graph_request(r: Walk, visits: [FusionVisit], poses: [spatial.geometry.Pose], spatial_links: u64)
+    -> FusionInput fails { spatial.storage.Invalid } {
+    let transforms = seed_sections(r.local,poses)?
+    let trial = fusion_request(r,poses,transforms,visits)?
+    trial.links = "${r.work}/links.bin"
+    trial.extensions = "${r.work}/extensions.bin"
+    trial.spatial_links = spatial_links
+    move trial
+}
+
+// The first preview stays intact while the refined poses are tested with
+// exactly the same link files. Rejection rolls back just this refinement.
+priv fn graph_refine(r: Walk, visits: [FusionVisit], mut g: spatial.walk.TrackGraph, times: [f64],
+                     before: FusionSummary, mut stats: GraphRun) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let start = std.perf.now_ns()
+    defer { stats.refinement_seconds = seconds(start) }
+    let poses = spatial.walk.track_refit(mut g,"${r.work}/graph-work/preview",times)?
+    if !g.refined { return false }
+    stats.refinement_conflict = graph_conflict(r,visits,poses)?
+    if stats.refinement_conflict.is_some() {
+        stats.refinement_reason = "Graph contradicts an earlier visit"
+        return false
+    }
+    let refined = graph_request(r,visits,poses,g.spatial_links)?
+    if !fuse_walk(r,refined,"graph-work/refined")? {
+        stats.refinement_reason = "Native refinement rejected"
+        return false
+    }
+    stats.refined_bytes = .Some(graph_bytes("${r.work}/graph-work/refined")?)
+    let after = std.json.decode<FusionSummary>(x5_read("${r.work}/graph-work/refined/summary.json")?)?
+    if !graph_supported(before,after) {
+        stats.refinement_reason = "Fused support declined"
+        return false
+    }
+    true
+}
+
+priv fn graph_revisit(r: Walk, visits: [FusionVisit], mut g: spatial.walk.TrackGraph, times: [f64],
+                      mut stats: GraphRun, guided: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let original = graph_request(r,visits,g.poses,g.spatial_links)?
+    let root = "${r.work}/graph-work"
+    if !fuse_walk(r,original,"graph-work/preview")? { return false }
+    stats.preview_bytes = .Some(graph_bytes("$root/preview")?)
+    let before = std.json.decode<FusionSummary>(x5_read("$root/preview/summary.json")?)?
+    let accepted = graph_refine(r,visits,mut g,times,before,mut stats)?
+    let folder = if accepted { "$root/refined" } else { "$root/preview" }
+    let unused = if accepted { "$root/preview" } else { "$root/refined" }
+    if std.sys.Fs.exists(unused)? { std.sys.Fs.remove_tree(unused)? }
+    spatial.walk.track_revisit(mut g,folder,times,accepted,guided)?
+    std.sys.Fs.remove_tree(folder)?
+    true
+}

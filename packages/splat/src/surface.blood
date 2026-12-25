@@ -1,0 +1,117 @@
+namespace spatial.splat
+
+/// A local support region in reconstruction coordinates. A zero normal
+/// keeps the original optimizer for a geometrically ambiguous seed.
+@derive(Copy)
+pub struct Surface {
+    pub anchor: spatial.geometry.V3, pub radius: f64
+    pub normal: spatial.geometry.V3, pub band: f64
+}
+
+// Restrict the covariance fit to the nearest well-triangulated landmarks.
+// Keeping a fixed-size neighbourhood bounds the work on highly dense patches.
+priv struct Neighbors {
+    ids: [u64;16], distances: [f64;16], size: u64
+}
+
+priv fn neighbors(sites: [Site], tree: [Region], node: u64, p: spatial.geometry.V3, mut best: Neighbors) {
+    let box = tree[node]
+    if distance_bound(box,p) >= best.distances[15] { return }
+    if box.right != 0 {
+        let left = distance_bound(tree[node+1],p) < distance_bound(tree[box.right],p)
+        neighbors(sites,tree,if left { node+1 } else { box.right },p,mut best)
+        neighbors(sites,tree,if left { box.right } else { node+1 },p,mut best)
+        return
+    }
+    for site in sites[box.start..box.end] {
+        let diff = site.p.sub(p)
+        let d = diff.dot(diff)
+        if d >= best.distances[15] { continue }
+        let j = 15u64
+        while j > 0 && d < best.distances[j-1] {
+            best.distances[j] = best.distances[j-1]
+            best.ids[j] = best.ids[j-1]
+            j -= 1
+        }
+        best.ids[j] = site.id
+        best.distances[j] = d
+        best.size = std.num.min(16u64,best.size+1)
+    }
+}
+
+priv fn fit(scene: [Gaussian], sites: [Site], tree: [Region], i: u64) -> Surface {
+    let p = scene[i].center
+    let r = scene[i].log_scale.x.exp()
+    let empty = Surface { anchor:p,radius:r,normal:spatial.geometry.v(0.0,0.0,0.0),band:0.0 }
+    let best = Neighbors { ids:[0;16],distances:[36.0*r*r;16],size:0 }
+    neighbors(sites,tree,0,p,mut best)
+    if best.size < 7 { return empty }
+    let mean = spatial.geometry.v(0.0,0.0,0.0)
+    for j in 0..best.size { mean = mean.add(scene[best.ids[j]].center.sub(p)) }
+    mean = mean.scale(1.0/best.size.to_f64())
+    let a: [f64;9] = [0.0;9]
+    let v: [f64;9] = [0.0;9]
+    for j in 0..best.size {
+        let d = scene[best.ids[j]].center.sub(p).sub(mean)
+        for k in 0..9u64 { a[k] += d.at(k/3)*d.at(k%3) }
+    }
+    spatial.geometry.symmetric_eigen(mut a,mut v,3)
+    let k = if a[0] <= a[4] && a[0] <= a[8] { 0u64 } else if a[4] <= a[8] { 1u64 } else { 2u64 }
+    let b = a[4*((k+1)%3)]
+    let c = a[4*((k+2)%3)]
+    // A line or a corner does not determine a reliable tangent plane.
+    if b.min(c) <= 0.05*b.max(c) || a[4*k] >= 0.08*b.min(c) { return empty }
+    let n = spatial.geometry.v(v[k],v[k+3],v[k+6])
+    if n.z < 0.0 { n = n.scale(-1.0) }
+    let h = mean.dot(n)
+    if h.abs() > r { return empty }
+    let noise = (a[4*k].max(0.0)/best.size.to_f64()).sqrt()
+    Surface { anchor:p.add(n.scale(h)),radius:r,normal:n,band:std.num.clamp(noise,0.12*r,0.45*r) }
+}
+
+/// Infer planes only from landmarks supported in the training pool.
+/// Orient the local Z axis along the fitted normal and start thin.
+pub fn surfaces(mut scene: [Gaussian], trusted: [bool]) -> Vec<Surface> fails { Invalid } {
+    if scene.len != trusted.len { fail Invalid { message:"Invalid surface support count" } }
+    let sites = Vec.new<Site>()
+    for i in 0..scene.len {
+        if trusted[i] { sites.push(Site { id:i,p:scene[i].center }) }
+    }
+    if sites.len() < 3 { fail Invalid { message:"Geometry requires triangulated training landmarks" } }
+    let tree = Vec.new<Region>()
+    let count = sites.len()
+    cluster(mut sites,mut tree,0,count,0)
+    let patches = [fit(scene,sites,tree,i) for i in 0..scene.len]
+    for i in 0..scene.len {
+        let s = patches[i]
+        if s.band == 0.0 { continue }
+        let n = s.normal
+        let q = Rotation { w:1.0+n.z,v:spatial.geometry.v(-n.y,n.x,0.0) }
+        scene[i].rotation = q.unit()
+        scene[i].center = s.anchor
+        scene[i].log_scale.z = scene[i].log_scale.x+0.25f64.ln()
+    }
+    move patches
+}
+
+/// The same original support follows the entire lineage, even after
+/// recycling. Splitting cannot reset the allowed displacement.
+pub fn constrain(mut g: Gaussian, patch: Surface, base: f64) {
+    if patch.band == 0.0 { return }
+    let offset = g.center.sub(patch.anchor)
+    let depth = offset.dot(patch.normal)
+    let lateral = offset.sub(patch.normal.scale(depth))
+    let limit = patch.radius*3.5
+    g.center = patch.anchor.add(lateral.scale(limit/limit.max(lateral.norm())))
+        .add(patch.normal.scale(std.num.clamp(depth,-patch.band,patch.band)))
+    g.log_scale.z = g.log_scale.z.min(base+0.5f64.ln())
+}
+
+pub fn inherit(mut patches: Vec<Surface>, changes: Plan) {
+    for i in 0..changes.parents.len() {
+        let patch = patches[changes.parents[i].to_u64()]
+        let j = changes.destinations[i].to_u64()
+        if j == patches.len() { patches.push(patch) }
+        else { patches[j] = patch }
+    }
+}

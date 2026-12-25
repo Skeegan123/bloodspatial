@@ -1,0 +1,173 @@
+namespace spatial.adjust
+
+/// Local right-hand section to left-hand world coordinates, X' = s Q X + d.
+/// The scale acts on camera centers, never on lens offsets in rig axes.
+pub struct Similarity {
+    pub q: spatial.geometry.M3
+    pub d: spatial.geometry.V3
+    pub scale: f64
+}
+
+pub fn Similarity.apply(a: Similarity, x: spatial.geometry.V3) -> spatial.geometry.V3 {
+    a.q.apply(x).scale(a.scale).add(a.d)
+}
+
+pub fn Similarity.compose(a: Similarity, b: Similarity) -> Similarity {
+    Similarity { q:a.q.mul(b.q), d:a.apply(b.d), scale:a.scale*b.scale }
+}
+
+pub fn Similarity.inverse(a: Similarity) -> Similarity requires a.scale > 0.0 {
+    let q = a.q.transpose()
+    Similarity { q, d:q.apply(a.d).scale(-1.0/a.scale), scale:1.0/a.scale }
+}
+
+/// Span of a short overlap, with the diameter capped by a robust radius.
+pub fn span(x: [spatial.geometry.V3]) -> Option<f64> {
+    if x.len() < 2 { return .None }
+    let center = median_center(x)
+    let radius = [a.sub(center).norm() for a in x]
+    let bound = 2.0*percentile(radius,0.9)
+    if !(bound.is_finite() && bound > 1e-8) { return .None }
+    let d2: f64 = 0.0
+    for i in 0..x.len() {
+        for j in 0..i {
+            let delta = x[i].sub(x[j])
+            d2 = std.num.max(d2,delta.dot(delta))
+            if d2 >= bound*bound { return .Some(bound) }
+        }
+    }
+    if d2.sqrt() > 1e-8 { .Some(d2.sqrt()) } else { .None }
+}
+
+// The dominant eigenvector maximizes tr(Qᵀ sum(w R)), the chordal
+// rotation mean. This handles rotations across the ±π boundary.
+priv fn rotation_mean(r: [spatial.geometry.M3], w: [f64]) -> spatial.geometry.M3 {
+    let m = spatial.geometry.identity().scale(0.0)
+    for i in 0..r.len() { m = m.add(r[i].scale(w[i])) }
+    let t = m.x.x+m.y.y+m.z.z
+    let v = spatial.geometry.v(m.z.y-m.y.z,m.x.z-m.z.x,m.y.x-m.x.y)
+    let a: [f64;16] = [
+        t,v.x,v.y,v.z,
+        v.x,2.0*m.x.x-t,m.x.y+m.y.x,m.x.z+m.z.x,
+        v.y,m.y.x+m.x.y,2.0*m.y.y-t,m.y.z+m.z.y,
+        v.z,m.z.x+m.x.z,m.z.y+m.y.z,2.0*m.z.z-t
+    ]
+    let e: [f64;16] = [0.0;16]
+    spatial.geometry.symmetric_eigen(mut a,mut e,4)
+    let k: u64 = 0
+    for i in 1..4u64 { if a[5*i] > a[5*k] { k = i } }
+    let s = spatial.geometry.skew(spatial.geometry.v(e[4+k],e[8+k],e[12+k]))
+    spatial.geometry.identity().add(s.scale(2.0*e[k])).add(s.mul(s).scale(2.0))
+}
+
+priv fn weighted_mean(x: [spatial.geometry.V3], w: [f64]) -> spatial.geometry.V3 {
+    let sum = spatial.geometry.v(0.0,0.0,0.0)
+    let total: f64 = 0.0
+    for i in 0..x.len() {
+        sum = sum.add(x[i].scale(w[i]))
+        total += w[i]
+    }
+    sum.scale(1.0/total)
+}
+
+priv fn aligned_fit(x: [spatial.geometry.V3], y: [spatial.geometry.V3],
+                    r: [spatial.geometry.M3], w: [f64]) -> Option<Similarity> {
+    let q = rotation_mean(r,w)
+    let a = weighted_mean(x,w)
+    let b = weighted_mean(y,w)
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0..x.len() {
+        let u = q.apply(y[i].sub(b))
+        num += w[i]*u.dot(x[i].sub(a))
+        den += w[i]*u.dot(u)
+    }
+    if !(num > 0.0 && den > 0.0) { return .None }
+    let scale = num/den
+    let d = a.sub(q.apply(b).scale(scale))
+    if !(scale > 0.0 && scale.is_finite() && d.finite()) { return .None }
+    .Some(Similarity { q, d, scale })
+}
+
+priv fn angle_difference(a: spatial.geometry.M3, b: spatial.geometry.M3) -> f64 {
+    spatial.geometry.log_rotation(a.mul(b.transpose())).norm()*180.0/std.f64.PI
+}
+
+priv fn distinct_support(x: [spatial.geometry.V3], n: u64) -> bool {
+    if span(x).is_none() { return false }
+    let count: u64 = 0
+    for i in 0..x.len() {
+        let fresh = for j in 0..i {
+            if x[i].x == x[j].x && x[i].y == x[j].y && x[i].z == x[j].z { break false }
+        } else { true }
+        if fresh { count += 1 }
+    }
+    4*count >= 3*n
+}
+
+priv fn supported(fit: Similarity, x: [spatial.geometry.V3], y: [spatial.geometry.V3],
+                  relative: [spatial.geometry.M3], length: f64) -> bool {
+    let errors: Vec<f64> = []
+    let angles: Vec<f64> = []
+    let left: Vec<spatial.geometry.V3> = []
+    let right: Vec<spatial.geometry.V3> = []
+    for i in 0..x.len() {
+        let e = x[i].sub(fit.apply(y[i])).norm()/length
+        let a = angle_difference(relative[i],fit.q)
+        if !(e < 0.20 && a < 3.0) { return false }
+        errors.push(e)
+        angles.push(a)
+        if e < 0.03 && a < 1.5 { left.push(x[i]); right.push(y[i]) }
+    }
+    4*left.len() >= 3*x.len() && percentile(errors,0.5) < 0.03 &&
+        percentile(errors,0.95) < 0.10 && percentile(angles,0.95) < 1.5 &&
+        distinct_support(left,x.len()) && distinct_support(right,y.len())
+}
+
+/// Estimate right → left from corresponding world-to-rig poses. A
+/// straight corridor needs the rotations to recover roll about the path.
+pub fn fit_similarity(left: [spatial.geometry.Pose], right: [spatial.geometry.Pose]) -> Option<Similarity> {
+    let n = left.len()
+    if n != right.len() || !valid_poses(left) || !valid_poses(right) { return .None }
+    let x = [p.center() for p in left]
+    let y = [p.center() for p in right]
+    let .Some(sx) = span(x) else { return .None }
+    let .Some(sy) = span(y) else { return .None }
+    let rel = [left[i].r.transpose().mul(right[i].r) for i in 0..n]
+    let w = Vec.filled(n,1.0f64)
+    let q = rotation_mean(rel,w)
+    let ratios: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..i {
+            let dx = x[i].sub(x[j]).norm()
+            let dy = y[i].sub(y[j]).norm()
+            if dx > 0.1*sx && dy > 0.1*sy { ratios.push(dx/dy) }
+        }
+    }
+    if ratios.is_empty() { return .None }
+    let scale = percentile(ratios,0.5)
+    let offsets = [x[i].sub(q.apply(y[i]).scale(scale)) for i in 0..n]
+    let fit = Similarity { q, scale, d:median_center(offsets) }
+    for iteration in 0..5u64 {
+        let length = std.num.min(sx,sy*fit.scale)
+        for i in 0..n {
+            let e = x[i].sub(fit.apply(y[i])).norm()/length/0.01
+            let a = angle_difference(rel[i],fit.q)/0.25
+            w[i] = 1.0/(1.0+e*e+a*a)
+        }
+        let .Some(next) = aligned_fit(x,y,rel,w) else { return .None }
+        fit = next
+    }
+    if supported(fit,x,y,rel,std.num.min(sx,sy*fit.scale)) { .Some(fit) } else { .None }
+}
+
+/// Update only a section's triangulation seed after accepted global BA.
+pub fn seed_similarity(adjusted: [spatial.geometry.Pose], original: [spatial.geometry.Pose]) -> Option<Similarity> {
+    let n = original.len()
+    if n != adjusted.len() || !valid_poses(original) || !valid_poses(adjusted) { return .None }
+    let rel = [adjusted[i].r.transpose().mul(original[i].r) for i in 0..n]
+    let x = [p.center() for p in adjusted]
+    let y = [p.center() for p in original]
+    let .Some(fit) = aligned_fit(x,y,rel,Vec.filled(n,1.0f64)) else { return .None }
+    if fit.scale < 100.0 { .Some(fit) } else { .None }
+}

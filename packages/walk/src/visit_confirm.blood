@@ -1,0 +1,123 @@
+namespace spatial.walk
+
+/// Divide the best supported exposures on each arm between two disjoint
+/// solves. Each solution must independently reconstruct both visits.
+pub fn confirmation_groups(slots: [u64], support: [u64], size: u64) -> Vec<Vec<u64>> fails { Invalid } {
+    let half = slots.len()/2
+    require((size == 2 || size == 4) && half >= 2*size && slots.len() == 2*half &&
+            support.len() == slots.len(),"Invalid confirmation group")?
+    let groups = Vec.filled(2,Vec.new<u64>())
+    for j in 0..2u64 {
+        let order = [k for k in j*half..(j*half+half)]
+        order.sort_by { a,b => if support[a] != support[b] { support[b].cmp(support[a]) } else { a.cmp(b) } }
+        require(support[order[3]] >= 5,"Insufficient supported cameras for independent fits")?
+        let top = [slots[order[k]] for k in 0..(2*size)]
+        top.sort()
+        for i in 0..(2*size) { groups[i%2].push(top[i]) }
+    }
+    move groups
+}
+
+priv fn visit_partitions() -> Vec<u64> {
+    let parts = Vec.with_capacity<u64>(70)
+    for i in 0..5u64 {
+        for j in (i+1)..6u64 {
+            for k in (j+1)..7u64 {
+                for l in (k+1)..8u64 {
+                    parts.push((1u64<<i) | (1u64<<j) | (1u64<<k) | (1u64<<l))
+                }
+            }
+        }
+    }
+    move parts
+}
+
+/// For two eight-exposure arms, choose a complementary partition maximizing
+/// the weaker group's count of strict tracks seen twice in each arm. Resolve
+/// ties by total count then lexicographic order, as in the reference.
+pub fn balanced_groups(slots: [u64], tracks: [u64]) -> Vec<Vec<u64>> {
+    if slots.len() != 16 || tracks.len() < 20 { return [] }
+    let parts = visit_partitions()
+    let words = (tracks.len()+63)/64
+    let masks = Vec.filled(parts.len()*2*words,0u64)
+    for i in 0..parts.len() {
+        for k in 0..tracks.len() {
+            let bit = 1u64<<(k%64)
+            let p = i*words+k/64
+            if (tracks[k]&parts[i]).popcount() >= 2 { masks[p] |= bit }
+            if ((tracks[k]>>8)&parts[i]).popcount() >= 2 { masks[p+70*words] |= bit }
+        }
+    }
+    let score = Vec.filled(70*70,0u64)
+    for i in 0..70u64 {
+        for j in 0..70u64 {
+            let n = 0u64
+            for k in 0..words {
+                n += (masks[i*words+k]&masks[(j+70)*words+k]).popcount()
+            }
+            score[i*70+j] = n
+        }
+    }
+    let best = 0u64
+    let worst = 0u64
+    let total = 0u64
+    for i in 0..score.len() {
+        let a = score[i]
+        let b = score[score.len()-1-i]
+        let low = std.num.min(a,b)
+        if low > worst || (low == worst && a+b > total) { best = i; worst = low; total = a+b }
+    }
+    if worst < 20 { return [] }
+    let groups = Vec.filled(2,Vec.new<u64>())
+    let mask = parts[best/70] | (parts[best%70]<<8)
+    for i in 0..16u64 {
+        let j = if (mask & (1u64<<i)) != 0 { 0u64 } else { 1u64 }
+        groups[j].push(slots[i])
+    }
+    move groups
+}
+
+priv fn visit_correction(cycle: Cycle) -> spatial.adjust.Similarity fails { Invalid } {
+    let .Some(c) = cycle.correction else { fail Invalid { message:"Missing loop correction" } }
+    require(cycle.accepted && c.r.len() == 9 && c.t.len() == 3 && c.scale > 0.0 && c.scale.is_finite(),
+            "Unverified loop solve")?
+    let q = spatial.geometry.M3 { x:visit_vector(c.r,0),y:visit_vector(c.r,3),z:visit_vector(c.r,6) }
+    let d = visit_vector(c.t,0)
+    require(d.finite() && spatial.geometry.valid_rotation(q),"Invalid loop transform")?
+    spatial.adjust.Similarity { q,d,scale:c.scale }
+}
+
+/// Compare all three estimated B → A corrections at the actual second
+/// visit's centers. Normalize by local motion, never total route length.
+pub fn corroborate(primary: Cycle, first: Cycle, second: Cycle, groups: [Vec<u64>], poses: [spatial.geometry.Pose])
+    -> Agreement fails { Invalid } {
+    require(groups.len() == 2,"Expected two confirmation groups")?
+    let seen = Set.new<u64>()
+    let centers = Vec.new<spatial.geometry.V3>()
+    for g in groups {
+        require(g.len() >= 4 && g.len()%2 == 0,"Invalid confirmation group")?
+        for i in 0..g.len() {
+            require(g[i] < poses.len() && seen.insert(g[i]),"Invalid or reused loop exposure")?
+            if i >= g.len()/2 { centers.push(poses[g[i]].center()) }
+        }
+    }
+    let fits = [visit_correction(first)?,visit_correction(second)?,visit_correction(primary)?]
+    let result = Agreement {}
+    for i in 0..2u64 {
+        let a = fits[i]
+        let x = [a.apply(c) for c in centers]
+        for j in (i+1)..3u64 {
+            let b = fits[j]
+            let y = [b.apply(c) for c in centers]
+            let span = visit_span(x)?.min(visit_span(y)?)
+            for k in 0..x.len() {
+                result.shift_over_visit_span = result.shift_over_visit_span.max(x[k].sub(y[k]).norm()/span)
+            }
+            result.angle_deg = result.angle_deg.max(visit_angle(a,b))
+            result.scale_ratio = result.scale_ratio.max(a.scale/b.scale).max(b.scale/a.scale)
+        }
+    }
+    require(result.shift_over_visit_span <= 0.10 && result.angle_deg <= 1.5 && result.scale_ratio <= 1.1,
+            "Independent loop corrections disagree")?
+    move result
+}

@@ -1,0 +1,102 @@
+namespace bsfm
+
+// One mapping exposure can request three recent keys and one older key.
+// An absent slot denotes the already matched adjacent pair. Preserve the
+// map's order even when the same key tries both lens assignments.
+priv struct PreviewQuery { slot: Option<u64>, swap: bool = false }
+
+priv struct PreviewSearch {
+    data: Vec<u8>, jobs: Vec<u32> = [], order: Vec<PreviewQuery> = [], words: u64 = 0
+}
+
+// Offsets are descriptor indices, independent of compacted ray indices.
+// Flow-augmented keys outside the preview budget use the ordinary path.
+priv fn pack_preview(mut data: Vec<u8>, image: SlamImage) -> Option<[u64;3]> {
+    if image.key.channels.len() != 2 { return .None }
+    let offsets = [0u64;3]
+    offsets[0] = data.len()/128
+    for lens in 0..2u64 {
+        let features = image.key.channels[lens].features
+        let n = features.pixels.len()
+        if n < 2 || n > 640 || features.descriptor_bytes().len() != 128*n { return .None }
+        data.push_bytes(features.descriptor_bytes())
+        offsets[lens+1] = offsets[lens]+n
+    }
+    .Some(offsets)
+}
+
+priv fn preview_search(keys: [SlamImage], current: SlamImage, refs: [u64]) -> Option<PreviewSearch> {
+    let i = current.key.index
+    if refs.is_empty() || refs.len() > 4 || (refs.len() == 1 && i > 0 && refs[0] == i-1) { return .None }
+    let search = PreviewSearch { data:Vec.with_capacity((refs.len()+1)*2*640*128) }
+    let right = pack_preview(mut search.data,current)?
+    for id in refs {
+        if id >= i { return .None }
+        if id+1 == i { search.order.push(PreviewQuery { slot:.None }); continue }
+        let .Some(slot) = (for k in 0..keys.len() {
+            if keys[k].key.index == id { break Option<u64>.Some(k) }
+        } else { .None }) else { return .None }
+        let left = pack_preview(mut search.data,keys[slot])?
+        for swap in [false,true] {
+            if swap && i-id <= 5 { break }
+            search.order.push(PreviewQuery { slot:.Some(slot),swap })
+            for lens in 0..2u64 {
+                let j = if swap { 1-lens } else { lens }
+                let (a,b) = spatial.vision.search_extent(keys[slot].key.channels[lens].features,current.key.channels[j].features)
+                if a != left[lens+1]-left[lens] || b != right[j+1]-right[j] { return .None }
+                for v in [left[lens],a,right[j],b] { search.jobs.push(v.to_u32()) }
+                search.words += 3*(a+b)
+            }
+        }
+    }
+    if search.jobs.is_empty() { return .None }
+    .Some(move search)
+}
+
+// Reuse the same mutual ratio, tie order and per-lens fallback accounting
+// as match_descriptors. These jobs are exhaustive, so none should expand.
+priv fn preview_neighbors(a: spatial.vision.Features, b: spatial.vision.Features, rows: [u32], mut stats: MatchStats)
+    -> Vec<spatial.vision.Link> {
+    if spatial.vision.match_neighbors(a,b,rows) is .Ready { links } {
+        stats.gpu += 1
+        return move links
+    }
+    stats.fallbacks += 1
+    spatial.vision.match_features(a,b)
+}
+
+priv fn preview_pairs(keys: [SlamImage], current: SlamImage, adjacent: spatial.sfm.RigPair,
+                      search: PreviewSearch, rows: [u32], mut stats: MatchStats) -> Vec<spatial.sfm.RigPair> {
+    let pairs = Vec.new<spatial.sfm.RigPair>()
+    let first = 0u64
+    for query in search.order {
+        let .Some(k) = query.slot else { pairs.push(adjacent.clone()); continue }
+        let key = keys[k].key
+        let ranked = Vec.new<Vec<spatial.vision.Link>>()
+        for lens in 0..2u64 {
+            let j = if query.swap { 1-lens } else { lens }
+            let a = key.channels[lens].features
+            let b = current.key.channels[j].features
+            let end = first+3*(a.pixels.len()+b.pixels.len())
+            if rows.len() == search.words {
+                ranked.push(preview_neighbors(a,b,rows[first..end],mut stats))
+            } else {
+                ranked.push(preview_neighbors(a,b,[],mut stats))
+            }
+            first = end
+        }
+        let links = interleave_links(key.channels,current.key.channels,ranked,query.swap)
+        if query.swap {
+            let last = pairs.len()-1
+            if links.len() > pairs[last].links.len() { pairs[last].links = move links }
+        } else { pairs.push(spatial.sfm.RigPair { a:key.index,b:current.key.index,links:move links }) }
+    }
+    move pairs
+}
+
+priv fn search_preview(keys: [SlamImage], current: SlamImage, adjacent: spatial.sfm.RigPair,
+                       search: PreviewSearch, mut stats: MatchStats) -> Vec<spatial.sfm.RigPair> needs { NativeMatcher } {
+    let rows = Vec.filled(search.words,0u32)
+    if NativeMatcher.batch(1,search.data,search.jobs,mut rows) != 1 { rows.clear() }
+    preview_pairs(keys,current,adjacent,search,rows,mut stats)
+}

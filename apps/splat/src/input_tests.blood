@@ -1,0 +1,378 @@
+namespace bsplat
+
+test "splat fractional area and strict masks respect every overlapping source pixel" {
+    let im = image.Image { w:3,h:1,pixels:[0,0,0,255,90,30,60,255,180,240,210,255] }
+    let (a,n) = downsample(im,[],[255,255],2,1)
+    assert n == 2 && (a[0].to_f64()*255.0-30.0).abs() < 1e-5
+    assert (a[4].to_f64()*255.0-150.0).abs() < 1e-5
+    let (_,b) = downsample(im,[255,127,255],[255,255],2,1)
+    let (c,d) = downsample(im,[255,128,255],[0,255],2,1)
+    assert b == 0 && d == 1 && c[3] == 0.0 && c[7] == 1.0
+}
+
+priv fn packed(body: [u8], record: str, count: u64) -> std.bytes.Bytes {
+    let file = std.bytes.Bytes.with_capacity(body.len+1024)
+    file.push_str(header(record,count,spatial.storage.digest(body)))
+    file.push_bytes(body)
+    move file
+}
+
+test "splat PLY rejects wrong calibration revision counts nonfinite data and invalid scales" {
+    let g = spatial.splat.seed(spatial.geometry.v(1.0,2.0,3.0),spatial.geometry.v(0.0,0.5,1.0),0.8)
+    let raw = encode([g.clone()],"abc")?
+    let data = raw.view_of().to_vec()
+    let saved = decode(data,"abc",1)?
+    assert saved.len() == 1 && saved[0].center.z == 3.0 && saved[0].rotation.w == 1.0
+    assert saved[0].rgb.sub(g.rgb).norm() < 1e-6
+    let wrong: Option<Vec<spatial.splat.Gaussian>> = try decode(data,"def",1)
+    let short: Option<Vec<spatial.splat.Gaussian>> = try decode(data.view_of()[..data.len()-1],"abc",1)
+    assert wrong.is_none() && short.is_none()
+    let base = data.len()-BYTES
+    data[base] = 1
+    let damaged: Option<Vec<spatial.splat.Gaussian>> = try decode(data,"abc",1)
+    assert damaged.is_none()
+    data[base+43] = 0x50
+    let huge: Option<Vec<spatial.splat.Gaussian>> = try decode(packed(data.view_of()[base..],"abc",1),"abc",1)
+    assert huge.is_none()
+    data[base+43] = 0x7f
+    data[base+42] = 0xff
+    let nan: Option<Vec<spatial.splat.Gaussian>> = try decode(packed(data.view_of()[base..],"abc",1),"abc",1)
+    assert nan.is_none()
+}
+
+priv fn stage_rows(file: std.sys.AtomicFile, mut rows: Vec<f32>, count: u64)
+    -> (str,std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let loaded = 0u64
+    let result = stage_model(file,count,"abc",count) { first,upload,mut block =>
+        let k = 16*first
+        let valid = block.len == 16*std.num.min(MODEL_BLOCK,count-first) &&
+                    (if upload { k == loaded } else { loaded == 0 })
+        if valid {
+            for i in 0..block.len {
+                if upload { rows[k+i] = block[i] } else { block[i] = rows[k+i] }
+            }
+            if upload { loaded += block.len }
+        }
+        valid
+    }?
+    spatial.storage.require(loaded == rows.len(),"Incomplete staged model")?
+    move result
+}
+
+test "splat Metal rows preserve PLY bytes and replay the validated vertices" {
+    let rows = Vec.new<f32>()
+    let count = MODEL_BLOCK+1
+    for i in 0..count {
+        let g = spatial.splat.seed(spatial.geometry.v(i.to_f64(),-2.0,3.0),spatial.geometry.v(0.15,0.41,0.93),0.8)
+        g.rotation = spatial.splat.Rotation { w:0.7,v:spatial.geometry.v(0.2,0.3,-0.1) }
+        pack_gaussian(mut rows,g,0.25)
+        rows[16*i+15] = i.to_f32()
+    }
+    let scene = [gaussian(rows,16*i) for i in 0..count]
+    let ply = encode(scene,"abc")?
+    let decoded = decode(ply,"abc",count)?
+    let expected = Vec.new<f32>()
+    for g in decoded { pack_gaussian(mut expected,g,g.log_scale.x) }
+    assert decode_model(ply,"abc",count)? == expected
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/out",0o700)?
+        let file = std.sys.AtomicFile.create("/out/model.ply",0o600)?
+        defer file.abort()
+        // A change between reload blocks must never enable the scorer.
+        let partial = std.sys.AtomicFile.create("/out/incomplete.ply",0o600)?
+        defer partial.abort()
+        let appended = false
+        let loaded = 0u64
+        let intercepted: Option<(str,std.sys.Stat)> = try stage_model(partial,count,"abc",count) { first,upload,mut block =>
+            if upload {
+                loaded += block.len/16
+                if first == 0 {
+                    let wrote: Option<()> = try partial.write_all([0u8])
+                    appended = wrote.is_some()
+                }
+            } else {
+                for i in 0..block.len { block[i] = rows[16*first+i] }
+            }
+            true
+        }
+        assert intercepted.is_none() && appended && loaded == MODEL_BLOCK
+        assert !std.sys.Fs.exists("/out/incomplete.ply")?
+        let second = rows.clone()
+        let (hash,stamp) = stage_rows(file,mut rows,count)?
+        assert hash == spatial.storage.digest(ply) && rows == expected
+        assert !std.sys.Fs.exists("/out/model.ply")?
+        check_model(file,stamp,hash)?
+        file.write_all([0u8])?
+        let changed: Option<()> = try check_model(file,stamp,hash)
+        assert changed.is_none()
+        let clean = std.sys.AtomicFile.create("/out/complete.ply",0o600)?
+        let again = {
+            errdefer clean.abort()
+            let (digest,_) = stage_rows(clean,mut second,count)?
+            move digest
+        }
+        spatial.storage.inspection_publish(move clean,"/out/complete.ply")?
+        assert again == spatial.storage.file_hash("/out/complete.ply")?
+        assert again == hash
+    }
+
+    let wrong: Option<Vec<f32>> = try decode_model(ply,"def",count)
+    let short: Option<Vec<f32>> = try decode_model(ply.view_of()[..ply.len()-1],"abc",count)
+    let excess: Option<Vec<f32>> = try decode_model(ply,"abc",count-1)
+    assert wrong.is_none() && short.is_none() && excess.is_none()
+
+    // A valid checksum does not excuse a nonzero normal in the last row.
+    let start = ply.len()-count*BYTES
+    ply.set(start+(count-1)*BYTES+15,0x3f)
+    let bad = packed(ply.view_of()[start..],"abc",count)
+    let invalid: Option<Vec<f32>> = try decode_model(bad,"abc",count)
+    assert invalid.is_none()
+}
+
+test "splat compact sums reproduce exact box targets including fractional fallback and fully white bins" {
+    let im = image.Image { w:32,h:16,pixels:Vec.filled(32*16*4,255u8) }
+    for i in 0..512u64 {
+        if i%32 < 16 { im.pixels[i*4] = (i%251).to_u8() }
+    }
+    let mask = Vec.filled(512,255u8)
+    for w in [1u64,2,3,4,16,32] {
+        let field = Vec.filled(w,255u8)
+        let (t,n) = compact(im,mask,field,w,1)
+        let (reference,v) = downsample(im,mask,field,w,1)
+        assert n == v && expand(t,w) == reference
+    }
+    mask[0] = 127
+    im.pixels[4*19+3] = 0
+    let (t,n) = compact(im,mask,[255,255,255,255],4,1)
+    let (reference,v) = downsample(im,mask,[255,255,255,255],4,1)
+    assert t.bits == 16 && n == v && v == 2 && expand(t,4) == reference
+}
+
+test "splat packed target addresses survive word and mask boundaries" {
+    for side in [1u64,2,4,5] {
+        let n = 37*side*7*side
+        let im = image.Image { w:(37*side).to_u32(),h:(7*side).to_u32(),pixels:Vec.filled(4*n,255u8) }
+        for i in 0..n {
+            for c in 0..3u64 { im.pixels[4*i+c] = ((i*211+c*59)%256).to_u8() }
+        }
+        let field = [if i%7 == 0 || i/32 == 2 { 0u8 } else { 255u8 } for i in 0..259u64]
+        let (t,count) = compact(im,[],field,37,7)
+        let (reference,v) = downsample(im,[],field,37,7)
+        assert count == v && expand(t,259) == reference
+        for i in 0..259u64 {
+            let sample = hint_color(t,259,i)
+            if reference[4*i+3] == 0.0 { assert sample.is_none(); continue }
+            let .Some(rgb) = sample else { assert false; return }
+            for c in 0..3u64 { assert rgb[c] == reference[4*i+c] }
+        }
+        for i in 1..9u64 {
+            assert t.words[2*i] == t.words[2*i-2]+t.words[2*i-1].popcount()
+        }
+    }
+}
+
+test "splat range hints respect invalid source bins and prefer the nearest depth" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let im = image.Image { w:384,h:1,pixels:Vec.filled(4*384,255u8) }
+    let field = Vec.filled(384,255u8)
+    field[1] = 0
+    let (raw,_) = downsample(im,[],field,384,1)
+    let (packed,_) = compact(im,[],field,384,1)
+    let p = Photo { slot:0,lens:1,pose,
+        rays:[Ray { pixel:0,range:4.0 },Ray { pixel:0,range:3.0 },Ray { pixel:1,range:0.5 }] }
+    support_ranges(mut p.rays,Target { fractional:move raw },384,1)
+    let a = ranges(p,384,1)
+    assert a[0] == 3.0 && a[1] == 0.0 && a[2] == 0.0
+    support_ranges(mut p.rays,packed,384,1)
+    assert a == ranges(p,384,1)
+    finish_ranges(mut p)
+    assert p.rays.is_empty() && p.range_counts.measured == 3
+    assert p.range_counts.accepted == 1 && p.range_counts.samples == 1
+}
+
+test "splat free space cannot skip a one-pixel edge or a masked row" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let i = 2*384+31u64
+    let im = image.Image { w:384,h:5,pixels:Vec.filled(4*384*5,255u8) }
+    let field = Vec.filled(384*5,255u8)
+    im.pixels[4*(i+1)+2] = 192
+    field[i-384] = 0
+    let (t,_) = compact(im,[],field,384,5)
+    let p = Photo { slot:0,lens:0,pose,rays:[Ray { pixel:i.to_u32(),range:4.0,step_x:64,step_y:32 }] }
+    support_ranges(mut p.rays,t,384,5)
+    let a = ranges(p,384,5)
+    assert a[i] == 4.0 && a[i-1] == 3.9375 && a[i+384] == 3.96875 && a[i+2*384-2] == 3.8125
+    assert a[i+1] == 0.0 && a[i+2] == 0.0 && a[i+384+2] == 0.0
+    assert a[i-384] == 0.0 && a[i-2*384] == 0.0
+    // If the fitted point lands on the other side, abstain completely.
+    p.rays[0].projected_x = 7
+    support_ranges(mut p.rays,t,384,5)
+    assert ranges(p,384,5)[i] == 0.0
+}
+
+test "splat incompatible measured depths separate equal-colour regions in either order" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let im = image.Image { w:384,h:1,pixels:Vec.filled(4*384,255u8) }
+    let (t,_) = compact(im,[],Vec.filled(384,255u8),384,1)
+    let wall = Ray { pixel:31,range:4.0 }
+    let chair = Ray { pixel:32,range:2.0 }
+    let p = Photo { slot:0,lens:0,pose,rays:[wall,chair] }
+    support_ranges(mut p.rays,t,384,1)
+    let a = ranges(p,384,1)
+    assert a[30] == 4.0 && a[31] == 4.0 && a[32] == 2.0 && a[33] == 2.0
+    p.rays = [chair,wall]
+    support_ranges(mut p.rays,t,384,1)
+    assert a == ranges(p,384,1)
+    // A shortened extrapolation cannot weaken the direct measurement.
+    p.rays[0].range = 4.0
+    p.rays[0].step_x = 64
+    support_ranges(mut p.rays,t,384,1)
+    let b = ranges(p,384,1)
+    assert b[31] == 4.0 && b[32] == 4.0 && b[33] == 3.9375
+}
+
+test "splat radial uncertainty follows calibrated angular scale and rejects mismatched projections" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let sensor = spatial.camera.Sensor { width:384,height:384,sensor_from_rig:pose,
+        lens:.Mei { calibration:spatial.camera.Mei {
+            fx:256.0,fy:128.0,cx:191.5,cy:192.5,xi:0.0,max_angle:1.2,d:[0.0;13] } } }
+    let measured = spatial.geometry.Pixel { x:190.75,y:192.25 }
+    for z in [4.0f64,64.0] {
+        let p = spatial.geometry.v(0.0,0.0,z)
+        let .Some(a) = range_ray(sensor,p,z,measured,384,384) else { assert false; return }
+        assert a.pixel == 192*384+190 && a.projected_x == 6 && a.projected_y == 5
+        assert a.step_x == 32 && a.step_y == 64
+        let other = spatial.geometry.Pixel { x:187.5,y:192.5 }
+        assert range_ray(sensor,p,z,other,384,384).is_none()
+        assert range_ray(sensor,p.scale(-1.0),z,measured,384,384).is_none()
+    }
+}
+
+test "splat projected coordinates stay inside half-open pixel edges after rescaling" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let sensor = spatial.camera.Sensor { width:434,height:434,sensor_from_rig:pose,
+        lens:.Mei { calibration:spatial.camera.Mei {
+            fx:256.0,fy:256.0,cx:217.0,cy:217.0,xi:0.0,max_angle:1.2,d:[0.0;13] } } }
+    let low = spatial.geometry.Pixel { x:0.25,y:217.0 }
+    let left = spatial.geometry.v(-217.0,0.0,256.0)
+    let .Some(ok) = range_ray(sensor,left,left.norm(),low,384,384) else { assert false; return }
+    assert ok.pixel%384 == 0 && ok.projected_x == 5
+    let outside = spatial.geometry.v(-217.25,0.0,256.0)
+    assert range_ray(sensor,outside,outside.norm(),low,384,384).is_none()
+    // At the right and bottom the last representable native coordinate
+    // below 434 becomes exactly 384 after multiplication by 384/434.
+    let right = spatial.geometry.v(216.99999999999994,0.0,256.0)
+    let bottom = spatial.geometry.v(0.0,216.99999999999994,256.0)
+    let .Some(q) = sensor.differential(right) else { assert false; return }
+    assert q.pixel.x < 434.0 && q.pixel.x*(384.0/434.0) == 384.0
+    let high_x = spatial.geometry.Pixel { x:433.5,y:217.0 }
+    let high_y = spatial.geometry.Pixel { x:217.0,y:433.5 }
+    assert range_ray(sensor,right,right.norm(),high_x,384,384).is_none()
+    assert range_ray(sensor,bottom,bottom.norm(),high_y,384,384).is_none()
+}
+
+test "splat prefetch pairs identical range grids with resident and spilled targets" {
+    provide { std.sys.MemFs } {
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+        let pixels = Vec.filled(12,1.0f32)
+        let p = Photo { slot:0,lens:0,pose,rays:[Ray { pixel:1,range:2.0 }] }
+        let target = Target { fractional:pixels.clone() }
+        support_ranges(mut p.rays,target,3,1)
+        p.target = move target
+        let raw = std.bytes.Bytes.new()
+        for x in pixels { raw.push_u32_le(x.to_bits()) }
+        let checksum = spatial.storage.digest(raw)
+        std.sys.Fs.write("/target",std.bytes.Bytes.into_vec(move raw))?
+        let reader = std.sys.Fs.open("/target",.ReadNonBlockNoFollow)?
+        let cache = std.sync.Mutex.new(CacheFiles { writer:.None,reader:.Some(move reader) })
+        defer close_cache(move cache)
+        let .Ok(local) = ahead(cache,p,3,1,true) else { assert false; return }
+        assert local.block.is_none() && local.grid == [0.0f32,2.0,0.0]
+        p.stored = .Some(Stored { at:0,bytes:48,checksum:move checksum })
+        release(mut p)
+        let .Ok(next) = ahead(cache,p,3,1,true) else { assert false; return }
+        let .Some(block) = next.block else { assert false; return }
+        assert next.grid == local.grid && block.fractional == pixels && p.target.fractional.is_empty()
+        p.stored = .Some(Stored { at:0,bytes:48,checksum:"wrong" })
+        assert ahead(cache,p,3,1,true).is_err()
+    }
+}
+
+test "splat surface training requires explicit geometry and never applies to replay" {
+    let ordinary = cli.parse<Options>(["train","study","out","--geometry"])?
+    validate(ordinary)?
+    assert ordinary.geometry && !ordinary.surface
+    let guarded = cli.parse<Options>(["train","study","out","--surface","--geometry"])?
+    validate(guarded)?
+    assert guarded.surface
+    let bare = cli.parse<Options>(["train","study","out","--surface"])?
+    let missing: Option<()> = try validate(bare)
+    let render = cli.parse<Options>(["render","study","out","--model","x.ply","--geometry","--surface"])?
+    let invalid: Option<()> = try validate(render)
+    assert missing.is_none() && invalid.is_none()
+}
+
+test "splat run reports the actual visibility policy and measured and missing ray costs" {
+    let density = Density { rounds:[Round { step:500,before:5,eligible:1,weak:0,split:1,
+        recycled:0,active:6,disputed:0,disputed_recycled:0 }] }
+    for surface in [false,true] {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_geometry(mut w,surface,1024,512,density)
+        w.end_object()
+        let json = w.finish()
+        let row = std.json.Cursor.new(json)
+        assert row.field("surface")?.as_bool()? == surface
+        assert row.field("geometry_policy")?.as_str()? == (if surface { "surface_v1" } else { "nearest_v1" })
+        assert row.field("range_radius")?.as_u64()? == (if surface { 5u64 } else { 2u64 })
+        assert row.field("uncovered_weight")?.as_f64()? == (if surface { 0.24f64 } else { 0.12f64 })
+        assert row.field("measured_uncovered_weight")?.as_f64()? == (if surface { 0.36f64 } else { 0.12f64 })
+        assert row.field("behind_surface_weight")?.as_f64()? == (if surface { 0.12f64 } else { 0.0f64 })
+        assert row.field("split_violation_weight")?.as_f64()? == (if surface { 0.5f64 } else { 0.0f64 })
+    }
+}
+
+test "splat measurement binning keeps the original multiply before division at integer edges" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let sensor = spatial.camera.Sensor { width:588,height:588,sensor_from_rig:pose,
+        lens:.Mei { calibration:spatial.camera.Mei {
+            fx:256.0,fy:256.0,cx:49.0,cy:49.0,xi:0.0,max_angle:1.2,d:[0.0;13] } } }
+    let pixel = spatial.geometry.Pixel { x:49.0,y:49.0 }
+    let point = spatial.geometry.v(0.0,0.0,4.0)
+    let .Some(a) = measurement(sensor,pixel,4.0,384,384) else { assert false; return }
+    let .Some(b) = range_ray(sensor,point,4.0,pixel,384,384) else { assert false; return }
+    assert a.pixel == 32*384+32 && b.pixel == 31*384+31
+}
+
+test "splat nearest squares mask their centres and take the closest overlapping range after spilling" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let i = 384+31u64
+    let field = Vec.filled(3*384,255u8)
+    field[i-1] = 0
+    let im = image.Image { w:384,h:3,pixels:Vec.filled(4*3*384,255u8) }
+    im.pixels[4*(i+1)] = 0
+    let (packed,_) = compact(im,[],field,384,3)
+    let raw = Target { fractional:expand(packed,3*384) }
+    let measurements: Vec<Measurement> = [Measurement { pixel:(i-1).to_u32(),range:0.5 },Measurement { pixel:i.to_u32(),range:4.0 },
+                        Measurement { pixel:(i+1).to_u32(),range:2.0 },Measurement { pixel:(i+1).to_u32(),range:3.0 }]
+    for t in [move raw,move packed] {
+        let p = Photo { slot:0,lens:0,pose,nearest:measurements.clone() }
+        prepare_nearest(mut p,t,384,3,true)
+        let grid = ranges(p,384,3)
+        assert grid[i-2] == 0.0 && grid[i-1] == 4.0 && grid[i] == 2.0 && grid[i+1] == 2.0
+        assert grid[i+2] == 2.0 && grid[i+3] == 0.0 && grid[i-384] == 2.0 && grid[i+384] == 2.0
+        finish_ranges(mut p)
+        assert p.nearest.is_empty() && p.range_counts.measured == 4 && p.range_counts.accepted == 3
+        assert p.range_counts.samples == 27
+        let blocked = Photo { slot:0,lens:0,pose,nearest:[measurements[0]] }
+        prepare_nearest(mut blocked,t,384,3,true)
+        let clear = ranges(blocked,384,3)
+        assert clear.len() == 3*384 && clear[i-1] == 0.0 && clear[i] == 0.0
+        assert blocked.range_counts.measured == 1 && blocked.range_counts.accepted == 0
+        assert blocked.range_counts.samples == 0
+    }
+    let idle = Photo { slot:1,lens:0,pose,nearest:move measurements }
+    prepare_nearest(mut idle,Target {},384,3,false)
+    finish_ranges(mut idle)
+    assert idle.nearest.is_empty() && idle.range_counts.measured == 4 && idle.range_counts.accepted == 0
+}

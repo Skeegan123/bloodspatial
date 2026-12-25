@@ -1,0 +1,97 @@
+namespace bsfm
+
+priv fn revisit_fixture() -> RevisitLog {
+    RevisitLog { source:"test",binary_sha256:"test",calibration_sha256:"test",backend:"cpu",
+                 start:10,exposures:3,poses:2,track_step:4,captured:0,bytes:0,capture_s:0.0 }
+}
+
+test "a correction needs the scheduled pair on both exposure clocks, including the bootstrap" {
+    let plan = Selection { start:10,source:"test",side:PREVIEW_SIDE,track_step:4 }
+    let cap = RevisitCapture {}
+    for i in 0..9u64 {
+        let frame = plan.start+i
+        let view = Preview { frame,mapping:i%4 == 0 }
+        for sensor in 0..2u64 {
+            let clock = RevisitClock { frame,sensor,pts:frame.to_i64(),time_base:[1,30],source:"test" }
+            view.lenses.push(std.json.decode<std.json.Value>(std.json.encode(clock))?)
+        }
+        plan.views.push(move view)
+        cap.seconds.push(i.to_f64()/30.0)
+    }
+    cap.records.push(RevisitRecord { frame:10,hashes:["f","r"] })
+    assert !revisit_clock(plan,cap)?
+    cap.records.push(RevisitRecord { frame:18,hashes:["f","r"] })
+    assert revisit_clock(plan,cap)?
+    cap.records[1].frame = 14
+    assert !revisit_clock(plan,cap)?
+    cap.records[1].frame = 18
+    let shifted = plan.views[1].lenses[1].clone()
+    plan.views[0].lenses[1] = move shifted
+    assert !revisit_clock(plan,cap)?
+}
+
+test "check even unused descriptors and reject the whole prefix when scratch runs out" {
+    provide { std.sys.MemFs } {
+        assert !revisit_limit(1500,59.9).is_empty() && !revisit_limit(99999,2048.0).is_empty()
+        assert !revisit_limit(131073,700.0).is_empty() && revisit_limit(39800,1330.0).is_empty()
+        std.sys.Fs.create_dir("/sample")?
+        let cap = RevisitCapture { dir:"/sample",seconds:[0.0,0.125,0.25] }
+        let gray = Vec.filled(PREVIEW_SIDE*PREVIEW_SIDE,0u8)
+        let a = PreviewLens { channel:Channel { features:preview_features(gray),indices:[] },rays:[] }
+        let b = a.clone()
+        let pair = preview_pair(0,move a,move b)
+        revisit_capture(mut cap,0,10,pair)?
+        revisit_capture(mut cap,1,14,pair)?
+        assert cap.records.len() == 1 && cap.bytes == 32
+        let log = revisit_fixture()
+        assert revisit_samples(cap.dir,cap,11,mut log)?.is_empty() && log.verified_bytes == 32
+        std.sys.write_text("/sample/10-1.bin","invalid")?
+        let bad: Option<Vec<RevisitSample>> = try revisit_samples(cap.dir,cap,11,mut log)
+        assert bad.is_none()
+        cap.bytes = REVISIT_BYTES-31
+        revisit_capture(mut cap,2,18,pair)?
+        assert !cap.skipped.is_empty() && cap.records.len() == 1 && !std.sys.Fs.exists("/sample/18-0.bin")?
+    }
+}
+
+test "only accepted metric corrections reach reliable guidance and never overwrite direct turns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/walk")?
+        let r = spatial.geometry.identity()
+        let p = spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,0.0) }
+        let q = spatial.geometry.Pose { r:spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,0.01)),
+                                        t:spatial.geometry.v(1.0,0.0,0.0) }
+        let plan = Selection { start:10,poses:2,continuous:true,selected:[11,12],views:[Preview { frame:10 }] }
+        for frame in 11..13u64 {
+            plan.views.push(Preview { frame,r:rows(r),t:coords(p.t),visual_r:rows(r),visual_t:coords(p.t),
+                                      reliable:true,span:.Some(11),submap:.Some(11) })
+        }
+        plan.views[2].direct = .Some(DirectTurn { from:11,r:rows(r),candidates:80,fitted:52,held:20,
+                                                 confirmed:18,front:30,rear:40,parallax:0.05 })
+        let log = revisit_fixture()
+        log.witnesses.push(RevisitWitness { a:11,b:12,reserved:false,seconds_a:0.0,seconds_b:60.0,
+            hashes_a:["front","rear"],hashes_b:["front2","rear2"],links:80,fitted:52,held:20,confirmed:18,
+            parallax:0.05,r:rows(r),original_r:rows(r),direction:[1.0,0.0,0.0],origin_a:coords(p.t),origin_b:coords(p.t) })
+        let original = std.json.encode(plan)
+        revisit_commit("/walk",mut plan,mut log,[p,q])?
+        assert std.json.encode(plan) == original && !std.sys.Fs.exists("/walk/revisits-before.json")?
+        log.verdict.accepted = true
+        let bad: Option<()> = try revisit_commit("/walk",mut plan,mut log,[p])
+        assert bad.is_none() && std.json.encode(plan) == original
+        revisit_commit("/walk",mut plan,mut log,[p,q])?
+        assert log.witnesses[0].original_r == rows(r) && log.witnesses[0].corrected_r == rows(q.r)
+        let bytes = spatial.storage.read_file("/walk/revisits-before.json",4096)?
+        assert spatial.storage.digest(bytes.view_of()) == log.before_sha256 && log.first_pose == .Some(11)
+        let history = std.json.decode_bytes<Vec<MetricPose>>(bytes.view_of())?
+        assert history.len() == 2 && history[1].r == rows(r) && history[1].t == coords(p.t)
+        let route = route_for(plan,plan.selected)
+        assert route.len() == 2 && route[1].frame == 12 && route[1].r == rows(q.r)
+        assert std.json.encode(route[1].direct) == std.json.encode(plan.views[2].direct)
+        assert plan.views[2].visual_r == rows(r) && plan.views[2].t == coords(q.t)
+        for i in 0..2u64 {
+            plan.views[i+1].r = history[i].r.clone()
+            plan.views[i+1].t = history[i].t.clone()
+        }
+        assert std.json.encode(plan) == original
+    }
+}

@@ -1,0 +1,783 @@
+namespace bpack
+
+// Browser glue only: canvas, DOM and pointer events. Geometry, filters, picking
+// and export run in the Blood viewer from apps/viewer.
+const SCRIPT: str = r##""use strict";
+const get = id => document.getElementById(id);
+const number = (x, digits = 0, suffix = "") => Number.isFinite(x)
+    ? x.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits}) + suffix : "—";
+const pressed = (node, state) => node.setAttribute("aria-pressed", state);
+const active = node => node.getAttribute("aria-pressed") === "true";
+const range = (a, b) => a === b ? String(a + 1) : (a + 1) + "–" + (b + 1);
+function add(parent, tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    parent.append(node);
+    return node;
+}
+function stat(parent, label, value) {
+    const line = add(parent, "div", undefined, "stat line");
+    add(line, "span", label);
+    add(line, "b", value);
+}
+
+// Every embedded value sits in an inert element. Read each one once.
+function take(id) {
+    const node = get(id);
+    const text = node.textContent;
+    node.remove();
+    return text;
+}
+function decode(text) {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+    const raw = atob(text), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+}
+
+// Thin glue over the Blood viewer. It owns the cloud, the orbit and the filter.
+// Memory can move whenever it is called, so no view of it outlives a call.
+async function openViewer(code, records) {
+    const wasm = (await WebAssembly.instantiate(code)).instance.exports;
+    wasm.__wasm_call_ctors?.();
+    function allocate(size) {
+        const at = wasm.blood_alloc(size, 16) >>> 0;
+        if (!at) throw new Error("Not enough memory to show this run.");
+        return at;
+    }
+    function scratch() {
+        let at = 0, size = 0;
+        return bytes => {
+            if (bytes > size) {
+                if (at) wasm.blood_free(at, size);
+                at = size = 0;
+                at = allocate(bytes);
+                size = bytes;
+            }
+            return at;
+        };
+    }
+    const pixels = scratch(), values = scratch();
+    const input = allocate(records.length);
+    new Uint8Array(wasm.memory.buffer, input, records.length).set(records);
+    const id = wasm.viewer_open(input, records.length);
+    wasm.blood_free(input, records.length);
+    if (!id) throw new Error("This page is damaged. Pack the run again.");
+    let room = 4096;
+    return {
+        filter: (minimum, cut) => wasm.viewer_filter(id, minimum, cut) >>> 0,
+        move: (kind, x = 0, y = 0, z = 0, width = 0, height = 0) => wasm.viewer_move(id, kind, x, y, z, width, height),
+        pick: (x, y, radius) => wasm.viewer_pick(id, x, y, radius),
+        pickCamera: (x, y, radius, width, height) => wasm.viewer_pick_camera(id, x, y, radius, width, height),
+        select: point => wasm.viewer_select(id, point) >>> 0,
+        draw(width, height, ratio, mode, marks, selected) {
+            const n = width*height, at = pixels(4*n);
+            if (!wasm.viewer_draw(id, width, height, ratio, mode, marks, selected, at, n)) return null;
+            return new ImageData(new Uint8ClampedArray(wasm.memory.buffer, at, 4*n), width, height);
+        },
+        // Observations of the marked point at -1, or of one frame.
+        rows(frame) {
+            let at = values(64*room);
+            const n = wasm.viewer_rows(id, frame, at, 8*room) >>> 0;
+            if (n > room) {
+                room = n;
+                at = values(64*room);
+                wasm.viewer_rows(id, frame, at, 8*room);
+            }
+            const data = new Float64Array(wasm.memory.buffer, at, 8*n);
+            return Array.from({length:n}, (_, k) => {
+                const [x, y, u, v, error, i, sensor, point] = data.subarray(8*k, 8*k+8);
+                return {x, y, u, v, error, i, sensor, point};
+            });
+        },
+        camera(frame, width, height) {
+            const at = values(64*room);
+            const n = wasm.viewer_camera(id, frame, width, height, at, 10);
+            return [...new Float64Array(wasm.memory.buffer, at, n)];
+        },
+        ply(aligned) {
+            const size = wasm.viewer_ply(id, aligned, 0, 0) >>> 0;
+            if (!size) throw new Error("These points cannot be exported.");
+            const at = allocate(size);
+            wasm.viewer_ply(id, aligned, at, size);
+            const file = new Blob([new Uint8Array(wasm.memory.buffer, at, size)], {type:"application/octet-stream"});
+            wasm.blood_free(at, size);
+            return file;
+        }
+    };
+}
+"##
+
+const STUDIO: str = r##"async function openStudio() {
+    const page = JSON.parse(take("data"));
+    const {run, name, points, crossing, photos, masks} = page;
+    const viewer = await openViewer(decode(take("viewer")), decode(take("records")));
+    const {views} = run;
+    const rig = run.model === "rig", repair = rig && run.repair;
+    const registered = views.filter(v => v.registered).length;
+    const inserted = i => repair && i >= repair.left_frames && i < repair.left_frames + repair.inserted_frames;
+    const unit = rig ? "°" : " px";
+    get("run-name").textContent = name;
+    document.title = name + " · BloodSpatial Studio";
+    showReport(page);
+    if (page.ground) get("show-grid").title = page.ground.walls ? "Grid aligned to the floor and walls" : "Grid aligned to the floor";
+
+    const canvas = get("scene"), ctx = canvas.getContext("2d");
+    const preview = get("preview"), dialog = get("photo-dialog"), film = get("film"), cuts = get("cuts");
+    let selected = Math.max(0, views.findIndex(v => v.registered));
+    let mode = 0, width = 0, height = 0, pending = false, moving = false, settle;
+    // The viewer filter as a minimum view count, zero for strict, and a cut.
+    let minimum = 2, cut = -1, whole = false;
+    let picking = false, point = -1, track = [], frames = [], observations = [];
+
+    // ---- Scene -------------------------------------------------------------
+    function redraw() {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(draw);
+    }
+    function draw() {
+        pending = false;
+        const ratio = Math.min(devicePixelRatio || 1, 2);
+        width = canvas.clientWidth;
+        height = canvas.clientHeight;
+        if (!width || !height) return;
+        const w = Math.round(width*ratio), h = Math.round(height*ratio);
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+        }
+        const cameras = active(get("show-cameras"));
+        const image = viewer.draw(w, h, ratio, mode, active(get("show-grid")) + 2*cameras + 4 + 8*moving, selected);
+        if (!image) return;
+        ctx.putImageData(image, 0, 0);
+        ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+        if (cameras && rig && views[selected].registered) badge(...viewer.camera(selected, width, height));
+        if (cameras && !rig) {
+            views.forEach((v, i) => { if (v.registered && i !== selected) frustum(i); });
+            if (views[selected].registered) frustum(selected);
+        }
+        if (!points) {
+            ctx.fillStyle = "#d3d5d7";
+            ctx.font = "14px system-ui";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "alphabetic";
+            ctx.fillText("No reconstructed points", width/2, height/2);
+        }
+    }
+    function badge(x, y) {
+        const label = number(selected+1);
+        ctx.font = "500 12px ui-monospace, monospace";
+        const w = Math.ceil(ctx.measureText(label).width) + 22;
+        const left = Math.min(width-w-8, Math.max(8, x+12));
+        const top = y > height-64 ? y-39 : y+12;
+        ctx.fillStyle = "#141415ec";
+        ctx.strokeStyle = "#ffffff91";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(left, top, w, 23, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#ff354d";
+        ctx.beginPath();
+        ctx.arc(left+8, top+11.5, 2.5, 0, 2*Math.PI);
+        ctx.fill();
+        ctx.fillStyle = "white";
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        ctx.fillText(label, left+15, top+12);
+    }
+    // A perspective camera shows its real field of view and its number.
+    function frustum(i) {
+        const [x, y, ...corners] = viewer.camera(i, width, height), current = i === selected;
+        ctx.lineWidth = current ? 2 : 1.2;
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = current ? "#ffffff" : "#a4a4afe8";
+        ctx.beginPath();
+        for (let k = 0; k < 8; k += 2) {
+            ctx.moveTo(x, y);
+            ctx.lineTo(corners[k], corners[k+1]);
+            ctx.lineTo(corners[(k+2)%8], corners[(k+3)%8]);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, y, current ? 11 : 9, 0, 2*Math.PI);
+        ctx.fillStyle = current ? "#ff354d" : "#101011";
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = current ? "#101011" : "#ebedf0";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "600 11px system-ui";
+        ctx.fillText(String(i+1), x, y);
+    }
+    // Thin a large cloud while it moves, then restore every point.
+    function move(...step) {
+        viewer.move(...step);
+        if (points > 150000) {
+            moving = true;
+            clearTimeout(settle);
+            settle = setTimeout(() => { moving = false; redraw(); }, 125);
+        }
+        redraw();
+    }
+    const orbit = (dx, dy) => move(0, dx, dy);
+    const pan = (dx, dy) => move(1, dx, dy);
+    const zoom = (factor, x, y) => move(2, factor, x, y, width, height);
+    function reset(all) {
+        whole = all;
+        viewer.move(all ? 4 : 3);
+        const fit = get("reset");
+        fit.querySelector("span").textContent = all ? "Focus" : "Fit";
+        fit.title = all ? "Frame the camera path (0)" : "Fit all points (F) · Frame the camera path (0)";
+        fit.setAttribute("aria-label", fit.title);
+        redraw();
+    }
+    get("reset").onclick = () => reset(!whole);
+    get("top-view").onclick = () => { reset(false); move(5); };
+    for (const id of ["show-cameras","show-grid"]) get(id).onclick = () => {
+        pressed(get(id), !active(get(id)));
+        redraw();
+    };
+    const modes = [...document.querySelectorAll("[data-mode]")];
+    const legends = [[],
+        [["#a4a4af","2 views"],["#77d8b0","3 views"],["#ffd082","4+ views"]],
+        rig ? [["#77d8b0","RMS < 0.15°"],["#ffbd63","0.15–0.5°"],["#ff354d","≥ 0.5°"]]
+            : [["#77d8b0","RMS < 0.5 px"],["#ffbd63","0.5–2 px"],["#ff354d","≥ 2 px"]]];
+    modes.forEach((button, k) => button.onclick = () => {
+        mode = k;
+        for (const m of modes) pressed(m, m === button);
+        get("legend").replaceChildren();
+        for (const [color, label] of legends[k]) {
+            const item = add(get("legend"), "span");
+            add(item, "i").style.background = color;
+            item.append(label);
+        }
+        redraw();
+    });
+
+    canvas.addEventListener("wheel", e => {
+        e.preventDefault();
+        const pixels = e.deltaY * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? height : 1);
+        zoom(Math.exp(-pixels * (e.ctrlKey ? .01 : .0008)), e.offsetX, e.offsetY);
+    }, {passive:false});
+    canvas.onkeydown = e => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const steps = {ArrowLeft: [-8,0], ArrowRight: [8,0], ArrowDown: [0,8], ArrowUp: [0,-8]};
+        if (Object.hasOwn(steps, e.key)) orbit(...steps[e.key]);
+        else if (e.key === "0") reset(false);
+        else if (e.key.toLowerCase() === "f") reset(true);
+        else if (["+", "=", "-"].includes(e.key)) zoom(e.key === "-" ? .85 : 1/.85, width/2, height/2);
+        else return;
+        e.preventDefault();
+    };
+    canvas.oncontextmenu = e => e.preventDefault();
+    const pointers = new Map();
+    let dragged, panning;
+    canvas.onpointerdown = e => {
+        canvas.setPointerCapture(e.pointerId);
+        dragged = pointers.size > 0;
+        if (e.button === 1) e.preventDefault();
+        panning = e.shiftKey || e.button === 2 || (e.button === 0 && active(get("pan-tool")));
+        pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
+    };
+    canvas.onpointermove = e => {
+        const last = pointers.get(e.pointerId);
+        if (!last) return;
+        const x = e.offsetX, y = e.offsetY, dx = x-last[0], dy = y-last[1];
+        if (!dragged && Math.hypot(dx, dy) < 3) return;
+        dragged = true;
+        if (pointers.size === 2) {
+            const [u, v] = [...pointers.values()].find(p => p !== last);
+            const d = Math.hypot(last[0]-u, last[1]-v);
+            pan(dx/2, dy/2);
+            if (d > 0) zoom(Math.hypot(x-u, y-v)/d, (x+u)/2, (y+v)/2);
+        } else if (panning) pan(dx, dy);
+        else orbit(dx, dy);
+        pointers.set(e.pointerId, [x, y]);
+    };
+    canvas.onlostpointercapture = e => pointers.delete(e.pointerId);
+    canvas.onpointerup = e => {
+        pointers.delete(e.pointerId);
+        if (dragged || e.button !== 0 || (panning && !e.shiftKey)) return;
+        if (picking && !e.shiftKey) { choose(viewer.pick(e.offsetX, e.offsetY, 10)); return; }
+        if (!active(get("show-cameras"))) return;
+        const i = viewer.pickCamera(e.offsetX, e.offsetY, 16, width, height);
+        if (i >= 0) select(i);
+    };
+    canvas.ondblclick = e => {
+        if (picking || e.button !== 0 || e.shiftKey) return;
+        const id = viewer.pick(e.offsetX, e.offsetY, 10);
+        if (id >= 0) move(6, id);
+    };
+    function usePan(enabled) {
+        pressed(get("pan-tool"), enabled);
+        pressed(get("orbit-tool"), !enabled);
+        canvas.classList.toggle("panning", enabled);
+    }
+    get("pan-tool").onclick = () => usePan(!active(get("pan-tool")));
+    get("orbit-tool").onclick = () => usePan(false);
+    get("navigation-help").onclick = () => {
+        const help = get("gesture-help");
+        help.hidden = !help.hidden;
+        get("navigation-help").setAttribute("aria-expanded", !help.hidden);
+    };
+
+    // ---- Landmark ----------------------------------------------------------
+    get("pick-point").hidden = !points;
+    function pickMode(enabled) {
+        picking = enabled;
+        point = -1;
+        track = [];
+        frames = [];
+        viewer.select(-1);
+        get("pick-point").hidden = enabled || !points;
+        get("landmark").hidden = !enabled;
+        for (const node of [canvas, preview]) node.classList.toggle("picking", enabled);
+        get("landmark-next").hidden = get("landmark-prev").hidden = true;
+        get("landmark-label").textContent = "Pick a point";
+        get("landmark-info").textContent = "Click the cloud or a feature in the photo";
+        for (const thumb of film.children) thumb.classList.remove("in-track");
+        renderPhoto();
+        redraw();
+    }
+    function choose(id) {
+        pickMode(true);
+        if (id < 0 || !viewer.select(id)) {
+            get("landmark-info").textContent = "No point nearby. Try zooming in.";
+            return;
+        }
+        point = id;
+        track = viewer.rows(-1);
+        frames = [...new Set(track.map(o => o.i))];
+        const rms = Math.sqrt(track.reduce((sum, o) => sum + o.error**2, 0) / track.length);
+        get("landmark-label").textContent = "Point " + number(id+1) + " · " + frames.length + " views · " + number(rms, 3, unit) + " RMS";
+        get("landmark-next").hidden = get("landmark-prev").hidden = frames.length < 2;
+        for (const i of frames) film.children[i].classList.add("in-track");
+        select(frames.reduce((a, b) => Math.abs(a-selected) <= Math.abs(b-selected) ? a : b));
+    }
+    function describeLandmark() {
+        if (point < 0) return;
+        const o = track.find(row => row.i === selected);
+        get("landmark-info").textContent = "Frame " + (selected+1) +
+            (o && rig && run.sensors.length > 1 ? " · Lens " + (o.sensor+1) : "") +
+            (o ? " · " + number(o.error, 3, unit) : " · No observation");
+    }
+    get("pick-point").onclick = () => { usePan(false); pickMode(true); canvas.focus({preventScroll:true}); };
+    get("landmark-close").onclick = () => { pickMode(false); get("pick-point").focus({preventScroll:true}); };
+    get("landmark-prev").onclick = () => select(frames.findLast(i => i < selected) ?? frames.at(-1));
+    get("landmark-next").onclick = () => select(frames.find(i => i > selected) ?? frames[0]);
+    // Find the closest visible observation in the letterboxed photo.
+    function pickInPhoto(event) {
+        const box = preview.getBoundingClientRect();
+        const scale = Math.min(box.width/run.width, box.height/run.height);
+        const left = box.left + (box.width-scale*run.width)/2, top = box.top + (box.height-scale*run.height)/2;
+        let id = -1, best = 10;
+        for (const o of observations) {
+            const d = Math.hypot(left + o.x*scale - event.clientX, top + o.y*scale - event.clientY);
+            if (d < best) { best = d; id = o.point; }
+        }
+        choose(id);
+    }
+
+    // ---- Photos ------------------------------------------------------------
+    // Decode a photo when it first appears in the strip or the inspector.
+    const images = Array(views.length);
+    function loadPhoto(i) {
+        if (images[i]) return images[i];
+        const image = images[i] = add(film.children[i].firstElementChild, "img");
+        image.alt = "";
+        image.decoding = "async";
+        image.onload = image.onerror = () => { if (selected === i) renderPhoto(); };
+        if (photos[i]) image.src = "data:image/jpeg;base64," + take("photo-" + i);
+        return image;
+    }
+    views.forEach((view, i) => {
+        const thumb = add(film, "button", undefined, view.registered ? "" : "rejected");
+        thumb.tabIndex = -1;
+        thumb.title = view.name + (view.registered ? "" : " · " + (view.reason || "Unregistered"));
+        thumb.setAttribute("aria-label", "Frame " + (i+1) + ", " + view.name);
+        if (inserted(i)) {
+            thumb.classList.add("inserted");
+            thumb.title += " · Inserted during repair";
+        }
+        thumb.onclick = () => select(i);
+        add(thumb, "div", undefined, "thumb");
+        add(thumb, "span", String(i+1));
+    });
+    const visible = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            loadPhoto([...film.children].indexOf(entry.target));
+            visible.unobserve(entry.target);
+        }
+    }, {root:film, rootMargin:"0px 140px"});
+    for (const thumb of film.children) visible.observe(thumb);
+
+    // Keep one tinted overlay. A long walk can have hundreds of lens masks.
+    let maskFrame = -1, maskLayer;
+    async function loadMask(i) {
+        maskFrame = i;
+        maskLayer = null;
+        const lenses = await Promise.all(Array.from({length:masks[i]}, async (_, k) => {
+            const image = new Image();
+            image.src = "data:image/png;base64," + get("mask-" + i + "-" + k).textContent;
+            await image.decode();
+            return image;
+        }));
+        if (maskFrame !== i) return;
+        const layer = document.createElement("canvas");
+        layer.width = run.width;
+        layer.height = run.height;
+        const c = layer.getContext("2d"), w = run.width / lenses.length;
+        lenses.forEach((image, k) => c.drawImage(image, k*w, 0, w, run.height));
+        const tint = c.getImageData(0, 0, run.width, run.height), rgba = tint.data;
+        for (let k = 0; k < rgba.length; k += 4) {
+            const gray = 77*rgba[k] + 150*rgba[k+1] + 29*rgba[k+2];
+            rgba.set([255, 53, 77, gray + 128 < 128*256 ? 140 : 0], k);
+        }
+        c.putImageData(tint, 0, 0);
+        maskLayer = layer;
+        if (selected === i) renderPhoto();
+    }
+    function ring(c, x, y, radius) {
+        c.beginPath();
+        c.arc(x, y, radius, 0, 2*Math.PI);
+        c.lineWidth = radius*.54;
+        c.strokeStyle = "#101011";
+        c.stroke();
+        c.lineWidth = radius*.28;
+        c.strokeStyle = "#77d8b0";
+        c.stroke();
+        c.beginPath();
+        c.arc(x, y, radius*.24, 0, 2*Math.PI);
+        c.fillStyle = "#ff354d";
+        c.fill();
+    }
+    function paintPhoto(element, overlay) {
+        const image = images[selected];
+        element.width = run.width;
+        element.height = run.height;
+        const c = element.getContext("2d");
+        if (!image?.naturalWidth) {
+            c.textAlign = "center";
+            c.fillStyle = "#bbb";
+            c.font = run.width/24 + "px system-ui";
+            c.fillText(photos[selected] && image && !image.complete ? "Loading…" : "Photo unavailable", run.width/2, run.height/2);
+            return;
+        }
+        c.drawImage(image, 0, 0, run.width, run.height);
+        if (get("mask").checked && maskFrame === selected && maskLayer) c.drawImage(maskLayer, 0, 0);
+        if (overlay) {
+            const radius = element === preview ? Math.max(3, run.width/330) : 2.5;
+            c.fillStyle = "#ff354d";
+            c.strokeStyle = "#77d8b0";
+            c.lineWidth = radius*.52;
+            for (const {x, y, u, v} of observations) {
+                c.beginPath();
+                c.arc(x, y, radius*.78, 0, 2*Math.PI);
+                c.fill();
+                c.beginPath();
+                c.arc(u, v, radius*1.4, 0, 2*Math.PI);
+                c.stroke();
+            }
+        } else if (picking && point < 0) {
+            const size = Math.max(2, run.width/240);
+            c.fillStyle = "#ff354dbd";
+            for (const {x, y} of observations) c.fillRect(x-size/2, y-size/2, size, size);
+        }
+        const scale = Math.min(element.clientWidth/run.width, element.clientHeight/run.height);
+        for (const o of track) if (o.i === selected) ring(c, o.x, o.y, Math.max(6, 9/(scale || 1)));
+    }
+    function renderPhoto() {
+        const masked = masks[selected] > 0;
+        get("mask-toggle").hidden = get("large-mask-toggle").hidden = !masked;
+        if (masked && get("mask").checked && maskFrame !== selected) {
+            loadMask(selected).catch(() => fail("Could not read this mask."));
+        }
+        const show = views[selected].registered && get("overlay").checked;
+        for (const key of document.querySelectorAll(".key")) key.hidden = !show;
+        paintPhoto(preview, show);
+        if (dialog.open) paintPhoto(get("large"), show);
+    }
+    for (const name of ["overlay","mask"]) {
+        for (const id of [name, "large-"+name]) get(id).onchange = event => {
+            get("large-"+name).checked = get(name).checked = event.target.checked;
+            renderPhoto();
+        };
+    }
+    get("expand-photo").onclick = event => {
+        // A click from the keyboard has no position, so it always enlarges.
+        if (picking && point < 0 && event.target === preview && event.detail && !event.shiftKey) {
+            pickInPhoto(event);
+            return;
+        }
+        get("large").classList.remove("native");
+        dialog.showModal();
+        renderPhoto();
+    };
+    get("large").onclick = e => {
+        const x = e.offsetX/e.target.clientWidth, y = e.offsetY/e.target.clientHeight;
+        if (e.target.classList.toggle("native")) {
+            const scroll = get("large-scroll");
+            scroll.scrollTo(x*run.width-scroll.clientWidth/2, y*run.height-scroll.clientHeight/2);
+        }
+    };
+    get("dismiss").onclick = () => dialog.close();
+
+    // ---- Track support -----------------------------------------------------
+    const cutAt = i => Math.max(0, i - 1);
+    const connected = rig && views.length > 1;
+    function reveal(scroller, element, center = false) {
+        const offset = element.offsetLeft;
+        if (center || offset < scroller.scrollLeft || offset + element.offsetWidth > scroller.scrollLeft + scroller.clientWidth) {
+            scroller.scrollLeft = offset - (scroller.clientWidth - element.offsetWidth)/2;
+        }
+    }
+    get("connectivity").hidden = get("signal").hidden = get("show-cuts").hidden = !connected;
+    if (connected) {
+        const peak = crossing.reduce((a, b) => Math.max(a, b), 1);
+        const missing = i => !views[i].registered || !views[i+1].registered;
+        for (let i = 0; i < views.length - 1; i++) {
+            const bar = add(cuts, "button");
+            bar.tabIndex = -1;
+            bar.className = !crossing[i] ? (missing(i) ? "missing" : "gap") : inserted(i) || inserted(i+1) ? "bridge" : "supported";
+            bar.title = (i+1) + " → " + (i+2) + " · " + (missing(i) && !crossing[i] ? "Unregistered" :
+                number(crossing[i]) + (crossing[i] === 1 ? " track" : " tracks") + (missing(i) ? " · Unregistered frame" : ""));
+            bar.setAttribute("aria-label", bar.title);
+            bar.style.setProperty("--height", 100*crossing[i]/peak + "%");
+            bar.onclick = () => select(i+1);
+            bar.onmouseenter = () => { get("crossing").textContent = bar.title; };
+            bar.onkeydown = event => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                const next = cuts.children[i + (event.key === "ArrowRight" ? 1 : -1)];
+                if (next) { next.focus(); next.click(); }
+            };
+            if ((i+2) % (views.length <= 20 ? 2 : 5) === 0 && i+2 < views.length) add(bar, "span", String(i+2));
+        }
+        cuts.onmouseleave = () => { get("crossing").textContent = cuts.children[cutAt(selected)].title; };
+        const ticks = new IntersectionObserver(entries => {
+            for (const entry of entries) entry.target.style.visibility = entry.intersectionRatio >= .99 ? "visible" : "hidden";
+        }, {root:cuts, threshold:[.99]});
+        for (const tick of cuts.querySelectorAll("span")) ticks.observe(tick);
+        const jump = (text, i, type) => { add(get("spans"), "button", text, type).onclick = () => select(i); };
+        for (let i = 0; i < views.length; i++) {
+            if (!views[i].registered) {
+                const first = i;
+                while (i+1 < views.length && !views[i+1].registered) i++;
+                jump("Unregistered · " + range(first, i), first, "missing");
+            } else if (i+1 < views.length && !missing(i) && !crossing[i]) {
+                jump("No crossing tracks · " + range(i, i+1), i+1, "gap");
+            }
+        }
+        if (repair) {
+            const first = repair.left_frames, last = first + repair.inserted_frames - 1;
+            jump("Inserted · " + range(first, last), first, "bridge");
+            jump("Left · " + number(crossing[first-1]) + " tracks", first, "bridge");
+            jump("Right · " + number(crossing[last]) + " tracks", last+1, "bridge");
+        }
+        // Reduce each bin to its minimum so a one-frame drop remains visible.
+        const n = views.length, bins = Math.min(300, n-1);
+        const lows = Array.from({length:bins}, (_, i) => {
+            let low = Infinity;
+            for (let j = Math.floor(i*(n-1)/bins); j < Math.floor((i+1)*(n-1)/bins); j++) low = Math.min(low, crossing[j]);
+            return low;
+        });
+        const top = Math.max(1, ...lows);
+        const line = lows.map((v, i) => (i ? "L" : "M") + (300*i/Math.max(1,bins-1)).toFixed(1) + " " + (51-46*v/top).toFixed(1)).join("");
+        get("signal-line").setAttribute("d", line);
+        get("signal-fill").setAttribute("d", line + "L300 54H0Z");
+        get("signal-end").textContent = number(n);
+    }
+
+    // ---- Filter and export -------------------------------------------------
+    const support = get("support"), save = get("export-ply"), align = get("export-aligned");
+    const crossingOption = new Option("Cut · 3+", "cut");
+    crossingOption.title = "Pin tracks seen in at least three frames across the selected cut";
+    for (let n = 3; n <= Math.min(5, registered); n++) support.add(new Option("Views · " + n + "+", n));
+    if (page.checked && registered >= 3) {
+        const option = new Option("Strict · 3+", "strict");
+        option.title = "3+ frames, 2–178° parallax, every error ≤ 0.15°";
+        support.add(option);
+        support.add(crossingOption);
+    }
+    function applyFilter() {
+        const count = viewer.filter(minimum, cut);
+        get("count").textContent = number(count) + " points";
+        save.disabled = count === 0;
+        if (align) align.disabled = count === 0;
+    }
+    support.onchange = () => {
+        // Keep the cut pinned while stepping through photos of a track.
+        cut = support.value === "cut" ? cutAt(selected) : -1;
+        minimum = cut >= 0 ? 3 : support.value === "strict" ? 0 : Number(support.value);
+        crossingOption.text = cut >= 0 ? "Cut " + range(cut, cut+1) : "Cut · 3+";
+        support.title = support.selectedOptions[0].title || "Filter by supporting frames";
+        applyFilter();
+        if (picking && (point < 0 || !viewer.select(point))) pickMode(true);
+        select(selected);
+    };
+    save.hidden = !points;
+    function exportPoints(aligned) {
+        const tag = cut >= 0 ? "cut-" + (cut+1) + "-" + (cut+2) : minimum === 0 ? "strict" : minimum === 2 ? "all" : minimum + "plus";
+        const link = document.createElement("a");
+        link.download = "bloodspatial-" + (aligned ? "aligned-" : "") + tag + ".ply";
+        link.href = URL.createObjectURL(viewer.ply(aligned));
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }
+    save.onclick = () => exportPoints(false);
+    if (align) align.onclick = () => exportPoints(true);
+
+    // ---- Selection ---------------------------------------------------------
+    let activeCut, activeThumb;
+    function markActive(old, current) {
+        if (old && old !== current) {
+            old.tabIndex = -1;
+            pressed(old, false);
+        }
+        current.tabIndex = 0;
+        pressed(current, true);
+        return current;
+    }
+    function select(i) {
+        selected = i;
+        const view = views[i];
+        get("goto").value = get("seek").value = i+1;
+        if (connected) {
+            const current = cuts.children[cutAt(i)];
+            activeCut = markActive(activeCut, current);
+            get("crossing").textContent = current.title;
+            get("signal-count").textContent = number(crossing[cutAt(i)]) + " tracks";
+            reveal(cuts, current);
+        }
+        activeThumb = markActive(activeThumb, film.children[i]);
+        reveal(film, activeThumb);
+        loadPhoto(i);
+        get("filename").textContent = get("large-title").textContent = view.name;
+        get("position").textContent = (i+1) + " / " + views.length;
+        observations = viewer.rows(i);
+        get("observations").textContent = number(observations.length) + " observations";
+        const multi = rig && run.sensors.length > 1 && view.registered;
+        get("sensor-counts").hidden = !multi;
+        if (multi) {
+            const counts = run.sensors.map(() => 0);
+            for (const o of observations) counts[o.sensor]++;
+            get("sensor-counts").textContent = counts.map((n, k) => "Lens " + (k+1) + " · " + number(n)).join("     /     ");
+        }
+        describeLandmark();
+        get("reason").hidden = view.registered;
+        get("reason").textContent = "Unregistered · " + (view.reason || "No reason recorded");
+        get("overlay-controls").hidden = get("large-toggle").hidden = !view.registered;
+        renderPhoto();
+        redraw();
+    }
+    const last = views.length - 1;
+    const turnPage = delta => {
+        const step = film.children[0].offsetWidth + 9;
+        select(Math.max(0, Math.min(last, selected + delta*Math.max(1, Math.floor(film.clientWidth/step)))));
+    };
+    get("back").onclick = () => turnPage(-1);
+    get("forward").onclick = () => turnPage(1);
+    get("previous").onclick = () => select((selected + last) % views.length);
+    get("next").onclick = () => select((selected + 1) % views.length);
+    const seek = get("seek"), go = get("goto");
+    seek.max = go.max = views.length;
+    get("total-frames").textContent = "/ " + number(views.length);
+    let seeking = false;
+    seek.oninput = () => {
+        if (seeking) return;
+        seeking = true;
+        requestAnimationFrame(() => { seeking = false; select(seek.valueAsNumber - 1); });
+    };
+    go.onchange = () => {
+        const value = go.valueAsNumber;
+        if (Number.isInteger(value) && value >= 1 && value <= views.length) select(value-1);
+        else go.value = selected + 1;
+    };
+    go.onkeydown = e => {
+        if (e.key === "Escape") go.value = selected + 1;
+        if (e.key === "Enter" || e.key === "Escape") go.blur();
+    };
+
+    // ---- Panels and keys ---------------------------------------------------
+    const body = document.body, aside = document.querySelector("aside");
+    const tabs = document.querySelectorAll("[data-tab]");
+    for (const tab of tabs) tab.onclick = () => {
+        if (tab.dataset.tab === "pairs" && !get("pairs").children.length) showPairs(run);
+        for (const node of tabs) {
+            get(node.dataset.tab).hidden = node !== tab;
+            pressed(node, node === tab);
+        }
+    };
+    function toggleCuts(show) {
+        const open = show && connected;
+        body.classList.toggle("with-cuts", open);
+        pressed(get("show-cuts"), open);
+        if (open) reveal(cuts, cuts.children[cutAt(selected)], true);
+    }
+    function panel(quality) {
+        body.classList.remove("narrow");
+        aside.classList.toggle("quality", quality);
+        pressed(get("overview"), !quality);
+        pressed(get("quality"), quality);
+        aside.scrollTop = 0;
+    }
+    function inspect(tab) {
+        panel(true);
+        if (!tab) return;
+        document.querySelector('[data-tab="' + tab + '"]').click();
+        const report = document.querySelector(".report");
+        aside.scrollTop = report.getBoundingClientRect().top - aside.getBoundingClientRect().top - get("overview").offsetHeight;
+    }
+    function focusScene(enabled) {
+        body.classList.toggle("focus-mode", enabled);
+        pressed(get("focus-scene"), enabled);
+        canvas.focus({preventScroll:true});
+    }
+    get("open-sidebar").onclick = () => body.classList.remove("narrow");
+    get("collapse").onclick = () => body.classList.add("narrow");
+    get("focus-scene").onclick = () => focusScene(!body.classList.contains("focus-mode"));
+    get("overview").onclick = () => { panel(false); toggleCuts(false); };
+    get("quality").onclick = () => { inspect("summary"); toggleCuts(true); };
+    get("show-photo").onclick = () => inspect();
+    get("details-link").onclick = () => inspect("summary");
+    get("timing-link").onclick = () => inspect("timing");
+    get("show-cuts").onclick = () => toggleCuts(!active(get("show-cuts")));
+    get("hide-frames").onclick = () => {
+        get("hide-frames").setAttribute("aria-expanded", !body.classList.toggle("strip-hidden"));
+    };
+    document.addEventListener("keydown", e => {
+        if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || dialog.open || e.target.matches("input,select,textarea")) return;
+        const key = e.key.toLowerCase();
+        if (key === "escape") {
+            if (!get("landmark").hidden) get("landmark-close").click();
+            else if (!get("gesture-help").hidden) get("navigation-help").click();
+            else if (body.classList.contains("focus-mode")) focusScene(false);
+        } else if (key === "z") get("focus-scene").click();
+        else if (key === "p" && points) get(picking ? "landmark-close" : "pick-point").click();
+        else if ((key === "arrowleft" || key === "arrowright") && !e.target.matches("#scene,#cuts button")) {
+            e.preventDefault();
+            const next = Math.max(0, Math.min(last, selected + (key === "arrowleft" ? -1 : 1)));
+            select(next);
+            if (film.contains(e.target)) film.children[next].focus({preventScroll:true});
+        }
+    });
+
+    applyFilter();
+    reset(false);
+    select(selected);
+    new ResizeObserver(redraw).observe(canvas);
+    new ResizeObserver(() => {
+        reveal(film, film.children[selected], true);
+        if (connected) reveal(cuts, cuts.children[cutAt(selected)], true);
+    }).observe(film);
+}
+function fail(message) {
+    get("failure").textContent = message;
+    get("failure").hidden = false;
+}
+openStudio().catch(error => fail("Could not open this run. " + error.message));
+"##

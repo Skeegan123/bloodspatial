@@ -1,0 +1,146 @@
+namespace spatial.adjust
+
+/// The original profile endpoints and the narrower interval favored
+/// by two groups with non-overlapping force intervals. Indices are span-local.
+@derive(std.Json, Copy)
+pub struct ScaleRamp {
+    pub first: u64, pub last: u64, pub begin: u64, pub end: u64
+    pub training: u64, pub held: u64, pub fit_ratio: f64, pub check_ratio: f64
+}
+
+priv struct ForceCheck {
+    i: u64, j: u64, k: u64, wa: f64, wb: f64
+    a: spatial.geometry.V3, b: spatial.geometry.V3, target: spatial.geometry.V3
+}
+
+// C'' = 2 (v_next - v_previous) / (dt_previous + dt_next).
+// The accelerometer is displaced from the rig center by the rotated lever.
+priv fn force_rows(poses: [spatial.geometry.Pose], start: u64, motion: Motion, a: ScaleSample, b: ScaleSample)
+    -> Vec<ForceCheck> {
+    let rows = Vec.new<ForceCheck>()
+    let keys = motion.keyframes
+    for n in 1..(keys.len()-1) {
+        if keys[n-1] < start+a.index || keys[n+1] > start+b.index { continue }
+        let i = keys[n-1]-start
+        let j = keys[n]-start
+        let k = keys[n+1]-start
+        let u = motion.times[start+j]-motion.times[start+i]
+        let v = motion.times[start+k]-motion.times[start+j]
+        let f = (j-a.index).to_f64()/(b.index-a.index).to_f64()
+        let g = a.vertical.scale(1.0-f).add(b.vertical.scale(f))
+        if !(u > 0.0 && v > 0.0 && u < 1.0 && v < 1.0 && g.norm() > 0.9) { return [] }
+        let q = poses[j].r.transpose()
+        let l = motion.lever
+        let lever = second(poses[i].r.transpose().apply(l),q.apply(l),poses[k].r.transpose().apply(l),u,v)
+        let target = q.apply(motion.key_forces[n-1]).sub(lever).sub(g.scale(9.80665/g.norm()))
+        if !target.finite() { return [] }
+        let wa = -2.0/(u*(u+v))
+        let wb = 2.0/(v*(u+v))
+        let x = poses[j].center().sub(poses[i].center()).scale(wa)
+        let y = poses[k].center().sub(poses[j].center()).scale(wb)
+        rows.push(ForceCheck { i,j,k,wa,wb,a:x,b:y,target })
+    }
+    move rows
+}
+
+priv fn ramp_scale(i: u64, j: u64, begin: u64, end: u64, low: f64, delta: f64) -> f64 {
+    let mid = 0.5*(i.to_f64()+j.to_f64())
+    let f = std.num.clamp((mid-begin.to_f64())/(end-begin).to_f64(),0.0,1.0)
+    (low+f*delta).exp()
+}
+
+// Integrate exactly the same per-frame scale as the corrected trajectory.
+// A single midpoint scale biases a velocity that straddles a fast change.
+priv fn force_cost(poses: [spatial.geometry.Pose], rows: [ForceCheck], begin: u64, end: u64,
+                   low: f64, delta: f64, phase: u64) -> f64 {
+    let cost = 0.0
+    let i = phase
+    while i < rows.len {
+        let r = rows[i]
+        let e = r.a.add(r.b).scale(if r.k <= begin { low.exp() } else { (low+delta).exp() })
+        if r.k > begin && r.i < end {
+            e = spatial.geometry.v(0.0,0.0,0.0)
+            for j in r.i..r.k {
+                let w = if j < r.j { r.wa } else { r.wb }
+                let step = poses[j+1].center().sub(poses[j].center())
+                e = e.add(step.scale(w*ramp_scale(j,j+1,begin,end,low,delta)))
+            }
+        }
+        e = e.sub(r.target)
+        cost += (1.0+e.dot(e)/0.04).ln()
+        i += 4
+    }
+    cost
+}
+
+// Each triplet uses two consecutive displacements. Rows 0,4,... fit
+// timing. Rows 2,6,... check it. Discard the intervening rows because
+// each shares a velocity and triangular-force interval with its neighbors.
+// Adjacent intervals can share an endpoint pose, so these checks still
+// share the underlying visual fit and are not independent ground truth.
+priv fn supported_sides(rows: [ForceCheck], begin: u64, end: u64, a: f64, b: f64) -> bool {
+    let left = Vec.new<f64>()
+    let right = Vec.new<f64>()
+    let i = 0u64
+    while i < rows.len {
+        let r = rows[i]
+        let acceleration = r.a.add(r.b)
+        if r.k <= begin { left.push(acceleration.scale(a).sub(r.target).norm()) }
+        if r.i >= end { right.push(acceleration.scale(b).sub(r.target).norm()) }
+        i += 2
+    }
+    left.len() >= 2 && right.len() >= 2 && percentile(left,0.5) < 0.35 && percentile(right,0.5) < 0.35
+}
+
+/// Refine only the timing of a large, already measured scale change.
+/// Keep its endpoints and direction fixed. Minimize robust force error
+/// on every fourth triplet, then demand improvement on the held-out set.
+pub fn scale_ramps(poses: [spatial.geometry.Pose], samples: [ScaleSample], start: u64, motion: Motion) -> Vec<ScaleRamp> {
+    let out = Vec.new<ScaleRamp>()
+    let n = motion.times.len()
+    if start > n || poses.len > n-start || !valid_poses(poses) || motion.keyframes.len() < 3 ||
+       motion.key_forces.len()+2 != motion.keyframes.len() || !motion.lever.finite() { return [] }
+    for i in 0..motion.keyframes.len() {
+        if motion.keyframes[i] >= n || (i > 0 && motion.keyframes[i] <= motion.keyframes[i-1]) { return [] }
+    }
+    let profile = smooth_profile(samples,poses.len)
+    if profile.len() < 4 { return [] }
+    for j in 1..profile.len() {
+        let a = profile[j-1]
+        let b = profile[j]
+        let low = a.scale.ln()
+        let delta = b.scale.ln()-low
+        let gap = b.index-a.index
+        if delta.abs() < 0.40 || delta.abs() > 3.0 || gap > 1024 || gap < 96 { continue }
+        // Require a second measured window on each plateau. Those
+        // windows must end before and begin after the proposed ramp.
+        if j < 2 || j+1 >= samples.len { continue }
+        let left = samples[j-2]
+        let right = samples[j+1]
+        if (left.scale/a.scale).ln().abs() > 0.22 || (right.scale/b.scale).ln().abs() > 0.22 { continue }
+        let rows = force_rows(poses,start,motion,a,b)
+        if rows.len() < 15 { continue }
+        let control = force_cost(poses,rows,a.index,b.index,low,delta,0)
+        let baseline = force_cost(poses,rows,a.index,b.index,low,delta,2)
+        if !(control > 0.0 && baseline > 0.0) { continue }
+        let best = control
+        let begin = a.index
+        let end = b.index
+        for width in [8u64,16,32,64,128,256] {
+            if width*2 > gap { break }
+            let i = a.index
+            while i+width <= b.index {
+                let cost = force_cost(poses,rows,i,i+width,low,delta,0)
+                if cost < best { best = cost; begin = i; end = i+width }
+                i += 1
+            }
+        }
+        if best > 0.85*control { continue }
+        let check = force_cost(poses,rows,begin,end,low,delta,2)
+        if !(check < 0.9*baseline) || begin-left.index < 124 || right.index-end < 124 ||
+           !supported_sides(rows,begin,end,a.scale,b.scale) { continue }
+        out.push(ScaleRamp { first:a.index,last:b.index,begin,end,training:(rows.len()+3)/4,held:(rows.len()+1)/4,
+                             fit_ratio:best/control,check_ratio:check/baseline })
+    }
+    move out
+}

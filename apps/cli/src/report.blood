@@ -1,0 +1,94 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct ViewReport {
+    name: str, registered: bool, features: u64, feature_key: str
+    reason: str = "", r: Vec<f64> = [], t: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct PairReport {
+    a: u64, b: u64, candidates: u64, pair_key: str = ""
+    valid: bool = false, inliers: u64 = 0, parallax_deg: f64 = 0.0
+    r: Vec<f64> = [], t: Vec<f64> = []
+}
+
+@derive(Copy, std.Json)
+priv struct Measurement { i: u64, x: f64, y: f64, u: f64, v: f64 }
+
+@derive(std.Json)
+priv struct Point { xyz: Vec<f64>, rgb: Vec<u32>, obs: Vec<Measurement> }
+
+@derive(std.Json)
+priv struct Report {
+    width: u32, height: u32, fx: f64, fy: f64, cx: f64, cy: f64
+    schema: u64 = 2, threads: u64 = 1, pair_window: u64 = 0, cache_enabled: bool = false
+    backend_requested: str = "cpu", backend: str = "cpu", backend_ms: f64 = 0.0
+    gpu_pairs: u64 = 0, gpu_expanded: u64 = 0, gpu_fallbacks: u64 = 0
+    features_reused: u64 = 0, pairs_reused: u64 = 0, cache_write_failures: u64 = 0
+    seed: u64 = 3571, registered: u64 = 0, tracks3: u64 = 0, refined: bool = false
+    median_px: Option<f64> = .None, p95_px: Option<f64> = .None, peak_bytes: u64 = 0
+    decode_ms: f64 = 0.0, features_ms: f64 = 0.0, match_ms: f64 = 0.0
+    verify_ms: f64 = 0.0, map_ms: f64 = 0.0, refine_ms: f64 = 0.0
+    views: Vec<ViewReport> = [], pairs: Vec<PairReport> = [], points: Vec<Point> = []
+}
+
+// These private previews can be rebuilt. Publish complete JPEGs without
+// forcing the drive to flush its cache twice for every frame.
+priv fn write_preview(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(bytes)?
+    }
+    file.commit()?
+}
+
+priv fn coords(p: spatial.geometry.V3) -> Vec<f64> { [p.x, p.y, p.z] }
+
+priv fn rows(r: spatial.geometry.M3) -> Vec<f64> {
+    [r.x.x, r.x.y, r.x.z, r.y.x, r.y.y, r.y.z, r.z.x, r.z.y, r.z.z]
+}
+
+priv fn write_run(out: str, photos: [image.Image], frames: [spatial.sfm.Frame],
+    tracks: [spatial.sfm.Track], k: spatial.camera.Pinhole, mut report: Report)
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    for i in 0..photos.len() {
+        write_preview("$out/view-$i.jpg", image.jpeg_encode(photos[i], 90)?)?
+    }
+    let errors: Vec<f64> = []
+    let body = ""
+    for track in tracks {
+        let obs: Vec<Measurement> = []
+        let rgb: Vec<u32> = [0,0,0]
+        for sample in track.obs {
+            let i = sample.view_id
+            let .Some(p) = k.project(frames[i].pose.apply(track.xyz)) else { continue }
+            let x = sample.pixel.x
+            let y = sample.pixel.y
+            let dx = p.x-x
+            let dy = p.y-y
+            errors.push((dx*dx+dy*dy).sqrt())
+            obs.push(Measurement { i, x, y, u: p.x, v: p.y })
+            let pos = 4*(y.to_u64()*report.width.to_u64()+x.to_u64())
+            for c in 0..3u64 { rgb[c] += photos[i].pixels[pos+c].to_u32() }
+        }
+        if obs.len() < 2 { continue }
+        for c in 0..3u64 { rgb[c] = rgb[c]/obs.len().to_u32() }
+        if obs.len() >= 3 { report.tracks3 += 1 }
+        let v = track.xyz
+        body.push("${v.x} ${v.y} ${v.z} ${rgb[0]} ${rgb[1]} ${rgb[2]}\n")
+        report.points.push(Point { xyz: coords(v), rgb: move rgb, obs: move obs })
+    }
+    if !errors.is_empty() {
+        std.perf.stats.sort_f64(mut errors)
+        report.median_px = .Some(std.perf.stats.median_sorted(errors))
+        report.p95_px = .Some(std.perf.stats.quantile_sorted(errors, 0.95))
+    }
+    let ply = "ply\nformat ascii 1.0\nelement vertex ${report.points.len()}\nproperty double x\nproperty double y\nproperty double z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+    ply.push(body)
+    std.sys.write_text("$out/cloud.ply", ply)?
+    report.peak_bytes = std.perf.peak_rss_bytes() ?? 0
+    // Publish the snapshot last. An interrupted export has no run manifest.
+    std.sys.Fs.write_atomic("$out/run.json", std.json.encode(report))?
+}

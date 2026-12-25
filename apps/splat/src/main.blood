@@ -1,0 +1,96 @@
+namespace bsplat
+
+/// Train a Gaussian scene from one solved rig revision or replay a saved PLY.
+@derive(cli.Command)
+@cli.Command(name:"bsplat")
+priv struct Options {
+    @cli.Command(positional:true,help:"train or render")
+    action: str
+    @cli.Command(positional:true,help:"Saved BloodSpatial project")
+    project: str
+    @cli.Command(positional:true,help:"New directory outside the project and photographs")
+    output: str
+    @cli.Command(help:"Solved revision (latest by default)")
+    revision: Option<u64>
+    @cli.Command(help:"Gaussian PLY for render")
+    model: Option<str>
+    @cli.Command(default:"256",help:"Longest output edge in pixels")
+    size: u64
+    @cli.Command(default:"256",help:"Single-image training iterations")
+    steps: u64
+    @cli.Command(default:"3571",help:"View shuffle seed")
+    seed: u64
+    @cli.Command(default:"150000",help:"Maximum initial Gaussians")
+    limit: u64
+    @cli.Command(help:"Enable training-driven splits up to this cap, or admit a larger PLY for replay (up to 1000000)")
+    max_splats: Option<u64>
+    @cli.Command(default:"8",help:"Hold out every Nth rig position")
+    holdout: u64
+    @cli.Command(default:"4",help:"Zero-based held-out remainder")
+    offset: u64
+    @cli.Command(default:"1",help:"Consecutive held-out positions per period, starting at --offset without wrapping")
+    holdout_width: u64
+    @cli.Command(help:"Train with local seed spacing, higher opacity and Charbonnier RGB loss")
+    detail: bool
+    @cli.Command(help:"Constrain training to measured surfaces and visibility")
+    geometry: bool
+    @cli.Command(help:"Use color-connected ranges and visibility-aware growth during training (requires --geometry)")
+    surface: bool
+    @cli.Command(default:"auto",help:"auto, metal or cpu")
+    backend: str
+    @cli.Command(default:"2048",help:"Working buffer budget in MiB")
+    memory_mib: u64
+    @cli.Command(default:"64",help:"Resident target cache in MiB, excess uses private temporary storage")
+    cache_mib: u64
+    @cli.Command(default:"512",help:"Export budget in MiB")
+    output_mib: u64
+}
+
+priv fn validate(o: Options) fails { spatial.storage.Invalid } {
+    spatial.storage.require(!o.surface || (o.geometry && o.action == "train"),
+        "--surface requires train with --geometry")?
+    spatial.storage.require((o.action == "train" && o.model.is_none()) || (o.action == "render" && o.model.is_some() && !o.detail && !o.geometry),
+        "Use train PROJECT NEW_DIR [--detail] or render PROJECT NEW_DIR --model FILE")?
+    spatial.storage.require(o.size >= 16 && o.size <= 1024 && o.steps > 0 && o.steps <= 100000 &&
+        o.limit > 0 && o.limit <= 300000 && o.holdout >= 2 && o.offset < o.holdout &&
+        o.cache_mib <= 65536 && o.memory_mib <= 65536 && o.output_mib <= 65536,"Invalid size, steps, limit, split or budget")?
+    spatial.storage.require(o.holdout_width > 0 && o.holdout_width < o.holdout && o.holdout_width <= o.holdout-o.offset,
+        "Invalid --holdout-width. Keep a training position and do not wrap the held-out interval.")?
+    if o.max_splats is .Some(cap) {
+        spatial.storage.require(cap > 0 && cap <= 1000000,"--max-splats must be between 1 and 1000000")?
+    }
+    spatial.storage.require(o.backend == "cpu" || o.backend == "metal" || o.backend == "auto","Unknown backend")?
+}
+
+priv fn withheld(o: Options, slot: u64) -> bool {
+    let k = slot%o.holdout
+    k >= o.offset && k-o.offset < o.holdout_width
+}
+
+// Image cache, calibration masks, Adam state, projected terms, bounded
+// tile lists, device copies, PNG scratch and a fixed decoder allowance.
+priv fn memory(cache: u64, w: u64, h: u64, count: u64, source: u64) -> u64 {
+    // Per reference allow 8 bytes for sorting, 36 for the gradient,
+    // 8 for adaptive statistics and headroom for buffer growth.
+    256*1048576+64*spatial.splat.reference_budget(w,h,count)+cache+count*640+source*20+w*h*96
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Device, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<Options>(std.os.args())?
+            validate(o)?
+            run(o)?
+            0u8
+        } catch {
+            spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln("bsplat: $message"); 2 },
+            spatial.splat.Invalid { message } => { std.sys.Stdio.eprintln("bsplat: $message"); 2 },
+            std.json.Bad { field,at,expected,.. } => {
+                std.sys.Stdio.eprintln("bsplat: Invalid project at $at, ${field ?? "value"} expected $expected")
+                2
+            },
+            std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("bsplat: Could not access $path ($kind)"); 2 },
+            u => cli.report(u),
+        }
+    }
+}

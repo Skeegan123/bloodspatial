@@ -1,0 +1,278 @@
+namespace spatial.sfm
+
+/// Calibrated coordinates (x, y, 1) for cameras A and B.
+@derive(Copy)
+pub struct Correspondence {
+    pub a: spatial.geometry.V3
+    pub b: spatial.geometry.V3
+}
+
+pub struct PairPose {
+    /// B from A, with a unit baseline.
+    pub pose: spatial.geometry.Pose
+    pub inliers: Vec<u64>
+    /// Median angle between the two viewing rays, in radians.
+    pub parallax: f64
+}
+
+priv fn pair_normalization(points: [Correspondence], indices: [u64], second: bool) -> Option<spatial.geometry.M3> {
+    let mean = spatial.geometry.v(0.0, 0.0, 0.0)
+    for i in indices { mean = mean.add(if second { points[i].b } else { points[i].a }) }
+    mean = mean.scale(1.0/indices.len().to_f64())
+    let sum: f64 = 0.0
+    for i in indices {
+        let p = if second { points[i].b } else { points[i].a }
+        sum += p.sub(mean).norm()
+    }
+    if sum < 1e-10 { return .None }
+    let s = 1.4142135623730951*indices.len().to_f64()/sum
+    .Some(spatial.geometry.M3 {
+        x: spatial.geometry.v(s, 0.0, -s*mean.x),
+        y: spatial.geometry.v(0.0, s, -s*mean.y),
+        z: spatial.geometry.v(0.0, 0.0, 1.0)
+    })
+}
+
+/// Hartley-normalized eight-point fit. Rows of the design matrix encode b' E a = 0.
+/// Defer projection onto the essential manifold until the consensus set is known.
+priv fn fit_epipolar(points: [Correspondence], indices: [u64]) -> Option<spatial.geometry.M3> {
+    let .Some(ta) = pair_normalization(points, indices, false) else { return .None }
+    let .Some(tb) = pair_normalization(points, indices, true) else { return .None }
+    let gram: [f64; 81] = [0.0; 81]
+    let vectors: [f64; 81] = [0.0; 81]
+    for k in indices {
+        let a = ta.apply(points[k].a)
+        let b = tb.apply(points[k].b)
+        let row: [f64; 9] = [b.x*a.x, b.x*a.y, b.x, b.y*a.x, b.y*a.y, b.y, a.x, a.y, 1.0]
+        for i in 0..9u64 {
+            for j in i..9u64 { gram[i*9+j] += row[i]*row[j] }
+        }
+    }
+    for i in 0..9u64 {
+        for j in 0..i { gram[i*9+j] = gram[j*9+i] }
+    }
+    spatial.geometry.symmetric_eigen(mut gram, mut vectors, 9)
+    let k: u64 = 0
+    for i in 1..9u64 {
+        if gram[i*10] < gram[k*10] { k = i }
+    }
+    // Additional near-zero eigenvalues imply ambiguous motion (e.g. collinear samples).
+    for i in 0..9u64 {
+        if i != k && gram[i*10] < 1e-10 { return .None }
+    }
+    let f = spatial.geometry.M3 {
+        x: spatial.geometry.v(vectors[k], vectors[9+k], vectors[18+k]),
+        y: spatial.geometry.v(vectors[27+k], vectors[36+k], vectors[45+k]),
+        z: spatial.geometry.v(vectors[54+k], vectors[63+k], vectors[72+k])
+    }
+    .Some(tb.transpose().mul(f).mul(ta))
+}
+
+priv fn sampson2(e: spatial.geometry.M3, et: spatial.geometry.M3, m: Correspondence) -> f64 {
+    let ea = e.apply(m.a)
+    let eb = et.apply(m.b)
+    let err = m.b.dot(ea)
+    let denom = ea.x*ea.x + ea.y*ea.y + eb.x*eb.x + eb.y*eb.y
+    if denom < 1e-24 { return std.f64.INFINITY }
+    err*err/denom
+}
+
+priv fn support(points: [Correspondence], e: spatial.geometry.M3, limit: f64, mut indices: Vec<u64>) -> f64 {
+    let et = e.transpose()
+    indices.clear()
+    let score: f64 = 0.0
+    for i in 0..points.len() {
+        let d = sampson2(e, et, points[i])
+        if d < limit {
+            indices.push(i)
+            score += 1.0-d/limit
+        }
+    }
+    score
+}
+
+priv fn consensus(points: [Correspondence], threshold: f64, seed: u64) -> Option<spatial.geometry.M3> {
+    let rng = std.rand.seeded(seed)
+    let sample: [u64; 8] = [0; 8]
+    let best: Option<spatial.geometry.M3> = .None
+    let best_score: f64 = 0.0
+    let trial = Vec.with_capacity<u64>(points.len())
+    let limit = threshold*threshold
+    let budget: u64 = 1800
+    for iter in 0..1800u64 {
+        if iter >= budget { break }
+        // Bias early samples toward high-quality matches, then sample the full list.
+        let pool = if iter < 250 { std.num.min(points.len(), 16+2*iter) } else { points.len() }
+        for i in 0..8u64 {
+            let j = rng.below(pool)
+            let k: u64 = 0
+            while k < i {
+                if sample[k] == j {
+                    j = rng.below(pool)
+                    k = 0
+                } else { k += 1 }
+            }
+            sample[i] = j
+        }
+        let .Some(e) = fit_epipolar(points, sample) else { continue }
+        let score = support(points, e, limit, mut trial)
+        if score <= best_score || trial.len() < 8 { continue }
+        best_score = score
+        best = .Some(e)
+        for step in 0..4u64 {
+            let .Some(refit) = fit_epipolar(points, trial) else { break }
+            let improved = support(points, refit, limit, mut trial)
+            if improved <= best_score { break }
+            best_score = improved
+            best = .Some(refit)
+        }
+        // The score lower-bounds the inlier count. Use a conservative trial cap.
+        let ratio = best_score/points.len().to_f64()
+        if ratio > 0.72 { budget = 100 }
+        else if ratio > 0.60 { budget = 420 }
+        else if ratio > 0.52 { budget = 1200 }
+    }
+    best
+}
+
+priv fn positive_depth(pose: spatial.geometry.Pose, m: Correspondence) -> bool {
+    // Solve lambda * R a + t = mu * b in the least-squares sense.
+    // The common denominator is |R a cross b|^2.
+    let x = pose.r.apply(m.a)
+    let b = m.b
+    let xt = x.dot(pose.t)
+    let bt = b.dot(pose.t)
+    let xb = x.dot(b)
+    xb*bt > b.dot(b)*xt && x.dot(x)*bt > xb*xt
+}
+
+/// Only the first two singular vectors are needed. Complete orthonormal frames
+/// with cross products so both candidate rotations have determinant +1.
+priv fn decompose_pair(e: spatial.geometry.M3, points: [Correspondence], indices: [u64]) -> Option<spatial.geometry.Pose> {
+    let g = e.transpose().mul(e)
+    let a: [f64; 9] = [g.x.x,g.x.y,g.x.z,g.y.x,g.y.y,g.y.z,g.z.x,g.z.y,g.z.z]
+    let v: [f64; 9] = [0.0; 9]
+    spatial.geometry.symmetric_eigen(mut a, mut v, 3)
+    let k: u64 = 0
+    for i in 1..3u64 { if a[i*4] < a[k*4] { k = i } }
+    let i = (k+1)%3
+    let j = (k+2)%3
+    let vx = spatial.geometry.v(v[i], v[3+i], v[6+i])
+    let vy = spatial.geometry.v(v[j], v[3+j], v[6+j])
+    let vz = vx.cross(vy)
+    let ux = e.apply(vx)
+    let uy = e.apply(vy)
+    if ux.norm() < 1e-12 { return .None }
+    ux = ux.scale(1.0/ux.norm())
+    uy = uy.sub(ux.scale(ux.dot(uy)))
+    if uy.norm() < 1e-12 { return .None }
+    uy = uy.scale(1.0/uy.norm())
+    let uz = ux.cross(uy)
+    let vt = spatial.geometry.M3 { x: vx, y: vy, z: vz }
+    let best: Option<spatial.geometry.Pose> = .None
+    let count = indices.len()/2
+    for h in 0..4u64 {
+        let sign: f64 = if h < 2 { 1.0 } else { -1.0 }
+        let ut = spatial.geometry.M3 { x: uy.scale(sign), y: ux.scale(-sign), z: uz }
+        let t = if h%2 == 0 { uz } else { uz.scale(-1.0) }
+        let pose = spatial.geometry.Pose { r: ut.transpose().mul(vt), t }
+        let n: u64 = 0
+        for index in indices {
+            if positive_depth(pose, points[index]) { n += 1 }
+        }
+        if n > count {
+            best = .Some(pose)
+            count = n
+        }
+    }
+    best
+}
+
+priv fn pair_essential(p: spatial.geometry.Pose) -> spatial.geometry.M3 {
+    let t = p.t
+    let r = p.r
+    spatial.geometry.M3 {
+        x: r.z.scale(t.y).sub(r.y.scale(t.z)),
+        y: r.x.scale(t.z).sub(r.z.scale(t.x)),
+        z: r.y.scale(t.x).sub(r.x.scale(t.y))
+    }
+}
+
+/// Reweight the signed epipolar residual by the Sampson denominator and a
+/// robust loss. Translation is renormalized after each damped linear solve.
+priv fn refine_pair(initial: spatial.geometry.Pose, points: [Correspondence], indices: [u64], threshold: f64) -> spatial.geometry.Pose {
+    let pose = initial
+    for step in 0..12u64 {
+        let h: [f64; 36] = [0.0; 36]
+        let rhs: [f64; 6] = [0.0; 6]
+        let scale = if step < 3 { 5.0*threshold } else { threshold }
+        let rt = pose.r.transpose()
+        for index in indices {
+            let m = points[index]
+            let x = pose.r.apply(m.a)
+            let l = pose.t.cross(x)
+            let bt = m.b.cross(pose.t)
+            let other = rt.apply(bt)
+            let err = m.b.dot(l)
+            let d = l.x*l.x + l.y*l.y + other.x*other.x + other.y*other.y
+            if d < 1e-20 { continue }
+            let weight = 1.0/(d+err*err/(scale*scale))
+            let dr = x.cross(bt)
+            let dt = x.cross(m.b)
+            let jac: [f64; 6] = [dr.x, dr.y, dr.z, dt.x, dt.y, dt.z]
+            for i in 0..6u64 {
+                let w = jac[i]*weight
+                rhs[i] -= w*err
+                for j in 0..6u64 { h[i*6+j] += w*jac[j] }
+            }
+        }
+        // The epipolar residual is homogeneous in t. Remove that null direction.
+        let t: [f64; 3] = [pose.t.x, pose.t.y, pose.t.z]
+        for i in 0..3u64 {
+            for j in 0..3u64 { h[(i+3)*6+3+j] += indices.len().to_f64()*t[i]*t[j] }
+        }
+        for i in 0..6u64 { h[i*7] += 1e-8 }
+        if !solve_linear(mut h, mut rhs, 6) { break }
+        let dr = spatial.geometry.v(rhs[0],rhs[1],rhs[2])
+        let dt = spatial.geometry.v(rhs[3],rhs[4],rhs[5])
+        if dr.norm() > 0.2 || dt.norm() > 0.5 { break }
+        let shift = pose.t.add(dt)
+        pose = spatial.geometry.Pose { r: exp_rotation(dr).mul(pose.r), t: shift.scale(1.0/shift.norm()) }
+        if step > 3 && dr.norm()+dt.norm() < 1e-10 { break }
+    }
+    pose
+}
+
+/// Estimate B from A. Input matches should be ordered by descending confidence.
+/// Threshold is the Sampson distance in calibrated camera coordinates.
+pub fn estimate_pair(matches: [Correspondence], threshold: f64, seed: u64) -> Option<PairPose> {
+    if matches.len() < 8 || !threshold.is_finite() || threshold <= 0.0 { return .None }
+    let .Some(f) = consensus(matches, threshold, seed) else { return .None }
+    let ids = Vec.with_capacity<u64>(matches.len())
+    let limit = threshold*threshold
+    let _ = support(matches, f, limit, mut ids)
+    if ids.len() < 8 { return .None }
+    let e = fit_epipolar(matches, ids) ?? f
+    let .Some(start) = decompose_pair(e, matches, ids) else { return .None }
+    let pose = refine_pair(start, matches, ids, threshold)
+    let _ = support(matches, pair_essential(pose), limit, mut ids)
+    if ids.len() < 8 { return .None }
+    pose = refine_pair(pose, matches, ids, threshold)
+    let _ = support(matches, pair_essential(pose), limit, mut ids)
+    let inliers: Vec<u64> = []
+    let angles: Vec<f64> = []
+    for i in ids {
+        let m = matches[i]
+        if !positive_depth(pose, m) { continue }
+        let x = pose.r.apply(m.a)
+        let angle = x.cross(m.b).norm().atan2(x.dot(m.b))
+        if angle < threshold { continue }
+        angles.push(angle)
+        inliers.push(i)
+    }
+    if inliers.len() < 8 || inliers.len()*2 <= ids.len() { return .None }
+    std.perf.stats.sort_f64(mut angles)
+    let parallax = std.perf.stats.median_sorted(angles)
+    if parallax < std.num.max(0.008, 4.0*threshold) { return .None }
+    .Some(PairPose { pose, inliers: move inliers, parallax })
+}

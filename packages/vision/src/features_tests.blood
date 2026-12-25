@@ -1,0 +1,165 @@
+namespace spatial.vision
+
+test "weak corners fill sparse regions without losing strong features or entering a mask" {
+    let w: u64 = 192
+    let h: u64 = 96
+    let image = Vec.filled(w*h, 100u8)
+    let mask = Vec.filled(w*h, 255u8)
+    // Identical faint patches either side of a strong landmark. The
+    // right-hand patch is masked, with a flat strip between each patch.
+    for y in 24..49u64 {
+        for x in 24..52u64 {
+            image[y*w+x] = 105
+            image[y*w+x+56] = 200
+            image[y*w+x+112] = 105
+        }
+    }
+    for y in 0..h {
+        for x in 128..w { mask[y*w+x] = 0 }
+    }
+    let standard = extract(image, w, h, mask)
+    let adaptive = extract_adaptive(image, w, h, mask)
+    assert !standard.pixels.is_empty()
+    assert adaptive.pixels.len() > standard.pixels.len()
+    for i in 0..standard.pixels.len() {
+        assert adaptive.pixels[i].x == standard.pixels[i].x && adaptive.pixels[i].y == standard.pixels[i].y
+    }
+    for p in adaptive.pixels[standard.pixels.len()..] {
+        assert (p.x-38.0).abs() <= 15.0 && (p.y-36.5).abs() <= 14.0
+    }
+}
+
+test "feature correspondences recover a translation and respect an exclusion mask" {
+    // A shift wider than a search cell needs a real motion estimate.
+    let w: u64 = 640
+    let h: u64 = 384
+    let source: Vec<u8> = Vec.filled(w*h, 0)
+    let shifted: Vec<u8> = Vec.filled(w*h, 0)
+    let state: u32 = 7
+    for y in 0..(h-4) {
+        for x in 0..(w-104) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            let value = (state >> 24).to_u8()
+            source[y*w+x] = value
+            shifted[(y+4)*w+x+104] = value
+        }
+    }
+    let a = extract(source, w, h, [])
+    let b = extract(shifted, w, h, [])
+    let links = match_features(a, b)
+    let correct: u64 = 0
+    for link in links {
+        let p = a.pixels[link.a]
+        let q = b.pixels[link.b]
+        if (q.x-p.x-104.0).abs() < 0.5 && (q.y-p.y-4.0).abs() < 0.5 { correct += 1 }
+    }
+    assert correct >= 500 && correct*10 >= links.len()*9
+    let mask: Vec<u8> = Vec.filled(w*h, 0)
+    assert extract(source, w, h, mask).pixels.is_empty()
+}
+
+// Constant rows give squared descriptor distance 128*(a-b)^2.
+priv fn constant_rows(values: [u8]) -> Features {
+    let f = Features { pixels: [], descriptors: [], norm2: [], width: 32, height: 32 }
+    for value in values {
+        f.pixels.push(spatial.geometry.Pixel { x: f.pixels.len().to_f64()+0.5, y: 0.5 })
+        for _ in 0..128u64 { f.descriptors.push(value) }
+        f.norm2.push(128*value.to_u32()*value.to_u32())
+    }
+    move f
+}
+
+test "repeated descriptors on either side cannot displace distinctive mutual matches" {
+    // The second 0 is in the remainder of the source scan. Losing its
+    // reverse vote would turn an ambiguous repetition into a perfect match.
+    let a = constant_rows([0,40,80,120,0,255])
+    let b = constant_rows([0,40,80,80,120,120,254])
+    let links = match_features(a, b)
+    assert links.len() == 2
+    assert links[0].a == 1 && links[0].b == 1
+    assert links[1].a == 5 && links[1].b == 6
+}
+
+test "bidirectional device rows reject duplicate matches and out-of-range reverse votes" {
+    // For constant descriptors, distance² = 128*(left-right)². The first
+    // row has two perfect matches. The exact match at 255 outranks 100.
+    let a = constant_rows([0,100,255])
+    let b = constant_rows([0,0,101,255])
+    let rows: Vec<u32> = [
+        0,0,0, 2,128,1280000, 3,0,3035648,
+        0,0,1280000, 0,0,1280000, 1,128,1305728, 2,0,3075200
+    ]
+    let .Ready { links } = match_neighbors(a,b,rows) else { assert false; return }
+    assert links.len() == 2
+    assert links[0].a == 2 && links[0].b == 3
+    assert links[1].a == 1 && links[1].b == 2
+    rows[18] = 3
+    assert match_neighbors(a,b,rows) is .Invalid
+}
+
+test "roll proposals follow a measured turn and reject repetitive texture" {
+    // Sample one synthetic textured plane with two pixel grids, rotated 30°
+    // about the center. The inverse map is exact before nearest sampling.
+    let values: Vec<u8> = []
+    let state: u32 = 13
+    for _ in 0..(96u64*96) {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        values.push((state >> 24).to_u8())
+    }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let c = 0.75f64.sqrt()
+    for y in 0..256u64 {
+        for x in 0..256u64 {
+            let u = x.to_f64()-127.5
+            let v = y.to_f64()-127.5
+            let i = ((192.0+c*u+0.5*v)/4.0).to_u64()
+            let j = ((192.0+c*v-0.5*u)/4.0).to_u64()
+            a.push(values[(y/4+16)*96+x/4+16])
+            b.push(values[j*96+i])
+        }
+    }
+    let left = extract(a,256,256,[])
+    let right = extract(b,256,256,[])
+    let links = match_roll(left,right)
+    let hits: u64 = 0
+    for l in links {
+        let p = left.pixels[l.a]
+        let q = right.pixels[l.b]
+        let x = 128.0+c*(p.x-128.0)-0.5*(p.y-128.0)
+        let y = 128.0+c*(p.y-128.0)+0.5*(p.x-128.0)
+        if (q.x-x).abs() < 2.5 && (q.y-y).abs() < 2.5 { hits += 1 }
+    }
+    assert hits >= 40 && 10*hits >= 8*links.len()
+    let repeated = constant_rows([1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8])
+    assert match_roll(repeated,repeated).is_empty()
+}
+
+test "bounded detection preserves fine and coarse descriptor indices under a mask" {
+    let w = 192u64
+    let h = 128u64
+    let image = Vec.filled(w*h,0u8)
+    let mask = Vec.filled(w*h,255u8)
+    let state = 97u32
+    for i in 0..image.len() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        image[i] = (state >> 24).to_u8()
+        if i%w < 41 { mask[i] = 0 }
+    }
+    let full = extract(image,w,h,mask)
+    let fine = Features { pixels:[],descriptors:[],norm2:[],width:w,height:h }
+    let _ = detect(mut fine,blur(image,w,h),w,h,mask,w,1,FINE_LIMIT,64.0,false,descriptor_tables())
+    let n = fine.pixels.len()
+    assert n > 2 && full.pixels.len() > n+1
+    for cap in [0u64,1u64,n-1,n,n+1,std.u64.MAX] {
+        let expected = feature_prefix(full,cap)
+        let got = extract_prefix(image,w,h,mask,cap)
+        assert got.pixels.len() == expected.pixels.len() && got.norm2.len() == expected.norm2.len()
+        assert std.bytes.eq(got.descriptor_bytes(),expected.descriptor_bytes())
+        for i in 0..got.pixels.len() {
+            assert got.pixels[i].x == expected.pixels[i].x && got.pixels[i].y == expected.pixels[i].y
+            assert got.norm2[i] == expected.norm2[i]
+        }
+    }
+    assert extract_prefix(image,w,h,mask[1..],32).pixels.is_empty()
+}

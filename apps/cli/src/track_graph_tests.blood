@@ -1,0 +1,200 @@
+namespace bsfm
+
+test "track graph indexes refined measurements after skipping invalid rays on both lenses" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("cache")?
+        let rig = RigInput { width:64, height:64,
+            sensors:[SensorSpec { model:"equidistant", f:32.0, cx:32.0, cy:32.0, max_angle_deg:55.0 } for _ in 0..2u64],
+            frames:[Capture { name:"$i", images:["$i-a","$i-b"] } for i in 0..2u64] }
+        let .Some(sensors) = rig_cameras(rig) else { assert false; return }
+        let report = RigReport { layout:"separate", width:128, height:64, sensors:rig.sensors.clone(), threshold_deg:0.5,
+                                 high_detail:false, adaptive:false, pair_window:1, registered:2, threads:1 }
+        let p = RigPoint { xyz:[0.0,0.0,1.0], rgb:[0,0,0], obs:[] }
+        for i in 0..2u64 {
+            let v = RigView { name:"$i", images:rig.frames[i].images.clone(), masks:[], features:2,
+                             features_per_sensor:[1,1], observations_per_sensor:[0,1] }
+            for j in 0..2u64 {
+                let key = feature_key(std.bytes.of_str("$i-$j"),[],64,64)
+                let data: Vec<u8> = []
+                data.push_u64_le(64)
+                data.push_u64_le(64)
+                for x in [1.0f64,1.0,32.0,32.0] { data.push_u64_le(x.to_bits()) }
+                data.push_bytes(Vec.filled(128,255u8))
+                data.push_bytes(Vec.filled(128,(2*i+j).to_u8()))
+                assert write_entry("cache",key,move data)
+                v.lens_feature_keys.push(move key)
+            }
+            report.views.push(move v)
+            p.obs.push(RigSample { i, feature:1, sensor:1, x:96.75, y:32.0, u:96.0, v:32.0, error_deg:0.0 })
+        }
+        report.points.push(move p)
+        let media = RigMedia { images:"", masks:"" }
+        let recovery = IndexRecovery {}
+        let .Some(index) = track_index(report,rig,sensors,"cache",media,"cache",4,5,mut recovery)? else { assert false; return }
+        let raw = std.sys.Fs.read("cache/detections-4.bin")?
+        assert raw.len() == 288 && raw[16] == 0 && raw[287] == 1
+        assert std.f64.from_bits(std.bytes.load_u64_le(raw,144)) == 96.0
+        assert !std.sys.Fs.exists("cache/detections-5.bin")?
+        assert index.len() == 304 && index[24] == 1 && index[303] == 3
+        assert std.f64.from_bits(std.bytes.load_u64_le(index,8)) == 96.75
+        report.points[0].obs[0].x += 10.0
+        assert track_index(report,rig,sensors,"cache",media,"",0,0,mut recovery)?.is_none()
+    }
+}
+
+test "track graph resolves a third visit through an absorbed owner and preserves conflicting tracks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let _ = visit_fixture(false)?
+        let plan = std.json.decode_bytes<FusionInput>(std.sys.Fs.read("plan")?)?
+        plan.visits.clear()
+        plan.links = "edges"
+        let left = fusion_section("left")?
+        let .Some(sensor) = rig_camera(left.sensors[0],256,256) else { assert false; return }
+        let mid = RigPoint { xyz:[1.15,-0.75,3.0], rgb:[100,110,120], obs:[] }
+        for i in 2..4u64 {
+            let pose = saved_pose(left.views[i])
+            let .Some(q) = sensor.project(pose.apply(triple(mid.xyz,0))) else { assert false; return }
+            mid.obs.push(RigSample { i, feature:23, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 })
+        }
+        left.points.push(move mid)
+        std.sys.write_text("left",std.json.encode(left))?
+        std.sys.write_text("plan",std.json.encode(plan))?
+        let data: Vec<u8> = []
+        // Two valid merges, one redundant cycle, one missing observation,
+        // one duplicate frame and two incompatible triangulations.
+        for x in [0u32,23,6,23, 7,23,2,23, 0,23,3,23, 0,23,7,44, 0,23,7,24, 0,24,6,25, 0,25,6,24] {
+            data.push_u32_le(x)
+        }
+        std.sys.Fs.write("edges",data)?
+        assert run_fusion("plan","out")? == 0
+        let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
+        let g = result.graph
+        assert g.candidates == 7 && g.merged == 2 && g.redundant == 1
+        assert g.rejected == 2 && g.conflicts == 1 && g.missing == 1
+        assert result.input_points == result.points+result.merged+result.rejected
+        assert result.visit_tracks == 1 && result.visit_observations == 6
+        let saved = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
+        let found = false
+        for p in saved {
+            if p.obs[0].feature == 23 {
+                assert p.obs.len() == 6 && p.obs[0].i == 0 && p.obs[2].i == 2 && p.obs[5].i == 7
+                assert (p.xyz[2]-3.0).abs() < 1e-8
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "track graph adds only unclaimed detections consistent with the merged landmark" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let _ = visit_fixture(false)?
+        let plan = std.json.decode_bytes<FusionInput>(std.sys.Fs.read("plan")?)?
+        plan.visits.clear()
+        plan.links = "edges"
+        plan.extensions = "extra"
+        std.sys.write_text("plan",std.json.encode(plan))?
+        let edges: Vec<u8> = []
+        for x in [0u32,23,6,23] { edges.push_u32_le(x) }
+        std.sys.Fs.write("edges",edges)?
+        let left = fusion_section("left")?
+        let .Some(s) = rig_camera(left.sensors[0],256,256) else { assert false; return }
+        let xyz = spatial.geometry.v(1.15,-0.75,3.0)
+        let .Some(q) = s.project(saved_pose(left.views[3]).apply(xyz)) else { assert false; return }
+        let extra: Vec<u8> = []
+        // The first row targets the true location at position 3. The others
+        // reuse the frame, claim a detector, or lack a consistent owner/ray.
+        for row in [[7u32,23,3,23], [7,23,3,24], [7,23,6,24], [7,23,3,50], [7,23,4,24], [5,24,4,24]] {
+            for x in row { extra.push_u32_le(x) }
+            extra.push_u64_le(q.x.to_bits())
+            extra.push_u64_le(q.y.to_bits())
+        }
+        std.sys.Fs.write("extra",extra)?
+        assert run_fusion("plan","out")? == 0
+        let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
+        let e = result.extensions
+        assert e.candidates == 6 && e.accepted == 1 && e.conflicts == 1 && e.claimed == 1
+        assert e.invalid == 1 && e.rejected == 1 && e.missing == 1
+        assert result.graph.merged == 1 && result.visit_observations == 5
+        let saved = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
+        let found = false
+        for p in saved {
+            if p.obs[0].feature == 23 {
+                assert p.obs.len() == 5 && p.obs[2].i == 3 && p.obs[2].feature == 23
+                assert (p.xyz[2]-3.0).abs() < 1e-8
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "a spatial suggestion needs more precision than an independently confirmed merge" {
+    let id = spatial.geometry.identity()
+    let sensor = spatial.camera.Sensor { width:256, height:256,
+        lens:.Equidistant { f:100.0, cx:128.0, cy:128.0, max_angle:std.f64.PI/2.0 },
+        sensor_from_rig:spatial.geometry.Pose { r:id, t:spatial.geometry.v(0.0,0.0,0.0) } }
+    // Two passes through the same three centers see parallel features
+    // about 0.34 degrees apart. Their midpoint is within the 0.20 degree
+    // consensus limit, but would degrade both precise three-view fits.
+    let poses = [spatial.geometry.Pose { r:id, t:spatial.geometry.v(0.3-0.3*(i%3).to_f64(),0.0,0.0) } for i in 0..6u64]
+    let sensors = [sensor]
+    for spatial_count in [0u64,1] {
+        let held: Vec<RigPoint> = []
+        let owners: Map<u64,u64> = Map.new()
+        for pass in 0..2u64 {
+            let xyz = spatial.geometry.v(0.0,0.009-0.018*pass.to_f64(),3.0)
+            let p = RigPoint { xyz:coords(xyz), rgb:[0,0,0], obs:[] }
+            for i in (3*pass)..(3*pass+3) {
+                let .Some(q) = sensors[0].project(poses[i].apply(xyz)) else { assert false; return }
+                p.obs.push(RigSample { i, feature:0, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 })
+            }
+            owners.insert(observation_id(p.obs[0]),pass)
+            held.push(move p)
+        }
+        let edge = GraphLink { a:observation_id(held[0].obs[0]), b:observation_id(held[1].obs[0]) }
+        let linked = Vec.filled(2,false)
+        let result = fuse_graph([edge],spatial_count,poses,sensors,0.2,mut owners,mut held,mut linked)
+        assert result.rejected == spatial_count && result.merged == 1-spatial_count
+        assert held[0].obs.len()+held[1].obs.len() == 6
+    }
+}
+
+test "Graph recovery bounds scratch, rebuilds a damaged lens and rechecks edited masks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("frames")?
+        std.sys.Fs.create_dir("scratch")?
+        let rig = RigInput {width:64,height:64,
+            sensors:[SensorSpec {model:"equidistant",f:32.0,cx:32.0,cy:32.0,max_angle_deg:90.0}],
+            frames:[Capture {name:"$i",images:["$i.png"],masks:["mask.png"]} for i in 0..2u64]}
+        let .Some(sensors) = rig_cameras(rig) else { assert false; return }
+        let pixels = Vec.filled(4096,0u8)
+        for y in 19..39u64 {
+            for x in 18..43u64 { pixels[64*y+x] = 255 }
+        }
+        std.sys.Fs.write_atomic("frames/0.png",spatial.storage.mask_png(64,64,pixels))?
+        std.sys.Fs.write_atomic("frames/mask.png",spatial.storage.mask_png(64,64,Vec.filled(4096,255u8)))?
+        let media = RigMedia {images:"frames",masks:"frames"}
+        let .Ok(frame) = load_frame(rig,media,"",0,0) else { assert false; return }
+        let view = RigView {name:"0",images:["0.png"],masks:["mask.png"],features:0,features_per_sensor:[],
+                            observations_per_sensor:[],feature_key:rig_feature_key("test",frame,false)}
+        let scratch = IndexRecovery {folder:"scratch",remaining:1}
+        let .Some(first) = index_frame(rig,sensors,media,"","test",false,0,view,mut scratch) else { assert false; return }
+        let encoded = spatial.vision.encode_features(first[0])
+        assert !first[0].pixels.is_empty() && std.sys.Fs.list("scratch")?.is_empty()
+        scratch.remaining = encoded.len()+32
+        assert index_frame(rig,sensors,media,"","test",false,0,view,mut scratch).is_some()
+        let key = recovery_key(view.feature_key,0)
+        assert scratch.remaining == 0 && std.sys.Fs.stat("scratch/$key.bin")?.len == encoded.len()+32
+        scratch.remaining = encoded.len()+32
+        let .Some(warm) = index_frame(rig,sensors,media,"","test",false,0,view,mut scratch) else { assert false; return }
+        assert spatial.vision.encode_features(warm[0]) == encoded && scratch.remaining == encoded.len()+32
+        scratch.remaining = 0
+        std.sys.Fs.write_atomic("frames/mask.png",spatial.storage.mask_png(64,64,Vec.filled(4096,0u8)))?
+        assert index_frame(rig,sensors,media,"","test",false,0,view,mut scratch).is_none()
+        std.sys.Fs.write_atomic("frames/mask.png",spatial.storage.mask_png(64,64,Vec.filled(4096,255u8)))?
+        std.sys.Fs.write("scratch/$key.bin",[1,2,3])?
+        let .Some(rebuilt) = index_frame(rig,sensors,media,"","test",false,0,view,mut scratch) else { assert false; return }
+        assert spatial.vision.encode_features(rebuilt[0]) == encoded && std.sys.Fs.stat("scratch/$key.bin")?.len == 3
+    }
+}

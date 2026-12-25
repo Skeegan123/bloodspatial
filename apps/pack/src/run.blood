@@ -1,0 +1,114 @@
+namespace bpack
+
+struct View { name: str, registered: bool, reason: str, masks: Vec<str>, pose: spatial.geometry.Pose }
+
+/// A saved report without its landmarks, and the landmarks as viewer records.
+struct Run {
+    header: str, rig: bool, checked: bool, views: Vec<View>, lenses: u64, records: Records
+}
+
+const REPORT_LIMIT: u64 = 1073741824
+
+fn need(ok: bool, message: str) fails { spatial.storage.Invalid } { spatial.storage.require(ok,message)? }
+
+// Every field but the landmarks, which may be hundreds of megabytes.
+fn head(report: std.json.Cursor) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let w = std.json.Writer.new()
+    let rest = report
+    w.begin_object()
+    while rest.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "points" { continue }
+        let .Ok(value) = try std.text.from_utf8_slice(f.value.raw()?) else {
+            fail spatial.storage.Invalid { message:"run.json is not valid UTF-8" }
+        }
+        w.field_raw(key,value)?
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn read_views(report: std.json.Cursor) -> Vec<View> fails { std.json.Bad, spatial.storage.Invalid } {
+    let out: Vec<View> = []
+    let views = report.field("views")?
+    while views.next_elem()? is .Some(v) {
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(0.0,0.0,0.0) }
+        let registered = v.field("registered")?.as_bool()?
+        if registered {
+            pose = spatial.storage.archive_pose(v.field("r")?.decode<Vec<f64>>()?,v.field("t")?.decode<Vec<f64>>()?)?
+        }
+        let masks: Vec<str> = []
+        if v.opt_field("masks")? is .Some(names) { masks = names.decode<Vec<str>>()? }
+        out.push(View { name:v.field("name")?.as_str()?, registered, reason:v.str_or("reason","")?, masks:move masks, pose })
+    }
+    move out
+}
+
+fn is_rig(report: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if report.opt_str("model")? is .Some(model) { model == "rig" } else { false }
+}
+
+/// Current rig reports pass the same checks as Studio. Perspective reports and
+/// rigs from before schema 2 have no strict tracks or floor.
+fn read_run(folder: str) -> Run
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let path = std.path.join(folder,"run.json")
+    let before = std.sys.Fs.lstat(path)?
+    let data = spatial.storage.read_file(path,REPORT_LIMIT)?
+    let report = std.json.Cursor.new(data)
+    let header = head(report)?
+    let info = std.json.Cursor.new(header)
+    let views = read_views(info)?
+    need(!views.is_empty(),"Expected at least one view in run.json")?
+    let rig = is_rig(info)?
+    let lenses: u64 = 1
+    if rig {
+        let sensors = info.field("sensors")?
+        lenses = 0
+        while sensors.next_elem()?.is_some() { lenses += 1 }
+        need(lenses > 0,"Expected at least one sensor in run.json")?
+    }
+    let records = Records.new(views.len(),lenses)
+    let checked = rig && info.u64_or("schema",1)? == 2
+    let points = report.field("points")?
+    if checked {
+        let source = spatial.storage.inspect_report(header)?
+        while points.next_elem()? is .Some(p) {
+            let track = source.track(p)?
+            records.push(track.point,track.strict)?
+        }
+        spatial.storage.finish_report(move source)?
+    } else {
+        while points.next_elem()? is .Some(p) {
+            records.push(legacy_track(p,views,lenses,rig)?,false)?
+        }
+    }
+    records.finish()
+    need(before == std.sys.Fs.lstat(path)?,"run.json changed while reading")?
+    Run { header:move header, rig, checked, views:move views, lenses, records:move records }
+}
+
+// Older reports are trusted no further than the viewer needs.
+fn legacy_track(p: std.json.Cursor, views: [View], lenses: u64, rig: bool) -> spatial.storage.Landmark
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let point = spatial.storage.Landmark { xyz:p.field("xyz")?.decode<Vec<f64>>()?, rgb:p.field("rgb")?.decode<Vec<u8>>()?, obs:[] }
+    need(point.xyz.len() == 3 && point.rgb.len() == 3,"Invalid landmark coordinates or color")?
+    let rows = p.field("obs")?
+    let previous: u64 = 0
+    while rows.next_elem()? is .Some(o) {
+        let x = o.field("x")?.as_f64()?
+        let y = o.field("y")?.as_f64()?
+        let u = o.field("u")?.as_f64()?
+        let v = o.field("v")?.as_f64()?
+        let i = o.field("i")?.as_u64()?
+        let sensor = o.u64_or("sensor",0)?
+        need(i >= previous && i < views.len() && views[i].registered && sensor < lenses,
+             "Expected ordered observations in registered views")?
+        previous = i
+        // The viewer reads this as pixels for a perspective run.
+        let error_deg = if rig { o.field("error_deg")?.as_f64()? } else { ((x-u)*(x-u)+(y-v)*(y-v)).sqrt() }
+        point.obs.push(spatial.storage.Observation { i, sensor, x, y, u, v, error_deg })
+    }
+    need(!point.obs.is_empty(),"Expected an observation for every landmark")?
+    move point
+}

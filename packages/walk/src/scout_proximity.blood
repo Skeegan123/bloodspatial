@@ -1,0 +1,140 @@
+namespace spatial.walk
+
+@derive(std.Json)
+priv struct ScoutView { observations_per_sensor: Vec<u64> = [] }
+
+@derive(std.Json)
+priv struct ScoutViews { views: Vec<ScoutView> }
+
+// Choose one well-supported site per second. Its two neighboring probes
+// must fit the original measured section, even at section boundaries.
+priv fn scout_sites(sections: [Section], times: [f64]) -> Vec<u64> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let votes = Vec.filled(times.len(),0u64)
+    if sections.is_empty() {
+        for i in 3..(times.len()-2) { votes[i] = 1 }
+    }
+    for part in sections {
+        let rows = std.json.decode<ScoutViews>(section_header(part.path)?)?.views
+        require(rows.len() == part.views.len() && part.start <= times.len() &&
+                rows.len() <= times.len()-part.start,"Invalid scout section")?
+        if rows.len() < 6 { continue }
+        for i in 3..(rows.len()-2) {
+            let n = 1u64
+            for count in rows[i].observations_per_sensor {
+                require(count <= 4294967295,"Invalid observation total")?
+                n += count
+            }
+            votes[part.start+i] = std.num.max(votes[part.start+i],n)
+        }
+    }
+    let slots = Vec.new<u64>()
+    for i in 0..times.len() {
+        if votes[i] == 0 { continue }
+        if slots.is_empty() || times[i].floor() != times[slots[slots.len()-1]].floor() { slots.push(i) }
+        else {
+            let k = slots.len()-1
+            if votes[i] > votes[slots[k]] { slots[k] = i }
+        }
+    }
+    move slots
+}
+
+@derive(Copy)
+priv struct ScoutDistance { slot: u64, distance: f64 }
+
+priv fn scout_alignment(a: spatial.geometry.M3, b: spatial.geometry.M3) -> f64 {
+    (0.5*(a.x.dot(b.x)+a.y.dot(b.y)+a.z.dot(b.z)-1.0)).clamp(0.0,1.0)
+}
+
+// Cull by a sorted coordinate first. Of all sites within six strides only
+// the 64 closest (including the query) can compete for a geometric vote.
+priv fn scout_proximity(scene: Scene, slots: [u64], poses: [spatial.geometry.Pose], times: [f64],
+                        mut centers: Vec<spatial.geometry.V3>) -> Vec<Proposal> {
+    let travel = Vec.filled(poses.len(),0.0f64)
+    for i in 1..poses.len() { travel[i] = travel[i-1]+centers[i].sub(centers[i-1]).norm() }
+    let strides = Vec.new<f64>()
+    for i in 1..slots.len() {
+        let a = slots[i-1]
+        let b = slots[i]
+        strides.push(centers[a].sub(centers[b]).norm()/(times[b]-times[a]))
+    }
+    let scale = spatial.adjust.percentile(strides,0.65)
+    if !(scale > 1e-9 && scale.is_finite()) { return [] }
+    let left = scene.sensors[0].sensor_from_rig.r
+    let right = scene.sensors[1].sensor_from_rig.r
+    let ordered = [i for i in slots]
+    ordered.sort_by { a,b => centers[a].x.cmp(centers[b].x) }
+    let start = 0u64
+    let rows = Vec.new<Proposal>()
+    let candidates = Vec.new<ScoutDistance>()
+    for a in ordered {
+        let x = centers[a].x
+        while centers[ordered[start]].x < x-6.0*scale { start += 1 }
+        candidates.clear()
+        for i in start..ordered.len() {
+            let b = ordered[i]
+            if centers[b].x > x+6.0*scale { break }
+            let distance = centers[b].sub(centers[a]).norm()
+            if distance <= 6.0*scale { candidates.push(ScoutDistance { slot:b,distance }) }
+        }
+        if candidates.len() > 64 {
+            candidates.sort_by { p,q => if p.distance == q.distance { p.slot.cmp(q.slot) } else { p.distance.cmp(q.distance) } }
+        }
+        let ra = left.mul(poses[a].r)
+        for i in 0..std.num.min(64u64,candidates.len()) {
+            let b = candidates[i].slot
+            let d = candidates[i].distance
+            if b < a+20 || times[b]-times[a] < 10.0 || travel[b]-travel[a] < (3.0*scale).max(1.6*d) { continue }
+            let rb = poses[b].r
+            let cos = scout_alignment(ra,left.mul(rb)).max(scout_alignment(ra,right.mul(rb)))
+            let score = (0.1+cos*cos)/(1.0+d/scale)
+            rows.push(Proposal { a,b,score,origin:"proximity",strides:d/scale })
+        }
+    }
+    for c in mut centers { c = c.scale(1.0/scale) }
+    move rows
+}
+
+priv fn scout_separated(p: Proposal, chosen: [Proposal], times: [f64], dt: f64) -> bool {
+    for q in chosen {
+        if (times[p.a]-times[q.a]).abs() < dt && (times[p.b]-times[q.b]).abs() < dt { return false }
+    }
+    true
+}
+
+priv fn scout_crowded(p: Proposal, chosen: [Proposal], centers: [spatial.geometry.V3]) -> bool {
+    if centers.len() == 0 { return false }
+    let x = centers[p.a].add(centers[p.b])
+    for q in chosen {
+        if x.sub(centers[q.a].add(centers[q.b])).norm() <= 6.0 { return true }
+    }
+    false
+}
+
+priv fn scout_spread(move rows: Vec<Proposal>, times: [f64], budget: u64, dt: f64, bin_width: f64,
+                     centers: [spatial.geometry.V3], exclude: [Proposal]) -> Vec<Proposal> {
+    rows.sort_by { p,q =>
+        if p.score != q.score { q.score.cmp(p.score) }
+        else if p.a != q.a { p.a.cmp(q.a) }
+        else if p.b != q.b { p.b.cmp(q.b) }
+        else { p.swapped.cmp(q.swapped) }
+    }
+    let chosen = Vec.new<Proposal>()
+    let used = Map.new<u64,u64>()
+    for cap in [1u64,2u64,4u64] {
+        for p in rows {
+            let a = (times[p.a]/bin_width).to_u64()
+            let b = (times[p.b]/bin_width).to_u64()
+            let na = used.lookup(a) ?? 0
+            let nb = used.lookup(b) ?? 0
+            if na >= cap || nb >= cap || !scout_separated(p,exclude,times,dt) || !scout_separated(p,chosen,times,dt) ||
+               (cap == 1 && scout_crowded(p,chosen,centers)) { continue }
+            used.insert(a,na+1)
+            used.insert(b,if b == a { nb+2 } else { nb+1 })
+            chosen.push(p.clone())
+            if chosen.len() == budget { return chosen }
+        }
+    }
+    move chosen
+}

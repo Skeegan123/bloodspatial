@@ -1,0 +1,521 @@
+namespace spatial.sfm
+
+/// Tentative links in decreasing descriptor confidence. Link indices refer
+/// to the flattened ray lists of rig frames a and b respectively.
+pub struct RigPair {
+    pub a: u64
+    pub b: u64
+    pub links: Vec<spatial.vision.Link>
+}
+
+/// Each observation is (frame index, flattened feature index).
+pub struct RigTrack {
+    pub xyz: spatial.geometry.V3
+    pub obs: Vec<spatial.vision.Link>
+}
+
+pub struct RigSolution {
+    pub frames: Vec<Frame>
+    pub tracks: Vec<RigTrack>
+    priv anchor: u64 = 0, second: u64 = 0
+}
+
+/// World to rig poses, one per input frame. The first registered camera
+/// fixes the world gauge. Bearings are unit vectors and threshold is radians.
+pub fn solve_rig(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64) -> RigSolution {
+    let edges: Vec<Edge> = []
+    for pair in pairs {
+        if verify_rig_pair(rays,pair,threshold,seed) is .Some(e) { edges.push(move e) }
+    }
+    provide { std.tasks.Tasks.Deterministic } { map_rig(rays,move edges,threshold,quiet) }
+}
+
+/// Same solver and pair seeds as solve_rig. The host supplies the scheduler.
+/// Commit verified edges in input order so that ties and track merges agree.
+pub fn solve_rig_parallel(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64)
+    -> RigSolution needs { std.tasks.Tasks } {
+    let edges = verify_rig_parallel(rays,pairs,threshold,seed)
+    map_rig(rays,move edges,threshold,quiet)
+}
+
+/// Separate verification so a host can release tentative matches, time
+/// the stages independently and report the number of accepted pairs.
+pub fn verify_rig_parallel(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64)
+    -> Vec<Edge> needs { std.tasks.Tasks } {
+    let (edges,_) = verify_rig_assisted(rays,pairs,threshold,seed,[])
+    move edges
+}
+
+/// Retry only failed visual pairs. Gyro attitudes map a common reference
+/// frame to each rig, so the unknown reference cancels. The second result
+/// counts additional edges before cycle filtering.
+pub fn verify_rig_assisted(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64,
+                           rotations: [spatial.geometry.M3]) -> (Vec<Edge>,u64) needs { std.tasks.Tasks } {
+    let checked = std.tasks.par_map_dynamic(pairs, 1) { p =>
+        let visual = verify_rig_pair(rays,p,threshold,seed)
+        if visual.is_some() || rotations.len() != rays.len() || rays.len() > 256 ||
+           p.a >= rays.len() || p.b >= rays.len() || p.a == p.b || !(threshold > 0.0 && threshold < 0.2) {
+            (move visual,false)
+        } else {
+            let r = rotations[p.b].mul(rotations[p.a].transpose())
+            let key = seed.wrapping_add(p.a*256+p.b)
+            (rig_edge(rays[p.a],rays[p.b],p,threshold,key,.Some(r)),true)
+        }
+    }
+    let edges: Vec<Edge> = []
+    let assisted: u64 = 0
+    for item in move checked {
+        let (result,retry) = move item
+        if result is .Some(e) {
+            edges.push(move e)
+            if retry { assisted += 1 }
+        }
+    }
+    (move edges,assisted)
+}
+
+priv fn verify_rig_pair(rays: [Vec<spatial.geometry.Ray>], pair: RigPair, threshold: f64, seed: u64) -> Option<Edge> {
+    if rays.len() > 256 || pair.a >= rays.len() || pair.b >= rays.len() || pair.a == pair.b ||
+       !(threshold > 0.0 && threshold < 0.2) { return .None }
+    let stride: u64 = if rays.len() > 64 { 256 } else { 64 }
+    let key = seed.wrapping_add(pair.a*stride+pair.b)
+    rig_edge(rays[pair.a],rays[pair.b],pair,threshold,key,.None)
+}
+
+/// Map the verified edges for these same ordered rig frames. Reject a
+/// mismatched graph before dereferencing its frame or feature indices.
+pub fn map_rig(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>, threshold: f64, observe: RigEvent -> ())
+    -> RigSolution needs { std.tasks.Tasks } {
+    let origin = spatial.geometry.Pose { r: spatial.geometry.identity(), t: spatial.geometry.v(0.0,0.0,0.0) }
+    let frames = Vec.filled(rays.len(), Frame { pose: origin, registered: false })
+    let tracks: Vec<RigTrack> = []
+    if edges.is_empty() || rays.len() < 2 || rays.len() > 256 || !(threshold > 0.0 && threshold < 0.2) {
+        return RigSolution { frames: move frames, tracks: move tracks }
+    }
+    for e in edges {
+        if e.a >= rays.len() || e.b >= rays.len() || e.a == e.b {
+            return RigSolution { frames: move frames, tracks: move tracks }
+        }
+        for l in e.links {
+            if l.a >= rays[e.a].len() || l.b >= rays[e.b].len() {
+                return RigSolution { frames: move frames, tracks: move tracks }
+            }
+        }
+    }
+    let long_walk = rays.len() > 64
+    let keep = consistent_edges(edges, rays.len())
+    let groups = rig_groups(rays,edges,keep)
+    // A strong pair can be isolated from the rest of the walk by a lack
+    // of three-view tracks. Try independent seeds only after a stall. Never
+    // splice disconnected partial solutions or perturb a complete solve.
+    let covered = Vec.filled(rays.len(),false)
+    let placed: u64 = 0
+    let anchor: u64 = 0
+    let second: u64 = 0
+    let attempts = if long_walk { 3u64 } else { 1u64 }
+    for _ in 0..attempts {
+        let best = 0.0
+        let strongest = edges.len()
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if !keep[i] || (covered[e.a] && covered[e.b]) { continue }
+            let weight = if long_walk { std.num.min(0.08f64,e.parallax) } else { 1.0 }
+            let score = e.links.len().to_f64()*weight
+            if score > best {
+                best = score
+                strongest = i
+            }
+        }
+        if strongest == edges.len() { break }
+        let seed = edges[strongest]
+        let trial = Vec.filled(rays.len(),Frame { pose:origin, registered:false })
+        grow_rig(mut trial,rays,groups,edges,keep,seed,threshold,observe)
+        let count: u64 = 0
+        for i in 0..trial.len() {
+            if trial[i].registered {
+                covered[i] = true
+                count += 1
+            }
+        }
+        if count > placed {
+            frames = move trial
+            placed = count
+            anchor = seed.a
+            second = seed.b
+        }
+        if placed == rays.len() { break }
+    }
+    edges.clear()
+    if placed > 0 {
+        tracks = collect_tracks(groups,rays,frames,threshold)
+        groups.clear()
+        refine_rig(mut frames,rays,mut tracks,anchor,second,threshold,1e-6,observe)
+    }
+    RigSolution { frames: move frames, tracks: move tracks, anchor, second }
+}
+
+priv fn grow_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
+                 groups: [Vec<spatial.vision.Link>], edges: [Edge], keep: [bool],
+                 seed: Edge, threshold: f64, observe: RigEvent -> ()) needs { std.tasks.Tasks } {
+    let anchor = seed.a
+    let second = seed.b
+    let long_walk = rays.len() > 64
+    observe(RigEvent.Seed { a:anchor, b:second, links:seed.links.len(), parallax:seed.parallax })
+    frames[anchor].registered = true
+    frames[second] = Frame { pose:seed.pose, registered:true }
+    let frontier = frontier_index(groups,frames.len())
+    let cache: Vec<Option<spatial.geometry.V3>> = []
+    for _ in groups { cache.push(.None) }
+    activate(mut frontier,groups,anchor)
+    activate(mut frontier,groups,second)
+    // Unregistered neighbors generally stay on the frontier for
+    // several rounds. Keep their tie buffers only until placement.
+    let candidates: Vec<Vec<RigTie>> = []
+    for _ in frames { candidates.push([]) }
+    for n in 2..rays.len() {
+        observe(RigEvent.Registered { count:n, total:rays.len() })
+        // Correct accumulated scale and orientation before growing the
+        // next part of a long sequence. Only registered views contribute.
+        if long_walk && (n == 10 || (n >= 48 && (n-48)%64 == 0 && rays.len()-n >= 32)) {
+            let active = collect_tracks(groups,rays,frames,threshold)
+            refine_rig(mut frames,rays,mut active,anchor,second,threshold,1e-5,observe)
+            for i in 0..frontier.active.len() { frontier.dirty[i] = frontier.active[i] }
+        }
+        let .Some(next) = next_rig_frame(frames,groups,rays,edges,keep,threshold,mut frontier,mut cache,mut candidates,observe) else { break }
+        observe(RigEvent.Placed { target:next.index, ties:candidates[next.index].len(), support:next.support })
+        candidates[next.index] = []
+        frames[next.index] = Frame { pose: next.pose, registered: true }
+        activate(mut frontier,groups,next.index)
+    }
+}
+
+// Long tracks can cost much more to triangulate than short ones. Use
+// small independent batches but concatenate them in observation order.
+priv fn collect_tracks(groups: [Vec<spatial.vision.Link>], rays: [Vec<spatial.geometry.Ray>],
+                       frames: [Frame], threshold: f64) -> Vec<RigTrack> needs { std.tasks.Tasks } {
+    if groups.len() < 1024 || std.tasks.Tasks.width() == 1 {
+        return rig_tracks(groups,rays,frames,threshold)
+    }
+    let blocks = [i*256 for i in 0..((groups.len()+255)/256)]
+    let chunks = std.tasks.par_map_dynamic(blocks,1) { i =>
+        rig_tracks(groups[i..std.num.min(i+256,groups.len())],rays,frames,threshold)
+    }
+    let total: u64 = 0
+    for c in chunks { total += c.len() }
+    let tracks = Vec.with_capacity<RigTrack>(total)
+    for c in move chunks { tracks.append_move(move c) }
+    move tracks
+}
+
+priv fn rig_tracks(groups: [Vec<spatial.vision.Link>], rays: [Vec<spatial.geometry.Ray>],
+                   frames: [Frame], threshold: f64) -> Vec<RigTrack> {
+    let tracks: Vec<RigTrack> = []
+    let width = 2.0*threshold
+    for group in groups {
+        let registered = rig_support(group, frames)
+        let .Some(xyz) = rig_locate(group,rays,frames,width,registered) else { continue }
+        let obs = Vec.with_capacity<spatial.vision.Link>(registered)
+        for o in group {
+            let f = frames[o.a]
+            if f.registered && ray_error(rays[o.a][o.b],f.pose.apply(xyz)) < width { obs.push(o) }
+        }
+        tracks.push(RigTrack { xyz, obs: move obs })
+    }
+    move tracks
+}
+
+priv fn ray_error(r: spatial.geometry.Ray, xyz: spatial.geometry.V3) -> f64 {
+    let v = xyz.sub(r.origin)
+    if v.dot(r.direction) <= 0.0 { return std.f64.INFINITY }
+    v.cross(r.direction).norm()/v.norm()
+}
+
+priv fn rig_groups(rays: [Vec<spatial.geometry.Ray>], edges: [Edge], keep: [bool]) -> Vec<Vec<spatial.vision.Link>> {
+    let words = (rays.len()+63)/64
+    let starts: Vec<u64> = []
+    let total: u64 = 0
+    for group in rays { total += group.len() }
+    let parents = Vec.with_capacity<u64>(total)
+    let masks = Vec.with_capacity<u64>(total*words)
+    for i in 0..rays.len() {
+        starts.push(parents.len())
+        for _ in rays[i] {
+            let id = parents.len()
+            parents.push(id)
+            for j in 0..words {
+                masks.push(if i/64 == j { 1u64 << (i%64) } else { 0 })
+            }
+        }
+    }
+    for i in 0..edges.len() {
+        if !keep[i] { continue }
+        let e = edges[i]
+        for l in e.links {
+            join_track_words(mut parents, mut masks, words, starts[e.a]+l.a, starts[e.b]+l.b)
+        }
+    }
+    let groups: Vec<Vec<spatial.vision.Link>> = []
+    let ids = Vec.filled(parents.len(), std.u64.MAX)
+    for a in 0..rays.len() {
+        for b in 0..rays[a].len() {
+            let p = root(parents, starts[a]+b)
+            let count: u64 = 0
+            for j in 0..words { count += masks[p*words+j].popcount() }
+            if count < 2 { continue }
+            if ids[p] == std.u64.MAX {
+                ids[p] = groups.len()
+                groups.push(Vec.with_capacity<spatial.vision.Link>(count))
+            }
+            groups[ids[p]].push(spatial.vision.Link { a,b })
+        }
+    }
+    move groups
+}
+
+priv fn world_ray(p: spatial.geometry.Pose, ray: spatial.geometry.Ray) -> spatial.geometry.Ray {
+    let rt = p.r.transpose()
+    spatial.geometry.Ray { origin: rt.apply(ray.origin.sub(p.t)), direction: rt.apply(ray.direction) }
+}
+
+priv fn rig_support(group: [spatial.vision.Link], frames: [Frame]) -> u64 {
+    let registered: u64 = 0
+    for o in group {
+        if frames[o.a].registered { registered += 1 }
+    }
+    registered
+}
+
+// Frame placement only needs a point. Materialize its surviving observations
+// when constructing tracks for bundle adjustment.
+priv fn rig_locate(group: [spatial.vision.Link], rays: [Vec<spatial.geometry.Ray>], frames: [Frame],
+                   width: f64, registered: u64) -> Option<spatial.geometry.V3> {
+    if registered < 2 { return .None }
+    let best: u64 = 1
+    let spread = 0.0
+    let xyz = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..group.len() {
+        let x = group[i]
+        if !frames[x.a].registered { continue }
+        let a = world_ray(frames[x.a].pose, rays[x.a][x.b])
+        for j in (i+1)..group.len() {
+            let y = group[j]
+            if !frames[y.a].registered { continue }
+            let b = world_ray(frames[y.a].pose, rays[y.a][y.b])
+            let angle = a.direction.cross(b.direction).norm()
+            if angle < 0.005 { continue }
+            // At equal support only a wider pair wins. Start at the maximum
+            // possible support and stop as soon as misses rule out a win.
+            if best == registered && angle <= spread { continue }
+            let .Some(point) = spatial.geometry.triangulate(a,b) else { continue }
+            let count = registered
+            for o in group {
+                let f = frames[o.a]
+                if !f.registered || ray_error(rays[o.a][o.b],f.pose.apply(point)) < width { continue }
+                count -= 1
+                if count < best || (count == best && angle <= spread) { break }
+            }
+            if count >= 2 && (count > best || (count == best && angle > spread)) {
+                best = count
+                spread = angle
+                xyz = point
+            }
+        }
+    }
+    if best < 2 { return .None }
+    .Some(xyz)
+}
+
+priv struct RigTie {
+    xyz: spatial.geometry.V3
+    ray: spatial.geometry.Ray
+    x: spatial.geometry.V3, y: spatial.geometry.V3
+}
+
+// Two orthogonal rows in the tangent plane of the measured direction.
+// The ray origin belongs to the rig. Only the transformed point rotates.
+priv fn tangent_rows(d: spatial.geometry.V3) -> (spatial.geometry.V3,spatial.geometry.V3) {
+    let u = if d.x.abs() > 0.8 { spatial.geometry.v(-d.y,d.x,0.0) } else { spatial.geometry.v(0.0,-d.z,d.y) }
+    let x = u.scale(1.0/u.norm())
+    (x,d.cross(x))
+}
+
+priv fn rig_place(known: spatial.geometry.Pose, relative: spatial.geometry.Pose, ties: [RigTie],
+                  width: f64) -> Option<spatial.geometry.Pose> {
+    let r = relative.r.mul(known.r)
+    let t = relative.r.apply(known.t)
+    let d = relative.t
+    let scales: Vec<f64> = []
+    for tie in ties {
+        let b = tie.ray.direction
+        let n = b.cross(d)
+        if n.dot(n) <= 1e-10 { continue }
+        let p = r.apply(tie.xyz).add(t).sub(tie.ray.origin)
+        let s = -n.dot(b.cross(p))/n.dot(n)
+        if s > 0.0 && s.is_finite() { scales.push(s) }
+    }
+    if scales.len() < 6 { return .None }
+    std.perf.stats.sort_f64(mut scales)
+    refine_rig_pose(spatial.geometry.Pose { r, t: t.add(d.scale(std.perf.stats.median_sorted(scales))) },ties,width)
+}
+
+priv fn refine_rig_pose(initial: spatial.geometry.Pose, ties: [RigTie], width: f64) -> Option<spatial.geometry.Pose> {
+    refine_rig_attitude(initial,ties,width,.None)
+}
+
+// A gyro observation constrains rotation in the tangent frame only.
+// Translation remains entirely determined by measured landmark bearings.
+priv fn refine_rig_attitude(initial: spatial.geometry.Pose, ties: [RigTie], width: f64,
+                            attitude: Option<spatial.geometry.M3>) -> Option<spatial.geometry.Pose> {
+    let p = initial
+    for iter in 0..12u64 {
+        let h: [f64; 36] = [0.0; 36]
+        let rhs: [f64; 6] = [0.0; 6]
+        let radius = if iter < 3 { 5.0*width } else { width }
+        let count: u64 = 0
+        for tie in ties {
+            let q = p.apply(tie.xyz)
+            let v = q.sub(tie.ray.origin)
+            if v.dot(tie.ray.direction) <= 0.0 { continue }
+            let u = tie.x.dot(v)
+            let w = tie.y.dot(v)
+            let weight = 1.0/(radius*radius*v.dot(v)+u*u+w*w)
+            let a = derivative(q, p.r.transpose(), tie.x)
+            let b = derivative(q, p.r.transpose(), tie.y)
+            for i in 0..6u64 {
+                rhs[i] -= weight*(u*a.camera[i]+w*b.camera[i])
+                for j in 0..6u64 {
+                    h[i*6+j] += weight*(a.camera[i]*a.camera[j]+b.camera[i]*b.camera[j])
+                }
+            }
+            count += 1
+        }
+        if attitude is .Some(r) {
+            let d = spatial.geometry.log_rotation(r.mul(p.r.transpose()))
+            let weight = 60.0/(radius*radius)
+            h[0] += weight
+            h[7] += weight
+            h[14] += weight
+            rhs[0] += d.x*weight
+            rhs[1] += d.y*weight
+            rhs[2] += d.z*weight
+        }
+        if count < 6 || !solve_linear(mut h, mut rhs, 6) { return .None }
+        p = perturb_pose(p, rhs)
+    }
+    .Some(p)
+}
+
+// Only groups with two registered views and a remaining observation can
+// place a new frame. Update membership from the newly registered view and
+// enumerate set bits in track order. Cached locations (including failures)
+// expire when support changes or bundle adjustment updates the poses.
+priv struct Frontier {
+    groups: Vec<Vec<u64>>
+    support: Vec<u64>
+    active: Vec<u64>
+    dirty: Vec<u64>
+}
+
+priv fn frontier_index(groups: [Vec<spatial.vision.Link>], cameras: u64) -> Frontier {
+    let index: Vec<Vec<u64>> = []
+    for _ in 0..cameras { index.push([]) }
+    for i in 0..groups.len() {
+        if groups[i].len() >= 3 {
+            for o in groups[i] { index[o.a].push(i) }
+        }
+    }
+    Frontier { groups: move index, support: Vec.filled(groups.len(),0),
+               active: Vec.filled((groups.len()+63)/64,0), dirty: Vec.filled((groups.len()+63)/64,0) }
+}
+
+priv fn activate(mut f: Frontier, groups: [Vec<spatial.vision.Link>], camera: u64) {
+    for i in f.groups[camera] {
+        f.support[i] += 1
+        let bit = 1u64 << (i%64)
+        f.dirty[i/64] = f.dirty[i/64] | bit
+        if f.support[i] == 2 { f.active[i/64] = f.active[i/64] | bit }
+        if f.support[i] == groups[i].len() { f.active[i/64] = f.active[i/64] & ~bit }
+    }
+}
+
+priv struct Proposal { index: u64, from_pose: spatial.geometry.Pose, motion: spatial.geometry.Pose }
+priv struct Placement { index: u64, pose: spatial.geometry.Pose, support: u64 }
+
+priv fn propose(trial: Proposal, candidates: [Vec<RigTie>], width: f64) -> Option<Placement> {
+    let ties = candidates[trial.index]
+    let .Some(pose) = rig_place(trial.from_pose,trial.motion,ties,width) else { return .None }
+    let support: u64 = 0
+    for tie in ties {
+        if ray_error(tie.ray,pose.apply(tie.xyz)) < 2.0*width { support += 1 }
+    }
+    .Some(Placement { index: trial.index, pose, support })
+}
+
+priv fn next_rig_frame(frames: [Frame], groups: [Vec<spatial.vision.Link>],
+                       rays: [Vec<spatial.geometry.Ray>], edges: [Edge], keep: [bool], width: f64, mut f: Frontier,
+                       mut cache: [Option<spatial.geometry.V3>],
+                       mut candidates: [Vec<RigTie>], observe: RigEvent -> ()) -> Option<Placement> needs { std.tasks.Tasks } {
+    for c in mut candidates { c.clear() }
+    let active: Vec<u64> = []
+    let dirty: Vec<u64> = []
+    for word in 0..f.active.len() {
+        let mask = f.active[word]
+        while mask != 0 {
+            let index = word*64+mask.trailing_zeros()
+            active.push(index)
+            if (f.dirty[word] & (1u64 << (index%64))) != 0 { dirty.push(index) }
+            mask = mask & (mask-1)
+        }
+        f.dirty[word] = 0
+    }
+    let locations = std.tasks.par_map_dynamic(dirty,32) { i =>
+        rig_locate(groups[i],rays,frames,2.0*width,f.support[i])
+    }
+    for k in 0..dirty.len() { cache[dirty[k]] = locations[k] }
+    for i in active {
+        let .Some(xyz) = cache[i] else { continue }
+        for o in groups[i] {
+            if frames[o.a].registered { continue }
+            let ray = rays[o.a][o.b]
+            let (x,y) = tangent_rows(ray.direction)
+            candidates[o.a].push(RigTie { xyz, ray, x, y })
+        }
+    }
+    let trials: Vec<Proposal> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !keep[i] || frames[e.a].registered == frames[e.b].registered { continue }
+        let fwd = frames[e.a].registered
+        let index = if fwd { e.b } else { e.a }
+        if candidates[index].len() < 8 { continue }
+        let known = if fwd { e.a } else { e.b }
+        let motion = if fwd { e.pose } else { inverse_pose(e.pose) }
+        trials.push(Proposal { index, from_pose: frames[known].pose, motion })
+    }
+    // Preserve the first proposal on a support tie, independent of task order.
+    let results = std.tasks.par_map_dynamic(trials,1) { t => propose(t,candidates,width) }
+    let best: u64 = 7
+    let selected: Option<Placement> = .None
+    for v in results {
+        if v is .Some(p) && p.support > best && p.support*3 >= candidates[p.index].len() {
+            best = p.support
+            selected = .Some(Placement { index:p.index, pose:p.pose, support:p.support })
+        }
+    }
+    if selected.is_none() {
+        let k: u64 = 0
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if !keep[i] || frames[e.a].registered == frames[e.b].registered { continue }
+            let fwd = frames[e.a].registered
+            let index = if fwd { e.b } else { e.a }
+            let known = if fwd { e.a } else { e.b }
+            let ties = candidates[index].len()
+            let fit = ties >= 8 && results[k].is_some()
+            let support = if fit && results[k] is .Some(p) { p.support } else { 0u64 }
+            if ties >= 8 { k += 1 }
+            observe(RigEvent.Boundary { from:known, target:index, links:e.links.len(), ties, fit, support })
+        }
+    }
+    move selected
+}

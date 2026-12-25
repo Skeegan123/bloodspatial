@@ -1,0 +1,118 @@
+namespace bsfm
+
+// Bump the feature domain on changes to decoding, masking, detection or the
+// feature format. Bump the pair domain on matcher, verification or format
+// changes. Both keys are independent of sorted view indices.
+priv fn feature_key(image_bytes: [u8], mask_bytes: [u8], width: u64, height: u64) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("bsfm/features/v1/$width/$height/${image_bytes.len()}/")
+    hash.update(image_bytes)
+    hash.update(mask_bytes)
+    std.enc.hex_32(hash.finish())
+}
+
+priv struct SourceKey { name: str, digest: str }
+
+priv fn pair_key(a: SourceKey, b: SourceKey,
+                 k: spatial.camera.Pinhole, seed: u64) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update("bsfm/pair/v2/$seed/${k.fx.to_bits()}/${k.fy.to_bits()}/${k.cx.to_bits()}/${k.cy.to_bits()}/")
+    hash.update("${a.name.len()}/${a.name}${b.name.len()}/${b.name}")
+    hash.update(a.digest)
+    hash.update(b.digest)
+    std.enc.hex_32(hash.finish())
+}
+
+// Bind the payload to its cache key so swapping two valid files is also a miss.
+priv fn entry_digest(key: str, payload: [u8]) -> [u8; 32] {
+    let hash = std.hash.Blake3.new()
+    hash.update(key)
+    hash.update(payload)
+    hash.finish()
+}
+
+priv fn read_entry(dir: str, key: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/$key.bin", limit+32) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    if bytes.len() < 32 { return .None }
+    let n = bytes.len()-32
+    let digest = entry_digest(key, bytes.view_range(0, n))
+    if !std.bytes.eq(digest, bytes.view_range(n, bytes.len())) { return .None }
+    bytes.truncate(n)
+    .Some(bytes.into_vec())
+}
+
+priv fn write_entry(dir: str, key: str, move bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let digest = entry_digest(key, bytes)
+    bytes.push_bytes(digest)
+    std.sys.Fs.write_atomic("$dir/$key.bin", bytes) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+priv fn save_features(dir: str, key: str, f: spatial.vision.Features) -> bool needs { std.sys.Fs } {
+    write_entry(dir, key, spatial.vision.encode_features(f))
+}
+
+priv fn load_features(dir: str, key: str, width: u64, height: u64)
+    -> Option<spatial.vision.Features> needs { std.sys.Fs } {
+    // At most 12,300 detections with 144 bytes each in this detector version.
+    let .Some(data) = read_entry(dir, key, 16+12300*144) else { return .None }
+    spatial.vision.decode_features(data, width, height)
+}
+
+priv struct CachedPair { pair: PairReport, links: Vec<spatial.vision.Link> }
+
+// Save pairwise results before cycle filtering. Other images may change
+// which cycles exist. Rejected pairs only need their candidate count.
+priv fn save_pair(dir: str, key: str, pair: PairReport, links: [spatial.vision.Link])
+    -> bool needs { std.sys.Fs } {
+    let bytes = Vec.with_capacity<u8>(112+links.len()*8+32)
+    bytes.push_u64_le(pair.candidates)
+    if pair.valid {
+        bytes.push_u64_le(pair.parallax_deg.to_bits())
+        for value in pair.r { bytes.push_u64_le(value.to_bits()) }
+        for value in pair.t { bytes.push_u64_le(value.to_bits()) }
+        for link in links {
+            bytes.push_u32_le(link.a.to_u32())
+            bytes.push_u32_le(link.b.to_u32())
+        }
+    }
+    write_entry(dir, key, move bytes)
+}
+
+priv fn load_pair(dir: str, key: str, a: u64, b: u64, na: u64, nb: u64)
+    -> Option<CachedPair> needs { std.sys.Fs } {
+    let limit = std.num.min(na, nb)
+    let .Some(data) = read_entry(dir, key, 112+limit*8) else { return .None }
+    if data.len() < 8 { return .None }
+    let candidates = std.bytes.load_u64_le(data, 0)
+    if candidates > limit { return .None }
+    let pair = PairReport { a, b, candidates }
+    if data.len() == 8 { return .Some(CachedPair { pair: move pair, links: [] }) }
+    if data.len() < 112+8*8 || data.len()%8 != 0 { return .None }
+    pair.inliers = (data.len()-112)/8
+    if pair.inliers > candidates { return .None }
+    pair.parallax_deg = std.f64.from_bits(std.bytes.load_u64_le(data, 8))
+    if !(pair.parallax_deg > 0.0 && pair.parallax_deg <= 180.0) { return .None }
+    for i in 0..12u64 {
+        let value = std.f64.from_bits(std.bytes.load_u64_le(data, 16+i*8))
+        if !value.is_finite() || value.abs() > 1.000001 { return .None }
+        if i < 9 { pair.r.push(value) } else { pair.t.push(value) }
+    }
+    let links = Vec.with_capacity<spatial.vision.Link>(pair.inliers)
+    let seen_a = Vec.filled(na, false)
+    let seen_b = Vec.filled(nb, false)
+    for i in 0..pair.inliers {
+        let x = std.bytes.load_u32_le(data, 112+i*8).to_u64()
+        let y = std.bytes.load_u32_le(data, 116+i*8).to_u64()
+        if x >= na || y >= nb || seen_a[x] || seen_b[y] { return .None }
+        seen_a[x] = true
+        seen_b[y] = true
+        links.push(spatial.vision.Link { a: x, b: y })
+    }
+    pair.valid = true
+    .Some(CachedPair { pair: move pair, links: move links })
+}

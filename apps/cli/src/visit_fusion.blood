@@ -1,0 +1,346 @@
+namespace bsfm
+
+// A separately verified two-visit solve. Local view j corresponds to
+// global pose slots[j]. The two arms have equal lengths in source order.
+@derive(std.Json)
+priv struct FusionVisit { path: str, slots: Vec<u64> }
+
+@derive(std.Json)
+priv struct VisitSummary {
+    accepted: bool = false
+    crossing: u64 = 0, candidates: u64 = 0, support: u64 = 0
+    added: u64 = 0, extended: u64 = 0, merged: u64 = 0
+    rejected: u64 = 0, conflicts: u64 = 0
+}
+
+priv struct VisitGroup { slots: Vec<u64>, tracks: Vec<RigPoint> = [] }
+
+priv struct VisitPool {
+    expected: Vec<str> = [], wanted: Set<u64> = Set.new()
+    groups: Vec<VisitGroup> = [], held: Vec<RigPoint> = []
+    links: Vec<GraphLink> = []
+    spatial_links: u64 = 0
+    extensions: Vec<Extension> = [], counts: Vec<Vec<u64>> = []
+    guided: Vec<Extension> = []
+    source: Option<PatchSource> = .None
+}
+
+priv fn visit_identity(v: RigView) -> str {
+    let frame = Capture { name:v.name.clone(), images:v.images.clone(), masks:v.masks.clone() }
+    "${v.feature_key}/${std.json.encode(v.features_per_sensor)}/${std.json.encode(frame)}"
+}
+
+priv fn load_visits(inputs: [FusionVisit], mut rig: RigInput, n: u64, mut pool: VisitPool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    if inputs.is_empty() { return true }
+    pool.expected = Vec.filled(n,"")
+    let original = std.mem.take(mut rig.frames)
+    for input in inputs {
+        let slots = input.slots
+        if slots.len() < 4 || slots.len() > 256 || slots.len()%2 != 0 { return false }
+        let report = fusion_section(input.path)?
+        if report.views.len() != slots.len() { return false }
+        rig.frames = [Capture { name:v.name.clone(), images:v.images.clone(), masks:v.masks.clone() } for v in report.views]
+        if !fusion_valid(report,rig,[]) { return false }
+        for j in 0..slots.len() {
+            let i = slots[j]
+            if i >= n || (j > 0 && slots[j-1] >= i) { return false }
+            let key = visit_identity(report.views[j])
+            if !pool.expected[i].is_empty() && pool.expected[i] != key { return false }
+            pool.expected[i] = move key
+        }
+        let group = VisitGroup { slots:slots.clone() }
+        let split = slots.len()/2
+        for p in move report.points {
+            if p.obs[0].i >= split || p.obs[p.obs.len()-1].i < split { continue }
+            for o in mut p.obs {
+                o.i = slots[o.i]
+                let _ = pool.wanted.insert(observation_id(o))
+            }
+            group.tracks.push(move p)
+        }
+        pool.groups.push(move group)
+    }
+    rig.frames = move original
+    true
+}
+
+priv fn visit_views_match(pool: VisitPool, views: [RigView], start: u64) -> bool {
+    if pool.expected.is_empty() { return true }
+    for j in 0..views.len() {
+        let key = pool.expected[start+j]
+        if !key.is_empty() && key != visit_identity(views[j]) { return false }
+    }
+    true
+}
+
+priv fn is_visit_track(pool: VisitPool, obs: [RigSample]) -> bool {
+    if pool.wanted.is_empty() { return false }
+    for o in obs {
+        if pool.wanted.contains(observation_id(o)) { return true }
+    }
+    false
+}
+
+// Never transfer a 3D coordinate from the independent visit gauge. Seed
+// from the widest positive-depth pair of calibrated world-space rays.
+priv fn visit_seed(obs: [RigSample], poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor])
+    -> Option<spatial.geometry.V3> {
+    let rays: Vec<spatial.geometry.Ray> = []
+    let best: Option<spatial.geometry.V3> = .None
+    let angle = 0.0
+    for o in obs {
+        let s = sensors[o.sensor]
+        let local = s.ray(spatial.geometry.Pixel { x:o.x-(o.sensor*s.width).to_f64(), y:o.y })?
+        let pose = poses[o.i]
+        let r = pose.r.transpose()
+        let ray = spatial.geometry.Ray { origin:r.apply(local.origin.sub(pose.t)), direction:r.apply(local.direction) }
+        for other in rays {
+            let sine = ray.direction.cross(other.direction).norm()
+            if sine > angle && spatial.geometry.triangulate(ray,other) is .Some(xyz) {
+                best = .Some(xyz)
+                angle = sine
+            }
+        }
+        rays.push(ray)
+    }
+    best
+}
+
+// Require angular extent in two dimensions as seen from each visit.
+// Sum outer products of unit bearings. Positive definiteness after
+// subtracting count * .05² I means RMS distance from *every* plane
+// through the viewpoint exceeds .05. A straight edge cannot pass.
+priv struct VisitSpread {
+    center: spatial.geometry.V3
+    xx: f64 = 0.0, xy: f64 = 0.0, xz: f64 = 0.0
+    yy: f64 = 0.0, yz: f64 = 0.0, zz: f64 = 0.0
+}
+
+priv fn visit_spread(slots: [u64], poses: [spatial.geometry.Pose]) -> VisitSpread {
+    let center = spatial.geometry.v(0.0,0.0,0.0)
+    for i in slots { center = center.add(poses[i].center()) }
+    VisitSpread { center:center.scale(1.0/slots.len().to_f64()) }
+}
+
+priv fn VisitSpread.observe(mut s: VisitSpread, point: spatial.geometry.V3) {
+    let v = point.sub(s.center)
+    let length = v.norm()
+    if !(length > 0.0 && length.is_finite()) { return }
+    let u = v.scale(1.0/length)
+    s.xx += u.x*u.x-0.0025
+    s.xy += u.x*u.y
+    s.xz += u.x*u.z
+    s.yy += u.y*u.y-0.0025
+    s.yz += u.y*u.z
+    s.zz += u.z*u.z-0.0025
+}
+
+priv fn VisitSpread.distributed(s: VisitSpread) -> bool {
+    let minor = s.xx*s.yy-s.xy*s.xy
+    s.xx > 0.0 && minor > 0.0 && minor*s.zz+2.0*s.xy*s.xz*s.yz > s.yy*s.xz*s.xz+s.xx*s.yz*s.yz
+}
+
+priv struct VisitUpdate { point: RigPoint, owners: Vec<u64>, strict: bool }
+
+// A repeated detector is fitted once. Its independently aligned sample
+// still has to agree with the resulting landmark in the common frame.
+priv fn visit_residual(obs: [RigSample], xyz: spatial.geometry.V3, poses: [spatial.geometry.Pose],
+                       sensors: [spatial.camera.Sensor]) -> Option<f64> {
+    let worst = 0.0
+    for o in obs {
+        let s = sensors[o.sensor]
+        let ray = s.ray(spatial.geometry.Pixel { x:o.x-(o.sensor*s.width).to_f64(), y:o.y })?
+        let d = poses[o.i].apply(xyz).sub(ray.origin)
+        let depth = d.dot(ray.direction)
+        if !(depth > 0.0) { return .None }
+        let angle = d.cross(ray.direction).norm().atan2(depth)*180.0/std.f64.PI
+        if !angle.is_finite() { return .None }
+        worst = std.num.max(worst,angle)
+    }
+    .Some(worst)
+}
+
+// Each arm may identify at most one existing track. Existing detector
+// coordinates take precedence: patch alignment can differ across solves.
+// A conflicting feature in the same frame forbids the whole operation.
+priv fn visit_candidate(p: RigPoint, slots: [u64], owners: Map<u64,u64>, held: [RigPoint],
+                        poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
+                        mut stats: VisitSummary) -> Option<VisitUpdate> {
+    let right = slots[slots.len()/2]
+    let left_owner = std.u64.MAX
+    let right_owner = std.u64.MAX
+    let obs: Vec<RigSample> = []
+    for o in p.obs {
+        let .Some(id) = owners.lookup(observation_id(o)) else {
+            obs.push(o)
+            continue
+        }
+        let previous = if o.i < right { left_owner } else { right_owner }
+        if previous != std.u64.MAX && previous != id {
+            stats.conflicts += 1
+            return .None
+        }
+        if o.i < right { left_owner = id } else { right_owner = id }
+    }
+    if obs.is_empty() && left_owner == right_owner { return .None }
+    let ids: Vec<u64> = []
+    for id in [left_owner,right_owner] {
+        if id == std.u64.MAX || ids.contains(id) { continue }
+        ids.push(id)
+        for o in held[id].obs { obs.push(o) }
+    }
+    if obs.len() < 4 { return .None }
+    if !ids.is_empty() {
+        obs.sort_by { a,b => a.i.cmp(b.i) }
+        for i in 1..obs.len() {
+            if obs[i-1].i == obs[i].i {
+                stats.conflicts += 1
+                return .None
+            }
+        }
+    }
+    // A short crossing track must recover two measured positions in each
+    // arm of the visit from existing owners, never a projected detection.
+    let counts: [u64;2] = [0,0]
+    let j: u64 = 0
+    for o in obs {
+        while j < slots.len() && slots[j] < o.i { j += 1 }
+        if j < slots.len() && slots[j] == o.i { counts[if o.i < right { 0 } else { 1 }] += 1 }
+    }
+    if counts[0] < 2 || counts[1] < 2 { return .None }
+    stats.candidates += 1
+    let initial = if ids.is_empty() { visit_seed(obs,poses,sensors)? } else { triple(held[ids[0]].xyz,0) }
+    let point = RigPoint { xyz:[], rgb:p.rgb.clone(), obs:[] }
+    if !refit_saved(initial,move obs,poses,sensors,limit,mut point,true) { return .None }
+    // Only independently triangulated 2+2 tracks with a tight residual
+    // in the common solution can corroborate the visit itself.
+    let worst = if ids.is_empty() { 0.0 } else { visit_residual(p.obs,triple(point.xyz,0),poses,sensors)? }
+    if worst > limit { return .None }
+    for o in point.obs { worst = std.num.max(worst,o.error_deg) }
+    let strict = worst <= 0.15 && p.obs.len() >= 4 && p.obs[1].i < right && p.obs[p.obs.len()-2].i >= right
+    .Some(VisitUpdate { point:move point, owners:move ids, strict })
+}
+
+priv fn fuse_visit(group: VisitGroup, wanted: Set<u64>, poses: [spatial.geometry.Pose],
+                   sensors: [spatial.camera.Sensor], limit: f64, mut owners: Map<u64,u64>,
+                   mut held: Vec<RigPoint>, mut linked: Vec<bool>) -> VisitSummary {
+    let stats = VisitSummary { crossing:group.tracks.len(), rejected:group.tracks.len() }
+    let updates: Vec<VisitUpdate> = []
+    let used: Set<u64> = Set.new()
+    let split: Set<u64> = Set.new()
+    for p in group.tracks {
+        let .Some(change) = visit_candidate(p,group.slots,owners,held,poses,sensors,limit,mut stats) else { continue }
+        for i in change.owners {
+            if !used.insert(i) { let _ = split.insert(i) }
+        }
+        updates.push(move change)
+    }
+    // A split track cannot be awarded to the first claimant merely
+    // because it appeared earlier in a report.
+    let k = group.slots.len()/2
+    let a = visit_spread(group.slots[0..k],poses)
+    let b = visit_spread(group.slots[k..],poses)
+    let approved: Vec<VisitUpdate> = []
+    for change in move updates {
+        let conflict = false
+        for i in change.owners { if split.contains(i) { conflict = true } }
+        if conflict {
+            stats.conflicts += 1
+            continue
+        }
+        if change.strict {
+            stats.support += 1
+            let xyz = triple(change.point.xyz,0)
+            a.observe(xyz)
+            b.observe(xyz)
+        }
+        approved.push(move change)
+    }
+    if stats.support < 20 || !a.distributed() || !b.distributed() { return move stats }
+    stats.accepted = true
+    for change in move approved {
+        // Install only after the full batch passes. Re-index for later
+        // returns, including all measurements of an absorbed owner.
+        let id = if change.owners.is_empty() { held.len() } else { change.owners[0] }
+        for o in change.point.obs {
+            let key = observation_id(o)
+            if wanted.contains(key) { owners.insert(key,id) }
+        }
+        if id == held.len() {
+            held.push(move change.point)
+            linked.push(true)
+            stats.added += 1
+        } else {
+            held[id] = move change.point
+            linked[id] = true
+            if change.owners.len() == 2 {
+                held[change.owners[1]].obs = []
+                stats.merged += 1
+            } else { stats.extended += 1 }
+        }
+        stats.rejected -= 1
+    }
+    move stats
+}
+
+priv fn fuse_visits(mut pool: VisitPool, poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
+                    limit: f64, mut summary: FusionSummary, mut finished: Vec<RigPoint>)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let owners: Map<u64,u64> = Map.new()
+    let linked = Vec.filled(pool.held.len(),false)
+    for i in 0..pool.held.len() {
+        for o in pool.held[i].obs {
+            let key = observation_id(o)
+            if pool.wanted.contains(key) { owners.insert(key,i) }
+        }
+    }
+    let groups = std.mem.take(mut pool.groups)
+    for group in move groups {
+        let row = fuse_visit(group,pool.wanted,poses,sensors,limit,mut owners,mut pool.held,mut linked)
+        // Each crossing proposal is one additional input point. An
+        // extension replaces two inputs and a weld replaces three.
+        summary.input_points += row.crossing
+        summary.conflicts += row.conflicts
+        summary.rejected += row.rejected
+        summary.merged += row.extended+2*row.merged
+        summary.visits.push(move row)
+    }
+    // The owner table now covers all returns. Drop the detector set
+    // and consumed proposals before loading any image patches.
+    pool.wanted = Set.new<u64>()
+    if !pool.links.is_empty() {
+        summary.graph = fuse_graph(pool.links,pool.spatial_links,poses,sensors,limit,mut owners,mut pool.held,mut linked)
+        summary.merged += summary.graph.merged
+        pool.links = []
+    }
+    if !pool.extensions.is_empty() {
+        summary.extensions = apply_extensions(pool.extensions,pool.counts,poses,sensors,limit,mut owners,mut pool.held,mut linked)
+    }
+    if pool.source is .Some(source) {
+        let extra = RecheckSummary {}
+        let .Some(recovered) = measure_unclaimed(source,pool,poses,sensors,owners,mut extra) else { return false }
+        extra.aligned = apply_extensions(recovered,pool.counts,poses,sensors,limit,mut owners,mut pool.held,mut linked)
+        summary.recheck = .Some(move extra)
+        pool.extensions = []
+        if !pool.guided.is_empty() {
+            let guided = RecheckSummary {}
+            let .Some(confirmed) = measure_unclaimed(source,pool,poses,sensors,owners,mut guided,true) else { return false }
+            guided.aligned = apply_extensions(confirmed,pool.counts,poses,sensors,limit,mut owners,mut pool.held,mut linked,0.15)
+            summary.guided = .Some(move guided)
+        }
+    }
+    let held = std.mem.take(mut pool.held)
+    let i: u64 = 0
+    for p in move held {
+        if !p.obs.is_empty() {
+            if linked[i] {
+                summary.visit_tracks += 1
+                summary.visit_observations += p.obs.len()
+            }
+            finished.push(move p)
+        }
+        i += 1
+    }
+    true
+}

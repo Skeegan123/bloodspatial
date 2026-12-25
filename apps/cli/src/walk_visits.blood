@@ -1,0 +1,89 @@
+namespace bsfm
+
+// Visits that did not become pose constraints may supply landmarks if
+// their cycles still agree with the final trajectory.
+priv fn loop_eligible(r: Walk, poses: [spatial.geometry.Pose], mut trials: Vec<LoopTrial>,
+                      move candidates: Vec<spatial.walk.Control>) -> Vec<FusionVisit> needs { std.sys.Fs } {
+    candidates.sort_by { a,b => a.trial.cmp(b.trial) }
+    let visits = Vec.new<FusionVisit>()
+    for c in move candidates {
+        let i = c.trial
+        if !trials[i].accepted {
+            let check = spatial.walk.verify_visit(r.scene,c,r.local,poses,false)
+            if !check.geometry.accepted { continue }
+            trials[i].final_cycle = .Some(move check.geometry)
+        }
+        trials[i].fusion_index = .Some(visits.len())
+        visits.push(FusionVisit { path:move c.path,slots:move c.slots })
+    }
+    move visits
+}
+
+priv fn loop_extend(mut r: Walk, poses: [spatial.geometry.Pose], mut trials: Vec<LoopTrial>,
+                    mut visits: Vec<FusionVisit>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let count = trials.len()
+    for i in 0..count {
+        if !trials[i].fusion_index.is_some() || trials[i].slots.len() != 16 { continue }
+        let .Some(check) = trials[i].final_cycle else { continue }
+        if check.strict_crossing < 80 || check.cycle_shift_over_span > 0.01 ||
+           check.cycle_angle_deg > 0.5 || check.scale_ratio > 1.05 { continue }
+        let p = trials[i].proposal.clone()
+        let slots = loop_slots(p,poses.len(),16)?
+        if slots[16] < slots[0]+28 { continue }
+        let c = walk_candidate(mut r,slots,"loop-$i-wide",false,false,true,p.swapped)?
+        let trial = LoopTrial { proposal:move p,slots:slots.clone(),solve:c.info.clone(),expanded_from:.Some(i),
+                                reason:"Incomplete extended visit" }
+        if c.info.accepted {
+            let v = walk_control(c,slots,trials.len())
+            let result = spatial.walk.verify_visit(r.scene,v,r.local,poses,false)
+            trial.reason = result.geometry.reason.clone()
+            if result.geometry.accepted {
+                trial.fusion_index = .Some(visits.len())
+                trial.reason = "Fixed-camera extension only"
+                visits.push(FusionVisit { path:move v.path,slots:move v.slots })
+            }
+            trial.geometry = .Some(move result.geometry)
+        }
+        trials.push(move trial)
+    }
+}
+
+priv fn loop_adjust(mut r: Walk, mut graph: spatial.walk.Alignment, sample: spatial.walk.InertialSample,
+                    motion: spatial.adjust.Motion, mut log: LoopReport, move returns: Vec<spatial.walk.Control>)
+    -> Vec<FusionVisit> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let joint = LoopJoint { initial:graph.poses.clone() }
+    let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,returns,"bundle")?
+    let proposals = loop_distributed(r,graph.poses,motion.times,joint.retained,mut log)?
+    let added = loop_collect(mut r,mut graph,proposals,8,mut log.attempts)?
+    let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,added.confirmed,"distributed_bundle")?
+    let extra = loop_sections(r,added.fixed,mut log)?
+    let rejected = loop_apply(r,sample,motion,mut graph,mut joint,mut log,extra,"section_bundle")?
+    if !rejected.is_empty() {
+        extra.retain { v => !rejected.contains(v.trial) }
+        let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,extra,"section_retry")?
+    }
+    if !joint.retained.is_empty() { r.evidence.sensor_scale = joint.metres_per_unit }
+    for v in move added.confirmed { returns.push(move v) }
+    for v in move added.fixed { returns.push(move v) }
+    let visits = loop_eligible(r,graph.poses,mut log.attempts,move returns)
+    loop_extend(mut r,graph.poses,mut log.attempts,mut visits)?
+    move visits
+}
+
+priv fn walk_visits(mut r: Walk, mut graph: spatial.walk.Alignment, sample: Option<spatial.walk.InertialSample>)
+    -> Vec<FusionVisit>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let start = std.perf.now_ns()
+    let log = LoopReport {}
+    defer { r.evidence.loops = loop_report(log,seconds(start)) }
+    log.search = spatial.walk.scout(r.scene,r.local)?
+    log.search_seconds = seconds(start)
+    let primary = loop_collect(mut r,mut graph,log.search.proposals,16,mut log.attempts)?
+    let .Some(motion) = r.motion.clone() else { return [] }
+    let .Some(rows) = sample else { fail spatial.walk.Invalid { message:"Missing inertial sample" } }
+    loop_adjust(mut r,mut graph,rows,motion,mut log,move primary.confirmed)?
+}

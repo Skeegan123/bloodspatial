@@ -1,0 +1,109 @@
+namespace spatial.adjust
+
+/// Diagnostic for distances between final rig centers. No change of
+/// coordinates is applied. Missing estimates have no numeric substitute.
+@derive(std.Json)
+pub struct SceneUnits {
+    pub scope: str = "rig_center_distances"
+    pub status: str = "unavailable", pub reason: str = "No calibrated IMU motion"
+    pub estimated_metres_per_scene_unit: Option<f64> = .None, pub applied: bool = false
+    pub intervals: u64 = 0, pub moving_intervals: u64 = 0
+    pub median_log_deviation: Option<f64> = .None, pub p90_log_deviation: Option<f64> = .None
+    pub force_log_disagreement: Option<f64> = .None
+    pub held_tracks: u64 = 0, pub invalid_held_tracks: u64 = 0
+    pub held_p95_deg: Option<f64> = .None, pub hypothetical_p95_deg: Option<f64> = .None
+}
+
+// Median final / sensor chord ratio over disjoint two-second intervals.
+// Skip stationary chords below ten times the allowed 25 mm local step.
+priv fn scene_stretch(before: [spatial.geometry.V3], final: [RigFrame], times: [f64],
+                      scale: f64, mut out: SceneUnits) -> f64 fails { SensorFailure } {
+    sensor_require(before.len() == final.len() && times.len() == final.len(),"Incomplete sensor trajectory")?
+    for c in before { sensor_require(c.finite(),"Invalid sensor center")? }
+    let logs = Vec.new<f64>()
+    let mid = Vec.new<f64>()
+    let start = 0u64
+    for i in 1..times.len() {
+        let dt = times[i]-times[start]
+        sensor_require(times[i]-times[i-1] < 2.0,"Sparse exposure timing")?
+        if dt < 2.0 { continue }
+        let a = before[i].sub(before[start]).norm()
+        let b = final[i].c.sub(final[start].c).norm()
+        let t = times[start]+0.5*dt
+        start = i
+        out.intervals += 1
+        sensor_require(a.is_finite() && b.is_finite(),"Invalid camera displacement")?
+        if a*scale < 0.25 && b*scale < 0.25 { continue }
+        sensor_require(b > 0.5*a && b < 2.0*a,"Collapsed or expanded camera displacement")?
+        logs.push((b/a).ln())
+        mid.push(t)
+    }
+    out.moving_intervals = logs.len()
+    sensor_require(logs.len() >= 12 && 2*logs.len() >= out.intervals,"Insufficient moving intervals")?
+    let center = percentile(logs,0.5)
+    let deviation = [(v-center).abs() for v in logs]
+    let mad = percentile(deviation,0.5)
+    let tail = percentile(deviation,0.9)
+    out.median_log_deviation = .Some(mad)
+    out.p90_log_deviation = .Some(tail)
+    sensor_require(mad <= 0.03 && tail <= 0.08,"Inconsistent local graph scale")?
+    let k = 0u64
+    for j in 1..=4u64 {
+        let begin = k
+        let end = times[0]+(times[times.len()-1]-times[0])*(0.25*j.to_f64())
+        while k < mid.len() && mid[k] < end { k += 1 }
+        sensor_require(k >= begin+2 && (percentile(logs[begin..k],0.5)-center).abs() <= 0.05,
+                       "Uneven scale support across the walk")?
+    }
+    center.exp()
+}
+
+priv fn check_scene_units(before: [spatial.geometry.V3], final: [spatial.geometry.Pose], scale: f64,
+                          rows: Measurements, motion: Motion, mut out: SceneUnits) fails { SensorFailure } {
+    sensor_require(scale > 0.75 && scale < 1.25,"Sensor scale outside the diagnostic range")?
+    let report = SensorReport {}
+    let prepared = sensor_prepare(final,motion,mut report)?
+    let state = move prepared.initial
+    let stretch = scene_stretch(before,state.frames,motion.times,scale,mut out)?
+    let estimate = scale/stretch
+    sensor_require(estimate > 0.75 && estimate < 1.25,"Final scale outside the diagnostic range")?
+    // Cross-check on the same IMU, with the final motion and physical
+    // lever. When both estimates are within 1% of unity, no shift is needed.
+    let error = (report.initial_scale/estimate).ln().abs()
+    let raw = report.initial_scale.ln().abs()
+    out.force_log_disagreement = .Some(error)
+    sensor_require(error <= 0.085 && (error < raw || (raw < 0.01 && estimate.ln().abs() < 0.01)),
+                   "Final specific force disagrees with the estimated units")?
+    // Change only the temporary rig centers. The existing validation
+    // split uses identical measured rays and physical optical centers.
+    let sample = sensor_sample(mut state,rows,mut report)?
+    out.held_tracks = sample.hold.len()
+    let prior = percentile(sample.before,0.95)
+    out.held_p95_deg = .Some(prior)
+    for frame in mut state.frames { frame.c = frame.c.scale(estimate) }
+    let errors = Vec.new<f64>()
+    for start in sample.hold {
+        let track = sensor_triangulate(state.frames,rows,start)?
+        if !track.valid { out.invalid_held_tracks += 1 }
+        for angle in track.errors { errors.push(angle) }
+    }
+    let after = percentile(errors,0.95)
+    out.hypothetical_p95_deg = .Some(after)
+    sensor_require(50*out.invalid_held_tracks <= out.held_tracks && after <= (prior+0.005).min(0.36),
+                   "Estimated units degrade held image observations")?
+    out.estimated_metres_per_scene_unit = .Some(estimate)
+    out.status = "estimated"
+    out.reason = "Consistent with final acceleration and sampled image rays"
+}
+
+/// The scale and pre-graph centers must come from the same accepted
+/// sensor fit. All final poses map the published world to the rig.
+pub fn scene_units(before: [spatial.geometry.V3], final: [spatial.geometry.Pose], scale: Option<f64>,
+                   rows: Measurements, motion: Motion) -> SceneUnits {
+    let .Some(s) = scale else { return SceneUnits { reason:"No accepted visual-inertial fit" } }
+    let out = SceneUnits {}
+    check_scene_units(before,final,s,rows,motion,mut out) catch {
+        SensorFailure { reason } => { out.status = "uncertain"; out.reason = move reason }
+    }
+    move out
+}

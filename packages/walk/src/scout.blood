@@ -1,0 +1,100 @@
+namespace spatial.walk
+
+priv fn scout_slots(n: u64) -> Vec<u64> {
+    let seen = Set.new<u64>()
+    let end = (n-1).to_f64()
+    for i in 0..46u64 {
+        let _ = seen.insert((i.to_f64()*(end/45.0)).round_ties_even().to_u64())
+    }
+    for i in 0..13u64 {
+        let x = 2.0*(n.to_f64()/44.0).pow(i.to_f64()/12.0)
+        let _ = seen.insert(x.round_ties_even().to_u64())
+        let _ = seen.insert((end-x).round_ties_even().to_u64())
+    }
+    let slots = [i for i in seen.items_view()]
+    slots.sort()
+    move slots
+}
+
+priv fn scout_neighbor(p: Proposal, rows: [Proposal]) -> Option<Neighbor> {
+    for q in rows {
+        let x = scout_gap(p.a,q.a)
+        let y = scout_gap(p.b,q.b)
+        if p.swapped == q.swapped && x > 0 && x < 16 && y > 0 && y < 16 {
+            return .Some(Neighbor { a:q.a,b:q.b,score:q.score,swapped:q.swapped,
+                                    matches:q.matches.clone(),cells:q.cells.clone() })
+        }
+    }
+    .None
+}
+
+priv fn scout_distinct(p: Proposal, chosen: [Proposal]) -> bool {
+    for q in chosen {
+        if scout_gap(p.a,q.a) < 16 && scout_gap(p.b,q.b) < 16 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ScoutPair { a: u64, b: u64 }
+
+/// Image-only scout pass. Exclude nearby frames and stationary texture,
+/// then send at most three distinct proposals for full geometric checks.
+pub fn scout(scene: Scene, sections: [Section]) -> Scouts needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, Invalid } {
+    let n = scene.frames.len()
+    let stats = Scouts { min_gap:std.num.max(32u64,(n+7)/8) }
+    for part in sections { stats.min_gap = std.num.max(stats.min_gap,part.views.len()) }
+    if n <= stats.min_gap || scene.sensors.len() != 2 || scene.layout != "separate" { return stats }
+    stats.slots = scout_slots(n)
+    let index = Vec.filled(2*n,std.u64.MAX)
+    let cache = empty_scout_cache()
+    let reads = Distributed {}
+    scout_read(scene,stats.slots,mut index,mut cache,mut reads)?
+    stats.scout_reads = reads.image_reads
+    stats.mask_reads = reads.mask_reads
+    let pairs = Vec.new<ScoutPair>()
+    for a in stats.slots {
+        for b in stats.slots {
+            if b >= a+stats.min_gap { pairs.push(ScoutPair { a,b }) }
+        }
+    }
+    stats.pairs = pairs.len()
+    let scores = std.tasks.par_map_dynamic(pairs,8) { p =>
+        [scout_pair(p.a,p.b,false,index,cache),scout_pair(p.a,p.b,true,index,cache)]
+    }
+    let baseline = Vec.filled(n,Vec.new<f64>())
+    let proposals = Vec.new<Proposal>()
+    for i in 0..scores.len() {
+        let pair = pairs[i]
+        let strongest = scores[i][0].score.max(scores[i][1].score)
+        baseline[pair.a].push(strongest)
+        baseline[pair.b].push(strongest)
+        for hit in scores[i] {
+            if hit.score >= 12.0 && hit.matches[0] >= 3 && hit.matches[1] >= 3 && hit.cells[0] >= 2 && hit.cells[1] >= 2 {
+                proposals.push(propose(hit))
+            }
+        }
+    }
+    let floor = Vec.filled(n,0.0f64)
+    for i in stats.slots {
+        if baseline[i].len() >= 3 { floor[i] = 2.0*spatial.adjust.percentile(baseline[i],0.5) }
+    }
+    proposals.retain { p => p.score > floor[p.a].max(floor[p.b]) }
+    proposals.sort_by { p,q =>
+        if p.score != q.score { q.score.cmp(p.score) }
+        else if p.b-p.a != q.b-q.a { (q.b-q.a).cmp(p.b-p.a) }
+        else if p.a != q.a { p.a.cmp(q.a) }
+        else { p.swapped.cmp(q.swapped) }
+    }
+    stats.supported = proposals.len()
+    for p in proposals {
+        if !scout_distinct(p,stats.proposals) { continue }
+        let choice = p.clone()
+        choice.neighbor = scout_neighbor(p,proposals)
+        choice.scout_reads = reads.image_reads
+        stats.proposals.push(move choice)
+        if stats.proposals.len() == 3 { break }
+    }
+    move stats
+}

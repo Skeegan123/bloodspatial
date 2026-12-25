@@ -1,0 +1,328 @@
+namespace bsplat
+
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(bytes)?
+    }
+    spatial.storage.inspection_publish(move file,path)?
+}
+
+@derive(std.Json, Copy)
+priv struct ResultImage { slot: u64, lens: u64, valid: u64, mse: f64 }
+
+@derive(std.Json)
+priv struct Evaluation { model_sha256: str, mse: f64, psnr_db: f64, valid: u64, images: Vec<ResultImage> }
+
+priv struct Preview {
+    slot: u64, lens: u64, valid: u64, rgb: Vec<f32>, target: Vec<f32>
+}
+
+priv fn write_preview(view: Preview, dir: str, masks: str, w: u64, h: u64) -> f64
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let error = squared(view.rgb,view.target)?
+    let pixels = Vec.filled(4*w*h,255u8)
+    let mask = Vec.filled(if masks.is_empty() { 0u64 } else { w*h },0u8)
+    for i in 0..(w*h) {
+        if !masks.is_empty() && view.target[4*i+3] > 0.0 { mask[i] = 255 }
+        for c in 0..3u64 {
+            pixels[4*i+c] = (255.0*std.num.clamp(view.rgb[3*i+c].to_f64(),0.0,1.0)).round().to_u8()
+        }
+    }
+    let png = image.png_encode(image.Image { w:w.to_u32(),h:h.to_u32(),pixels:move pixels }) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot encode rendered view" }
+    }
+    let name = "${view.slot}-${view.lens}.png"
+    save("$dir/$name",png)?
+    if !masks.is_empty() { save("$masks/$name",spatial.storage.mask_png(w,h,mask))? }
+    error
+}
+
+priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [spatial.splat.Gaussian], metal: bool, dir: str, masks: str,
+                 hash: str) -> Evaluation needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+    fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    if !masks.is_empty() { std.sys.Fs.create_dir_mode(masks,0o700)? }
+    let w = data.width
+    let h = data.height
+    let sum = 0.0f64
+    let valid: u64 = 0
+    let images = Vec.new<ResultImage>()
+    let pending = Vec.new<Preview>()
+    let batch = std.num.min(std.num.min(6u64,std.tasks.Tasks.width()),1048576/(w*h))
+    for index in 0..data.eval.len() {
+        let j = data.eval[index]
+        restore(cache,mut data.photos[j])?
+        let p = data.photos[j]
+        let target = expand(p.target,w*h)
+        let rgb = if metal {
+            let rendered = Vec.filled(3*w*h,0.0f32)
+            let _ = device_view(p,data,0.0,[],mut rendered)?
+            move rendered
+        } else {
+            let t = spatial.splat.project_bounded(scene,p.pose,data.cameras[p.lens],w,h,data.capacity)?
+            let r = spatial.splat.raster(t,target,false)?
+            move r.rgb
+        }
+        pending.push(Preview { slot:p.slot,lens:p.lens,valid:p.valid,rgb:move rgb,target:move target })
+        release(mut data.photos[j])
+        if pending.len() < batch && index+1 < data.eval.len() { continue }
+        // Score and encode independently. Accumulate in exposure order.
+        let results = std.tasks.par_map(pending) { view =>
+            let result: Result<f64,str> = try {
+                .Ok(write_preview(view,dir,masks,w,h)?)
+            } catch {
+                spatial.storage.Invalid { message } => .Err(move message),
+                std.sys.IoError { path,kind } => .Err("Could not write $path ($kind)"),
+            }
+            move result
+        }
+        for k in 0..pending.len() {
+            let view = pending[k]
+            let error = match results[k] {
+                .Ok(value) => value,
+                .Err(message) => fail spatial.storage.Invalid { message:message.clone() },
+            }
+            sum += error
+            valid += view.valid
+            images.push(ResultImage { slot:view.slot,lens:view.lens,valid:view.valid,mse:error/(3*view.valid).to_f64() })
+        }
+        pending.clear()
+    }
+    let mse = sum/(3*valid).to_f64()
+    let psnr_db = -10.0*std.num.max(1e-16,mse).ln()/10.0f64.ln()
+    std.sys.Stdio.eprintln("held out ${images.len()} images, MSE $mse, $psnr_db dB")
+    Evaluation { model_sha256:hash.clone(),mse,psnr_db,valid,images:move images }
+}
+
+@derive(std.Json, Copy)
+priv struct Timing {
+    input_ms: f64 = 0.0, seeds_ms: f64 = 0.0, photos_ms: f64 = 0.0, device_ms: f64 = 0.0
+    initial_ms: f64 = 0.0, training_ms: f64 = 0.0, final_ms: f64 = 0.0
+}
+
+priv fn ms(start: u64) -> f64 { (std.perf.now_ns()-start).to_f64()/1000000.0 }
+
+priv fn write_geometry(mut w: std.json.Writer, surface: bool, width: u64, height: u64, density: Density) {
+    w.field("geometry",true)
+    w.field("surface",surface)
+    w.field("geometry_policy",if surface { "surface_v1" } else { "nearest_v1" })
+    w.field("range_filter",if surface { "connected_rgb" } else { "nearest_square" })
+    w.field("range_radius",if surface { reach(width,height) } else { nearest_radius(width,height) })
+    w.field("rays_per_seed_limit",RAYS_PER_SEED)
+    w.field("free_space_weight",2.0f64)
+    w.field("uncovered_weight",if surface { 0.24f64 } else { 0.12f64 })
+    w.field("measured_uncovered_weight",if surface { 0.36f64 } else { 0.12f64 })
+    w.field("behind_surface_weight",if surface { 0.12f64 } else { 0.0f64 })
+    if !density.rounds.is_empty() {
+        w.field("split_violation_weight",if surface { 0.5f64 } else { 0.0f64 })
+        w.field("disputed_splat_windows",density.disputed)
+        w.field("disputed_recycled",density.disputed_recycled)
+    }
+}
+
+priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, metal: bool, count: u64,
+               log: [Step], density: Density, initial: Option<Evaluation>, result: Evaluation, start: u64, timing: Timing, supports: u64, planes: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("format","bloodsplat")
+    w.field("version",1u64)
+    w.field("action",o.action)
+    let structural = o.detail && !density.rounds.is_empty()
+    w.field("loss",if structural { "rgb_charbonnier_dssim" } else if o.detail { "rgb_charbonnier" } else { "rgb_mse" })
+    if structural { w.field("dssim_weight",0.2f64) }
+    w.field("metric","rgb_mse")
+    w.field("detail",o.detail)
+    if o.geometry {
+        write_geometry(mut w,o.surface,data.width,data.height,density)
+        w.field("supported_seeds",supports)
+        w.field("planar_seeds",planes)
+        let rays = 0u64
+        let accepted = 0u64
+        let samples = 0u64
+        for photo in data.photos {
+            rays += photo.range_counts.measured
+            accepted += photo.range_counts.accepted
+            samples += photo.range_counts.samples
+        }
+        w.field("measured_rays",rays)
+        w.field("accepted_scheduled_rays",accepted)
+        w.field("range_samples_before_overlap",samples)
+    }
+    if o.detail { w.field("charbonnier_epsilon",0.04f64) }
+    w.field("holdout_scope","photometric only")
+    w.field("size",o.size)
+    w.field("backend_requested",o.backend)
+    w.field("working_buffer_bytes",data.estimate)
+    w.field("reference_limit",spatial.splat.reference_budget(data.width,data.height,data.capacity))
+    w.field("cache_bytes",data.cache_bytes)
+    w.field("cache_mib",o.cache_mib)
+    w.field("temporary_target_bytes",data.spill_bytes)
+    w.field("decode_batch",data.batch)
+    w.field("timing",timing)
+    w.field("output_budgeted_bytes",data.export_bytes)
+    w.field("revision",p.revision)
+    w.field("revision_sha256",p.record_hash)
+    w.field("capture_sha256",p.capture)
+    w.field("constraints_sha256",p.constraints)
+    w.field("solution_sha256",p.solution)
+    w.field("width",data.width)
+    w.field("height",data.height)
+    w.field("backend",if metal { "metal" } else { "cpu" })
+    w.field("seed",o.seed)
+    w.field("steps",log.len)
+    w.field("limit",o.limit)
+    let (n,links) = p.source.size()
+    w.field("active",count)
+    w.field("max_splats",data.capacity)
+    w.field("initial_active",if o.action == "train" { std.num.min(n,o.limit) } else { count })
+    w.key("density")
+    w.begin_array()
+    for row in density.rounds { w.value(row) }
+    w.end_array()
+    w.field("landmarks",n)
+    w.field("observations",links)
+    w.field("memory_mib",o.memory_mib)
+    w.field("output_mib",o.output_mib)
+    w.field("holdout",o.holdout)
+    w.field("offset",o.offset)
+    w.field("holdout_width",o.holdout_width)
+    w.field("train_views",data.train.len())
+    w.field("eval_views",data.eval.len())
+    w.field("unregistered_views",p.samples.len()-data.photos.len())
+    w.key("photographs")
+    w.begin_array()
+    for photo in data.photos {
+        let sample = p.samples[photo.slot*data.cameras.len()+photo.lens]
+        w.begin_object()
+        w.field("slot",photo.slot)
+        w.field("lens",photo.lens)
+        w.field("id",sample.id)
+        w.field("image_sha256",sample.hash)
+        w.field("mask_sha256",sample.mask)
+        w.field("valid",photo.valid)
+        if o.geometry { w.field("measured_rays",photo.range_counts.measured) }
+        w.field("held_out",withheld(o,photo.slot))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("training")
+    w.begin_array()
+    for row in log { w.value(row) }
+    w.end_array()
+    w.field("initial",initial)
+    w.field("final",result)
+    w.field("elapsed_ms",(std.perf.now_ns()-start).to_f64()/1000000.0)
+    w.end_object()
+    w.finish()
+}
+
+priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+    fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let p = spatial.storage.photographs(o.project,o.revision)?
+    let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
+    let _ = spatial.storage.inspection_destination(p.original,dest)?
+    spatial.storage.check_dir(std.path.parent(dest) ?? "")?
+    let poses = p.source.poses()?
+    let (n,_) = p.source.size()
+    let count = std.num.min(n,o.limit)
+    spatial.storage.require(count > 0,"No saved landmarks")?
+    let data = load(p,poses,o,count)?
+    let timing = Timing { input_ms:ms(start) }
+    let phase = std.perf.now_ns()
+    let trusted = Vec.new<bool>()
+    let scene = seeds(mut p.source,poses,mut data,count,o,mut trusted)?
+    if o.detail {
+        spatial.splat.adapt_spacing(mut scene)
+        for g in mut scene { g.logit = -0.70 }
+    }
+    let patches = if o.geometry { spatial.splat.surfaces(mut scene,trusted)? } else { Vec.new<spatial.splat.Surface>() }
+    let supports = 0u64
+    let planes = 0u64
+    for i in 0..patches.len() {
+        if trusted[i] { supports += 1 }
+        if patches[i].band > 0.0 { planes += 1 }
+    }
+    timing.seeds_ms = ms(phase)
+    phase = std.perf.now_ns()
+    let cache = open_cache(std.path.parent(dest) ?? "",data.may_spill)?
+    defer close_cache(move cache)
+    prepare(mut data,cache,p,poses)?
+    timing.photos_ms = ms(phase)
+    phase = std.perf.now_ns()
+    let metal = o.backend != "cpu" && Device.probe(if o.surface { 1u32 } else { 0u32 }) == 1
+    spatial.storage.require(metal || o.backend != "metal","Metal not available")?
+    timing.device_ms = ms(phase)
+    phase = std.perf.now_ns()
+    std.sys.Stdio.eprintln("${data.train.len()} train, ${data.eval.len()} held out, ${scene.len()} seeds")
+    let trained = 0u64
+    let initial: Option<Evaluation> = .None
+    let log = Vec.new<Step>()
+    let density = Density {}
+    let masks = "$dest/masks"
+    let ply = if o.model is .Some(path) {
+        spatial.storage.read_file(spatial.storage.absolute(path)?,BYTES*data.capacity+1024)?
+    } else {
+        let initial_hash = {
+            let raw = encode(scene,p.record_hash)?
+            scene = []
+            scene = decode(raw,p.record_hash,count)?
+            std.sys.Fs.create_dir_mode(dest,0o700)?
+            save("$dest/initial.ply",raw)?
+            spatial.storage.digest(raw)
+        }
+        if metal {
+            upload_training(scene,data,o)?
+            if o.geometry { upload_surfaces(patches)? }
+        }
+        initial = .Some(evaluate(mut data,cache,scene,metal,"$dest/initial",masks,initial_hash)?)
+        masks = ""
+        timing.initial_ms = ms(phase)
+        phase = std.perf.now_ns()
+        let (steps,active) = train(mut scene,mut data,cache,o,metal,mut density,mut patches)?
+        log = move steps
+        for j in data.train { data.photos[j].target = Target {} }
+        if o.geometry {
+            for photo in mut data.photos { finish_ranges(mut photo) }
+        }
+        if metal {
+            spatial.storage.require(Device.finish(active.to_u32()) == 1,"Cannot finish Metal training")?
+            trained = active
+        }
+        timing.training_ms = ms(phase)
+        phase = std.perf.now_ns()
+        let changed = for item in log { if item.updated > 0 { break true } } else { false }
+        spatial.storage.require(changed,"No Gaussian received a training update")?
+        if metal { std.bytes.Bytes.new() } else { encode(scene,p.record_hash)? }
+    }
+    scene = []
+    let (result,final_count) = if metal && o.model.is_none() {
+        let scored = score_export(mut data,cache,trained,p.record_hash,dest)?
+        (move scored,trained)
+    } else {
+        let (hash,active) = {
+            let model = if metal { decode_model(ply,p.record_hash,data.capacity)? } else {
+                scene = decode(ply,p.record_hash,data.capacity)?
+                Vec.new<f32>()
+            }
+            let digest = spatial.storage.digest(ply)
+            if o.model.is_some() {
+                ply = std.bytes.Bytes.new()
+                std.sys.Fs.create_dir_mode(dest,0o700)?
+            }
+            if metal { upload_model(model,data,0)? }
+            (move digest,if metal { model.len()/16 } else { scene.len() })
+        }
+        let scored = evaluate(mut data,cache,scene,metal,"$dest/final",masks,hash)?
+        (move scored,active)
+    }
+    timing.final_ms = ms(phase)
+    let text = report(o,p,data,metal,final_count,log,density,initial,result,start,timing,supports,planes)
+    // The final model only becomes visible after all scored images have
+    // been published. An interrupted directory has no completion record.
+    if !metal && o.model.is_none() { save("$dest/model.ply",ply)? }
+    save("$dest/run.json",text)?
+    std.sys.Stdio.write_out("$dest/run.json\n")?
+}

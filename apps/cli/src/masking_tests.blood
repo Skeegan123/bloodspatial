@@ -1,0 +1,80 @@
+namespace bsfm
+
+test "Vision threshold and padding use distinct segmentation and working grids" {
+    let zero = padded_mask(vision_mask(2,1,[63,64]),4,.Some(0))
+    let one = padded_mask(vision_mask(2,1,[63,64]),4,.Some(1))
+    let auto = padded_mask(vision_mask(2,1,[63,64]),4,.None)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let i = 4*y+x
+            assert zero[i] == if x < 2 { 255 } else { 0 }
+            assert one[i] == if x < 1 { 255 } else { 0 }
+            assert auto[i] == 0
+        }
+    }
+    // (0,0) falls between working samples when shrinking a larger prediction.
+    let scores = Vec.filled(25,0u8)
+    scores[0] = 255
+    assert padded_mask(vision_mask(5,5,move scores),2,.Some(1)) == Vec.filled(4,255u8)
+}
+
+test "square dilation of grayscale SAM masks agrees with clipped windows" {
+    let pixels = [((i*17+5)%83).to_u8() for i in 0..49u64]
+    for radius in [0u64,1,3,6,128] {
+        let grid = MaskPlane { w:7,h:7,pixels:pixels.clone() }
+        let got = padded_mask(move grid,7,.Some(radius))
+        for y in 0..7u64 {
+            for x in 0..7u64 {
+                let expected = 255u8
+                for j in y.saturating_sub(radius)..std.num.min(7u64,y+radius+1) {
+                    for i in x.saturating_sub(radius)..std.num.min(7u64,x+radius+1) {
+                        expected = std.num.min(expected,pixels[j*7+i])
+                    }
+                }
+                assert got[y*7+x] == expected
+            }
+        }
+    }
+}
+
+test "SAM rejects reordered, truncated and repeated frame associations" {
+    assert sam_name(23,false) == "frame_00023.png"
+    assert sam_order("frame 0: 000000.png -- kept 81%\nframe 1: 000001.png\n",2)
+    assert !sam_order("frame 0: 000001.png\nframe 1: 000000.png\n",2)
+    assert !sam_order("frame 0: 000000.png\n",2)
+    assert !sam_order("frame 0: 000000.png\nframe 0: 000000.png\n",2)
+}
+
+test "generated grayscale masks cannot replace an existing edit" {
+    provide { std.sys.MemFs } {
+        let job = MaskJob { dir:"frames",mode:"balanced",side:2,padding:.Some(0) }
+        std.sys.Fs.make_dir_all("frames/masks")?
+        save_mask(job,"left.png",vision_mask(2,2,[0,64,255,63]))?
+        assert (try save_mask(job,"left.png",vision_mask(2,2,[0,0,0,0]))).is_err()
+        let png = std.sys.Fs.read("frames/masks/left.png")?
+        assert png[24] == 8 && png[25] == 0
+        let expected: Vec<u8> = [255,0,0,255]
+        assert spatial.storage.mask_pixels(png,2,2)? == expected
+    }
+}
+
+test "X5 seam directions ignore baseline and project into both rims only" {
+    let specs = [SensorSpec {
+        model:"mei",fx:200.0,fy:200.0,xi:2.0,cx:160.0,cy:160.0,max_angle_deg:96.0,
+        d:Vec.filled(13,0.0),t:[0.0,0.0,(i.to_f64()-0.5)*0.04]
+    } for i in 0..2u64]
+    specs[1].r = [-1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,-1.0]
+    let pair = seam_cameras(specs,320)?
+    let right = seam_pixel(pair,spatial.geometry.v(1.0,0.0,0.0))
+    assert right.source == 160*320+260 && right.targets[0] == 160*320+260 && right.targets[1] == 160*320+60
+    let back = seam_pixel(pair,spatial.geometry.v(0.0,0.0,-1.0))
+    assert back.source == 480*320+160 && back.targets[0] == std.u32.MAX && back.targets[1] == std.u32.MAX
+    let front = seam_pixel(pair,spatial.geometry.v(0.0,0.0,1.0))
+    assert front.source == 160*320+160 && front.targets[0] == std.u32.MAX && front.targets[1] == std.u32.MAX
+    let native = [MaskPlane { w:320,h:320,pixels:Vec.filled(320*320,255u8) } for _ in 0..2u64]
+    merge_seam([right,front,back],[0,0,0],mut native)
+    assert native[0].pixels[160*320+260] == 0 && native[1].pixels[160*320+60] == 0
+    assert native[0].pixels[160*320+160] == 255 && native[1].pixels[160*320+160] == 255
+    specs[1].r[8] = 1.0
+    assert (try seam_cameras(specs,320)).is_err()
+}

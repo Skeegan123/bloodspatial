@@ -1,0 +1,177 @@
+namespace spatial.adjust
+
+/// Endpoints within one already measured metric span. R takes A-rig axes
+/// to B-rig axes. The unit direction points from lens A to lens B in A
+/// axes. Both lens origins are local to their own rigs, in metres.
+@derive(Copy)
+pub struct ReturnLine {
+    pub a: u64, pub b: u64, pub r: spatial.geometry.M3, pub direction: spatial.geometry.V3
+    pub origin_a: spatial.geometry.V3, pub origin_b: spatial.geometry.V3
+}
+
+@derive(Copy,std.Json)
+pub struct ReturnScore {
+    pub line_m: f64, pub line_p90_m: f64, pub cycle_m: f64, pub angle_deg: f64, pub angle_p90_deg: f64
+    pub reversed: u64
+}
+
+@derive(std.Json)
+pub struct ReturnReport {
+    pub status: str = "invalid span", pub accepted: bool = false
+    pub training: u64 = 0, pub reserved: u64 = 0, pub supported_training: u64 = 0, pub supported_reserved: u64 = 0
+    pub original: Option<ReturnScore> = .None, pub candidate: Option<ReturnScore> = .None
+    pub max_yaw_rad: f64 = 0.0, pub peak_rate: f64 = 0.0, pub peak_step_fraction: f64 = 0.0
+    pub max_displacement_m: f64 = 0.0
+    pub passage_count: u64 = 0, pub refits: u64 = 0, pub max_refits: u64 = 24, pub max_fit_ns: u64 = 20000000000
+    pub pooled_original: Option<ReturnScore> = .None, pub pooled_withheld: Option<ReturnScore> = .None
+    pub passages: Vec<ReturnPassage> = []
+}
+
+@derive(Copy)
+priv struct Crossing { index: u64, line: ReturnLine, yaw: f64, distance: f64 = 0.0 }
+
+priv fn lens_center(p: spatial.geometry.Pose, o: spatial.geometry.V3) -> spatial.geometry.V3 {
+    p.center().add(p.r.transpose().apply(o))
+}
+
+priv fn return_delta(poses: [spatial.geometry.Pose], e: ReturnLine) -> spatial.geometry.V3 {
+    lens_center(poses[e.b],e.origin_b).sub(lens_center(poses[e.a],e.origin_a))
+}
+
+// The local legs within two passages and the two measured bearings
+// should close a quadrilateral. Solve beta*v - alpha*u = late - early.
+// Neither range comes from the distance between the predicted visits.
+priv fn corroborate_lines(poses: [spatial.geometry.Pose], times: [f64], up: spatial.geometry.V3,
+                          edges: [Crossing]) -> Vec<Crossing> {
+    let out = Vec.new<Crossing>()
+    for e in edges {
+        let a = e.line
+        let u = poses[a.a].r.transpose().apply(a.direction)
+        let best = 0.04
+        let range = 0.0
+        for other in edges {
+            let b = other.line
+            if a.a == b.a || a.b == b.b || (times[a.a]-times[b.a]).abs() > 12.0 ||
+               (times[a.b]-times[b.b]).abs() > 12.0 || (e.yaw-other.yaw).abs() > 0.025 { continue }
+            let v = poses[b.a].r.transpose().apply(b.direction)
+            let dot = u.dot(v)
+            let det = 1.0-dot*dot
+            if det <= best { continue }
+            let early = lens_center(poses[b.a],b.origin_a).sub(lens_center(poses[a.a],a.origin_a))
+            let late = lens_center(poses[b.b],b.origin_b).sub(lens_center(poses[a.b],a.origin_b))
+            if early.norm() < 0.2 || late.norm() < 0.2 { continue }
+            let q = spatial.geometry.exp_rotation(up.scale(0.5*(e.yaw+other.yaw)))
+            let d = q.apply(late).sub(early)
+            let alpha = (dot*v.dot(d)-u.dot(d))/det
+            let beta = (v.dot(d)-dot*u.dot(d))/det
+            if !(alpha > 0.03 && alpha < 6.0 && beta > 0.03 && beta < 6.0) { continue }
+            let gap = v.scale(beta).sub(u.scale(alpha)).sub(d).norm()
+            if gap > 0.08+0.025*(early.norm()+late.norm()) { continue }
+            best = det
+            range = alpha
+        }
+        if range > 0.0 { out.push(Crossing { index:e.index,line:a,yaw:e.yaw,distance:range }) }
+    }
+    move out
+}
+
+priv struct ReturnErrors {
+    miss: Vec<f64> = [], cycles: Vec<f64> = [], angles: Vec<f64> = [], reversed: u64 = 0
+}
+
+priv fn return_errors(poses: [spatial.geometry.Pose], edges: [Crossing]) -> ReturnErrors {
+    let miss = Vec.new<f64>()
+    let cycles = Vec.new<f64>()
+    let angles = Vec.new<f64>()
+    let reversed = 0u64
+    for e in edges {
+        let l = e.line
+        let d = poses[l.a].r.apply(return_delta(poses,l))
+        let along = l.direction.dot(d)
+        if along <= 0.0 { reversed += 1 }
+        miss.push(d.sub(l.direction.scale(std.num.max(0.0,along))).norm())
+        cycles.push(d.sub(l.direction.scale(e.distance)).norm())
+        let r = poses[l.b].r.transpose().mul(l.r).mul(poses[l.a].r)
+        angles.push(spatial.geometry.log_rotation(r).norm()*180.0/std.f64.PI)
+    }
+    ReturnErrors { miss:move miss,cycles:move cycles,angles:move angles,reversed }
+}
+
+priv fn return_summary(e: ReturnErrors) -> ReturnScore {
+    ReturnScore { line_m:percentile(e.miss,0.5),line_p90_m:percentile(e.miss,0.9),cycle_m:percentile(e.cycles,0.5),
+                  angle_deg:percentile(e.angles,0.5),angle_p90_deg:percentile(e.angles,0.9),reversed:e.reversed }
+}
+
+priv fn return_score(poses: [spatial.geometry.Pose], edges: [Crossing]) -> ReturnScore {
+    return_summary(return_errors(poses,edges))
+}
+
+priv fn separated(poses: [spatial.geometry.Pose], edges: [Crossing]) -> bool {
+    if edges.len < 4 { return false }
+    for e in edges {
+        if poses[e.line.a].center().sub(poses[edges[0].line.a].center()).norm() > 2.0 &&
+           poses[e.line.b].center().sub(poses[edges[0].line.b].center()).norm() > 2.0 { return true }
+    }
+    false
+}
+
+/// Only accepted solutions contain poses. The caller must supply a single
+/// continuous metric span, world-to-rig poses, shutter times in seconds,
+/// and the same gravity axis used for stabilization. Exposure folds are
+/// fixed by the source clock before matching. No held ray enters the fit.
+pub fn close_returns(poses: [spatial.geometry.Pose], times: [f64], up: spatial.geometry.V3,
+                      lines: [ReturnLine], mut report: ReturnReport) -> Vec<spatial.geometry.Pose> {
+    let started = std.perf.now_ns()
+    report = ReturnReport {}
+    if poses.len < 2 || poses.len > 131072 || poses.len != times.len || !valid_poses(poses) || lines.len > 1024 ||
+       !((up.norm()-1.0).abs() < 1e-5 && times[0] >= 0.0 && times[times.len-1] < 2048.0) { return [] }
+    let arc: Vec<f64> = [0.0]
+    for i in 1..poses.len {
+        let dt = times[i]-times[i-1]
+        let ds = poses[i].center().sub(poses[i-1].center()).norm()
+        if !(dt > 0.0 && dt <= 1.0 && ds.is_finite()) { return [] }
+        arc.push(arc[i-1]+ds)
+    }
+    let fit = Vec.new<Crossing>()
+    let held = Vec.new<Crossing>()
+    let used = Vec.filled(poses.len,false)
+    report.status = "invalid or overlapping support"
+    for index in 0..lines.len {
+        let l = lines[index]
+        if l.a >= l.b || l.b >= poses.len || used[l.a] || used[l.b] ||
+           !spatial.geometry.valid_rotation(l.r) || !l.origin_a.finite() || !l.origin_b.finite() ||
+           !((l.direction.norm()-1.0).abs() < 1e-6) { return [] }
+        let fold = times[l.a].floor().to_u64()%2
+        if times[l.b].floor().to_u64()%2 != fold || times[l.b]-times[l.a] < 60.0 { return [] }
+        used[l.a] = true
+        used[l.b] = true
+        let d = spatial.geometry.log_rotation(poses[l.b].r.transpose().mul(l.r).mul(poses[l.a].r))
+        let yaw = -up.dot(d)
+        if !(yaw.abs() < 0.25 && d.add(up.scale(yaw)).norm() < 0.035) { continue }
+        let edge = Crossing { index,line:l,yaw }
+        if fold == 0 { fit.push(edge) } else { held.push(edge) }
+    }
+    report.training = fit.len()
+    report.reserved = held.len()
+    let training = corroborate_lines(poses,times,up,fit)
+    let checks = corroborate_lines(poses,times,up,held)
+    report.supported_training = training.len()
+    report.supported_reserved = checks.len()
+    report.status = "insufficient corroborated lines"
+    if training.len() < 6 || !separated(poses,training) || !separated(poses,checks) { return [] }
+    report.status = "invalid solve or inconsistent local motion"
+    let candidate = correct_returns(poses,times,arc,up,training,mut report)
+    if candidate.len() != poses.len || !valid_poses(candidate) { return [] }
+    let before = return_score(poses,checks)
+    let after = return_score(candidate,checks)
+    report.original = .Some(before)
+    report.candidate = .Some(after)
+    report.status = "held return geometry did not improve"
+    if !(after.line_m < 0.95*before.line_m && after.line_p90_m <= before.line_p90_m &&
+         after.angle_deg < before.angle_deg && after.angle_p90_deg <= before.angle_p90_deg &&
+         after.cycle_m < before.cycle_m && after.reversed == 0) { return [] }
+    if !passage_check(poses,times,arc,up,training,checks,started,mut report) { return [] }
+    report.status = "supported by held lines and withheld passages"
+    report.accepted = true
+    move candidate
+}

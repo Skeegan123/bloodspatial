@@ -1,0 +1,597 @@
+# Calibrated 360° rig comparisons
+
+Run from the repository root. This harness measures reconstruction from prepared
+lens images through a saved sparse model. It leaves video demuxing, image
+extraction, mask generation, camera fitting, scoring and viewer packing outside
+the timer. Use [the capture instructions](../README.md#insta360-x5) to prepare
+your own data. No private capture, correspondence archive or solver is bundled.
+
+The scripts never import the application. They run the native `bsfm` executable
+and read projects, reports and external models with their own small readers.
+A copy of this directory next to `bin/bsfm` is enough to run everything except the
+few commands under `tools/evaluate/`. Links into `docs/` need the full checkout.
+`project_reader.py` takes a shared lock and never writes to a project. Close
+Studio and other commands using that project first. Reading a damaged object fails.
+Two scripts supply inputs without private media. `room.py` renders a known room, and
+`external_model.py` rewrites a solved project in Spirula's file format to check the
+comparison readers. Such a copy is no evidence about Spirula itself.
+
+## Experiment storage
+
+Keep projects in [`$HOME/BloodSpatial/Projects`](../docs/project-storage.md). Use
+`$HOME/BloodSpatial/Experiments` for fresh benchmark outputs. In older examples
+below, substitute a new experiment directory for each output prefix `runs/`.
+Keep original inputs separate. On macOS and Linux the standard-library helper
+shows current usage and plans a reservation without writing anything by default.
+
+~~~sh
+python3 benchmarks/experiments.py
+python3 benchmarks/experiments.py doorway-01 --reserve-gib 2
+study=$(python3 benchmarks/experiments.py doorway-01 --reserve-gib 2 --create) || exit 1
+python3 benchmarks/room.py --prefix 24 --clock --generate "$study/frames"
+python3 benchmarks/walk_replay.py "$study/frames" "$study/replay" --binary bin/bsfm
+~~~
+
+Use a new name for each experiment. Reserve the estimated peak including
+preparation, retries, temporary files and exports. The defaults allow 32 GiB
+across experiments and leave 80 GiB free on the volume. Set `--budget-gib`
+and `--keep-free-gib` consistently for a different machine. Creation takes a
+directory lock, checks both limits and refuses an existing name. It prints
+only the new directory path to standard output. Pass fresh child paths to solvers.
+
+Each directory counts against the budget for as long as it exists. The charge
+is the greater of its `.reserve-gib` amount and its current logical file sizes.
+Hard links count once within each experiment. Shared files across experiments
+count in each, and filesystem clones may use less physical space. Unreserved
+entries also count. The free-space check allows for unused reservations.
+This is a preflight check. It cannot stop a running process from writing more.
+
+Review usage after every run, including failures. Keep the small measurements,
+settings and replay instructions. Before retiring a directory manually, verify
+any [projects](../docs/project-storage.md) and comparisons you want to retain
+outside it. The helper never deletes, replaces or expires data. If a check fails,
+inspect the saved runs before starting another.
+
+## Harness checks
+
+~~~sh
+python3 benchmarks/test_experiments.py   # budget, competing requests and refusal cases
+python3 benchmarks/test_harness.py       # readers, scorers and a cached lens edit
+python3 benchmarks/check_fusion.py       # fuse and archive 4,097 positions
+~~~
+
+These use `bin/bsfm`. Pass `--binary PATH` to `check_fusion.py`, or set
+`BSFM_BINARY=PATH` for the tests, to use another build. Without an executable the
+native test cases report that they were skipped. The [video selection check](../docs/slam.md#select-before-extraction)
+uses FFmpeg with libx264 to encode two synthetic lens streams. It skips when
+that encoder is unavailable.
+
+To measure X5 preparation separately, use a fresh destination for each run.
+This example uses VideoToolbox and Apple Vision on macOS.
+
+~~~sh
+bin/bsfm x5 inspect "$VIDEO" --step 19 --size 1024
+bin/bsfm x5 prepare "$VIDEO" runs/cold --step 19 --size 1024 \
+  --decoder videotoolbox --mask-mode x5 --mask-padding 14
+bin/bsfm x5 prepare "$VIDEO" runs/replay --step 19 --size 1024 \
+  --decoder videotoolbox --mask-mode x5 --mask-padding 14 --reuse runs/cold
+~~~
+
+Time each preparation from process start through exit. Compare both lenses'
+source timestamps, decoded pixels and binary mask decisions before comparing
+times. Report reuse separately and count shared files once for disk use.
+For a public check without a video, `python3 tools/evaluate/insp.py --compare-raw`
+in a full checkout renders a room and measures camera and wall errors at both X5
+photo resolutions.
+
+For the separate [project storage replay](../docs/phase-6a.md#replay-the-storage-check), use
+`project_replay.py` with the original 256-position house preparation, its INSV and a
+new destination. Build `bsfm.main` first or pass `--binary PATH`. Each timed stage
+runs `bsfm spatial` as a new process. The report records binary size, elapsed time,
+process peak RSS, scratch sampled every 20 ms and retained bytes. Python reads the
+result independently after cache eviction to compare the exact geometry and check
+that editing one lens invalidated only its affected cache entries. Keep this check
+outside the timer. Process peak RSS and simultaneous memory across a process tree
+measure different things.
+
+The expected cache counts follow from the number of positions and a window of 5.
+To replay a rendered walk, use `-` for the video and rely on its synthetic clocks.
+
+~~~sh
+python3 benchmarks/room.py --prefix 24 --clock --generate runs/edit/frames
+cp runs/edit/frames/rig.json runs/edit/frames/source-frames.json runs/edit/
+BLOOD_THREADS=8 bin/bsfm rig runs/edit/rig.json runs/edit/frames runs/edit/result --backend cpu --window 5
+python3 benchmarks/project_replay.py runs/edit - runs/edit-replay
+~~~
+
+For [long-walk scaling and held-out scoring](../docs/phase-6b.md), run
+`python3 benchmarks/walk_replay.py PREPARED OUT --binary bin/bsfm` from the
+repository root. Supply a fresh destination. Each timed step runs the named
+`bsfm spatial` executable. The CPU solve uses all sections. The harness also
+times initialization, queries, verification and export separately. An
+independent reader checks the camera table and every exported observation
+outside the timer. Use `--limit N` for a prefix of the prepared rig, or
+`--no-export` to skip the derived report and its verification. These times
+exclude the earlier frame selection and preparation.
+
+The [6B.2 protocol](../docs/phase-6b2.md) counts all distinct measured positions
+used by targeted selection, including scouting. `walk_replay.py --windows-from`
+can preserve successful source intervals after inserting new frames. Use
+`--loops` for a separate revisit trial. Report selection and failed attempts
+in addition to the final cold replay. Use `walk_density.py ORIGINAL A B` to
+restrict both solutions' track counts to the same original exposures and masks.
+
+For a [full end-to-end benchmark](../docs/phase-6b3.md), run
+`bin/bsfm walk "$VIDEO" runs/trial --step 19 --threads 8 --loops --retries 8`
+in a fresh destination. Count wall time from process launch through exit,
+including frame selection, decoding, masking, failed attempts and publication.
+Record the actual backend, mask and decoder. Keep a run that reuses a prior
+preparation separate from a cold run. The walk's `--limit` counts source
+frames, unlike the prepared replay's limit on rig positions.
+For [performance changes that should preserve geometry](../docs/phase-6b7.md),
+compare the saved array hashes and the frame and mask identities as well as counts.
+Record simultaneous process memory separately from individual high-water marks.
+Keep video, profile, mask settings, sensor settings, binary and machine fixed.
+The [pair comparison](../docs/match-comparison.md) distinguishes matches,
+geometric inliers and observations in the final saved cloud.
+For long X5 captures, [compare with Spirula](../docs/phase-6b4-comparison.md)
+from the original video and separately with identical input images and masks.
+`spirula_walk.py` uses `bsfm x5 inspect` to read the factory calibration and check the
+source clocks. That binary takes no part in the timed reconstruction. The `--video` mode
+also needs FFprobe on `PATH`.
+For repeated visits, check the [long-range match comparison](../docs/phase-6b6-comparison.md).
+Report both the number of connected pairs and the number of distinct landmarks supporting them.
+With a separate reference export, `compare_walks.py --reference-pixels` also
+[predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
+Report the number of eligible landmarks, failed fits and test positions alongside the angles.
+
+For [additions at fixed poses](../docs/phase-6b13.md#replay), verify both projects first.
+Use `bsfm spatial verify PROJECT`. Then run `python3 benchmarks/revisit_score.py PREVIOUS_PROJECT CURRENT_PROJECT` to compare
+detector ownership, predict the opposite visit from each side and withhold original
+measurements on extended tracks. This requires identical inputs, detector keys and cameras.
+
+Two optional native executables inspect saved results without Python. `bmap PROJECT`
+writes the pair and support map as JSON, or as an offline page with `--html FILE`.
+`bpack RUN [--masks DIR]` packs a run for viewing. No benchmark depends on them.
+
+## Run
+
+Use Python 3.10+ on Linux or macOS with NumPy and Pillow. The walk comparisons and
+`room.py` also need SciPy. Comparing either
+external engine also needs SciPy and pycolmap to fit cameras and read the
+exported models. Tested on macOS with Python 3.13, NumPy 2.3.3, Pillow 11.3,
+SciPy 1.16.2, pycolmap and COLMAP 4.2.1, and Spirula 2026.11.12 and 2026.12.15.
+The installed Spirula CLI needs a working GPU device. On macOS its Vulkan
+runtime uses Metal through MoltenVK.
+
+Start with a small contiguous sample. Supply a new destination for every run.
+
+~~~sh
+python3 benchmarks/rig.py --help
+for name in quality match_compare revisit_score spirula_walk; do
+  python3 "benchmarks/test_$name.py"
+done
+python3 benchmarks/rig.py runs/walk/rig.json runs/walk/frames runs/check-01 \
+  --binary bin/bsfm --start 0 --count 16 --threads 8 --timeout 120
+~~~
+
+Compare all engines on the full walk. Use the exact executable paths for your
+machine. Omit `--backend` for a Blood binary predating backend selection.
+
+~~~sh
+python3 benchmarks/rig.py runs/walk/rig.json runs/walk/frames runs/matched-01 \
+  --engines blood colmap spirula --binary bin/bsfm --backend cpu \
+  --colmap "$COLMAP" --spirula "$SPIRULA" --protocol matched --window 5 \
+  --threads 8 --warmup 1 --repeat 3 --label "release, quiet machine"
+~~~
+
+Pass multiple `--binary PATH` or `--backend cpu --backend metal` options to run
+each combination. The backend choices also include `auto` and `vulkan`. A named
+GPU must report accelerated pairs and zero fallbacks. Automatic dispatch may
+choose CPU. To include a CPU-only reference from before backend selection,
+pass `--legacy-cpu bin/phase5` alongside `--binary bin/bsfm --backend cpu`.
+The new build gets the explicit backend. The reference runs once per round
+without that flag. Compare `blood-legacy` and `blood-cpu` in the summary.
+The harness rejects a modern executable in the legacy slot. Additional Blood options use one token per `--extra-arg=TOKEN`.
+Do not override the backend, window or feature cache this way.
+
+The harness checks that Blood ran with the requested thread count. It also
+compares an exact digest of ordered poses, points and lens observations
+across repetitions and backends of each Blood binary, including warmups.
+A mismatch fails the run and leaves both trial directories for inspection.
+The optional Vulkan plugin is recorded separately from executable size.
+
+Inputs use `layout: separate` with two calibrated Mei sensors, explicit
+sensor-from-rig rotations and translations, and 3–256 ordered frames. Each
+frame has a unique name and two native-size PNG filenames. Optional masks
+must cover every image and be binary grayscale PNGs in `frames/masks/` with
+black excluded and white allowed. The harness checks dimensions, hashes the
+selected manifest and media bytes, and copies identical pixels into external
+engine layouts. It never passes an evaluation archive to a solver.
+
+## Freeze additional pose checks
+
+Use the same dependencies as the COLMAP comparison. Build an archive once,
+before tuning, from a full ordered capture. Keep the archive and its working
+directory private. The original images, calibration and optional masks are
+used for matching. No sparse reconstruction is involved in creating it.
+
+~~~sh
+python3 benchmarks/prepare_pairs.py runs/walk/rig.json runs/walk/frames runs/pairs \
+  --colmap "$COLMAP" --threads 8
+python3 benchmarks/rig.py runs/walk/rig.json runs/walk/frames runs/pose-check \
+  --archive runs/pairs/bearings.npz --backend cpu --threads 8 --protocol recommended
+~~~
+
+The generator checks the same lens at offsets 7 and 12. For frames sampled
+every eight positions it checks every lens combination at offsets of 24 or
+more. It fits lens models independently and uses a private COLMAP database.
+Keep only inliers within 450 pixels of each principal point at 1024 pixels
+per side, scaled to the input resolution, with both unit rays' forward
+components above 0.05. Each pair needs 40 surviving matches.
+
+The benchmark checks the image bytes and calibration for the selected range.
+Different masks may be compared against one frozen reference. Legacy archives
+only check image names and sensor order. Look at `archive_binding` in the new
+summaries. Inspect the remaining short and long pair counts after exclusions.
+These visual correspondences favor textured regions, may share COLMAP's
+feature biases, and give no independent measurement of physical scale.
+
+## Inspect saved results
+
+Create a standalone, interactive HTML report from one or more completed
+summaries. Open it locally and choose a measurement. Every suite has its own
+scale, inputs and pairing rules. Hover over a bar with a spread to see its
+minimum and maximum. Times use seconds, process memory and file sizes use
+MiB, and the pose comparison uses degrees.
+
+~~~sh
+python3 benchmarks/report.py --out runs/comparison.html \
+  --suite "Walk · local pairs" runs/matched-01/summary.json \
+  --suite "Known room" runs/room-comparison/summary.json
+~~~
+
+The report uses only the standard library. It embeds the titles you enter
+and numeric aggregates. It omits media, paths, command lines, hashes and the
+original run labels. Choose titles accordingly. Multiple Blood binaries use
+their one-based order from the benchmark command. Keep the private JSON
+summaries for detailed provenance and checking budgets.
+
+For a portable record of the plotted medians and ranges, use the same
+`--suite` arguments with an output name ending in `.json`. The snapshot
+is sufficient to rebuild the chart on a machine without the original data.
+The second command turns that snapshot into an offline report.
+A snapshot omits the input identifiers and
+trial records required by `compare.py`.
+
+~~~sh
+python3 benchmarks/report.py --out runs/comparison.json \
+  --suite "Walk · local pairs" runs/matched-01/summary.json
+python3 benchmarks/report.py --snapshot runs/comparison.json --out runs/recorded.html
+~~~
+
+## Check a change against a budget
+
+Measure a baseline and a candidate in one invocation so that every solver
+is scored on exactly the same pairs. Compare their median results with
+`compare.py`. This example asks for a 5% speedup while preserving strict
+tracks and keeping the long-gap p90 within 5% of the reference. These are
+example allowances for an experiment. Choose costs and tolerances before
+running a change.
+
+~~~sh
+python3 benchmarks/rig.py runs/walk/rig.json runs/walk/frames runs/ab-01 \
+  --binary bin/reference --binary bin/bsfm --backend cpu --threads 8 \
+  --archive runs/walk/bearings.npz --protocol recommended --repeat 3
+python3 benchmarks/compare.py runs/ab-01/summary.json blood-1-cpu blood-2-cpu \
+  --max wall_seconds=0.95x --min strict=1x --max long_p90_deg=1.05x --max masked=0
+~~~
+
+With no bounds the comparison prints all metric names and ratios in JSON.
+A number without `x` is an absolute limit, e.g. `--max rss_mib=750` or
+`--max center_rmse_mm=2`. Exit codes are 0 for success, 1 for missed
+targets and 2 for invalid or incompatible input. Blood comparisons
+also expose shared stage timings in milliseconds. For example, use
+`--max match_ms=0.9x` to check a matcher speedup together with a
+whole-run wall budget. The harness omits mapping and verification
+timings when an older build combined those stages. A budget on an
+unavailable stage fails. The report also offers compatible timings
+under **Blood stages**.
+
+`--candidate-summary`
+accepts a separate summary only for the same host and settings, input
+hashes and evaluation rows. Equal numbers of bearing pairs alone do not
+make two pose scores comparable. A different pairing schedule may require
+a joint run. Review the minimum and maximum timings and trial counts in
+the original summary before attributing a small change to the code.
+
+## Measure against known geometry
+
+The generated six-meter room has two cameras, textured and low-contrast
+surfaces, a closed path and known sensor poses. Use the same options for
+external solvers as on a real capture. The render requires SciPy.
+
+~~~sh
+python3 benchmarks/room.py --generate runs/room
+python3 benchmarks/room.py --truth runs/room-truth.npz
+python3 benchmarks/rig.py runs/room/rig.json runs/room runs/room-comparison \
+  --truth runs/room-truth.npz --backend cpu --window 5
+~~~
+
+For a separate check, add `--variant oblique` to **both** renderer commands
+and choose fresh directories and reference filenames. This changes the path,
+roll, pitch, texture seed, exposure and pixel noise. The original loop and
+the oblique route have different frame names so a mismatched truth file fails.
+Both variants reproduce the pixels of the earlier `tools/evaluate/loop.py` fixture.
+
+To check how the long-walk solver joins sections, render once and replay the
+full loop and an open prefix. The prefix ends about 1.125 m from the start.
+Both inputs cross the 256-position boundary. Use fresh output directories.
+
+~~~sh
+python3 benchmarks/room.py --variant oblique --positions 289 --generate runs/room-long
+for n in 289 257; do
+  python3 benchmarks/walk_replay.py runs/room-long "runs/room-$n" --limit "$n" --loops
+  python3 benchmarks/room.py --variant oblique --positions 289 --prefix "$n" \
+    --score "runs/room-$n/run.json"
+done
+~~~
+
+The scorer fits one similarity to all rig centers. `closure_cm` is the
+reconstructed endpoint separation. `endpoint_error_cm` measures the error in
+the displacement vector against the rendered path, including its direction.
+Check it alongside the position, rotation and surface errors. A small
+endpoint separation alone would reward a false closure on the open route.
+
+`--truth` takes a NumPy archive with ordered `images` (times × lenses),
+world-to-sensor `rotations` (times × lenses × 3 × 3), and world `centers_m`
+(times × lenses × 3). An optional `room_half_extent_m` vector describes an
+axis-aligned box centered at the origin. The harness fits one rotation,
+translation and uniform positive scale to all estimated sensor centers.
+It uses that same transform for camera attitudes and every landmark. The
+reported scale is meters per reconstruction unit. A good aligned result
+alone does not validate the native scale.
+
+`center_rmse_mm` measures the path of the mean sensor center per time.
+`sensor_rmse_mm` also captures errors in the separation of the lenses.
+`endpoint_error_mm` measures error in the displacement from start to end.
+Surface distances are measured to the closest face, edge or corner. Compare
+the median and 90th percentile together with the counts within 1 and 10 cm.
+Use `surface2` for points seen at exactly two times, `surface3` and
+`surface5` for at least three and five times respectively, and
+`surface_strict` for the stricter 0.15° subset of the three-view points.
+The last two groups can overlap. Measure both the count and distance
+before deciding whether a filter earns its loss of coverage. A point on a
+correct surface can score well even if it has the wrong texture association.
+
+## Protocols
+
+| Engine | `--protocol matched` (default) | `--protocol recommended` |
+| --- | --- | --- |
+| Blood | Local window, revisits off | Same window, manifest revisit policy (normally on) |
+| COLMAP CPU | Explicit same-lens pairs | Sequential matcher defaults, including rig expansion and quadratic overlap |
+| Spirula | Sequential overlap, no loop closure or extra rig pairs | Automatic pairing for the installed version or explicit sequential video pairing |
+
+The window counts sampled rig frames. Both lenses use the same time order.
+The matched protocol checks Blood's reported frame pairs, COLMAP's database
+pairs and Spirula's reported sequential policy and pair count. Spirula does
+not expose every attempted pair identity. Recommended runs compare practical
+configurations with different search budgets. Use separate destinations and
+keep the protocol labels with any published numbers.
+
+For ordered video, also try `--protocol recommended --spirula-pairs sequential`.
+This keeps Spirula's own overlap, loop closure and camera refinement settings.
+With loop closure, Spirula can still score all potential image partners
+before matching. Check its logged pairing and count. Include the pairing
+policy with published timings.
+
+Blood uses the native Mei geometry. The external adapters fit one
+THIN_PRISM_FISHEYE camera per sensor on a forward angular grid. A separate
+offset grid checks through 89.9° or the smaller calibrated limit. The harness
+rejects fits above 0.5 px at p95 and records the measured errors. Agreement
+behind that grid remains uncertain. COLMAP fixes the fitted intrinsics. Its
+[rig poses](https://colmap.github.io/rigs.html) are fixed for matched runs
+and refined for recommended runs. Use `--colmap-rig both` to run both choices
+on the same schedule with separate databases. This matters when a scene's
+scale is weakly constrained and the lens spacing is small.
+Spirula starts with the measured relative rotation and zero offset, with axial
+rig refinement and focal adjustment allowed. It uses high quality and a video
+preset where available. Matched runs also disable final principal point and
+extra parameter refinement. Feature extraction, mask sampling, bundle
+adjustment, output files and accelerators still differ. Blood and COLMAP use
+seed 3571. Spirula controls its own stochastic behavior.
+
+## Read the result
+
+Treat only a zero exit and a complete `summary.json` as a comparison. Its
+`results[variant]` contains per-trial records and median, minimum and maximum
+values across measured rounds. The manifest includes executable hashes,
+settings, versions, fixture identifiers and checkout state. The workspace
+toolchain pin describes the checkout. Record binary build flags and revision
+with `--label` when comparing prebuilt binaries.
+
+- Runs are serial. The first variant rotates each round. Warmups are validated
+  and excluded from summaries. Each trial gets fresh solver outputs and
+  feature state. OS file caches and GPU driver caches remain uncontrolled.
+  Keep unrelated workloads idle and use multiple rounds for performance claims.
+- `wall_seconds` sums wall time from launch through exit of each solver stage.
+  `cpu_seconds` sums user and system time. `peak_rss_bytes` is the largest
+  per-stage process RSS from `wait4`, converted from KiB on Linux. This omits
+  separate GPU allocations. `binary_bytes` measures only the executable.
+  Shared libraries, application bundles, model weights and distribution sizes
+  need separate accounting. Blood now reports verification and mapping
+  separately. Phase 5 folded verification into `map_ms`.
+- `tracks3` counts points observed at three or more distinct times. Two lenses
+  at one time count once. Extra observations of the same point in a single
+  lens image are counted in `extra_lens_observations` and never increase
+  temporal support. `median3_deg` and `p95_3_deg` use all observations
+  on those tracks, independently unprojected from measured pixels into the
+  solved cameras. `grid3` counts occupied 32 × 32 pixel cells per lens image.
+  `strict["0.15"]` and `strict["0.30"]` require 2–178° first-to-last parallax
+  and every angular residual below or equal to that limit. `masked` counts
+  observations falling on excluded pixels using floor coordinates. Strict
+  `unmasked` counts tracks without any such hit. Pixels missing from the mask
+  cannot be detected by this audit.
+- Every lens image needs a registered pose, every rig time needs observations
+  and both lenses must contribute across the sequence. A temporarily blank
+  lens is counted in `unsupported_lens_images`. Partial models, a suspect
+  Blood scale, invalid geometry and failed stages abort the comparison.
+- Add `--archive FILE.npz` for fixed, independently matched bearings. `images`
+  lists times × lenses in manifest order. `pairs` indexes that flattened table.
+  `offsets` has one more entry than `pairs` and delimits each pair's rows in `left`
+  and `right`, which hold unit rays in the respective sensor's coordinates.
+  Match independently before tuning and freeze one archive for the full
+  manifest in its original order. A sample uses only pairs inside the selected
+  range. The scorer excludes all lens combinations of each frame pair in the
+  union of measured runs' known training schedules. It reports median and
+  p90 of per-pair median angular Sampson errors for 7–12 and 24+ frame gaps.
+  See [the original sampling method](../docs/phase-4.6.md#reproduce).
+  Automatic Spirula search hides some attempts, so those comparisons carry
+  `pose_evidence: consistency_only_opaque_auto_pairs`. Do not call them
+  held-out. Check the remaining pair counts and archive hashes before comparing
+  separate invocations. Neither these residuals nor point counts establish
+  absolute geometric accuracy or physical scale.
+
+The default timeout is 1,800 seconds per reconstruction across all stages.
+On interruption or timeout the harness kills its active solver process group
+and preserves partial results for diagnosis. Read `failure.json`, the trial's
+`commands.json` and per-stage logs. Fix the cause and use a new directory.
+Keep **all** run artifacts private. They can contain copies of the images,
+masks, local paths, camera poses and point clouds.
+
+## BloodSplat check
+
+Use Python with NumPy, SciPy and Pillow for this independent fixture. Build
+`bsfm` and `bsplat` using the [workspace instructions](../README.md#build).
+Omit `--metal` to exercise CPU alone. With the five checksum-pinned
+[Fountain images](../datasets/fountain-p11.json) in `datasets/local/images`,
+append `--fountain` to include the public control. The harness reads
+local images only and does not fetch them.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py splat-room --reserve-gib 1 --create) || exit 1
+python3 benchmarks/check_splat.py "$study/check" --metal
+~~~
+
+The [check](check_splat.py) creates a 24-position masked room, solves it
+and trains on a fixed split. It compares exact validity maps, per-backend
+model hashes with and without a resident target cache, replayed PNGs,
+parameter updates and independently scored 8-bit images. Test both the
+standard and `--detail` objectives. Require at least 1 dB pooled
+improvement, agreement with the
+floating-point report within 0.03 dB and CPU versus Metal within 0.02 dB.
+The Metal check also exercises a dense tile with 2,053 equal-depth seeds
+and refusal above the tile limit. The harness interrupts its own CPU job
+after the first spilled target is read and verifies that no temporary
+targets, final model or completion record remain. It also attempts a
+changed unsampled image, a pending edit, a damaged PLY, an existing
+destination and undersized budgets. It touches only the
+fixture it creates. See [BloodSplat](../docs/bloodsplat.md) for the
+camera and PLY conventions.
+
+The optional Fountain check halves the images and intrinsics, solves a
+single pinhole-equivalent Mei rig, and scores the fifth image after 32
+steps at 120 × 80. It compares both PLY replays with the original renders,
+then uses synthetic wide footprints at 648 × 432 to exercise the higher
+reference ceiling. Both backends must accept 3,061,800 references and
+refuse 4,374,000.
+
+Append `--adaptive` to check the optional growth path. With `--fountain`
+this also exercises a perspective fit. Start with 1,024 seeds and allow
+1,150 Gaussians at 1,000 steps. Check each update against the pre-step
+active count, require growth at steps 500, 600 and 700 and exact image
+and mask replay. For these longer fits require at least 1 dB improvement
+and CPU versus Metal within 0.25 dB. Check every shuffled epoch in the
+room, the two PLY counts and the smaller-cap and budget refusals. A
+separate synthetic 300,001-vertex PLY exercises the large reader on
+each backend. Its repeated vertices are only a file-format test.
+
+For performance measurements keep the same accepted revision, seed,
+landmark count, image size and split. Use a fresh output directory per
+trial. For the paired 256-position control the training flags are
+`--size 256 --steps 256 --limit 129601 --holdout 8 --offset 4 --seed 3571 --backend metal`.
+Time the whole process, including setup and both scored exports. On macOS
+use `/usr/bin/time -l` to record peak RSS and physical footprint separately.
+Record output bytes and `temporary_target_bytes` as well. Compare per-view
+PSNR and SSIM from saved images using the same masks, with each lens and
+the lowest decile inspected separately. For the standard 256-step control
+require at least 16.70 dB mean PSNR and mean SSIM within 0.005 of 0.54817.
+Repeat at 1,024 steps and at 512 pixels. Report the optional detail mode
+separately because it changes initialization, loss and rates.
+
+For the [adaptive house control](../docs/bloodsplat.md#adaptive-training),
+keep the same 129,601 seeds and 448 training views. Use 15,000 steps at
+1,024 pixels with detail mode on both runs. Add `--max-splats 1000000`
+only for the adaptive run. Compare the same held-out views and report
+the active count, first step at the cap, replacements after reaching it
+and maximum per-image tile references. When comparing with a trainer
+that masks different pixels, use the intersection for all methods and
+report the common pixel count. Keep the native pooled metric separate.
+
+## Translated-view geometry
+
+Use a separate experiment and the same dependencies as the BloodSplat
+check. The [geometry fixture](check_splat_geometry.py) uses no private
+media.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py translated-room --reserve-gib 1 --create) || exit 1
+python3 benchmarks/check_splat_geometry.py "$study/check" --backend metal
+~~~
+
+To test the optional surface constraints, repeat the command in a fresh
+output directory with `--surface`. This changes only the geometry arm.
+Both modes use the same acceptance thresholds. The test checks the
+reported policy, rejects surface training without geometry and rejects
+training flags on replay.
+
+Use `--backend cpu` to run without Metal. The Metal check also compares
+against CPU on the shorter fits. First, divide every camera translation,
+lens baseline and landmark by 16. The mean absolute change in opacity
+logits after eight training steps must be below 0.0001. This catches
+using a squared depth sort key in place of lens distance.
+
+Withhold all photos at positions 8 through 13 in the 24-position room
+and verify that no training step or range sample uses that block. On a
+copy, keep the solved poses, XYZ and seed colors. Replace those 12
+photographs and change the measured
+feature coordinates in just that block. Require identical training
+history and final vertices despite a change in withheld error. This
+tests the trainer after SfM initialization. Require exact mask and PNG
+replay and backend agreement within 0.25 dB. Reject empty or wrapping intervals
+and a fit without enough triangulated landmarks.
+
+For the longer pair, solve the room once. Keep identical photographs,
+seed selection, shuffle, masks and 3,500-step budget. Enable adaptive
+detail training on both, adding `--geometry` on only the second run.
+Fit one similarity from the solved camera centers to the known route.
+Never align a model to the walls. Render the two PLYs independently
+from six pinhole cameras at two positions away from the walk. All
+six use a 96 × 96 image, a 76.8-pixel focal length and pixel centers
+at half-integers. Include centers inside the pinhole frustum, project
+their 3D covariances with a 0.3 pixel² low-pass variance and composite
+out to three standard deviations in center-depth order against black.
+Ray trace the actual room textures at nine subpixel
+samples per pixel for the color reference.
+
+For each pixel compare the forward depth of every contributing center
+to the analytic wall intersection. Weight absolute errors by compositing
+weight and clip each at one metre. Charge the remaining transmittance a
+full metre. Require a 25% reduction in the mean cost, lower opacity
+more than 15 cm in front of the walls and higher translated PSNR. Mean
+uncovered fraction and the fraction of pixels below 80% opacity may
+increase by at most one percentage point. These checks measure
+single-surface room geometry. They make no assumption of a correct
+reference depth for the real house.
+
+For the optional public perspective check, use the solved `pinhole`
+project from the BloodSplat check with `--fountain --adaptive`. Set
+`control` to that check's output directory. Compare the result with
+`fountain-growth-metal` or repeat with `--backend cpu` in a fresh
+destination and compare with `fountain-growth-cpu`.
+
+~~~sh
+bin/bsplat train "$control/pinhole" "$study/fountain-geometry" \
+  --geometry --detail --backend metal --size 120 --limit 1024 \
+  --max-splats 1150 --steps 1000 --seed 3571
+~~~

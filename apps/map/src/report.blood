@@ -1,0 +1,185 @@
+namespace bmap
+
+priv struct Report { data: std.bytes.Bytes, summary: str }
+
+priv fn write_median(mut w: std.json.Writer, m: Option<Baseline>) fails { std.json.Bad } {
+    let .Some(b) = m else { w.null(); return }
+    if b.whole { w.u64(b.twice/2) } else { w.raw(if b.twice%2 == 0 { "${b.twice/2}.0" } else { "${b.twice/2}.5" })? }
+}
+
+priv fn write_summary(mut w: std.json.Writer, s: Support, cuts: Vec<Cut>, rows: [(u64,bool)], revision: u64,
+                      graph: Option<std.json.Cursor>, walk: Option<std.json.Cursor>)
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let empty = 0u64
+    let looped = 0u64
+    for (shared,tagged) in rows {
+        if shared == 0 { empty += 1 }
+        if tagged { looped += 1 }
+    }
+    w.begin_object()
+    w.field_u64("positions",s.positions)
+    w.field_u64("points",s.points)
+    w.field_u64("tracks3",s.tracks3)
+    w.field_u64("attempted_pairs",rows.len)
+    w.field_u64("pairs_without_shared_tracks",empty)
+    w.field_u64("loop_pairs",looped)
+    w.field_u64("max_gap",s.gap)
+    w.field_u64("neighbors_each_side",NEIGHBORS)
+    w.field("weakest",weakest(cuts))
+    w.field("relative_weakest",relative_weakest(cuts))
+    if graph is .Some(g) {
+        let fusion = nested(walk,"fusion")?
+        w.key("track_graph")
+        w.begin_object()
+        w.field_raw("accepted",recorded(.Some(g),"accepted")?)?
+        w.field_raw("reason",recorded(.Some(g),"reason")?)?
+        w.field_raw("merged",recorded(nested(fusion,"graph")?,"merged")?)?
+        w.field_raw("added",recorded(nested(fusion,"extensions")?,"accepted")?)?
+        w.end_object()
+    }
+    w.field_u64("revision",revision)
+    w.end_object()
+}
+
+priv fn write_cuts(mut w: std.json.Writer, s: Support, cuts: Vec<Cut>, joins: Set<u64>, pairs: Attempts, time: Timeline)
+    fails { std.json.Bad } {
+    w.begin_array()
+    for c in cuts {
+        w.begin_object()
+        w.field_u64("cut",c.cut)
+        w.field_u64("crossing",c.crossing)
+        w.field_u64("crossing3",c.crossing3)
+        w.field_u64("local3",c.local3)
+        w.key("nearby_median")
+        write_median(mut w,c.nearby)?
+        w.field("ratio",c.ratio)
+        w.field_bool("join",joins.contains(c.cut))
+        w.field_bool("adjacent_attempted",pairs.index.contains((c.cut-1)*s.positions+c.cut))
+        let at = time.exposures[c.cut]
+        w.field("frame",at.frame)
+        w.field("seconds",at.seconds)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Shared counts describe the final cloud, irrespective of which attempt
+/// produced a match. An absent row gives no pair-level evidence.
+priv fn write_pairs(mut w: std.json.Writer, header: std.json.Cursor, s: Support, pairs: Attempts) -> Vec<(u64,bool)>
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let rows: Vec<(u64,bool)> = []
+    w.begin_array()
+    if header.get_field("pairs")? is .Some(value) {
+        let list = value
+        while list.next_elem()? is .Some(p) {
+            let key = p.field("a")?.as_u64()?*s.positions+p.field("b")?.as_u64()?
+            let long = pair_count(s.multi_view,key)
+            let shared = pair_count(s.two_view,key)+long
+            let tagged = false
+            w.begin_object()
+            for name in ["a","b","candidates","first_candidates","verified_inliers","revisit_links"] {
+                if p.get_field(name)? is .Some(value) { w.field_raw(name,json_text(value)?)? }
+            }
+            if pairs.index.lookup(key) is .Some(at) {
+                tagged = !pairs.labels[at].is_empty()
+                if tagged { w.field("loop_trials",pairs.labels[at]) }
+            }
+            w.field_u64("shared_tracks",shared)
+            w.field_u64("shared3",long)
+            w.end_object()
+            rows.push((shared,tagged))
+        }
+    }
+    w.end_array()
+    move rows
+}
+
+priv fn write_trials(mut w: std.json.Writer, trials: Vec<Trial>) fails { std.json.Bad } {
+    w.begin_array()
+    for t in trials {
+        w.begin_object()
+        w.field_str("id",t.id)
+        w.field("slots",t.slots)
+        w.field_u64("pairs",t.pairs)
+        w.field_raw("crossing",t.crossing)?
+        w.field_raw("strict_crossing",t.strict_crossing)?
+        w.field_raw("verified",t.verified)?
+        w.field_raw("graph_accepted",t.graph_accepted)?
+        w.field_raw("fused",t.fused)?
+        w.field_raw("outside",t.outside)?
+        w.field_raw("reason",t.reason)?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_shared(mut w: std.json.Writer, s: Support, key: u64, total: u64, long: u64) {
+    w.begin_array()
+    for value in [key/s.positions,key%s.positions,total,long] { w.u64(value) }
+    w.end_array()
+}
+
+priv fn write_other_shared(mut w: std.json.Writer, s: Support, pairs: Attempts) {
+    w.begin_array()
+    for key in s.multi_view.keys_view() {
+        if pairs.index.contains(key) { continue }
+        let long = pair_count(s.multi_view,key)
+        write_shared(mut w,s,key,long+pair_count(s.two_view,key),long)
+    }
+    for key in s.two_view.keys_view() {
+        if pairs.index.contains(key) || s.multi_view.contains(key) { continue }
+        write_shared(mut w,s,key,pair_count(s.two_view,key),0)
+    }
+    w.end_array()
+}
+
+/// Join the counted landmarks with the solver's recorded attempts.
+priv fn report(header_text: str, s: Support, time: Timeline, revision: u64) -> Report
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    spatial.storage.require(time.exposures.len() == s.positions,"Exposure count differs from position count")?
+    let header = std.json.Cursor.new(header_text)
+    let walk = header.opt_field("walk")?
+    let pairs = attempts(header,s.positions)?
+    let trials = loop_trials(walk,s.positions,mut pairs)?
+    let joins = Set.new<u64>()
+    add_joins(mut joins,walk)?
+    add_joins(mut joins,nested(walk,"fusion")?)?
+    // An empty object records no graph search.
+    let graph = nested(walk,"track_graph")?
+    if graph is .Some(g) {
+        let probe = g
+        if probe.next_field()?.is_none() { graph = .None }
+    }
+    let blocks = track_blocks(graph,s.positions)?
+    let cuts = measure_cuts(s)
+
+    let listed = std.json.Writer.new()
+    let rows = write_pairs(mut listed,header,s,pairs)?
+    let head = std.json.Writer.new()
+    write_summary(mut head,s,cuts,rows,revision,graph,walk)?
+    let summary = head.finish()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_raw("summary",summary)?
+    w.key("cuts")
+    write_cuts(mut w,s,cuts,joins,pairs,time)?
+    w.field_raw("pairs",listed.finish())?
+    w.key("loop_trials")
+    write_trials(mut w,trials)?
+    w.key("other_shared")
+    write_other_shared(mut w,s,pairs)
+    w.field("track_blocks",blocks)
+    w.key("exposures")
+    w.begin_array()
+    for e in time.exposures {
+        w.begin_array()
+        w.value(e.frame)
+        w.value(e.seconds)
+        w.end_array()
+    }
+    w.end_array()
+    w.field_bool("single_clock",time.single_clock)
+    w.end_object()
+    Report { data:w.finish_bytes(), summary:move summary }
+}

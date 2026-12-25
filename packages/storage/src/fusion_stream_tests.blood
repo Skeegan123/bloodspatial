@@ -1,0 +1,87 @@
+namespace spatial.storage
+
+priv fn drain_count(size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let s = fusion_shard("",7)
+    let n = 0u64
+    loop {
+        let page = read_page<Landmark>(mut s,size)?
+        if page.is_empty() { break }
+        for row in page {
+            require(row.obs[2].feature == n && row.xyz[0] == 0.123456789123,"Row order or precision changed")?
+            n += 1
+        }
+    }
+    n
+}
+
+test "a fused landmark can cross a block at every byte, including its delimiters" {
+    provide { std.sys.MemFs } {
+        let a = archive_record(0)
+        let b = archive_record(1)
+        let text = " [ \n$a, \t$b  ]  "
+        std.sys.write_text("/points-7.json",text)?
+        for n in [1u64,17u64,a.len()+4,1048576u64] { assert drain_count(n)? == 2 }
+        std.sys.write_text("/points-7.json"," \n[  ] \t")?
+        assert drain_count(1)? == 0
+    }
+}
+
+test "fusion rejects bad separators, truncated tails, trailing data and replacements" {
+    provide { std.sys.MemFs } {
+        let a = archive_record(0)
+        for text in ["","[","[]]","[$a,]","[, $a]","[$a,","[$a","[$a $a]","[$a] {}","[{}]","[\"x\"]"] {
+            std.sys.write_text("/points-7.json",text)?
+            let result: Option<u64> = try drain_count(11)
+            assert result.is_none()
+        }
+        let complete = "[$a]"
+        std.sys.write_text("/points-7.json","${complete}x")?
+        let trailing = fusion_shard("",7)
+        assert read_page<Landmark>(mut trailing,complete.len())?.len() == 1
+        let garbage: Option<Vec<Landmark>> = try read_page<Landmark>(mut trailing,11)
+        assert garbage.is_none()
+        let s = fusion_shard("",7)
+        std.sys.write_text("/points-7.json","[$a,$a]")?
+        assert read_page<Landmark>(mut s,17)?.len() == 1
+        let b = archive_record(1)
+        assert a.len() == b.len()
+        std.sys.Fs.write_atomic("/points-7.json","[$a,$b]")?
+        let next: Option<Vec<Landmark>> = try read_page<Landmark>(mut s,17)
+        assert next.is_none()
+    }
+}
+
+test "fusion validates the last shard before extending project history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        std.sys.Fs.make_dir_all("/fused")?
+        for name in ["a0","a1","b0","b1","c0","c1"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":128,"height":128,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+             {"name":"a","images":["a0","a1"]},
+             {"name":"b","images":["b0","b1"]},
+             {"name":"c","images":["c0","c1"]}]}
+            """)?
+        let _ = initialize("/scene",Prepared {rig:"/rig.json",images:"/images"},"",0)?
+        std.sys.write_text("/solver","unchanged")?
+        let job = walk_job("/scene",.None,SolveOptions {binary:"/solver",threads:1})?
+        let header = """
+            {"model":"rig","schema":2,"layout":"separate","registered":3,"pairs":[],"width":256,"height":128,
+             "sensors":[{"model":"mei"},{"model":"mei"}],"views":[
+             {"name":"a","images":["a0","a1"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+             {"name":"b","images":["b0","b1"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+             {"name":"c","images":["c0","c1"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-2,0,0]}]}
+            """
+        let point = archive_record(7)
+        let lineage = r#"{"points":1}"#
+        std.sys.write_text("/fused/points-0.json","[$point]")?
+        std.sys.write_text("/fused/points-1.json","[")?
+        let bad: Option<str> = try save_fusion(job,header.clone(),"/fused",2,lineage)
+        assert bad.is_none()
+        assert open_project("/scene")?.original == job.original
+        std.sys.write_text("/fused/points-1.json","[]")?
+        let _ = save_fusion(job,header.clone(),"/fused",2,lineage)?
+        let now = open_project("/scene")?
+        assert now.index.history.len() == 2 && snapshot(now,1)?.rev.solution.is_some()
+    }
+}

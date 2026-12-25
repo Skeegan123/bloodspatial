@@ -1,0 +1,271 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#define BSPLAT_SHADER(...) @#__VA_ARGS__
+static NSString *const source = @"#include <metal_stdlib>\n"
+#include "project.metal"
+#include "tiles.metal"
+#include "optimize.metal"
+;
+
+// Single synchronous CLI session. Training returns counts and tile errors.
+// Only evaluation returns RGB. Model and Adam stay here between updates.
+static id<MTLDevice> device;
+static id<MTLCommandQueue> queue;
+static id<MTLComputePipelineState> kernels[6];
+static id<MTLBuffer> buffers[17];
+static uint32_t limit, maxActive, seedCount;
+static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots; } shape;
+static bool training;
+static uint32_t stagedRows, reloadedRows;
+
+int bsplat_probe(uint32_t surface) {
+    // A failed session must not expose the last policy or its model.
+    queue=nil;
+    memset(&shape,0,sizeof(shape));
+    limit=maxActive=seedCount=0;
+    training=false;
+    stagedRows=reloadedRows=0;
+    for (unsigned i=0;i<17;i++) buffers[i]=nil;
+    for (unsigned k=0;k<6;k++) kernels[k]=nil;
+    device=nil;
+    if (surface>1) return 0;
+    @autoreleasepool {
+        device = MTLCreateSystemDefaultDevice();
+        if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;
+        NSError *error = nil;
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        // Only compile the requested training objective for this CLI session.
+        options.preprocessorMacros=@{@"BSPLAT_SURFACE":@(surface)};
+        if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
+        NSArray *names = @[@"project",@"scan",@"scatter",@"order",@"tiles",@"optimize"];
+        for (unsigned k=0;k<6;k++) {
+            id<MTLFunction> fn = [library newFunctionWithName:names[k]];
+            kernels[k] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!kernels[k] || kernels[k].threadExecutionWidth!=32) {
+                fprintf(stderr,"BloodSplat Metal initialization failed: %s\n",error.localizedDescription.UTF8String ?: "kernel unavailable");
+                return 0;
+            }
+        }
+        queue=[device newCommandQueue];
+        return queue!=nil;
+    }
+}
+
+static bool reserve(unsigned i, size_t bytes) {
+    if (buffers[i].length < bytes)
+        buffers[i]=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return buffers[i]!=nil;
+}
+
+// A completed view leaves no dependencies on either image buffer.
+// Size these to the phase and format, independent of the camera mask.
+static bool fitImage(unsigned i, size_t bytes) {
+    if (buffers[i].length > bytes) buffers[i]=nil;
+    return reserve(i,bytes);
+}
+
+int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_t cap, const float *model, size_t n) {
+    if (!queue || !w || !h || w>1024 || h>1024 || !model || !n || n%16 || cap>1000000 || n>16*cap) return 0;
+    @autoreleasepool {
+        shape.w=w; shape.h=h; shape.n=(uint32_t)n/16;
+        if (!maxRefs || maxRefs>16000000 || mode>3) return 0;
+        limit=maxRefs;
+        training=mode!=0;
+        shape.robust=mode>1 ? mode-1 : 0;
+        maxActive=training ? cap : shape.n;
+        shape.collect=maxActive>shape.n;
+        shape.geometry=0;
+        unsigned tiles=((w+7)/8)*((h+7)/8);
+        shape.capacity=MIN(limit,MAX(shape.capacity,MAX(1024,4*shape.n)));
+        shape.slots=MIN(shape.capacity,MAX(shape.slots,MAX(1024u,2*shape.n)));
+        if (!reserve(0,64*maxActive) || !reserve(1,48*maxActive) || !reserve(2,4*tiles) || !reserve(3,4*(tiles+1)) ||
+            !reserve(16,training ? 24*maxActive : 24) || !reserve(6,training ? 128*maxActive : 4) || !reserve(7,w*h*16) ||
+            !reserve(8,w*h*12) || !reserve(9,16) || !reserve(14,32) || !reserve(15,4) || !reserve(13,shape.collect ? 16*maxActive : 16)) return 0;
+        // A staged reload has already replaced every row in this buffer.
+        if (model!=buffers[0].contents) memcpy(buffers[0].contents,model,n*4);
+        stagedRows=reloadedRows=0;
+        if (shape.collect) memset(buffers[13].contents,0,16*maxActive);
+        if (training) memset(buffers[6].contents,0,128*shape.n);
+        return 1;
+    }
+}
+
+int bsplat_surfaces(const float *rows, size_t n) {
+    if (!training || !rows || n!=8*shape.n || !reserve(14,32*shape.n)) return 0;
+    // Surface constraints are immutable. The spare color lane carries a
+    // seed index, exactly representable for up to a million Gaussians.
+    seedCount=shape.n;
+    float *model=buffers[0].contents;
+    for (uint32_t i=0;i<seedCount;i++) model[16*i+15]=(float)i;
+    memcpy(buffers[14].contents,rows,n*4);
+    shape.geometry=1;
+    return 1;
+}
+
+// All commands are complete. Retain just the model for the PLY writer.
+// A zero active count prevents any rendering until the reload is complete.
+int bsplat_finish(uint32_t count) {
+    if (!training || !count || count!=shape.n) return 0;
+    stagedRows=count;
+    reloadedRows=0;
+    training=false;
+    shape.n=shape.capacity=shape.slots=shape.collect=0;
+    for (unsigned i=1;i<sizeof buffers/sizeof buffers[0];i++) buffers[i]=nil;
+    return 1;
+}
+
+// The writer may read the same rows twice. Once the staged PLY is decoded,
+// replace each row exactly once in order, restoring evaluation on the last block.
+int bsplat_model_block(uint32_t first,uint32_t upload,float *rows,size_t n) {
+    if (!rows || !n || n%16 || upload>1 || first>=stagedRows || n>16*(stagedRows-first)) return 0;
+    float *model=buffers[0].contents;
+    if (!upload) {
+        if (reloadedRows) return 0;
+        memcpy(rows,model+16*first,n*4);
+        return 1;
+    }
+    if (first!=reloadedRows) return 0;
+    memcpy(model+16*first,rows,n*4);
+    reloadedRows+=(uint32_t)n/16;
+    if (reloadedRows<stagedRows) return 1;
+    return bsplat_load(shape.w,shape.h,0,limit,stagedRows,model,16*stagedRows);
+}
+
+int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
+                const uint32_t *packed, size_t np, uint32_t bits, uint32_t denom, float rate,
+                const float *ranges, size_t countRanges, float *rgb, size_t nr, uint32_t *stats, size_t ns) {
+    unsigned tiles=((shape.w+7)/8)*((shape.h+7)/8), pixels=shape.w*shape.h;
+    if (!shape.n || !camera || nc!=31 || !rgb || nr!=(rate>0 ? tiles : 3*pixels) ||
+        !(rate>=0 && rate<=1) || (rate>0 && !training) || !stats || ns!=2) return 0;
+    if (rate>0 && shape.geometry) {
+        if (!ranges || countRanges!=pixels || !reserve(15,4*pixels)) return 0;
+        memcpy(buffers[15].contents,ranges,4*pixels);
+    } else if (countRanges) return 0;
+    shape.rate=rate;
+    shape.bits=bits;
+    shape.denominator=denom;
+    if (bits) {
+        if (!packed || !(bits==8 || bits==10 || bits==12 || bits==16) || !denom || denom>=(1u<<bits) ||
+            np>4*pixels || np<2*((pixels+31)/32)+1) return 0;
+        uint32_t valid=0;
+        for (unsigned k=0;k<(pixels+31)/32;k++) {
+            if (packed[2*k]!=valid) return 0;
+            valid+=__builtin_popcount(packed[2*k+1]);
+        }
+        if (valid>pixels || np!=2*((pixels+31)/32)+(valid*3*bits+31)/32+1) return 0;
+        // Size for every bin valid, including the trailing lookahead word.
+        unsigned words=2*((pixels+31)/32)+(pixels*3*bits+31)/32+1;
+        if (!fitImage(7,4*MIN(words,4*pixels))) return 0;
+        memcpy(buffers[7].contents,packed,np*4);
+    } else {
+        if (!target || nt!=4*pixels || !fitImage(7,nt*4)) return 0;
+        memcpy(buffers[7].contents,target,nt*4);
+    }
+    // Initial scoring writes RGB. Training only writes one loss per tile.
+    if (!fitImage(8,nr*4)) return 0;
+    // Budget bounding boxes as on CPU. Only the rendered prefix of
+    // each tile needs gradients. Retry either overflow before Adam.
+    for (;;) @autoreleasepool {
+        if (!reserve(4,8*shape.capacity) || !reserve(5,rate>0 ? 36*shape.slots : 36) ||
+            !reserve(12,rate>0 && shape.collect ? 8*shape.slots : 8)) return 0;
+        memset(buffers[9].contents,0,16);
+        memset(buffers[2].contents,0,4*tiles);
+        id<MTLCommandBuffer> cmd=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
+        if (!enc) return 0;
+        for (unsigned i=0;i<10;i++) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+        [enc setBuffer:buffers[12] offset:0 atIndex:12];
+        [enc setBuffer:buffers[13] offset:0 atIndex:13];
+        [enc setBuffer:buffers[14] offset:0 atIndex:14];
+        [enc setBuffer:buffers[15] offset:0 atIndex:15];
+        [enc setBuffer:buffers[16] offset:0 atIndex:16];
+        [enc setBytes:camera length:4*nc atIndex:10];
+        [enc setBytes:&shape length:sizeof(shape) atIndex:11];
+        unsigned groups=(shape.n+127)/128;
+        unsigned count[]={groups,1,groups,tiles,tiles,groups};
+        unsigned width[]={128,32,128,128,32,128};
+        for (unsigned k=0;k<(rate>0 ? 6 : 5);k++) {
+            if (k) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:kernels[k]];
+            [enc dispatchThreadgroups:MTLSizeMake(count[k],1,1) threadsPerThreadgroup:MTLSizeMake(width[k],1,1)];
+        }
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status!=MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"BloodSplat Metal error: %s\n",cmd.error.localizedDescription.UTF8String);
+            return 0;
+        }
+        const uint32_t *result=buffers[9].contents;
+        if (result[2]==2 || result[2]==4) {
+            bool refs=result[2]==2;
+            unsigned need=refs ? result[0] : result[3], ceiling=refs ? limit : shape.capacity;
+            uint32_t *capacity=refs ? &shape.capacity : &shape.slots;
+            if (need<=*capacity || need>ceiling) return refs ? -2 : -1;
+            *capacity=MIN(ceiling,need+MAX(1024u,need/8));
+            if (refs) buffers[4]=nil;
+            else { buffers[5]=nil; buffers[12]=nil; }
+            continue;
+        }
+        if (result[2]) return -1;
+        stats[0]=result[0];
+        stats[1]=result[1];
+        memcpy(rgb,buffers[8].contents,nr*4);
+        return 1;
+    }
+}
+
+// All commands have completed before a window is read. Blood chooses
+// disjoint slots and computes replacement parameters on both backends.
+int bsplat_window(float *metrics, size_t nm, float *logits, size_t n, uint32_t last) {
+    if (!shape.collect || !metrics || !logits || n!=shape.n || nm!=4*n) return 0;
+    memcpy(metrics,buffers[13].contents,nm*4);
+    memset(buffers[13].contents,0,nm*4);
+    const float *model=buffers[0].contents;
+    for (size_t i=0;i<n;i++) logits[i]=model[16*i+3];
+    if (last) {
+        shape.collect=0;
+        // Only dummy bindings remain live after the final density window.
+        buffers[12]=nil;
+        buffers[13]=nil;
+        if (!reserve(12,8) || !reserve(13,16)) return 0;
+    }
+    return 1;
+}
+
+int bsplat_gather(const uint32_t *sources, size_t n, float *rows, size_t nr) {
+    if (!training || !sources || !rows || n>shape.n || nr!=16*n) return 0;
+    const float *model=buffers[0].contents;
+    for (size_t i=0;i<n;i++) {
+        if (sources[i]>=shape.n) return 0;
+        memcpy(rows+16*i,model+16*sources[i],64);
+    }
+    return 1;
+}
+
+int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr, uint32_t active) {
+    if (!training || !slots || !rows || n>maxActive || nr!=16*n || active<shape.n || active>maxActive) return 0;
+    // The Blood planner sends a parent slot followed by its other child.
+    if (n%2) return 0;
+    uint32_t next=shape.n;
+    for (size_t i=0;i<n;i++) {
+        if (slots[i]>next || slots[i]>=active) return 0;
+        if (slots[i]==next) next++;
+    }
+    if (next!=active) return 0;
+    float *model=buffers[0].contents;
+    if (shape.geometry) for (size_t i=0;i<n;i+=2) {
+        if (slots[i]>=shape.n) return 0;
+        float seed=model[16*slots[i]+15];
+        if (!(seed>=0 && seed<seedCount && seed==rows[16*i+15] && seed==rows[16*i+31])) return 0;
+    }
+    uint8_t *moments=buffers[6].contents;
+    for (size_t i=0;i<n;i++) {
+        memcpy(model+16*slots[i],rows+16*i,64);
+        memset(moments+128*slots[i],0,128);
+    }
+    shape.n=active;
+    return 1;
+}

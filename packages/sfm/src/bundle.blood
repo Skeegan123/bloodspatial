@@ -1,0 +1,293 @@
+namespace spatial.sfm
+
+// A measured pixel contributes two residuals with one shared Huber weight.
+priv const HUBER_PX: f64 = 1.5
+
+priv fn bundle_cost(frames: [Frame], tracks: [Track], points: [spatial.geometry.V3],
+                    k: spatial.camera.Pinhole) -> f64 {
+    let cost: f64 = 0.0
+    for i in 0..tracks.len() {
+        for obs in tracks[i].obs {
+            if obs.view_id >= frames.len() { return std.f64.INFINITY }
+            let frame = frames[obs.view_id]
+            if !frame.registered { continue }
+            let .Some(p) = k.project(frame.pose.apply(points[i])) else { return std.f64.INFINITY }
+            let dx = obs.pixel.x - p.x
+            let dy = obs.pixel.y - p.y
+            let d2 = dx*dx + dy*dy
+            cost += if d2 <= HUBER_PX*HUBER_PX { d2 } else { HUBER_PX*(2.0*d2.sqrt()-HUBER_PX) }
+        }
+    }
+    cost
+}
+
+// A left rotation changes the camera-space point q by w × q. Hence the
+// derivative along a pixel gradient g is (q × g, g, Rᵀg) for (w, dt, dX).
+priv struct Derivative {
+    camera: [f64; 6]
+    point: spatial.geometry.V3
+}
+
+priv fn derivative(q: spatial.geometry.V3, rt: spatial.geometry.M3,
+                   g: spatial.geometry.V3) -> Derivative {
+    let w = q.cross(g)
+    Derivative { camera: [w.x, w.y, w.z, g.x, g.y, g.z], point: rt.apply(g) }
+}
+
+priv fn projection_rows(k: spatial.camera.Pinhole, q: spatial.geometry.V3,
+                        r: spatial.geometry.M3) -> (Derivative, Derivative) {
+    let sx = k.fx/q.z
+    let sy = k.fy/q.z
+    let rt = r.transpose()
+    (derivative(q, rt, spatial.geometry.v(sx, 0.0, -sx*q.x/q.z)),
+     derivative(q, rt, spatial.geometry.v(0.0, sy, -sy*q.y/q.z)))
+}
+
+// Each track has a 3×3 normal block C. An unobservable depth should fail
+// before damping disguises the singularity.
+priv fn point_inverse(mut c: spatial.geometry.M3, lambda: f64) -> Option<spatial.geometry.M3> {
+    let trace = c.x.x + c.y.y + c.z.z
+    if c.x.dot(c.y.cross(c.z)) <= 1e-15*trace*trace*trace { return .None }
+    c.x.x *= 1.0 + lambda
+    c.y.y *= 1.0 + lambda
+    c.z.z *= 1.0 + lambda
+    let x = c.y.cross(c.z)
+    let det = c.x.dot(x)
+    if !det.is_finite() || det <= 0.0 { return .None }
+    // The cofactor matrix is symmetric because C is symmetric.
+    .Some(spatial.geometry.M3 {
+        x: x.scale(1.0/det),
+        y: c.z.cross(c.x).scale(1.0/det),
+        z: c.x.cross(c.y).scale(1.0/det)
+    })
+}
+
+// Store the six pose coefficients contiguously for each point axis. The
+// Schur update then reads whole rows without gathering individual triples.
+priv struct CrossBlock { base: u64, x: [f64; 6], y: [f64; 6], z: [f64; 6] }
+
+priv struct Eliminated { end: u64, inverse: spatial.geometry.M3, rhs: spatial.geometry.V3 }
+
+// The perspective and bearing objectives supply two residuals and their
+// derivatives per observation. The Schur solve is independent of the lens.
+priv struct NormalSystem {
+    anchor: u64, lambda: f64, first: u64 = 0, columns: u64, upper: bool = false
+    h: Vec<f64>, rows: Vec<CrossBlock>, blocks: Vec<Eliminated>
+}
+
+priv fn normal_system(n: u64, anchor: u64, lambda: f64, count: u64, points: u64) -> NormalSystem {
+    NormalSystem {
+        anchor, lambda, columns: n, h: Vec.filled(n*n, 0.0f64),
+        rows: Vec.with_capacity(count), blocks: Vec.with_capacity(points)
+    }
+}
+
+priv fn accumulate(mut sys: NormalSystem, mut dc: [f64], mut c: spatial.geometry.M3,
+                   mut rhs: spatial.geometry.V3, view_id: u64, u: Derivative, v: Derivative,
+                   dx: f64, dy: f64, weight: f64) {
+    let x = u.point.scale(weight)
+    let y = v.point.scale(weight)
+    c.x = c.x.add(x.scale(u.point.x)).add(y.scale(v.point.x))
+    c.y = c.y.add(x.scale(u.point.y)).add(y.scale(v.point.y))
+    c.z = c.z.add(x.scale(u.point.z)).add(y.scale(v.point.z))
+    rhs = rhs.add(x.scale(dx)).add(y.scale(dy))
+    if view_id == sys.anchor { return }
+    let base = 6*view_id
+    let cross = CrossBlock { base, x: [0.0; 6], y: [0.0; 6], z: [0.0; 6] }
+    let owned = base >= sys.first && base < sys.first+dc.len()
+    for i in 0..6u64 {
+        let slot = base+i
+        let a = u.camera[i]
+        let b = v.camera[i]
+        cross.x[i] = x.x*a + y.x*b
+        cross.y[i] = x.y*a + y.y*b
+        cross.z[i] = x.z*a + y.z*b
+        if !owned { continue }
+        let row = (slot-sys.first)*sys.columns
+        dc[slot-sys.first] += weight*(a*dx + b*dy)
+        for j in 0..6u64 {
+            sys.h[row+base+j] += weight*(a*u.camera[j] + b*v.camera[j])
+        }
+        sys.h[row+slot] += sys.lambda*weight*(a*a + b*b)
+    }
+    sys.rows.push(move cross)
+}
+
+// Eliminate each point into the small dense camera system A - B C⁻¹ Bᵀ.
+// Keep only the nonzero rows of B for back-substitution.
+priv fn eliminate(mut sys: NormalSystem, mut dc: [f64], start: u64, mut c: spatial.geometry.M3,
+                  rhs: spatial.geometry.V3) -> bool {
+    let .Some(inv) = point_inverse(mut c, sys.lambda) else { return false }
+    for i in start..sys.rows.len() {
+        let base = sys.rows[i].base
+        if base < sys.first || base >= sys.first+dc.len() { continue }
+        let column = sys.rows[i]
+        let left = [rhs; 6]
+        for r in 0..6u64 {
+            left[r] = inv.apply(spatial.geometry.v(column.x[r],column.y[r],column.z[r]))
+            dc[base-sys.first+r] -= left[r].dot(rhs)
+        }
+        for j in start..sys.rows.len() {
+            let col = sys.rows[j].base
+            if sys.upper && col < base { continue }
+            let first = (base-sys.first)*sys.columns + col
+            for r in 0..6u64 {
+                let offset = first + r*sys.columns
+                subtract_cross(mut sys.h[offset..offset+6],left[r],sys.rows[j])
+            }
+        }
+    }
+    sys.blocks.push(Eliminated { end: sys.rows.len(), inverse: inv, rhs })
+    true
+}
+
+@inline(always)
+priv fn subtract_cross(mut row: [f64], left: spatial.geometry.V3, block: CrossBlock) {
+    for k in 0..6u64 {
+        row[k] -= left.x*block.x[k]+left.y*block.y[k]+left.z*block.z[k]
+    }
+}
+
+priv fn solve_normal(mut sys: NormalSystem, mut dc: [f64], mut delta: [spatial.geometry.V3], pattern: [CameraRow]) -> bool {
+    if !solve_cameras(mut sys.h,mut dc,pattern) { return false }
+    recover_points(sys,dc,mut delta)
+    true
+}
+
+priv fn recover_points(sys: NormalSystem, dc: [f64], mut delta: [spatial.geometry.V3]) {
+    let start: u64 = 0
+    for i in 0..sys.blocks.len() {
+        let b = sys.blocks[i].rhs
+        for j in start..sys.blocks[i].end {
+            let base = sys.rows[j].base
+            let c = sys.rows[j]
+            for k in 0..6u64 { b = b.sub(spatial.geometry.v(c.x[k],c.y[k],c.z[k]).scale(dc[base+k])) }
+        }
+        delta[i] = sys.blocks[i].inverse.apply(b)
+        start = sys.blocks[i].end
+    }
+}
+
+priv fn bundle_step(frames: [Frame], tracks: [Track], k: spatial.camera.Pinhole,
+                    anchor: u64, lambda: f64, mut dc: [f64], mut points: [spatial.geometry.V3]) -> bool {
+    let count: u64 = 0
+    for track in tracks { count += track.obs.len() }
+    let sys = normal_system(dc.len(),anchor,lambda,count,tracks.len())
+    let zero = spatial.geometry.v(0.0, 0.0, 0.0)
+    for track in tracks {
+        let start = sys.rows.len()
+        let c = spatial.geometry.M3 { x: zero, y: zero, z: zero }
+        let rhs = zero
+        for obs in track.obs {
+            let frame = frames[obs.view_id]
+            if !frame.registered { continue }
+            let q = frame.pose.apply(track.xyz)
+            let .Some(pixel) = k.project(q) else { return false }
+            let dx = obs.pixel.x - pixel.x
+            let dy = obs.pixel.y - pixel.y
+            let d = (dx*dx + dy*dy).sqrt()
+            let weight = if d <= HUBER_PX { 1.0 } else { HUBER_PX/d }
+            let (u, v) = projection_rows(k, q, frame.pose.r)
+            accumulate(mut sys, mut dc, mut c, mut rhs, obs.view_id, u, v, dx, dy, weight)
+        }
+        if !eliminate(mut sys, mut dc, start, mut c, rhs) { return false }
+    }
+    let n = dc.len()
+    for i in 0..frames.len() {
+        if i == sys.anchor || !frames[i].registered {
+            for j in 0..6u64 { sys.h[(6*i+j)*(n+1)] = 1.0 }
+        }
+    }
+    if !solve_normal(mut sys, mut dc, mut points, []) { return false }
+    for i in 0..tracks.len() { points[i] = tracks[i].xyz.add(points[i]) }
+    true
+}
+
+priv fn perturb_pose(p: spatial.geometry.Pose, step: [f64]) -> spatial.geometry.Pose {
+    let rot = exp_rotation(spatial.geometry.v(step[0], step[1], step[2]))
+    let dt = spatial.geometry.v(step[3], step[4], step[5])
+    spatial.geometry.Pose { r: rot.mul(p.r), t: rot.apply(p.t).add(dt) }
+}
+
+/// Joint robust f64 refinement for small calibrated reconstructions. The
+/// anchor pose and anchor-to-second distance determine the world gauge.
+/// Require positive observed depth and triangulated tracks. Only accepted
+/// steps mutate the input. Return false when no valid solve was obtained.
+pub fn refine(mut frames: Vec<Frame>, mut tracks: Vec<Track>, k: spatial.camera.Pinhole,
+              anchor: u64, second: u64) -> bool {
+    if anchor >= frames.len() || second >= frames.len() || tracks.len() < 5 { return false }
+    if !frames[anchor].registered || !frames[second].registered { return false }
+    let origin = frames[anchor].pose.center()
+    let baseline = frames[second].pose.center().sub(origin).norm()
+    if !baseline.is_finite() || baseline <= 0.0 { return false }
+    let points = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
+    for track in tracks { points.push(track.xyz) }
+    let cost = bundle_cost(frames, tracks, points, k)
+    if !cost.is_finite() { return false }
+    let lambda: f64 = 1e-3
+    let accepted = false
+    for iteration in 0..24u64 {
+        let dc = Vec.filled(6*frames.len(), 0.0f64)
+        if !bundle_step(frames, tracks, k, anchor, lambda, mut dc, mut points) { return accepted }
+        let trial = frames.clone()
+        for i in 0..frames.len() {
+            if i == anchor || !frames[i].registered { continue }
+            trial[i].pose = perturb_pose(frames[i].pose, dc[6*i..6*i+6])
+        }
+        // A single similarity about the fixed center restores the original
+        // baseline without changing any reprojections.
+        let scale = baseline/trial[second].pose.center().sub(origin).norm()
+        if !scale.is_finite() { return accepted }
+        for i in 0..trial.len() {
+            if i == anchor || !trial[i].registered { continue }
+            let pose = trial[i].pose
+            trial[i].pose.t = pose.t.scale(scale).add(pose.r.apply(origin).scale(scale-1.0))
+        }
+        for p in mut points { p = origin.add(p.sub(origin).scale(scale)) }
+        let next = bundle_cost(trial, tracks, points, k)
+        if next > cost {
+            lambda *= 10.0
+            continue
+        }
+        frames = move trial
+        for i in 0..tracks.len() { tracks[i].xyz = points[i] }
+        accepted = true
+        if cost-next <= 1e-9*(1.0+cost) { break }
+        cost = next
+        lambda = std.num.max(1e-10, lambda*0.3)
+    }
+    accepted
+}
+
+/// Once poses have converged, revisit inconsistent tracks with a one-pixel
+/// triangulation tolerance. A bad sample may have pulled the first solution
+/// away from several good measurements. Refit the surviving observations.
+pub fn refine_tracks(mut frames: Vec<Frame>, mut tracks: Vec<Track>, k: spatial.camera.Pinhole,
+                     anchor: u64, second: u64) -> bool {
+    if !refine(mut frames, mut tracks, k, anchor, second) { return false }
+    let filtered = Vec.with_capacity<Track>(tracks.len())
+    let support = Vec.filled(frames.len(), 0u64)
+    let changed = false
+    for track in tracks {
+        let inconsistent = for o in track.obs {
+            if squared_error(k, frames[o.view_id].pose.apply(track.xyz), o.pixel) > 1.0 {
+                break true
+            }
+        } else { false }
+        if inconsistent {
+            changed = true
+            if locate(track.obs, frames, k, 1.0) is .Some(t) { filtered.push(move t) }
+        } else {
+            filtered.push(Track { xyz: track.xyz, obs: track.obs.clone() })
+        }
+    }
+    if !changed { return true }
+    for track in filtered {
+        for o in track.obs { support[o.view_id] += 1 }
+    }
+    for i in 0..frames.len() {
+        if frames[i].registered && support[i] < 8 { return true }
+    }
+    if refine(mut frames, mut filtered, k, anchor, second) { tracks = move filtered }
+    true
+}

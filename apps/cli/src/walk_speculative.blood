@@ -1,0 +1,168 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct EarlyOutcome {
+    route_sha256: str = ""
+    prepared: u64, covered: u64, hashes: Map<str,str>, solves: Vec<SolveLog>, requests: Map<str,RequestRecord>
+}
+
+// Send the exact route the first attempt will use. An empty route,
+// separate decode, precomputed masks or a lossy JSON round trip keeps
+// the existing serial preparation path.
+priv fn early_guidance(plan: Selection, ids: [u64]) -> str fails { std.json.Bad } {
+    if ids.len <= 256 || !plan.single_decode || plan.mask_batches != 0 || plan.candidates <= 64 { return "" }
+    let route = route_for(plan,ids)
+    if route.is_empty() { return "" }
+    let text = std.json.encode(route)
+    if std.json.encode(std.json.decode<Vec<RoutePose>>(text)?) != text { return "" }
+    move text
+}
+
+priv fn early_route(text: str, ids: [u64]) -> Vec<RoutePose> fails { std.json.Bad, spatial.storage.Invalid } {
+    if text.is_empty() { return [] }
+    let route = std.json.decode<Vec<RoutePose>>(text)?
+    x5_require(route.len() == ids.len && std.json.encode(route) == text,"Changed early route encoding")?
+    for i in 0..ids.len {
+        x5_require(route[i].frame == ids[i],"Early route disagrees with exposure order")?
+    }
+    move route
+}
+
+priv fn early_route_matches(expected: str, received: str, used: str) -> bool {
+    if expected != received { return false }
+    if expected.is_empty() { used.is_empty() } else { spatial.storage.digest(expected) == used }
+}
+
+// The worker must see the bytes the producer hashed. Independent project
+// import subsequently checks this whole prefix against the saved capture.
+priv fn early_check_file(path: str, key: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    x5_require(spatial.storage.file_hash(path)? == key,"Early input changed after publication")?
+}
+
+// Linking to the preparing process's masks changes its file stamps.
+// Copy each unique mask into worker scratch, naming it by content exactly
+// as the subsequent independent project import does.
+priv fn speculative_mask(r: Walk, name: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let key = r.early_state.hashes.get("masks/$name") ?? ""
+    x5_require(spatial.storage.valid_key(key),"Missing prepared mask")?
+    let path = "${r.scene.masks}/$key.png"
+    if !std.sys.Fs.exists(path)? {
+        let data = spatial.storage.read_file("${r.job.images}/masks/$name",spatial.storage.IMAGE_LIMIT)?
+        x5_require(spatial.storage.digest(data) == key,"Prepared mask changed")?
+        std.sys.Fs.write_atomic(path,data)?
+    } else if !r.route.is_empty() { early_check_file(path,key)? }
+    "$key.png"
+}
+
+priv fn speculative_ready(mut r: Walk, end: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let first = r.early_state.ready
+    if !early_ready(r.early_dir,end,mut r.early_state)? { return false }
+    x5_require(r.early_state.ready <= r.indices.len(),"Early batch outside the capture")?
+    for i in first..r.early_state.ready {
+        let names = r.rig.frames[i].images
+        for name in names {
+            let hash = r.early_state.hashes.get(name) ?? ""
+            x5_require(spatial.storage.valid_key(hash),"Missing prepared image")?
+            if !r.route.is_empty() { early_check_file("${r.job.images}/$name",hash)? }
+            r.hashes.insert(name.clone(),move hash)
+        }
+        if !r.rig.frames[i].masks.is_empty() {
+            x5_require(r.rig.frames[i].masks == names,"Unexpected X5 mask names")?
+            let masks = [speculative_mask(r,name)? for name in names]
+            r.rig.frames[i].masks = masks.clone()
+            r.scene.frames[i].masks = move masks
+        }
+    }
+    !std.sys.Fs.exists("${r.early_dir}/done")?
+}
+
+priv fn walk_early(dir: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    spatial.storage.check_dir(dir)?
+    x5_require(early_alive(dir)?,"Missing active preparation")?
+    errdefer { let _ = try std.sys.Fs.write_atomic("$dir/failed","") }
+    let input = std.json.decode_bytes<EarlyInput>(x5_bytes("$dir/input.json")?)?
+    let options = std.json.decode<WalkOptions>(input.options)?
+    let o = spatial.storage.SolveOptions { binary:std.sys.Process.self_path()?,threads:options.threads,
+                                            backend:options.backend.clone() }
+    let route = early_route(input.route,input.indices)?
+    if !route.is_empty() { o.detector = "adaptive" }
+    let src = spatial.storage.ProvisionalInput { rig:move input.rig, images:move input.images, lenses:move input.lenses }
+    let job = spatial.storage.provisional_job(dir,move src,o)?
+    let motion = walk_motion(input.source,input.indices,options.step,options.imu)?
+    std.sys.Fs.create_dir_mode("$dir/sections",0o700)?
+    std.sys.Fs.create_dir_mode("$dir/requests",0o700)?
+    let history = History { folder:"$dir/sections" }
+    let r = walk_input(move job,"$dir/requests",o,move history,move motion,true,options.loops,true,"")?
+    x5_require(r.indices == input.indices,"Early plan changed source indices")?
+    r.route = move route
+    r.early_dir = dir.clone()
+    let _ = local_sections(mut r)?
+    x5_require(spatial.storage.file_hash(r.job.binary)? == r.job.hash,"Early solver changed")?
+    // A batch may extend past the last section. Validate every prepared
+    // image, but count only the requested prefix, once across retries.
+    let covered = if r.local.is_empty() { 0u64 } else { r.history.windows[r.local.len()-1].end }
+    let used = if r.route.is_empty() { "" } else { spatial.storage.digest(std.json.encode(r.route)) }
+    let result = EarlyOutcome { route_sha256:move used,prepared:r.early_state.ready,covered,hashes:move r.early_state.hashes,
+        solves:move r.row.solves, requests:move r.history.requests }
+    let report = std.json.encode(result)
+    std.sys.Fs.write_atomic("$dir/result.json",report)?
+    move report
+}
+
+// A new project imports pixels and clocks independently. Validate them
+// and the worker's reports before adopting any entry. The normal solver
+// still regenerates and compares every ordered request against its key.
+priv fn take_early(job: EarlyJob, project: str, mut h: History) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let dir = job.dir
+    spatial.storage.check_dir(dir)?
+    spatial.storage.check_dir(project)?
+    spatial.storage.check_dir(h.folder)?
+    x5_require(h.early.is_empty() && h.requests.is_empty() && std.sys.Fs.exists("$dir/done")?,
+               "Unexpected early import state")?
+    let input = std.json.decode_bytes<EarlyInput>(x5_bytes("$dir/input.json")?)?
+    let result = std.json.decode_bytes<EarlyOutcome>(x5_bytes("$dir/result.json")?)?
+    x5_require(input.options == job.options && early_route_matches(job.route,input.route,result.route_sha256),
+               "Early guidance changed before import")?
+    x5_require(result.covered <= result.prepared && (result.covered == 0) == result.solves.is_empty(),
+               "Invalid early section coverage")?
+    spatial.storage.confirm_provisional(project,input.lenses,result.prepared,result.hashes)?
+    let seen = Set.new<str>()
+    for row in result.solves {
+        let .Some(entry) = result.requests.get_view(row.key) else {
+            fail spatial.storage.Invalid { message:"Missing early section" }
+        }
+        x5_require(spatial.storage.valid_key(row.key) && entry.exit == row.exit && (row.exit == 0 || row.exit == 3) &&
+            row.seconds >= 0.0 && row.seconds.is_finite() && row.reused == !seen.insert(row.key.clone()),
+            "Invalid early section log")?
+    }
+    x5_require(seen.len() == result.requests.len(),"Unrecorded early section")?
+    for key in seen.items_view() {
+        let path = "$dir/sections/$key.json"
+        let hash = spatial.storage.file_hash(path)?
+        let .Some(entry) = result.requests.get_view(key) else {
+            fail spatial.storage.Invalid { message:"Missing early section record" }
+        }
+        x5_require(hash == entry.hash,"Early section changed before import")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str("${h.folder}/$key.json"))?
+    }
+    spatial.storage.check_dir("$dir/cache")?
+    for file in std.sys.Fs.list("$dir/cache")? {
+        let name = file.name
+        x5_require(file.kind == .File && name.len() == 68 && name.ends_with(".bin") &&
+                   std.enc.is_lower_hex(name[0..64]),"Invalid early cache file")?
+    }
+    if std.sys.Fs.exists("$project/cache")? {
+        spatial.storage.check_dir("$project/cache")?
+        x5_require(std.sys.Fs.list("$project/cache")?.is_empty(),"Expected a new project cache")?
+    }
+    std.sys.Fs.rename("$dir/cache","$project/cache")?
+    h.requests = move result.requests
+    h.early = move result.solves
+    result.covered
+}

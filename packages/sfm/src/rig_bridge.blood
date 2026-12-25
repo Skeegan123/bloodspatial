@@ -1,0 +1,128 @@
+namespace spatial.sfm
+
+// Every inserted pose needs support towards both boundaries. As links
+// run strictly forward or backward in time, this also rejects a floating
+// island of otherwise well-tracked frames in the gap.
+priv fn bridge_support(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], fixed: [bool],
+                       tracks: [RigTrack], limit: f64) -> bool {
+    let before = Vec.filled(frames.len(),0u64)
+    let after = Vec.filled(frames.len(),0u64)
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let spread = Vec.filled(frames.len(),spatial.geometry.M3 { x: zero,y: zero,z: zero })
+    for track in tracks {
+        let first = track.obs[0].a
+        let last = track.obs[track.obs.len()-1].a
+        let valid = for l in track.obs {
+            if !(ray_error(rays[l.a][l.b],frames[l.a].pose.apply(track.xyz)) < limit) { break false }
+        } else { true }
+        if !valid { continue }
+        for l in track.obs {
+            if l.a > first { before[l.a] += 1 }
+            if l.a < last { after[l.a] += 1 }
+            let d = rays[l.a][l.b].direction
+            spread[l.a].x = spread[l.a].x.add(d.scale(d.x))
+            spread[l.a].y = spread[l.a].y.add(d.scale(d.y))
+            spread[l.a].z = spread[l.a].z.add(d.scale(d.z))
+        }
+    }
+    let start = frames.len()
+    let baseline = false
+    for i in 0..frames.len() {
+        if !fixed[i] {
+            if before[i] < 8 || after[i] < 8 { return false }
+            // Repeated points or a line through the image make Σ ddᵀ
+            // rank deficient, even if damped normal equations can solve.
+            let s = spread[i]
+            let trace = s.x.x+s.y.y+s.z.z
+            if s.x.dot(s.y.cross(s.z)) <= 1e-10*trace*trace*trace { return false }
+        } else if before[i]+after[i] >= 8 {
+            if start == frames.len() { start = i }
+            if frames[i].pose.center().sub(frames[start].pose.center()).norm() > 1e-10 { baseline = true }
+        }
+    }
+    baseline
+}
+
+/// Locally refine an ordered gap between fixed world-to-rig poses.
+/// Rays use rig-space origins and unit directions. Threshold is radians.
+/// Supply a registered solution in the same gauge as the boundary poses,
+/// with each track in increasing frame order. No changes on failure.
+pub fn refine_bridge(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], fixed: [bool], threshold: f64) -> bool {
+    provide { std.tasks.Tasks.Deterministic } { refine_bridge_parallel(mut model,rays,fixed,threshold) }
+}
+
+/// Same fixed boundary and rejection rules as refine_bridge. Use the
+/// caller's task pool for independent track blocks and camera row bands.
+pub fn refine_bridge_parallel(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], fixed: [bool], threshold: f64)
+    -> bool needs { std.tasks.Tasks } {
+    let n = model.frames.len()
+    if n < 3 || n > 256 || fixed.len() != n || rays.len() != n ||
+       !fixed[0] || !fixed[n-1] || !(threshold > 0.0 && threshold < 0.2) { return false }
+    for frame in model.frames {
+        let r = frame.pose.r
+        if !frame.registered || !frame.pose.t.norm().is_finite() ||
+           !((r.x.norm()-1.0).abs() < 1e-6 && (r.y.norm()-1.0).abs() < 1e-6 &&
+             r.x.dot(r.y).abs() < 1e-6 && r.x.cross(r.y).sub(r.z).norm() < 1e-6) { return false }
+    }
+    let active: Vec<RigTrack> = []
+    let ids: Vec<u64> = []
+    let world: Vec<spatial.geometry.Ray> = []
+    for i in 0..model.tracks.len() {
+        let track = model.tracks[i]
+        if !track.xyz.norm().is_finite() { return false }
+        world.clear()
+        let free = false
+        for j in 0..track.obs.len() {
+            let l = track.obs[j]
+            if l.a >= n || l.b >= rays[l.a].len() || (j > 0 && track.obs[j-1].a >= l.a) { return false }
+            let ray = rays[l.a][l.b]
+            if !ray.origin.norm().is_finite() || !((ray.direction.norm()-1.0).abs() < 1e-6) { return false }
+            if !fixed[l.a] { free = true }
+            world.push(world_ray(model.frames[l.a].pose,ray))
+        }
+        if !free || track.obs.len() < 3 { continue }
+        let xyz = refit_landmark(world,track.xyz,threshold*0.5)
+        let obs: Vec<spatial.vision.Link> = []
+        let first = spatial.geometry.v(0.0,0.0,0.0)
+        let depth = false
+        free = false
+        for j in 0..world.len() {
+            let ray = world[j]
+            if !(ray_error(ray,xyz) < 2.0*threshold) { continue }
+            let d = xyz.sub(ray.origin)
+            if obs.is_empty() { first = d }
+            let c = first.cross(d)
+            if c.dot(c) > 0.0001*first.dot(first)*d.dot(d) { depth = true }
+            if !fixed[track.obs[j].a] { free = true }
+            obs.push(track.obs[j])
+        }
+        if obs.len() < 3 || !depth || !free { continue }
+        active.push(RigTrack { xyz, obs: move obs })
+        ids.push(i)
+    }
+    let frames = model.frames.clone()
+    if !bridge_support(frames,rays,fixed,active,2.0*threshold) { return false }
+    let refined = refine_steps(mut frames,rays,mut active,0,n-1,threshold*0.5,15,fixed,[],[],1e-12,quiet)
+    if !refined { return false }
+    if !bridge_support(frames,rays,fixed,active,threshold) { return false }
+
+    // Commit only after the graph and residual checks. Keep all original
+    // associations, including points omitted from camera refinement.
+    model.frames = move frames
+    let next: u64 = 0
+    for i in 0..model.tracks.len() {
+        if next < ids.len() && i == ids[next] {
+            model.tracks[i].xyz = active[next].xyz
+            next += 1
+            continue
+        }
+        world.clear()
+        for l in model.tracks[i].obs { world.push(world_ray(model.frames[l.a].pose,rays[l.a][l.b])) }
+        if world.len() == 2 {
+            if spatial.geometry.triangulate(world[0],world[1]) is .Some(x) { model.tracks[i].xyz = x }
+        } else {
+            model.tracks[i].xyz = refit_landmark(world,model.tracks[i].xyz,threshold*0.5)
+        }
+    }
+    true
+}

@@ -1,0 +1,318 @@
+namespace spatial.splat
+
+test "splat split preserves the rotated major-axis variance and bounds child footprint" {
+    let g = spot(3.0,0.45)
+    g.log_scale = spatial.geometry.v(-1.8,-0.4,-1.2)
+    g.logit = 1.3
+    let (a,b) = split(g)
+    let axis = g.rotation.axes().row(1)
+    let d = b.center.sub(a.center).scale(0.5)
+    assert d.norm() > 0.1 && axis.cross(d).norm() < 1e-12
+    assert a.center.add(b.center).scale(0.5).sub(g.center).norm() < 1e-12
+    assert (d.dot(d)+(2.0*a.log_scale.y).exp()-(2.0*g.log_scale.y).exp()).abs() < 1e-12
+    assert (a.log_scale.x-g.log_scale.x-0.85f64.ln()).abs() < 1e-12
+    let x = 2.0*((a.log_scale.z-g.log_scale.z)+(a.log_scale.y-g.log_scale.y)).exp()
+    let mass = x*(1.0+(-g.logit).exp())/(1.0+(-a.logit).exp())
+    assert a.logit == b.logit && mass > 0.90 && mass < 1.10
+}
+
+test "splat density rewards supported errors and recycles only stale weak slots at the cap" {
+    let history = histories(100)
+    let data = Vec.filled(400,0.0f32)
+    let logits = Vec.filled(100,0.0f32)
+    let empty = plan(mut history,data,logits,500,100,200)?
+    assert empty.active == 100 && empty.parents.is_empty()
+    for i in 0..20u64 {
+        data[4*i] = (i+1).to_f32()
+        data[4*i+1] = 0.1
+        data[4*i+2] = 3.0
+        data[4*i+3] = 30.0
+    }
+    data[4*19+2] = 1.0
+    logits[18] = -6.0
+    // The most useful supported seed is 17. Occluded slots 50..54 were
+    // repeatedly projected, but 50 is young and 51 still has a useful peak.
+    for i in 50..55u64 { data[4*i+3] = 15.0 }
+    history[50].birth = 450
+    history[51].peak = 0.2
+    let changes = plan(mut history,data,logits,600,100,100)?
+    assert changes.weak == 3 && changes.eligible == 18
+    assert changes.active == 100 && changes.recycled == 2
+    assert changes.parents[0] == 17 && changes.destinations[0] == 52
+    assert changes.parents[1] == 16 && changes.destinations[1] == 53
+    let scene = [spot(2.0,0.4) for _ in 0..100u64]
+    let states = [optimizer(g) for g in scene]
+    for s in mut states { s.b1 = 0.5; s.m[0] = 2.0 }
+    refine(mut scene,mut states,changes)?
+    assert states[17].base == states[52].base && states[17].base < states[15].base
+    assert states[17].b1 == 1.0 && states[52].m[0] == 0.0
+    assert states[15].b1 == 0.5 && states[15].m[0] == 2.0
+    let next = plan(mut history,data,logits,700,100,102)?
+    // Slot 50 has now passed two epochs. The previous children are protected.
+    assert next.active == 102 && next.recycled == 2 && next.parents.len() == 4
+    assert next.destinations[0] == 50 && next.destinations[1] == 54
+    assert next.parents[0] == 15 && next.destinations[3] == 101
+    refine(mut scene,mut states,next)?
+    assert scene.len() == 102 && states.len() == 102
+}
+
+test "splat masked pixels and exact residuals cannot trigger densification" {
+    let t = project([spot(2.0,0.4)],origin(),pinhole(),8,8)?
+    let target = Vec.filled(256,0.0f32)
+    let evidence = Vec.filled(4,0.0f32)
+    let _ = composite(t,target,true,.Squared,mut evidence)?
+    assert evidence[0] == 0.0 && evidence[1] == 0.0 && evidence[2] == 0.0
+    target[4*36+3] = 1.0
+    let color = raster(t,target,false)?
+    for c in 0..3u64 { target[4*36+c] = color.rgb[3*36+c] }
+    for _ in 0..4u64 { let _ = composite(t,target,true,.Charbonnier,mut evidence)? }
+    let history = histories(1)
+    let exact = plan(mut history,evidence,[0.0],500,100,10)?
+    assert exact.parents.is_empty()
+    target[4*36] = 1.0
+    for _ in 0..2u64 { let _ = composite(t,target,true,.Charbonnier,mut evidence)? }
+    let fit = plan(mut history,evidence,[0.0],600,100,10)?
+    assert fit.active == 2 && fit.parents.len() == 1 && fit.destinations[0] == 1
+}
+
+test "splat near-camera footprints protect visible surfaces without earning a split" {
+    let t = project([spot(0.5,0.4)],origin(),pinhole(),128,128)?
+    assert t.indices.len() > 128
+    let target = Vec.filled(4*128*128,0.0f32)
+    target[4*(64*128+64)+3] = 1.0
+    let evidence = Vec.filled(4,0.0f32)
+    for _ in 0..8u64 { let _ = composite(t,target,true,.Squared,mut evidence)? }
+    assert evidence[0] == 0.0 && evidence[1] > 0.1 && evidence[2] == 0.0 && evidence[3] == 8.0
+    let history = histories(1)
+    let stable = plan(mut history,evidence,[0.0],500,100,10)?
+    assert stable.weak == 0 && stable.eligible == 0
+}
+
+test "splat unresolved high-contrast errors cannot split on pixel filtering alone" {
+    let t = project([spot(30.0,0.9)],origin(),pinhole(),8,8)?
+    let target = Vec.filled(256,0.0f32)
+    target[4*36+3] = 1.0
+    let evidence = Vec.filled(4,0.0f32)
+    for _ in 0..3u64 { let _ = composite(t,target,true,.Structural,mut evidence)? }
+    assert evidence[1] > 0.1 && evidence[3] == 3.0
+    assert evidence[0] == 0.0 && evidence[2] == 0.0
+}
+
+test "splat measured free space can reverse a split vote without changing the gradient" {
+    let t = project([spot(2.0,0.4)],origin(),pinhole(),8,8)?
+    let target = Vec.filled(256,0.0f32)
+    for j in 144..148u64 { target[j] = 1.0 }
+    let depth = Vec.filled(64,0.0f32)
+    let clean = Vec.filled(4,0.0f32)
+    let bad = Vec.filled(4,0.0f32)
+    for _ in 0..3u64 {
+        depth[36] = 2.0
+        let _ = composite_ranges(t,target,true,.Squared,depth,mut clean,true)?
+        depth[36] = 3.0
+        let empty = Vec.new<f32>()
+        let a = composite_ranges(t,target,true,.Squared,depth,mut empty,true)?
+        let b = composite_ranges(t,target,true,.Squared,depth,mut bad,true)?
+        assert a.rgb == b.rgb && a.gradient == b.gradient
+    }
+    assert clean[0] > 0.0 && clean[2] == 3.0 && bad[0] < 0.0 && bad[2] == 3.0f32/512.0
+    assert clean[1] == bad[1] && clean[3] == bad[3] && bad[3] == 3.0
+    let mixed = [0.0f32,0.0,498.0,498.0]
+    for _ in 0..2u64 { let _ = composite_ranges(t,target,true,.Squared,depth,mut mixed,true)? }
+    assert mixed[2] == 498.0f32+2.0f32/512.0 && mixed[3] == 500.0
+    let history = histories(1)
+    let invalid: Option<Plan> = try plan(mut history,bad,[0.0],500,100,2)
+    assert invalid.is_none()
+    let a = plan_with_visibility(mut history,bad,[0.0],500,1000,2,true)?
+    assert a.disputed == 1 && a.eligible == 0 && a.weak == 0
+    let b = plan_with_visibility(mut history,clean,[0.0],600,1000,2,true)?
+    assert b.parents.len() == 1
+}
+
+test "splat broad and unresolved footprints can contradict a range but cannot earn hits" {
+    for side in [8u64,128] {
+        let z = if side == 8 { 30.0f64 } else { 0.5 }
+        let t = project([spot(z,0.4)],origin(),pinhole(),side,side)?
+        let i = (side/2)*side+side/2
+        let target = Vec.filled(4*side*side,0.0f32)
+        let depth = Vec.filled(side*side,0.0f32)
+        let e = Vec.filled(4,0.0f32)
+        target[4*i+3] = 1.0
+        let _ = composite_ranges(t,target,true,.Squared,depth,mut e,true)?
+        assert e[0] == 0.0 && e[1] > 0.1 && e[2] == 0.0
+        depth[i] = 2.0f32*z.to_f32()
+        target[4*i+3] = 0.0
+        let _ = composite_ranges(t,target,true,.Squared,depth,mut e,true)?
+        assert e[0] == 0.0 && e[2] == 0.0
+        target[4*i+3] = 1.0
+        for _ in 0..3u64 { let _ = composite_ranges(t,target,true,.Squared,depth,mut e,true)? }
+        assert e[0] < -0.01 && e[2] == 3.0f32/512.0 && e[3] == 5.0
+    }
+}
+
+test "splat clearance on a distant wing or nearly transparent core cannot vote against a wall" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let g = spot(6.0,0.4)
+    g.log_scale = spatial.geometry.v(0.0,0.0,0.0)
+    let depth = Vec.filled(64,12.0f32)
+    for pixel in [33u64,36] {
+        // At pixel 33 squared Mahalanobis distance is 9/1.3.
+        if pixel == 36 { g.logit = -6.0 }
+        let t = project([g.clone()],origin(),camera,8,8)?
+        let target = Vec.filled(256,0.0f32)
+        target[4*pixel+3] = 1.0
+        let e = Vec.filled(4,0.0f32)
+        let _ = composite_ranges(t,target,true,.Squared,depth,mut e,true)?
+        assert e[0] >= 0.0 && e[1] > 0.0 && e[2] == 1.0
+    }
+}
+
+test "splat three disputed windows on a short epoch recycle only old faint supported slots" {
+    let history = histories(100)
+    let data = Vec.filled(400,0.0f32)
+    let logits = Vec.filled(100,-2.0f32)
+    for i in 0..6u64 {
+        data[4*i] = if i == 0 { 0.5 } else { -0.25 }
+        data[4*i+1] = if i == 2 { 0.25 } else { 0.025 }
+        data[4*i+2] = if i == 0 { 2.0 } else { 64.0f32/512.0 }
+        data[4*i+3] = 64.0
+    }
+    data[22] = 13.0f32/512.0
+    logits[3] = -1.0
+    history[4].birth = 400
+    for step in [500u64,600] {
+        let change = plan_with_visibility(mut history,data,logits,step,8,100,true)?
+        assert change.disputed == 4 && change.weak == 0 && change.parents.is_empty()
+    }
+    // 2 has a strong peak, 3 high opacity, 4 is young and 5 could
+    // have seen the same bad photograph in thirteen shuffled epochs.
+    let next = plan_with_visibility(mut history,data,logits,700,8,100,true)?
+    assert next.weak == 1 && next.recycled == 1 && next.disputed_recycled == 1
+    assert next.parents[0] == 0 && next.destinations[0] == 1
+    assert history[5].conflicts == 0.0
+    assert history[1].birth == 700 && history[1].seen == 0 && history[1].conflicts == 0.0
+}
+
+test "splat ordinary staleness takes priority and a gap cannot renew an old dispute" {
+    let history = histories(100)
+    let data = Vec.filled(400,0.0f32)
+    let logits = Vec.filled(100,-2.0f32)
+    data[4] = -0.25
+    data[5] = 0.05
+    data[6] = 3.0f32/512.0
+    data[7] = 8.0
+    for step in [500u64,600] {
+        let _ = plan_with_visibility(mut history,data,logits,step,250,100,true)?
+    }
+    data[0] = 0.25
+    data[1] = 0.1
+    data[2] = 2.0
+    data[3] = 8.0
+    data[11] = 8.0
+    let swap = plan_with_visibility(mut history,data,logits,700,250,100,true)?
+    assert swap.weak == 2 && swap.destinations[0] == 2 && swap.disputed_recycled == 0
+    let empty = Vec.filled(400,0.0f32)
+    let gap = plan_with_visibility(mut history,empty,logits,800,250,100,true)?
+    assert history[1].conflicts > 2.0 && gap.disputed == 0 && gap.weak == 0
+    empty[4] = 0.1
+    empty[5] = 0.05
+    empty[6] = 2.0
+    empty[7] = 8.0
+    for step in [900u64,1000] {
+        let held = plan_with_visibility(mut history,empty,logits,step,250,100,true)?
+        assert held.weak == 0 && held.eligible == 0
+    }
+    let recovered = plan_with_visibility(mut history,empty,logits,1100,250,100,true)?
+    assert recovered.eligible == 1 && recovered.disputed == 0
+}
+
+test "splat one outlier cannot dispute a window and wide conflicts cannot complete a split" {
+    let history = histories(4)
+    let q = 1.0f32/512.0
+    let data = [-0.3f32,0.025,3.0f32+q,8.0,0.3,0.025,1.0f32+2.0f32*q,8.0,
+                -0.3,0.025,2.0f32*q,8.0,-0.3,0.025,2.0f32*q,2.0]
+    history[2].peak = 0.5
+    for step in [500u64,600,700] {
+        let changes = plan_with_visibility(mut history,data,[-2.0,-2.0,-2.0,-2.0],step,1000,5,true)?
+        assert changes.eligible == 0 && changes.disputed == 2 && changes.weak == 0
+    }
+    assert history[0].conflicts == 0.0 && history[1].conflicts == 0.0
+    assert history[2].conflicts > 2.0 && history[2].peak > 0.2
+    assert history[3].conflicts > 2.0 && history[3].seen == 6
+    let h = histories(1)
+    for votes in [2.0f32*q,q/2.0] {
+        let bad: Option<Plan> = try plan_with_visibility(mut h,[-0.2,0.1,votes,1.0],[-2.0],500,10,2,true)
+        assert bad.is_none()
+    }
+}
+
+test "splat consecutive training windows account for both sides of a shuffle boundary" {
+    let h = histories(1)
+    let data = [-0.3f32,0.1,2.0f32/512.0,8.0]
+    for step in [900u64,1000,1100] {
+        let p = plan_with_visibility(mut h,data,[-2.0],step,962,1,true)?
+        if step == 1000 { assert p.disputed == 0 }
+        else { assert p.disputed == 1 }
+        assert p.weak == 0
+    }
+}
+
+// Independent raw-moment form for the red channel of one partial tile.
+priv fn structural_trial(rgb: [f32], target: [f32], at: u64, delta: f64) -> f64 {
+    let n = 0.0f64
+    let x = 0.0f64
+    let y = 0.0f64
+    let xy = 0.0f64
+    let energy = 0.0f64
+    for i in 0..(rgb.len/3) {
+        if target[4*i+3] == 0.0 { continue }
+        let a = rgb[3*i].to_f64()+if i == at { delta } else { 0.0 }
+        let b = target[4*i].to_f64()
+        x += a
+        y += b
+        xy += a*b
+        energy += a*a+b*b
+        n += 1.0
+    }
+    let means = (x*x+y*y)/(n*n)
+    let product = 2.0*x*y/(n*n)
+    let l = (product+0.0001)/(means+0.0001)
+    let s = (2.0*xy/n-product+0.0009)/(energy/n-means+0.0009)
+    0.1*n*(1.0-l*s)
+}
+
+test "splat masked structural loss matches numerical derivatives on a partial tile" {
+    let rgb = Vec.filled(3*42,0.65f32)
+    let target = Vec.filled(4*42,0.65f32)
+    for i in 0..42u64 {
+        rgb[3*i] += (i%7).to_f32()*0.012
+        target[4*i] += (i%5).to_f32()*0.018
+        target[4*i+3] = if i%4 == 0 { 0.0 } else { 1.0 }
+    }
+    let grad = structure(rgb,target,7,6)
+    for i in 0..42u64 {
+        let diff = (structural_trial(rgb,target,i,1e-5)-structural_trial(rgb,target,i,-1e-5))/2e-5
+        assert (diff-grad[3*i].to_f64()).abs() < 1e-5 && grad[3*i+1] == 0.0
+    }
+}
+
+test "splat split ranking breaks equal scores by descending slot even after heapify" {
+    let n = 257u64
+    let history = histories(n)
+    let data = Vec.filled(4*n,0.0f32)
+    for i in 0..n {
+        data[4*i] = if i%7 == 0 { 2.0 } else { 1.0 }
+        data[4*i+1] = 0.2
+        data[4*i+2] = 2.0
+        data[4*i+3] = 2.0
+    }
+    let ranks = Vec.with_capacity<u64>(n+9)
+    let next = plan_reusing(mut history,mut ranks,data,Vec.filled(n,0.0f32),500,100,n+9,false)?
+    assert next.eligible == n && next.parents.len() == 9
+    for i in 0..9u64 { assert next.parents[i] == (252-7*i).to_u32() }
+    // The unselected heap entries from the first window have no votes here.
+    let empty = plan_reusing(mut history,mut ranks,Vec.filled(4*(n+9),0.0f32),
+                             Vec.filled(n+9,0.0f32),600,100,n+18,false)?
+    assert empty.eligible == 0 && empty.parents.is_empty() && empty.active == n+9
+}

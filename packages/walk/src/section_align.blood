@@ -1,0 +1,124 @@
+namespace spatial.walk
+
+priv fn section_controls(local: [Section], anchors: Option<Control>, bridges: [Control], extra: Option<Control>)
+        -> Vec<SectionControl> fails { Invalid } {
+    let controls: Vec<SectionControl> = []
+    if anchors is .Some(a) { controls.push(section_control(local,a,"backbone")?) }
+    for i in 0..bridges.len() { controls.push(section_control(local,bridges[i],"bridge-$i")?) }
+    if extra is .Some(loop_control) { controls.push(section_control(local,loop_control,"loop")?) }
+    move controls
+}
+
+priv fn section_evidence(gauge: str, joins: Vec<SectionJoin>, controls: [SectionControl], has_imu: bool,
+                         priors: [SectionPrior], n: u64, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("gauge",gauge)
+    w.field("joins",joins)
+    w.key("constraints")
+    w.begin_array()
+    for c in controls {
+        w.begin_object()
+        w.field("name",c.name)
+        w.field("accepted",c.sections.len() >= 2)
+        w.field("sections",c.sections)
+        w.field("rejected",c.rejected)
+        w.field_opt("center_drift",c.center_drift)
+        w.field_opt("rotation_drift",c.rotation_drift)
+        w.end_object()
+    }
+    w.end_array()
+    if has_imu {
+        w.key("inertial")
+        w.begin_object()
+        w.field("sections",n)
+        if !reason.is_empty() { w.field("reason",reason) }
+        w.key("observations")
+        w.begin_array()
+        for p in priors {
+            let o = p.observed
+            let g = o.gravity
+            let vector: Vec<f64> = [g.x,g.y,g.z]
+            w.begin_object()
+            w.field("section",p.index)
+            w.field("scale",o.scale)
+            w.field("sigma",o.sigma)
+            w.field("gravity",vector)
+            w.field("samples",o.samples)
+            w.field("excitation",o.excitation)
+            w.field("median_error",o.median_error)
+            w.field("gyro_p95_deg",o.gyro_p95_deg)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Align ordered windows of world-to-rig poses. A sparse control is an
+/// independent solve in its own gauge. Every accepted join is checked again
+/// after fitting and before any shared poses are blended.
+pub fn align(local: [Section], anchors: Option<Control>, bridges: [Control], extra: Option<Control>,
+             motion: Option<spatial.adjust.Motion>) -> Alignment fails { Invalid } {
+    require(!local.is_empty() && local[0].start == 0,"A walk must begin at slot zero")?
+    let chain: Vec<spatial.adjust.Similarity> = [section_identity()]
+    let edges: Vec<SectionEdge> = []
+    let priors: Vec<SectionPrior> = []
+    for i in 0..local.len() {
+        let part = local[i]
+        require(part.views.len() >= 2 && part.views.len() <= 256 && section_valid(part.views),
+                "Invalid measured section $i")?
+        if i > 0 {
+            let prev = local[i-1]
+            let end = prev.start+prev.views.len()
+            require(part.start > prev.start && part.start <= end && end-part.start >= 8 && part.start+part.views.len() > end,
+                    "Sections must progress with at least eight shared poses")?
+            let count = end-part.start
+            let .Some(e) = section_edge(i-1,i,prev.views[prev.views.len()-count..],part.views[0..count]) else {
+                fail Invalid { message:"Rejected join ${i-1}/$i over [${part.start},$end)" }
+            }
+            let next = chain[i-1].compose(e.fit)
+            require(next.scale.is_finite() && next.scale > 0.0 && next.d.finite(),"Invalid chain scale")?
+            chain.push(move next)
+            edges.push(move e)
+        }
+        if motion is .Some(m) {
+            if spatial.adjust.observe_section(part.start,part.views,m) is .Some(o) {
+                priors.push(SectionPrior { index:i,observed:move o })
+            }
+        }
+    }
+    let controls = section_controls(local,anchors,bridges,extra)?
+    let reason = ""
+    let (solution,gauge) = if priors.len() >= std.num.max(2u64,local.len()/2) {
+        section_fit(chain,edges,mut controls,priors) catch {
+            Invalid { message } => {
+                reason = move message
+                controls = section_controls(local,anchors,bridges,extra)?
+                section_fit(chain,edges,mut controls,[])?
+            }
+        }
+    } else {
+        reason = "Insufficient excited sections with consistent gyro measurements"
+        section_fit(chain,edges,mut controls,[])?
+    }
+    let joins: Vec<SectionJoin> = []
+    for e in edges {
+        let .Some(j) = section_check(e,solution[e.left],solution[e.right],local[e.right].start) else {
+            fail Invalid { message:"Rejected global join ${e.left}/${e.right}" }
+        }
+        joins.push(move j)
+    }
+    let poses = section_blend(local,solution,anchors,mut controls)?
+    let active: Vec<Vec<u64>> = []
+    for c in controls {
+        if c.sections.len() >= 2 { active.push(c.sections.clone()) }
+        else { active.push([]) }
+    }
+    Alignment {
+        poses:move poses,transforms:[section_transform(s) for s in solution],controls:move active,
+        evidence:section_evidence(gauge,joins,controls,motion.is_some(),priors,local.len(),reason)
+    }
+}

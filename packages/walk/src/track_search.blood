@@ -1,0 +1,156 @@
+namespace spatial.walk
+
+priv fn track_seconds(start: u64) -> f64 { (std.perf.now_ns()-start).to_f64()*1e-9 }
+
+// Two maxima in each column, and the winning column of each row.
+// Equal matches also occupy second place, so neither can pass the margin.
+priv fn track_scan(row: [f32], mut best: [f32], mut next: [f32]) -> u64 {
+    let score = std.simd.f32x4.splat(-1.0)
+    let j = 0u64
+    while j+4 <= row.len() {
+        let v = std.simd.f32x4.load_slice(row,j)
+        let a = std.simd.f32x4.load_slice(best,j)
+        let b = std.simd.f32x4.load_slice(next,j)
+        b.max(a.min(v)).store_slice(mut next,j)
+        a.max(v).store_slice(mut best,j)
+        score = score.max(v)
+        j += 4
+    }
+    let top = score.reduce_max()
+    while j < row.len() {
+        let v = row[j]
+        next[j] = next[j].max(best[j].min(v))
+        best[j] = best[j].max(v)
+        top = top.max(v)
+        j += 1
+    }
+    for i in 0..row.len() { if row[i] == top { return i } }
+    0
+}
+
+priv fn track_runner(row: [f32], winner: u64) -> f32 {
+    let score = std.simd.f32x4.splat(-1.0)
+    let next = -1.0f32
+    let i = 0u64
+    while i < row.len() {
+        if i+4 <= row.len() && (i > winner || i+4 <= winner) {
+            score = score.max(std.simd.f32x4.load_slice(row,i))
+            i += 4
+        } else {
+            if i != winner { next = next.max(row[i]) }
+            i += 1
+        }
+    }
+    score.reduce_max().max(next)
+}
+
+priv fn track_match(b: TrackBlocks, features: [f32], key: u64, mut scores: [f32]) -> Option<Vec<TrackLink>>
+    needs { blas.cblas.Sys } {
+    let i = key >> 32
+    let j = key & 4294967295
+    let a = b.starts[i]
+    let m = b.sizes[i]
+    let c = b.starts[j]
+    let n = b.sizes[j]
+    if b.frames[c+n-1]-b.frames[a] < 4 { return .Some([]) }
+    if !track_scores(features[a*128..(a+m)*128],features[c*128..(c+n)*128],mut scores) { return .None }
+    let best = Vec.filled(n,-1.0f32)
+    let next = Vec.filled(n,-1.0f32)
+    let winner = Vec.with_capacity<u64>(m)
+    for k in 0..m {
+        winner.push(track_scan(scores[k*n..(k+1)*n],mut best,mut next))
+    }
+    let links: Vec<TrackLink> = []
+    for k in 0..m {
+        let x = winner[k]
+        if scores[k*n+x] != best[x] || b.frames[c+x]-b.frames[a+k] < 4 { continue }
+        let other = track_runner(scores[k*n..(k+1)*n],x)
+        let s = best[x].min(1.0)
+        if s <= other.max(next[x])+1e-6 || other.min(next[x]) < 0.0 { continue }
+        let u = (s-other)/(1.0-other).max(1e-6)
+        let v = (s-next[x])/(1.0-next[x]).max(1e-6)
+        let q = 0.6*u.min(v)+0.4*u.max(v)
+        if q >= 0.18 { links.push(TrackLink {a:b.order[a+k],b:b.order[c+x],score:q.to_f64()}) }
+    }
+    if links.len() > 256 {
+        links.sort_by { u,v => v.score.cmp(u.score) }
+        links.truncate(256)
+    }
+    .Some(move links)
+}
+
+priv fn track_candidates(b: TrackBlocks, features: [f32], mut attempted: Set<u64>, mut stats: TrackSearchStats)
+    -> Vec<TrackLink> needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
+    let start = std.perf.now_ns()
+    stats.tracks = b.order.len()
+    stats.blocks = b.sizes.len()
+    if b.sizes.len() < 2 { return [] }
+    let pairs = track_schedule(features,b,mut stats)?
+    for pair in pairs {
+        let a = b.frames[b.starts[pair>>32]]/4
+        let c = b.frames[b.starts[pair&4294967295]]/4
+        if a != c { let _ = attempted.insert(track_pair_id(a,c)) }
+    }
+    stats.retrieval_seconds = track_seconds(start)
+    let then = std.perf.now_ns()
+    let size = 0u64
+    for k in b.sizes { size = std.num.max(size,k) }
+    let starts = [i*32 for i in 0..((pairs.len()+31)/32)]
+    let chunks = std.tasks.par_map_dynamic(starts,1) { first =>
+        let scores = Vec.filled(size*size,0.0f32)
+        let links: Vec<TrackLink> = []
+        let success = true
+        for key in pairs[first..std.num.min(pairs.len(),first+32)] {
+            let .Some(block) = track_match(b,features,key,mut scores) else { success = false; break }
+            links.append_move(move block)
+        }
+        (success,move links)
+    }
+    let links: Vec<TrackLink> = []
+    for chunk in move chunks {
+        let (success,batch) = move chunk
+        require(success,"Invalid descriptor block dimensions")?
+        links.append_move(move batch)
+    }
+    stats.links = links.len()
+    stats.matching_seconds = track_seconds(then)
+    move links
+}
+
+priv fn track_retrieval(t: TrackSet, folder: str, index: TrackIndex, poses: [spatial.geometry.Pose],
+                        axis: [TrackAxis], kernels: [TrackKernel], mut attempted: Set<u64>, mut stats: TrackSearch)
+    -> Vec<TrackLink> needs { std.sys.Fs, std.tasks.Tasks, blas.cblas.Sys } fails { std.sys.IoError, Invalid } {
+    let start = std.perf.now_ns()
+    let b = track_blocks(t,poses)
+    let (first,second) = {
+        let d = track_descriptors(folder,index,b.order)?
+        let upright = track_candidates(b,d,mut attempted,mut stats.upright)?
+        track_orient(mut d,b.order,axis,poses,kernels)
+        let rotated = track_candidates(b,d,mut attempted,mut stats.oriented)?
+        (move upright,move rotated)
+    }
+    // Give each measured pair its strongest score, in the original order
+    // of the winning matches for deterministic ties in geometric checking.
+    first.append_move(move second)
+    let winner = Map.new<u64,u64>()
+    let keep = Vec.filled(first.len(),true)
+    for i in 0..first.len() {
+        let hit = first[i]
+        let key = (hit.a<<32)|hit.b
+        if winner.lookup(key) is .Some(k) {
+            if first[k].score >= hit.score { keep[i] = false; continue }
+            keep[k] = false
+        }
+        winner.insert(key,i)
+    }
+    let out = 0u64
+    for i in 0..first.len() {
+        if keep[i] { first[out] = first[i]; out += 1 }
+    }
+    first.truncate(out)
+    stats.links = out
+    stats.tracks = b.order.len()
+    stats.block_pairs = attempted.len()
+    stats.seconds = track_seconds(start)
+    move first
+}

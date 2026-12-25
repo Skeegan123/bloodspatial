@@ -1,0 +1,152 @@
+namespace bsfm
+
+priv struct RepairOptions { left: str = "", right: str = "", overlap: u64 = 5 }
+priv struct Components { left: RigReport, right: RigReport, frames: Vec<Capture>, searches: Vec<RigPairRow> = [] }
+
+@derive(std.Json)
+priv struct RepairReport {
+    left_frames: u64, right_frames: u64, inserted_frames: u64, overlap_left: u64, overlap_right: u64
+    reused_poses: u64, reused_points: u64 = 0, replaced_points: u64 = 0
+    local_frames: u64, local_pairs: u64, local_points: u64 = 0
+    left_fit_deg: f64, right_fit_deg: f64, left_center_over_span: f64, right_center_over_span: f64
+    return_frames: u64 = 0, return_cache_hits: u64 = 0, return_pairs: u64 = 0, return_matches: u64 = 0
+    return_adjusted: bool = false, initial_scale: f64 = 1.0
+    right_scale: f64, min_crossing_tracks: u64 = 0
+}
+
+priv struct BoundaryFit { right: spatial.sfm.RigAlignment, summary: RepairReport }
+
+priv fn read_component(dir: str) -> RigReport needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/run.json",512*1024*1024)?
+    std.json.decode_bytes<RigReport>(bytes)?
+}
+
+priv fn copy_previews(src: str, out: str, begin: u64, end: u64, offset: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in begin..end {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$src/view-$i.jpg",256*1024*1024)?
+        write_preview("$out/view-${offset+i}.jpg",bytes.view_of())?
+    }
+}
+
+priv fn saved_pose(v: RigView) -> spatial.geometry.Pose {
+    let r = spatial.geometry.M3 { x: triple(v.r,0), y: triple(v.r,3), z: triple(v.r,6) }
+    spatial.geometry.Pose { r, t: triple(v.t,0) }
+}
+
+// Require complete snapshots in manifest order. Only the overlap is
+// re-decoded. The rest of each saved component is an immutable input.
+priv fn compatible(side: RigReport, input: RigInput, offset: u64) -> bool {
+    let n = side.views.len()
+    if side.schema != 2 || side.model != "rig" || side.suspect_scale || side.raw_tracks || input.raw_tracks ||
+       side.registered != n || side.points.is_empty() || side.layout != input.layout ||
+       side.width != input.width*input.sensors.len() || side.height != input.height ||
+       side.threshold_deg != input.threshold_deg || side.high_detail != input.high_detail ||
+       (input.adaptive ?? side.adaptive) != side.adaptive ||
+       std.json.encode(side.sensors) != std.json.encode(input.sensors) { return false }
+    for i in 0..n {
+        let frame = input.frames[offset+i]
+        let v = side.views[i]
+        if !v.registered || v.feature_key.len() != 64 || v.name != frame.name ||
+           std.json.encode(frame.images) != std.json.encode(v.images) ||
+           std.json.encode(frame.masks) != std.json.encode(v.masks) ||
+           v.r.len() != 9 || v.t.len() != 3 { return false }
+        let p = saved_pose(v)
+        let r = p.r
+        if !(p.t.norm().is_finite() && (r.x.norm()-1.0).abs() < 1e-6 && (r.y.norm()-1.0).abs() < 1e-6 &&
+             r.x.dot(r.y).abs() < 1e-6 && r.x.cross(r.y).sub(r.z).norm() < 1e-6) { return false }
+    }
+    for pair in side.pairs {
+        if pair.a >= pair.b || pair.b >= n { return false }
+    }
+    let used: Set<u64> = Set.new()
+    for point in side.points {
+        if point.xyz.len() != 3 || point.rgb.len() != 3 || point.obs.len() < 2 ||
+           !triple(point.xyz,0).norm().is_finite() { return false }
+        for j in 0..point.obs.len() {
+            let o = point.obs[j]
+            if o.i >= n || o.sensor >= input.sensors.len() || o.feature >= side.views[o.i].features ||
+               o.feature >= 4294967296 || !used.insert(observation_id(o)) ||
+               (j > 0 && point.obs[j-1].i >= o.i) { return false }
+        }
+    }
+    true
+}
+
+priv fn anchor_gap(mut parts: Components, k: u64, input: RigInput, sensors: [spatial.camera.Sensor],
+                   dir: str, cache: str, domain: str, mut fit: spatial.sfm.RigSolution,
+                   rays: [Vec<spatial.geometry.Ray>], report: RigReport, backend: u32, mut extra: MatchStats)
+    -> Option<BoundaryFit> needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, NativeMatcher } {
+    let n = report.views.len()
+    let a = parts.left.views.len()
+    let b = parts.right.views.len()
+    for i in 0..n {
+        if !fit.frames[i].registered {
+            std.sys.Stdio.eprintln("Repair rejected. No connected local solution at ${report.views[i].name}. Try additional frames or widen --overlap.")
+            return .None
+        }
+    }
+    for i in 0..k {
+        if report.views[i].feature_key != parts.left.views[a-k+i].feature_key ||
+           report.views[n-k+i].feature_key != parts.right.views[i].feature_key {
+            std.sys.Stdio.eprintln("Repair rejected. A boundary image or mask changed. Rebuild the affected component.")
+            return .None
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for view in parts.left.views { let _ = seen.insert(view.feature_key.clone()) }
+    for view in parts.right.views { let _ = seen.insert(view.feature_key.clone()) }
+    for i in k..(n-k) {
+        if !seen.insert(report.views[i].feature_key.clone()) {
+            std.sys.Stdio.eprintln("Repair rejected. A restored frame duplicates an existing capture.")
+            return .None
+        }
+    }
+    let moving = [fit.frames[i].pose for i in 0..k]
+    let left = [saved_pose(parts.left.views[a-k+i]) for i in 0..k]
+    let .Some(local) = spatial.sfm.align_overlap(moving,left) else {
+        std.sys.Stdio.eprintln("Repair rejected. The left boundary does not agree on position, orientation and scale.")
+        return .None
+    }
+    let target = [local.pose(fit.frames[i].pose) for i in (n-k)..n]
+    let original = [saved_pose(parts.right.views[i]) for i in 0..k]
+    let .Some(initial) = spatial.sfm.align_overlap(original,target) else {
+        std.sys.Stdio.eprintln("Repair rejected. The right boundary does not agree on position, orientation and scale.")
+        return .None
+    }
+    let summary = RepairReport { left_frames:a, right_frames:b, inserted_frames:n-2*k, overlap_left:k, overlap_right:k,
+        reused_poses:a+b, local_frames:n, local_pairs:report.pairs.len(), left_fit_deg:local.max_angle_deg,
+        right_fit_deg:initial.max_angle_deg, left_center_over_span:local.max_center_over_span,
+        right_center_over_span:initial.max_center_over_span, right_scale:initial.scale, initial_scale:initial.scale }
+    let searches: Vec<RigPairRow> = []
+    let .Some(right) = return_alignment(parts,input,sensors,dir,cache,domain,report.pair_window,move initial,
+                                        original,target,mut searches,mut summary,backend,mut extra) else {
+        std.sys.Stdio.eprintln("Repair rejected. Could not verify return views against the original images and masks.")
+        return .None
+    }
+    parts.searches = move searches
+    summary.right_scale = right.scale
+    summary.right_fit_deg = right.max_angle_deg
+    summary.right_center_over_span = right.max_center_over_span
+    let fixed = Vec.filled(n,true)
+    for i in 0..n {
+        if i < k { fit.frames[i].pose = left[i] }
+        else if i >= n-k { fit.frames[i].pose = right.pose(original[i-(n-k)]) }
+        else {
+            fit.frames[i].pose = local.pose(fit.frames[i].pose)
+            fixed[i] = false
+        }
+    }
+    // Recenter the initial estimate about the first observing lens. Scene
+    // scale changes, but the baseline inside the calibrated rig is fixed.
+    for track in mut fit.tracks {
+        let first = track.obs[0]
+        let sensor = fit.frames[first.a].pose.r.transpose().apply(rays[first.a][first.b].origin)
+        track.xyz = local.point(track.xyz).add(sensor.scale(1.0-local.scale))
+    }
+    if !spatial.sfm.refine_bridge_parallel(mut fit,rays,fixed,report.threshold_deg*std.f64.PI/180.0) {
+        std.sys.Stdio.eprintln("Repair rejected. Insufficient two-sided support for fixed-boundary refinement.")
+        return .None
+    }
+    .Some(BoundaryFit { right:move right, summary:move summary })
+}

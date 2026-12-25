@@ -1,0 +1,96 @@
+namespace bsfm
+
+// The first brush edit on an unmasked rig supplies white sibling masks.
+// Treat those as absent in the lens cache only. Preserve repair identities.
+priv fn unrestricted(mask: [u8]) -> bool {
+    for value in mask {
+        if value < 128 { return false }
+    }
+    true
+}
+
+priv fn rig_feature_key(domain: str, lenses: [LensImage], lens_cache: bool) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(domain)
+    for l in lenses {
+        let n = if lens_cache && unrestricted(l.allowed) { 0u64 } else { l.allowed.len() }
+        hash.update("/${l.image.pixels.len()}/$n/")
+        hash.update(l.image.pixels)
+        hash.update(l.allowed[0..n])
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv struct CachedLinks {
+    pair: spatial.sfm.RigPair, hits: u64 = 0, failures: u64 = 0, stats: MatchStats = MatchStats {}
+}
+
+// Lens-local indices fit in u16 (at most 12,300 detections per sensor).
+priv fn read_links(cache: str, key: str, na: u64, nb: u64) -> Option<Vec<spatial.vision.Link>>
+    needs { std.sys.Fs } {
+    let limit = std.num.min(na,nb)
+    let .Some(bytes) = read_entry(cache,key,4*limit) else { return .None }
+    if bytes.len()%4 != 0 { return .None }
+    let left = Vec.filled(na,false)
+    let right = Vec.filled(nb,false)
+    let links = Vec.with_capacity<spatial.vision.Link>(bytes.len()/4)
+    for k in 0..(bytes.len()/4) {
+        let i = std.bytes.load_u16_le(bytes,4*k).to_u64()
+        let j = std.bytes.load_u16_le(bytes,4*k+2).to_u64()
+        if i >= na || j >= nb || left[i] || right[j] { return .None }
+        left[i] = true
+        right[j] = true
+        links.push(spatial.vision.Link { a:i, b:j })
+    }
+    .Some(move links)
+}
+
+// Store ranked descriptor links before ray filtering or interleaving.
+// Masking a different lens can shift every flattened ray index, and an
+// insertion changes the frame positions used to seed verification.
+priv fn rig_candidates(cache: str, views: [RigView], a: u64, b: u64, left: [Channel], right: [Channel],
+                       backend: u32, roll: bool = false, swap: bool = false)
+    -> CachedLinks needs { std.sys.Fs, NativeMatcher } {
+    let stats = MatchStats {}
+    let hits: u64 = 0
+    let failures: u64 = 0
+    let ranked = Vec.with_capacity<Vec<spatial.vision.Link>>(left.len())
+    for i in 0..left.len() {
+        // Opposite headings exchange matching partners only. Detector
+        // indices and the calibrated rays stay in the original rig order.
+        let j = if swap { 1-i } else { i }
+        let key = ""
+        if !cache.is_empty() {
+            let hash = std.hash.Blake3.new()
+            hash.update("bsfm/lens-links/v1/${views[a].lens_feature_keys[i]}/${views[b].lens_feature_keys[j]}")
+            key = std.enc.hex_32(hash.finish())
+            if read_links(cache,key,left[i].indices.len(),right[j].indices.len()) is .Some(links) {
+                ranked.push(move links)
+                hits += 1
+                continue
+            }
+        }
+        let links = match_descriptors(left[i].features,right[j].features,backend,mut stats)
+        if !cache.is_empty() {
+            let data = Vec.with_capacity<u8>(4*links.len()+32)
+            for l in links {
+                data.push_u16_le(l.a.to_u16())
+                data.push_u16_le(l.b.to_u16())
+            }
+            if !write_entry(cache,key,move data) { failures += 1 }
+        }
+        ranked.push(move links)
+    }
+    // Keep the cache upright. A retry may replace a weak list for this
+    // solve only and must still pass the usual rig and track verification.
+    if roll {
+        for i in 0..left.len() {
+            if ranked[i].len() >= 400 { continue }
+            let j = if swap { 1-i } else { i }
+            let extra = spatial.vision.match_roll(left[i].features,right[j].features)
+            if extra.len() > ranked[i].len() { ranked[i] = move extra }
+        }
+    }
+    let links = interleave_links(left,right,ranked,swap)
+    CachedLinks { pair: spatial.sfm.RigPair { a,b,links:move links }, hits, failures, stats: move stats }
+}

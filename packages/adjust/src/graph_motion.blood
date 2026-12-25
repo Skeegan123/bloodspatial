@@ -1,0 +1,167 @@
+namespace spatial.adjust
+
+@derive(Copy)
+priv struct GraphDelta {
+    center: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    turn: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    gain: f64 = 0.0
+}
+
+priv fn graph_step(r: RigFrame, d: GraphDelta, alpha: f64) -> RigFrame {
+    RigFrame {
+        c: r.c.add(d.center.scale(alpha))
+        q: spatial.geometry.exp_rotation(d.turn.scale(alpha)).mul(r.q)
+        gain: r.gain+alpha*d.gain
+    }
+}
+
+// Each frame is influenced by one or two adjacent similarity increments.
+// Omit the first six coordinates to anchor the first center and attitude.
+priv struct GraphBasis { start: u64, columns: Vec<GraphDelta> }
+
+priv fn GraphBasis.append(mut b: GraphBasis, knot: u64, offset: spatial.geometry.V3, weight: f64) {
+    if knot != 0 {
+        let axes = spatial.geometry.identity().scale(weight)
+        for i in 0..3u64 { b.columns.push(GraphDelta { center: axes.row(i) }) }
+        for i in 0..3u64 {
+            let turn = axes.row(i)
+            b.columns.push(GraphDelta { turn, center: turn.cross(offset) })
+        }
+    }
+    b.columns.push(GraphDelta { center: offset.scale(weight), gain: weight })
+}
+
+priv fn graph_curve(rig: [RigFrame], spacing: u64) -> Vec<GraphBasis> {
+    let curve = Vec.with_capacity<GraphBasis>(rig.len())
+    let last = rig.len()-1
+    for i in 0..rig.len() {
+        let left = i/spacing
+        let first = left*spacing
+        let next = std.num.min(first+spacing,last)
+        let single = i == first || i == last
+        let k = if i == last && i != first { left+1 } else { left }
+        let b = GraphBasis { start: if k == 0 { 0 } else { 7*k-6 }, columns: [] }
+        if single {
+            b.append(k,spatial.geometry.v(0.0,0.0,0.0),1.0)
+        } else {
+            let fraction = (i-first).to_f64()/(next-first).to_f64()
+            b.append(k,rig[i].c.sub(rig[first].c),1.0-fraction)
+            b.append(k+1,rig[i].c.sub(rig[next].c),fraction)
+        }
+        curve.push(move b)
+    }
+    move curve
+}
+
+priv fn GraphBasis.end(b: GraphBasis) -> u64 { b.start+b.columns.len() }
+
+priv fn GraphBasis.at(b: GraphBasis, k: u64) -> GraphDelta {
+    if k < b.start || k >= b.end() { GraphDelta {} } else { b.columns[k-b.start] }
+}
+
+priv fn graph_apply(b: GraphBasis, x: [f64]) -> GraphDelta {
+    let d = GraphDelta {}
+    for j in 0..b.columns.len() {
+        let amount = x[b.start+j]
+        let col = b.columns[j]
+        d.center = d.center.add(col.center.scale(amount))
+        d.turn = d.turn.add(col.turn.scale(amount))
+        d.gain += col.gain*amount
+    }
+    d
+}
+
+@derive(Copy)
+priv struct GraphMotion {
+    shift: spatial.geometry.V3
+    turn: spatial.geometry.V3
+    smooth: f64
+    scale: f64
+}
+
+priv const GRAPH_SHIFT: f64 = 0.00075
+priv const GRAPH_TURN: f64 = 0.0175*std.f64.PI/180.0
+priv const GRAPH_SMOOTH: f64 = 0.003
+priv const GRAPH_SCALE: f64 = 0.06
+
+priv fn graph_motion_dot(a: GraphMotion, b: GraphMotion) -> f64 {
+    a.shift.dot(b.shift)/(GRAPH_SHIFT*GRAPH_SHIFT)+a.turn.dot(b.turn)/(GRAPH_TURN*GRAPH_TURN)
+        +a.smooth*b.smooth/(GRAPH_SMOOTH*GRAPH_SMOOTH)+a.scale*b.scale/(GRAPH_SCALE*GRAPH_SCALE)
+}
+
+priv fn graph_velocity(rig: [RigFrame], reference: [RigFrame], i: u64) -> spatial.geometry.V3 {
+    let basis = rig[i].q.mul(reference[i].q.transpose())
+    basis.apply(reference[i+1].c.sub(reference[i].c))
+}
+
+priv fn graph_motion(rig: [RigFrame], reference: [RigFrame], i: u64) -> GraphMotion {
+    let a = rig[i]
+    let b = rig[i+1]
+    let relative = b.q.mul(reference[i+1].q.transpose()).mul(reference[i].q).mul(a.q.transpose())
+    GraphMotion {
+        shift: b.c.sub(a.c).sub(graph_velocity(rig,reference,i).scale(a.gain))
+        turn: spatial.geometry.log_rotation(relative)
+        smooth: b.gain-a.gain
+        scale: a.gain-1.0
+    }
+}
+
+// At a fixed pose, gains have a tridiagonal normal matrix. Recover them
+// in the rotated frame of the measured increments, including pauses where
+// only adjacent gains and the prior on unit scale constrain the solution.
+priv fn graph_restore(mut rig: [RigFrame], reference: [RigFrame]) -> bool {
+    let n = rig.len()
+    let smooth = 1.0/(GRAPH_SMOOTH*GRAPH_SMOOTH)
+    let scale = 1.0/(GRAPH_SCALE*GRAPH_SCALE)
+    let weight = 1.0/(GRAPH_SHIFT*GRAPH_SHIFT)
+    let diagonal = Vec.filled(n,0.0f64)
+    let rhs = Vec.filled(n,0.0f64)
+    for i in 0..n {
+        if i+1 < n {
+            let v = graph_velocity(rig,reference,i)
+            diagonal[i] = v.dot(v)*weight+smooth+scale
+            rhs[i] = v.dot(rig[i+1].c.sub(rig[i].c))*weight+scale
+        }
+        if i != 0 {
+            let factor = smooth/diagonal[i-1]
+            diagonal[i] += smooth-factor*smooth
+            rhs[i] += factor*rhs[i-1]
+        }
+        if !(diagonal[i] > 0.0 && diagonal[i].is_finite()) { return false }
+    }
+    for j in 0..n {
+        let i = n-1-j
+        if i+1 < n { rhs[i] += smooth*rig[i+1].gain }
+        rig[i].gain = rhs[i]/diagonal[i]
+        if !rig[i].gain.is_finite() { return false }
+    }
+    true
+}
+
+priv fn graph_prior(rig: [RigFrame], reference: [RigFrame], curve: [GraphBasis],
+                    mut normal: RigNormal) -> f64 {
+    let cost = 0.0
+    let columns = Vec.with_capacity<GraphMotion>(14)
+    for i in 0..(rig.len()-1) {
+        let r = graph_motion(rig,reference,i)
+        cost += graph_motion_dot(r,r)
+        let velocity = graph_velocity(rig,reference,i)
+        let shift = velocity.scale(rig[i].gain)
+        let start = curve[i].start
+        columns.clear()
+        for k in start..curve[i+1].end() {
+            let a = curve[i].at(k)
+            let b = curve[i+1].at(k)
+            let col = GraphMotion {
+                shift: b.center.sub(a.center).add(shift.cross(a.turn)).sub(velocity.scale(a.gain))
+                turn: b.turn.sub(a.turn)
+                smooth: b.gain-a.gain
+                scale: a.gain
+            }
+            columns.push(col)
+            normal.rhs[k] -= graph_motion_dot(col,r)
+            for j in 0..columns.len() { add_entry(mut normal,k,start+j,graph_motion_dot(col,columns[j])) }
+        }
+    }
+    cost
+}

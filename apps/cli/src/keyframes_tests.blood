@@ -1,0 +1,174 @@
+namespace bsfm
+
+priv fn preview_fixture(n: u64) -> Selection {
+    let plan = Selection { step:8 }
+    for i in 0..n {
+        let angle = 0.03*i.to_f64()
+        let c = angle.cos()
+        let s = angle.sin()
+        plan.views.push(Preview { frame:400+i*8,submap:.Some(400),span:.Some(400),r:[c,0.0,s,0.0,1.0,0.0,-s,0.0,c],
+            state:"tracked",common:180,features:900,inliers:200,bridge_front:95,bridge_rear:98,bridge_parallax:0.033 })
+    }
+    move plan
+}
+
+test "video selection keeps both ends, short baselines and weak or turning intervals" {
+    let plan = preview_fixture(39)
+    plan.views[8].frame -= 2
+    plan.views[9].state = "lost"
+    plan.views[9].r.clear()
+    plan.views[10].state = "recovered"
+    plan.views[14].bridge_front = 1
+    plan.views[17].revisit = true
+    plan.views[21].bridge_parallax = 0.19
+    plan.views[24].r = rows(spatial.geometry.identity())
+    choose_frames(mut plan,0)
+    assert plan.selected.len() < 39 && plan.selected[0] == 400 && plan.selected[plan.selected.len()-1] == 704
+    for i in [8u64,9,10,11,14,16,17,18,21,23,24,25] { assert plan.views[i].keep }
+    let streak = 0u64
+    for i in 1..plan.selected.len() {
+        let gap = plan.selected[i]-plan.selected[i-1]
+        assert gap <= 16
+        streak = if gap == 16 { streak+1 } else { 0 }
+        assert streak <= 2
+    }
+    let route = route_for(plan,[400,403,462,472,480,488])
+    assert route[0].r.len() == 9 && route[1].r.is_empty() && route[2].r.len() == 9
+    assert route[3].r.is_empty() && route[4].r.is_empty() && route[5].r.len() == 9
+}
+
+test "staged video prefix rejects a restored trailing exposure, extra id and wrong order" {
+    let plan = preview_fixture(4)
+    plan.views[2].keep = false
+    assert selected_prefix(plan.views,[400,408,424])
+    assert !selected_prefix(plan.views,[400,408])
+    assert !selected_prefix(plan.views,[400,408,416,424])
+    assert !selected_prefix(plan.views,[400,424,408])
+    for v in mut plan.views { v.keep = true; v.inliers = 0 }
+    choose_frames(mut plan,0)
+    assert !plan.fallback.is_empty() && plan.selected.len() == 4 && route_for(plan,plan.selected).is_empty()
+}
+
+priv fn valid_preview_route(route: Vec<RoutePose>) -> bool {
+    let log = RouteUse { sha256:"",frames:[] }
+    let priors = Vec.new<spatial.sfm.RoutePrior>()
+    let frames = [Capture { name:spatial.storage.video_name(v.frame),images:[] } for v in route]
+    route_inputs(route,frames,mut priors,mut log)
+}
+
+test "direct evidence survives dense selection but never crosses a retry insertion or section boundary" {
+    let plan = preview_fixture(4)
+    let turn = DirectTurn { from:408,r:rows(spatial.geometry.identity()),candidates:80,fitted:52,
+                            held:20,confirmed:16,front:32,rear:36,parallax:0.05 }
+    plan.views[2].direct = .Some(turn.clone())
+    plan.direct_pairs = 1
+    choose_frames(mut plan,0)
+    assert !plan.fallback.is_empty() && plan.selected == [400u64,408,416,424]
+    let route = route_for(plan,plan.selected)
+    assert route[2].direct.is_some() && route[2].r.is_empty() && valid_preview_route(route)
+    assert !section_route(route,[1,2,3]).is_empty() && section_route(route,[2,3]).is_empty()
+    let retry = route_for(plan,[400,408,412,416,424])
+    assert retry[2].span.is_none() && retry[3].direct.is_none() && section_route(retry,[0,1,2,3,4]).is_empty()
+    let omitted = route_for(plan,[400,416,424])
+    assert omitted[1].direct.is_none()
+    route[2].span = .Some(416)
+    assert !valid_preview_route(route)
+    route[2].span = .Some(400)
+    turn.confirmed = 11
+    turn.front -= 5
+    route[2].direct = .Some(move turn)
+    assert !valid_preview_route(route)
+}
+
+// Two visually identical, independently initialized rooms. Either one
+// alone can relocalize this observation. With both present it must abstain.
+priv fn repeated_room(x: f64) -> Vec<spatial.geometry.Ray> {
+    let rays = Vec.new<spatial.geometry.Ray>()
+    for i in 0..96u64 {
+        let sign = if i < 48 { 1.0 } else { -1.0 }
+        let origin = spatial.geometry.v(0.0,0.0,0.04*sign)
+        let p = spatial.geometry.v((i%13).to_f64()*0.34-2.2-x,(i%17).to_f64()*0.2-1.6,
+                                   sign*(2.1+(i%7).to_f64()*0.6)).sub(origin)
+        rays.push(spatial.geometry.Ray { origin,direction:p.scale(1.0/p.norm()) })
+    }
+    move rays
+}
+
+test "an ambiguous return cannot choose between two suspended preview maps" {
+    provide { std.sys.MemFs, NativeMatcher, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(13)
+        let image = SlamImage { key:Keyframe { index:50,channels:[] },features:[],hash:"" }
+        for i in 0..2u64 {
+            let gray = [rng.below(256).to_u8() for _ in 0..(192*192u64)]
+            let features = spatial.vision.feature_prefix(spatial.vision.extract(gray,192,192,[]),48)
+            assert features.pixels.len() == 48
+            image.key.channels.push(Channel { features:move features,indices:[48*i+j for j in 0..48u64] })
+        }
+        let tracking = PreviewMap { live:new_preview(50),sensors:[],backend:0 }
+        let empty = spatial.sfm.RigPair { a:49,b:50,links:[] }
+        for first in [0u64,20] {
+            let track = new_preview(first)
+            track.map_id = .Some(first/20)
+            let pair = spatial.sfm.RigPair { a:first,b:first+1,links:[spatial.vision.Link { a:j,b:j } for j in 0..96u64] }
+            let _ = track.tracker.observe(repeated_room(0.0),[],0.012)
+            let _ = track.tracker.observe(repeated_room(0.45),[pair],0.012)
+            let _ = track.tracker.observe([],[],0.012)
+            for j in 0..2u64 {
+                let key = image.clone()
+                key.key.index = first+j
+                track.keys.push(move key)
+            }
+            let single = PreviewMap { live:new_preview(50),prior:[track.clone()],sensors:[],backend:0 }
+            let .Some(found) = preview_recover(mut single,image,repeated_room(0.1),empty)? else { assert false; return }
+            assert found.state == "recovered" && found.pose.is_some()
+            tracking.prior.push(move track)
+        }
+        let .Some(lost) = preview_recover(mut tracking,image,repeated_room(0.1),empty)? else { assert false; return }
+        assert lost.state == "lost" && lost.pose.is_none() && lost.reference.is_none()
+        assert tracking.prior.len() == 2 && tracking.live.map_id.is_none()
+    }
+}
+
+test "only the published attempt can count guidance on a dense fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("out")?
+        let plan = preview_fixture(4)
+        choose_frames(mut plan,0)
+        let old = RouteUse { sha256:"",frames:plan.selected.clone(),attempted:1,seeded:[1],direct:[1] }
+        plan.attempts.push(RouteAttempt { frames:plan.selected.clone(),status:"retry",sections:[old] })
+        plan.attempts.push(RouteAttempt { frames:plan.selected.clone(),unguided_sections:1 })
+        let report = Measurements { start:0,options:WalkOptions {},binary_sha256:"",slam:true,keyframes:true }
+        let run = WalkRun { source:"",dest:"out",project:"",binary:"",original:std.sys.Fs.stat("out")?,
+                            opts:X5Options { source:"" },history:History {},report:move report,selection:move plan }
+        route_status(mut run,"accepted")?
+        assert run.selection.status == "accepted" && run.selection.guidance == "dense fallback"
+        assert run.report.guidance == "dense fallback" && run.report.seeded_pairs == 0 && run.report.direct_pairs == 0
+    }
+}
+
+test "a late visual return keeps earlier supported metric spans separate and leaves a gap" {
+    let plan = Selection { step:19,submaps:[PreviewSubmap { anchor:0,bootstrap:40,poses:1400 }] }
+    let eye = spatial.geometry.identity()
+    for i in 0..1401u64 {
+        if i == 700 { plan.views.push(Preview { frame:i+40,state:"lost" }); continue }
+        let span = if i < 700 { 40u64 } else { 741u64 }
+        plan.views.push(Preview { frame:i+40,span:.Some(span),submap:.Some(0),r:rows(eye),t:[-i.to_f64(),0.0,0.0] })
+    }
+    for start in [40u64,741] {
+        for i in 0..4u64 {
+            let first = start+128*i
+            plan.scale_windows.push(MotionScale { first,last:first+248,submap:0,
+                metres_per_unit:if start == 40 { 0.1 } else { 0.2 },sigma:0.01,gravity:[0.0,1.0,0.0],
+                excitation:0.8,median_error:0.06,gyro_p95_deg:0.1 })
+        }
+    }
+    let m = spatial.adjust.Motion { times:[],rotations:[],lever:spatial.geometry.v(0.0,0.0,0.0),keyframes:[],key_forces:[],returns:[] }
+    stabilize_preview(mut plan,m)
+    let map = plan.submaps[0]
+    assert map.scale_source == "span-local" && map.calibration_units_per_unit.is_none()
+    assert map.min_scale == .Some(0.1) && map.max_scale == .Some(0.2) && map.largest_scale_change == .Some(1.0)
+    assert map.metric_spans.len() == 2 && map.metric_spans[0].last == 739 && map.metric_spans[1].first == 741
+    assert (map.metric_spans[0].poses[100].t[0]+10.0).abs() < 1e-6
+    assert (map.metric_spans[1].poses[100].t[0]+20.0).abs() < 1e-6
+    assert plan.views[700].r.is_empty() && plan.views[701].t[0] == -701.0
+}

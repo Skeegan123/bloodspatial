@@ -1,0 +1,170 @@
+namespace spatial.walk
+
+@derive(std.Json)
+priv struct TrackExtension {
+    predictions: u64 = 0, matched: u64 = 0, proposed: u64 = 0
+    remote: u64 = 0, seconds: f64 = 0.0, occupied: u64 = 0
+    repeated: u64 = 0, guided: u64 = 0, appended: u64 = 0, total_seconds: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct TrackReport {
+    local_tracks: u64 = 0, duplicate_owners: u64 = 0
+    search: TrackSearch = TrackSearch {}
+    geometry: TrackGeometry = TrackGeometry {}
+    bundle: spatial.adjust.GraphReport = spatial.adjust.GraphReport {}
+    extension: TrackExtension = TrackExtension {}
+    growth_seconds: f64 = 0.0, seconds: f64 = 0.0
+    proposed: u64 = 0, spatial_links: u64 = 0, truncated: u64 = 0
+    blocks: Vec<Vec<u64>> = []
+}
+
+@derive(Copy)
+priv struct TrackBlockCount { matched: u64 = 0, consensus: u64 = 0, proposed: u64 = 0 }
+
+@derive(Copy)
+priv struct TrackProposal {
+    anchor: TrackHit, target: TrackHit
+    x: f64, y: f64, score: f64
+}
+
+priv struct TrackBatch {
+    links: Vec<TrackProposal> = [], guided: Vec<TrackProposal> = []
+    votes: Vec<TrackPair> = []
+    predictions: u64 = 0, matched: u64 = 0
+}
+
+priv struct TrackProjection {
+    source: Vec<Vec<u64>> = [], visible: Vec<Vec<u64>> = []
+    ref: Vec<u64> = [], times: Vec<f64> = []
+    refined: bool = false, revisit: bool = false, guided: bool = false
+    next: u64 = 0, output: TrackBatch = TrackBatch {}
+}
+
+pub struct TrackGraph {
+    pub poses: Vec<spatial.geometry.Pose>
+    pub accepted: bool = false, pub refined: bool = false, pub has_peers: bool = false
+    pub spatial_links: u64 = 0, pub proposed: u64 = 0, pub appended: u64 = 0, pub guided: u64 = 0
+    prior: Vec<spatial.geometry.Pose>, candidate: Vec<spatial.geometry.Pose> = []
+    scene: Scene, sections: u64, started: u64, pass_start: u64 = 0, finish: bool = false
+    report: TrackReport, refinement: spatial.adjust.GraphReport = spatial.adjust.GraphReport {}
+    revisit: TrackExtension = TrackExtension {}
+    refit: bool = false, revisited: bool = false, bundle_seconds: f64 = 0.0
+    eligible_local: u64 = 0, eligible_remote: u64 = 0, refit_seconds: f64 = 0.0
+    blocks: Map<u64,TrackBlockCount>, consensus: Vec<TrackLink> = [], growth: Vec<TrackGrowth> = []
+    local: TrackSet, fused: TrackSet = TrackSet {}, points: Vec<TrackPoint> = []
+    bearings: Vec<TrackBearing> = [], axis: Vec<TrackAxis> = []
+    kernels: Vec<TrackKernel>, peers: Vec<Vec<u64>> = []
+    pass: TrackProjection = TrackProjection {}
+}
+
+priv fn track_record(mut table: Map<u64,TrackBlockCount>, t: TrackSet, i: u64, j: u64, stage: u64) {
+    let key = ((t.spans[i].frame/4)<<32)|(t.spans[j].frame/4)
+    let row = table.lookup(key) ?? TrackBlockCount {}
+    if stage == 0 { row.matched += 1 }
+    else if stage == 1 { row.consensus += 1 }
+    else { row.proposed += 1 }
+    table.insert(key,row)
+}
+
+priv fn track_blocks_report(g: TrackGraph) -> Vec<Vec<u64>> {
+    let keys = [k for k in g.blocks.keys_view()]
+    keys.sort_u64()
+    let result = Vec.with_capacity<Vec<u64>>(keys.len())
+    for key in keys {
+        let row = g.blocks.lookup(key) ?? TrackBlockCount {}
+        result.push([4*(key>>32),4*(key&4294967295),row.matched,row.consensus,row.proposed])
+    }
+    move result
+}
+
+priv fn track_projection(t: TrackSet, points: [TrackPoint], times: [f64], revisit: bool, refined: bool, guided: bool)
+    -> TrackProjection {
+    let source: Vec<Vec<u64>> = [[] for _ in times]
+    let visible: Vec<Vec<u64>> = [[] for _ in times]
+    for i in 0..t.spans.len() {
+        let s = t.spans[i]
+        let p = points[i]
+        if p.error < 0.20*std.f64.PI/180.0 && p.spread > 0.005 &&
+           (!revisit || s.end-s.start >= 3 || p.spread > 0.026) { source[s.frame].push(i) }
+        for k in s.start..s.end { visible[t.hits[k].slot].push(i) }
+    }
+    TrackProjection {source:move source,visible:move visible,times:[a for a in times],revisit,refined,guided}
+}
+
+priv fn track_times(times: [f64], n: u64) fails {Invalid} {
+    require(n == times.len() && n >= 2 && n < 4294967296,"Invalid graph frame count")?
+    for i in 0..n {
+        require(times[i].is_finite() && (i == 0 || times[i] > times[i-1]),"Invalid revisit time order")?
+    }
+}
+
+/// Run the first visual fit against measured, combined-image descriptors
+/// in index-<section>.bin. A rejected fit retains the original world-to-rig poses.
+pub fn track_connect(folder: str, starts: [u64], counts: [u64], scene: Scene,
+                     poses: [spatial.geometry.Pose], times: [f64]) -> TrackGraph
+    needs {std.sys.Fs,std.tasks.Tasks,blas.cblas.Sys}
+    fails {std.sys.IoError,Invalid} {
+    let started = std.perf.now_ns()
+    track_times(times,poses.len())?
+    require(starts.len() == counts.len() && !starts.is_empty() && scene.sensors.len() == 2 &&
+            spatial.adjust.valid_poses(poses),"Invalid visual graph input")?
+    let report = TrackReport {}
+    let (t,index) = track_load(folder,scene,starts,counts,poses.len(),mut report.local_tracks)?
+    report.duplicate_owners = report.local_tracks-t.spans.len()
+    let kernels = track_kernels()
+    let bearings = track_bearings(t)
+    let blocks = Map.new<u64,TrackBlockCount>()
+    let (points,consensus) = {
+        let attempted = Set.new<u64>()
+        let hits = {
+            let axis = track_axes(bearings,scene,poses)
+            track_retrieval(t,folder,index,poses,axis,kernels,mut attempted,mut report.search)?
+        }
+        let points = track_triangulate(t,scene,poses)
+        for key in attempted.items_view() { blocks.insert(key,TrackBlockCount {}) }
+        for e in hits { track_record(mut blocks,t,e.a,e.b,0) }
+        let verified = track_verify(t,points,poses,hits,mut report.geometry)
+        (move points,move verified)
+    }
+    for e in consensus { track_record(mut blocks,t,e.a,e.b,1) }
+    let result = [p for p in poses]
+    let solve_started = std.perf.now_ns()
+    if consensus.len() >= 20 {
+        let sample = {
+            let initial = move points
+            track_sample(t,scene,initial,consensus,poses.len())
+        }
+        let (updated,bundle) = spatial.adjust.graph(poses,sample.rows,sample.ids,sample.remote,[])
+        result = move updated
+        report.bundle = move bundle
+    } else { report.bundle.reason = "No corroborated return" }
+    let model = Scene {width:scene.width,height:scene.height,sensors:scene.sensors.clone(),
+                       images:"",masks:"",frames:[],layout:scene.layout.clone()}
+    let g = TrackGraph {scene:move model,sections:starts.len(),started,prior:[p for p in poses],
+                        poses:move result,local:move t,report:move report,blocks:move blocks,kernels:move kernels}
+    g.bundle_seconds = track_seconds(solve_started)
+    if !g.report.bundle.accepted {
+        g.report.blocks = track_blocks_report(g)
+        g.report.seconds = track_seconds(started)
+        return move g
+    }
+    let growth = std.perf.now_ns()
+    g.accepted = true
+    g.points = track_triangulate(g.local,g.scene,g.poses)
+    // Later pose updates only rotate the measured middle bearing.
+    g.local.rays = []
+    g.local.lens = []
+    g.bearings = move bearings
+    g.axis = track_axes(g.bearings,g.scene,g.poses)
+    // Only an accepted fit needs the original descriptor rows for growth and projection.
+    g.local.descriptors = track_descriptors(folder,index,[])?
+    g.growth = track_grow(g.local,g.points)
+    g.peers = track_peers(g.local,consensus,g.growth,poses.len())
+    for row in g.peers { if !row.is_empty() { g.has_peers = true; break } }
+    g.consensus = move consensus
+    g.report.growth_seconds = track_seconds(growth)
+    g.pass_start = std.perf.now_ns()
+    g.pass = track_projection(g.local,g.points,times,false,false,false)
+    move g
+}

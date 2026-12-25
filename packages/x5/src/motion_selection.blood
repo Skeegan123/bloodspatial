@@ -1,0 +1,152 @@
+namespace spatial.x5
+
+priv fn angular_distance(a: spatial.geometry.M3, b: spatial.geometry.M3) -> f64 {
+    let r = b.mul(a.transpose())
+    let skew = spatial.geometry.v(r.z.y-r.y.z,r.x.z-r.z.x,r.y.x-r.x.y)
+    skew.norm().atan2(r.x.x+r.y.y+r.z.z-1.0)*180.0/std.f64.PI
+}
+
+priv fn changing_acceleration(exposures: [Exposure]) -> bool {
+    let mean = spatial.geometry.v(0.0,0.0,0.0)
+    let squared = 0.0
+    for i in 1..exposures.len() {
+        let dt = exposures[i].time-exposures[i-1].time
+        let force = exposures[i].impulse.sub(exposures[i-1].impulse).scale(1.0/dt)
+        let delta = force.sub(mean)
+        mean = mean.add(delta.scale(1.0/i.to_f64()))
+        squared += delta.dot(force.sub(mean))
+    }
+    squared >= 1.75*1.75*(exposures.len()-1).to_f64()
+}
+
+priv fn progress(turn: [f64], i: u64) -> f64 {
+    let last = turn.len()-1
+    let linear = i.to_f64()*(1.0/last.to_f64())
+    let change = turn[last]-turn[0]
+    if change <= 0.0 { return linear }
+    0.5*linear+0.5*(turn[i]-turn[0])/change
+}
+
+/// Keep regular anchors and both endpoints. Split a gap at each 30 degrees
+/// of accumulated rotation, or once for changing acceleration.
+pub fn select(motion: Motion, step: u64) -> Vec<u64> fails { Invalid } {
+    require(step > 0, "Expected positive frame interval")?
+    let last = motion.exposures.len()-1
+    let turn: Vec<f64> = [0.0]
+    for i in 1..=last {
+        let angle = angular_distance(motion.exposures[i-1].rotation,motion.exposures[i].rotation)
+        turn.push(turn[i-1]+angle)
+    }
+    let selected: Vec<u64> = [0]
+    let left: u64 = 0
+    while left < last {
+        let width = std.num.min(step,last-left)
+        let right = left+width
+        let change = turn[right]-turn[left]
+        let accelerating = changing_acceleration(motion.exposures[left..right+1])
+        let extra = std.num.max((change/30.0).to_u64(),if accelerating { 1u64 } else { 0u64 })
+        let parts = std.num.min(width,1+extra)
+        // Progress is monotone. Walk it once, preferring the earlier exposure on ties.
+        let window = turn[left..right+1]
+        let nearest: u64 = 0
+        for j in 1..parts {
+            let target = j.to_f64()/parts.to_f64()
+            while nearest < width && (progress(window,nearest+1)-target).abs() < (progress(window,nearest)-target).abs() {
+                nearest += 1
+            }
+            let lower = selected[selected.len()-1]+1
+            selected.push(std.num.clamp(left+nearest,lower,right-(parts-j)))
+        }
+        selected.push(right)
+        left = right
+    }
+    move selected
+}
+
+pub fn summary(motion: Motion) -> str {
+    let n = motion.exposures.len()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("profile","x5-raw/v1")
+    w.field_u64("frames",n)
+    w.field_u64("samples",motion.samples)
+    w.field_u64("fps",motion.fps)
+    w.field_f64("delay_s",motion.delay_s)
+    w.field_f64("duration_s",motion.exposures[n-1].time-motion.exposures[0].time)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_vector(mut w: std.json.Writer, v: spatial.geometry.V3) {
+    w.begin_array()
+    w.f64(v.x)
+    w.f64(v.y)
+    w.f64(v.z)
+    w.end_array()
+}
+
+/// Selected shutter centers in seconds, world-to-rig attitudes (right/down/forward),
+/// middle-frame specific forces in m/s² and the rig-origin-to-IMU lever in metres.
+pub fn frames(motion: Motion, indices: [u64]) -> str fails { Invalid } {
+    require(indices.len() >= 2, "Expected at least two X5 exposures")?
+    for i in 0..indices.len() {
+        require(indices[i] < motion.exposures.len() && (i == 0 || indices[i] > indices[i-1]),
+                "Expected increasing X5 exposure indices")?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("times")
+    w.begin_array()
+    for i in indices { w.f64(motion.exposures[i].time) }
+    w.end_array()
+    w.key("rotations")
+    w.begin_array()
+    for i in indices {
+        let r = motion.exposures[i].rotation
+        w.begin_array()
+        write_vector(mut w,r.x)
+        write_vector(mut w,r.y)
+        write_vector(mut w,r.z)
+        w.end_array()
+    }
+    w.end_array()
+    w.key("forces")
+    w.begin_array()
+    for i in 1..indices.len()-1 {
+        write_vector(mut w,triangular_force(motion.exposures[indices[i-1]],motion.exposures[indices[i]],
+                                           motion.exposures[indices[i+1]]))
+    }
+    w.end_array()
+    w.key("lever")
+    write_vector(mut w,spatial.geometry.v(-0.014482517969,0.010314517481,0.007757405773))
+    w.end_object()
+    w.finish()
+}
+
+/// Positions are display numbers. Only regular anchors constrain the
+/// acceleration model, so inserted frames never change its integration grid.
+pub struct GridMotion {
+    pub times: Vec<f64>, pub keyframes: Vec<u64>, pub rotations: Vec<spatial.geometry.M3>
+    pub forces: Vec<spatial.geometry.V3>, pub lever: spatial.geometry.V3
+}
+
+pub fn grid_motion(m: Motion, ids: [u64], step: u64) -> GridMotion fails { Invalid } {
+    require(step > 0 && ids.len() >= 2,"Invalid motion grid")?
+    let result = GridMotion { times:[],keyframes:[],rotations:[],forces:[],
+        lever:spatial.geometry.v(-0.014482517969,0.010314517481,0.007757405773) }
+    for k in 0..ids.len() {
+        let i = ids[k]
+        require(i < m.exposures.len() && (k == 0 || i > ids[k-1]),"Invalid motion indices")?
+        result.times.push(m.exposures[i].time)
+        result.rotations.push(m.exposures[i].rotation)
+        if i%step != 0 { continue }
+        let n = result.keyframes.len()
+        if n >= 2 {
+            let first = ids[result.keyframes[n-2]]
+            let mid = ids[result.keyframes[n-1]]
+            result.forces.push(triangular_force(m.exposures[first],m.exposures[mid],m.exposures[i]))
+        }
+        result.keyframes.push(k)
+    }
+    move result
+}

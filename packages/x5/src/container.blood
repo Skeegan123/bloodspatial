@@ -1,0 +1,153 @@
+namespace spatial.x5
+
+// ISO BMFF offsets are absolute. Skip mdat, thumbnails and the Insta360 trailer
+// with positional reads. Never map the whole input or descend into unknown boxes.
+@derive(Copy)
+priv struct Atom { tag: u32, offset: u64, size: u64 }
+
+priv fn Atom.is_type(a: Atom, name: [u8;4]) -> bool {
+    a.tag == std.bytes.load_u32_be(name,0)
+}
+
+priv fn children(fd: std.os.Fd, parent: Atom) -> Vec<Atom>
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let result = Vec.new<Atom>()
+    let stop = parent.offset+parent.size
+    let at = parent.offset
+    while at < stop {
+        require(result.len() < 256 && stop-at >= 8, "Invalid MOV box sequence")?
+        let header = std.sys.Fs.read_exact_at(fd,at,8)?
+        let size = std.bytes.load_u32_be(header,0).to_u64()
+        let tag = std.bytes.load_u32_be(header,4)
+        let width: u64 = 8
+        if size == 1 {
+            require(stop-at >= 16, "Incomplete MOV extended size")?
+            size = std.bytes.load_u64_be(std.sys.Fs.read_exact_at(fd,at+8,8)?,0)
+            width = 16
+        } else if size == 0 {
+            size = stop-at
+        }
+        require(size >= width && size <= stop-at, "MOV box extends past its container")?
+        result.push(Atom { tag, offset:at+width, size:size-width })
+        at += size
+    }
+    move result
+}
+
+priv fn optional_atom(boxes: Vec<Atom>, name: [u8;4]) -> Option<Atom> fails { Invalid } {
+    let found: Option<Atom> = .None
+    for item in boxes {
+        if item.is_type(name) {
+            require(found.is_none(), "Duplicate MOV box")?
+            found = .Some(item)
+        }
+    }
+    found
+}
+
+priv fn atom(boxes: Vec<Atom>, name: [u8;4]) -> Atom fails { Invalid } {
+    let .Some(item) = optional_atom(boxes,name)? else { fail Invalid { message:"Missing required MOV box" } }
+    item
+}
+
+priv fn payload(a: Atom, fd: std.os.Fd, limit: u64) -> Vec<u8>
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(a.size <= limit, "Oversized MOV sample table")?
+    std.sys.Fs.read_exact_at(fd,a.offset,a.size)?
+}
+
+priv fn atom_prefix(a: Atom, fd: std.os.Fd, n: u64) -> Vec<u8>
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(a.size >= n, "Truncated MOV header")?
+    std.sys.Fs.read_exact_at(fd,a.offset,n)?
+}
+
+priv fn timescale(fd: std.os.Fd, item: Atom) -> u64
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let h = payload(item,fd,256)?
+    require(h.len() >= 20 && h[0] <= 1, "Invalid MOV time header")?
+    let at: u64 = if h[0] == 1 { 20 } else { 12 }
+    require(h.len() >= at+8, "Truncated MOV timescale")?
+    let scale = std.bytes.load_u32_be(h,at).to_u64()
+    require(scale > 0 && scale <= 2147483647, "Invalid MOV timescale")?
+    scale
+}
+
+// X5 recordings normally wrap the trailer in an 'inst' box. A bare trailer
+// may follow a remuxed MOV. Only split at a validated v3 footer and require
+// the preceding bytes to form a complete MOV box sequence in either case.
+priv fn movie_end(fd: std.os.Fd, length: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = trailer_start(fd,length) catch {
+        Invalid { .. } => return length,
+        _ => ?,
+    }
+    if start >= 8 {
+        let header = std.sys.Fs.read_exact_at(fd,start-8,8)?
+        if std.bytes.cmp(header[4..],b"inst") == .Equal &&
+           std.bytes.load_u32_be(header,0).to_u64() == length-start+8 { return length }
+    }
+    start
+}
+
+priv fn lens_stream(fd: std.os.Fd, track: Atom, index: u64, movie_scale: u64, media: Atom)
+-> Option<Stream> needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let boxes = children(fd,track)?
+    let mdia = children(fd,atom(boxes,b"mdia")?)?
+    let handler = atom_prefix(atom(mdia,b"hdlr")?,fd,12)?
+    if std.bytes.cmp(handler[8..],b"vide") != .Equal { return .None }
+    let scale = timescale(fd,atom(mdia,b"mdhd")?)?
+    let minf = children(fd,atom(mdia,b"minf")?)?
+    let tables = children(fd,atom(minf,b"stbl")?)?
+    let description = atom(tables,b"stsd")?
+    let header = atom_prefix(description,fd,44)?
+    require(std.bytes.load_u32_be(header,4) == 1 && description.size >= 94 &&
+            std.bytes.load_u32_be(header,8).to_u64() == description.size-8 &&
+            std.bytes.load_u16_be(header,22) == 1, "Expected a single MOV video description")?
+    let width = std.bytes.load_u16_be(header,40).to_u64()
+    let height = std.bytes.load_u16_be(header,42).to_u64()
+    let count = packet_count(fd,tables,media)?
+    let timed = payload(atom(tables,b"stts")?,fd,8+8*count)?
+    let composition = if optional_atom(tables,b"ctts")? is .Some(item) {
+        require(item.size >= 8, "Truncated MOV composition offsets")?
+        payload(item,fd,8+8*count)?
+    } else { [] }
+    let edit: Option<Edit> = if optional_atom(boxes,b"edts")? is .Some(item) {
+        let list = payload(atom(children(fd,item)?,b"elst")?,fd,48)?
+        .Some(video_edit(list,movie_scale,scale)?)
+    } else { .None }
+    let ticks = presentation_ticks(count,timed,composition,edit)?
+    .Some(Stream { index,width,height,num:1,den:scale,ticks:move ticks })
+}
+
+/// Read non-fragmented X5 MOV tracks in encoded lens order. A side-by-side
+/// stream supplies both sensors. Display indices refer to the edited timeline.
+pub fn streams(path: str) -> Vec<Stream> needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    require(info.kind == .File && info.len >= 8, "Expected an INSV video file")?
+    let root = children(fd,Atom { tag:0, offset:0, size:movie_end(fd,info.len)? })?
+    let movie = children(fd,atom(root,b"moov")?)?
+    require(optional_atom(root,b"moof")?.is_none() && optional_atom(movie,b"mvex")?.is_none(),
+            "Fragmented INSV videos are unsupported")?
+    let media = atom(root,b"mdat")?
+    let scale = timescale(fd,atom(movie,b"mvhd")?)?
+    let index: u64 = 0
+    let lenses = Vec.new<Stream>()
+    for item in movie {
+        if !item.is_type(b"trak") { continue }
+        if lens_stream(fd,item,index,scale,media)? is .Some(stream) {
+            require(lenses.len() < 2, "Unexpected third lens stream")?
+            lenses.push(move stream)
+        }
+        index += 1
+    }
+    require(!lenses.is_empty() && lenses[0].height > 0 &&
+            (lenses.len() == 1 && lenses[0].width == 2*lenses[0].height ||
+             lenses.len() == 2 && lenses[0].width == lenses[0].height &&
+             lenses[1].width == lenses[0].width && lenses[1].height == lenses[0].height &&
+             lenses[0].ticks.len() == lenses[1].ticks.len()),
+            "Expected two equal square video streams or one side-by-side INSV")?
+    require(info == std.sys.Fs.stat_fd(fd)? && info == std.sys.Fs.stat(path)?, "Video changed during demux")?
+    move lenses
+}

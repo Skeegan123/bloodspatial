@@ -1,0 +1,81 @@
+namespace bsfm
+
+priv struct PreviewBatch {
+    job: MaskJob, sensors: Vec<SensorSpec>
+    pending: Vec<u64> = [], written: Vec<u64> = []
+}
+
+// Only scratch files may be processed before the decoder exits. Neither a
+// project nor a reusable PNG manifest is available until every clock agrees.
+priv fn finish_masks(mut batch: PreviewBatch, mut plan: Selection)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, PersonVision, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    if !batch.pending.is_empty() && !batch.job.mode.is_empty() {
+        let start = std.perf.now_ns()
+        mask_batch(batch.job,batch.sensors,x5_frames(batch.pending,false))?
+        plan.mask_s += seconds(start)
+        plan.mask_batches += 1
+        plan.mask_workers = std.num.max(plan.mask_workers,mask_workers(batch.job,batch.pending.len()))
+    }
+    batch.pending.clear()
+}
+
+// RGB24 carries no color tags. Encode a retained endpoint directly in the
+// source graph as a reference for each lens and batch. Only allow the raw
+// handoff when the tagged re-encode is byte-identical, including PNG chunks.
+// Any other profile takes the ordinary preparation path for the entire walk.
+priv fn encode_preview(work: str, stage: str, opts: X5Options, views: [Preview], offset: u64,
+                       mut batch: PreviewBatch, mut plan: Selection) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let indices = [i for i in 0..views.len if views[i].keep]
+    if indices.is_empty() { return true }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.cwd = work.clone()
+    cmd.args = ["-nostdin","-v","error","-xerror","-n"]
+    for lens in 0..2u64 {
+        for arg in ["-f","rawvideo","-pixel_format","rgb24","-video_size","${opts.size}x${opts.size}",
+                    "-threads:v","1","-skip_initial_bytes","${offset*opts.size*opts.size*3}","-i","$lens.rgb"] { cmd.args.push(arg.clone()) }
+    }
+    let threads = if opts.decoder == "videotoolbox" { "4" } else { "1" }
+    let expr = x5_predicate("n",indices)
+    let filter = "select='$expr',setsar=1,setparams=range=full:color_primaries=bt709:color_trc=bt709:colorspace=gbr"
+    for lens in 0..2u64 {
+        for arg in ["-map","$lens:v:0","-vf",filter.clone(),"-fps_mode","passthrough","-frames:v","${indices.len()}",
+                    "-threads:v",threads.clone(),"-stats_enc_pre","$offset-$lens.kept","-stats_enc_pre_fmt","{ni}",
+                    "-start_number","0","$offset-$lens-%08d.png"] { cmd.args.push(arg.clone()) }
+    }
+    let start = std.perf.now_ns()
+    let child = x5_start(cmd)?
+    {
+        errdefer child.abort()
+        finish_masks(mut batch,mut plan)?
+    }
+    let status = child.wait()?
+    plan.encode_s += seconds(start)
+    if status != .Code(0) { return false }
+    for lens in 0..2u64 {
+        if offset == 0 {
+            let expected = spatial.storage.file_hash("$work/reference-$lens.png")?
+            if spatial.storage.file_hash("$work/0-$lens-00000000.png")? != expected { return false }
+        }
+        let log = x5_read("$work/$offset-$lens.kept")?
+        let j = 0u64
+        for line in log.lines() {
+            if j >= indices.len() || line != "${indices[j]}" { return false }
+            j += 1
+        }
+        if j != indices.len() { return false }
+    }
+    for i in 0..indices.len() {
+        let number = ""
+        std.text.push_u64_pad_start(mut number,i,8,std.text.Char('0'))
+        let frame = views[indices[i]].frame
+        batch.written.push(frame)
+        batch.pending.push(frame)
+        let name = spatial.storage.video_name(frame)
+        for lens in 0..2u64 {
+            std.sys.Fs.rename("$work/$offset-$lens-$number.png","$stage/$name-$lens.png")?
+        }
+    }
+    true
+}

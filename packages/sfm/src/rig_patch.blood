@@ -1,0 +1,147 @@
+namespace spatial.sfm
+
+// Project two small displacements in a common world-space tangent plane.
+// This works with calibrated fisheyes and spherical sensors, including
+// points behind the rig, without assuming a pinhole focal length.
+priv struct PatchPlane {
+    point: spatial.geometry.V3
+    dx: spatial.geometry.V3
+    dy: spatial.geometry.V3
+}
+
+priv fn footprint(plane: PatchPlane, sensor: spatial.camera.Sensor, pose: spatial.geometry.Pose)
+    -> Option<spatial.vision.PatchMap> {
+    let p = pose.apply(plane.point)
+    let .Some(q) = sensor.project(p) else { return .None }
+    let .Some(x) = sensor.project(p.add(pose.r.apply(plane.dx))) else { return .None }
+    let .Some(y) = sensor.project(p.add(pose.r.apply(plane.dy))) else { return .None }
+    .Some(spatial.vision.PatchMap { xx: x.x-q.x, xy: y.x-q.x, yx: x.y-q.y, yy: y.y-q.y })
+}
+
+/// The reference projection is shared by all observations of a landmark.
+pub struct PatchReference {
+    priv plane: PatchPlane
+    priv source: spatial.vision.PatchMap
+}
+
+/// Linearize a small patch at a world point. Both poses map world to rig.
+/// The plane normal points along the reference sensor's viewing ray.
+pub fn patch_reference(sensor: spatial.camera.Sensor, pose: spatial.geometry.Pose, point: spatial.geometry.V3)
+    -> Option<PatchReference> {
+    patch_reference_near(sensor,pose,point,[])
+}
+
+/// Fit the tilt from neighboring world points measured in the same lens image.
+/// Falls back to a plane perpendicular to the viewing ray near depth edges
+/// and where too few neighbors constrain a surface. All units are relative
+/// to landmark range so the fit is independent of reconstruction scale.
+pub fn patch_reference_near(sensor: spatial.camera.Sensor, pose: spatial.geometry.Pose, point: spatial.geometry.V3,
+                            near: [spatial.geometry.V3]) -> Option<PatchReference> {
+    let center = pose.r.transpose().apply(sensor.sensor_from_rig.center().sub(pose.t))
+    let d = point.sub(center)
+    let distance = d.norm()
+    if !(distance > 0.0 && distance.is_finite()) { return .None }
+    let cross = if d.x.abs() < d.z.abs() {
+        spatial.geometry.v(0.0,d.z,-d.y)
+    } else {
+        spatial.geometry.v(d.y,-d.x,0.0)
+    }
+    // A step proportional to range subtends about 0.1 milliradian.
+    let plane = PatchPlane { point, dx: cross.scale(0.0001), dy: d.cross(cross).scale(0.0001/distance) }
+    if near.len() >= 5 { tilt_patch(mut plane,near,cross,d,distance) }
+    let .Some(source) = footprint(plane,sensor,pose) else { return .None }
+    .Some(PatchReference { plane: move plane, source })
+}
+
+priv fn tilt_patch(mut plane: PatchPlane, near: [spatial.geometry.V3], cross: spatial.geometry.V3,
+                   d: spatial.geometry.V3, distance: f64) {
+    let point = plane.point
+    let x = cross.scale(1.0/cross.norm())
+    let z = d.scale(1.0/distance)
+    let y = z.cross(x)
+    let du = 0.0
+    let dv = 0.0
+    let ok = false
+    for iter in 0..2u64 {
+        let sw = 0.0
+        let sx = 0.0
+        let sy = 0.0
+        let sz = 0.0
+        let a = 0.0
+        let b = 0.0
+        let c = 0.0
+        let p = 0.0
+        let q = 0.0
+        let e = 0.0
+        let count: u64 = 0
+        // First fit a plane in the local (x, y, depth) basis. On the second
+        // pass downweight neighbors that lie on a different surface.
+        for k in near {
+            let off = k.sub(point).scale(1.0/distance)
+            let u = x.dot(off)
+            let v = y.dot(off)
+            let h = z.dot(off)
+            if !(h.abs() < 0.4 && u*u+v*v < 0.16) { continue }
+            let error = h-du*u-dv*v
+            let w = 1.0/(0.008+u*u+v*v+error*error*(if iter == 0 { 0.4 } else { 6.0 }))
+            sw += w
+            sx += w*u
+            sy += w*v
+            sz += w*h
+            a += w*u*u
+            b += w*u*v
+            c += w*v*v
+            p += w*u*h
+            q += w*v*h
+            e += w*h*h
+            count += 1
+        }
+        if count < 5 { return }
+        // Remove the translation before solving the two slope equations.
+        // A nearly collinear neighborhood cannot constrain both tilts.
+        a -= sx*sx/sw
+        b -= sx*sy/sw
+        c -= sy*sy/sw
+        p -= sx*sz/sw
+        q -= sy*sz/sw
+        e -= sz*sz/sw
+        let det = a*c-b*b
+        if !(det > 0.02*(a+c)*(a+c)) { break }
+        du = (p*c-b*q)/det
+        dv = (q*a-b*p)/det
+        // Reject a dispersed, steep or displaced support plane. Use
+        // only its slope, keeping the landmark itself fixed.
+        ok = e-du*p-dv*q < 0.12*(a+c) && du*du+dv*dv < 6.25 && (sz-sx*du-sy*dv).abs() < 0.08*sw
+    }
+    if ok {
+        let s = plane.dx.norm()
+        plane.dx = plane.dx.add(z.scale(s*du))
+        plane.dy = plane.dy.add(z.scale(s*dv))
+    }
+}
+
+/// Map target pixel offsets back into the reference via J_ref J_target⁻¹.
+/// Use translation alone for tiny changes, singular views or warps too
+/// large for the local alignment window to support.
+pub fn PatchReference.map_from(ref: PatchReference, sensor: spatial.camera.Sensor, pose: spatial.geometry.Pose)
+    -> spatial.vision.PatchMap {
+    let .Some(m) = ref.differential(sensor,pose) else { return spatial.vision.PatchMap {} }
+    let delta = (m.xx-1.0)*(m.xx-1.0)+m.xy*m.xy+m.yx*m.yx+(m.yy-1.0)*(m.yy-1.0)
+    if !(delta > 0.02*0.02 && delta < 0.6*0.6) { return spatial.vision.PatchMap {} }
+    m
+}
+
+/// Unclamped target-to-reference differential, including large in-plane
+/// rotations. The caller must check patch extent and conditioning.
+pub fn PatchReference.differential(ref: PatchReference, sensor: spatial.camera.Sensor, pose: spatial.geometry.Pose)
+    -> Option<spatial.vision.PatchMap> {
+    let a = ref.source
+    let .Some(b) = footprint(ref.plane,sensor,pose) else { return .None }
+    let det = b.xx*b.yy-b.xy*b.yx
+    if !(det.abs() > 1e-10) { return .None }
+    let xx = (a.xx*b.yy-a.xy*b.yx)/det
+    let xy = (a.xy*b.xx-a.xx*b.xy)/det
+    let yx = (a.yx*b.yy-a.yy*b.yx)/det
+    let yy = (a.yy*b.xx-a.yx*b.xy)/det
+    .Some(spatial.vision.PatchMap { xx, xy, yx, yy })
+}

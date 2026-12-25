@@ -1,0 +1,136 @@
+namespace spatial.sfm
+
+@derive(Copy)
+priv struct CameraSpan { begin: u64, end: u64 }
+priv struct CameraRow { spans: Vec<CameraSpan> }
+
+// Each point connects its observing cameras. Elimination connects all
+// later neighbors of the pivot, even across a long return visit. Compute
+// that pattern once per bundle and group adjacent six-column blocks.
+priv fn camera_rows(mut slots: [u64], free: u64, tracks: [RigTrack]) -> Vec<CameraRow> {
+    if free < 12 { return [] }
+    let graph = Vec.filled(free*free,false)
+    let degree = Vec.filled(free,0u64)
+    for track in tracks {
+        for x in track.obs {
+            let i = slots[x.a]
+            if i == std.u64.MAX { continue }
+            for y in track.obs {
+                let j = slots[y.a]
+                if j > i && j < free && !graph[i*free+j] {
+                    graph[i*free+j] = true
+                    graph[j*free+i] = true
+                    degree[i] += 1
+                    degree[j] += 1
+                }
+            }
+        }
+    }
+
+    // Greedy minimum degree avoids eliminating a camera next to a
+    // loop closure while its two neighborhoods are both still large.
+    // Break ties in the original frame order, independent of workers.
+    let order = Vec.filled(free,free)
+    let later: Vec<Vec<u64>> = []
+    for i in 0..free {
+        let pivot = free
+        for j in 0..free {
+            if order[j] == free && (pivot == free || degree[j] < degree[pivot]) { pivot = j }
+        }
+        order[pivot] = i
+        let neighbors = Vec.with_capacity<u64>(degree[pivot])
+        for j in 0..free {
+            if order[j] != free || !graph[pivot*free+j] { continue }
+            degree[j] -= 1
+            for k in neighbors {
+                if !graph[k*free+j] {
+                    graph[k*free+j] = true
+                    graph[j*free+k] = true
+                    degree[j] += 1
+                    degree[k] += 1
+                }
+            }
+            neighbors.push(j)
+        }
+        later.push(move neighbors)
+    }
+    for slot in mut slots {
+        if slot != std.u64.MAX { slot = order[slot] }
+    }
+    let rows: Vec<CameraRow> = []
+    for i in 0..free {
+        let columns = [order[j] for j in later[i]]
+        columns.sort()
+        let spans: Vec<CameraSpan> = [CameraSpan { begin: 6*i, end: 6*(i+1) }]
+        for j in columns {
+            let last = spans.len()-1
+            if spans[last].end == 6*j {
+                spans[last].end += 6
+            } else {
+                spans.push(CameraSpan { begin: 6*j, end: 6*(j+1) })
+            }
+        }
+        rows.push(CameraRow { spans: move spans })
+    }
+    move rows
+}
+
+// Right-looking UᵀDU. Only the upper triangle is modified. The row
+// updates solve the corresponding triangular system for the RHS too.
+priv fn factor_cameras(mut a: [f64], mut rhs: [f64], rows: [CameraRow]) -> bool {
+    let n = rhs.len()
+    for i in 0..n {
+        let offset = i*n
+        let pivot = a[offset+i]
+        if !(pivot > 1e-15 && pivot.is_finite()) { return false }
+        let ranges = rows[i/6].spans
+        for r in 0..ranges.len() {
+            let end = ranges[r].end
+            for j in std.num.max(i+1,ranges[r].begin)..end {
+                let f = a[offset+j]/pivot
+                if f == 0.0 { continue }
+                rhs[j] -= f*rhs[i]
+                let base = j*n
+                subtract_pivot(mut a,base+j,offset+j,end-j,f)
+                for s in (r+1)..ranges.len() {
+                    let first = ranges[s].begin
+                    subtract_pivot(mut a,base+first,offset+first,ranges[s].end-first,f)
+                }
+            }
+        }
+    }
+    for row in 0..n {
+        let i = n-row-1
+        let x = rhs[i]
+        for span in rows[i/6].spans {
+            for k in std.num.max(i+1,span.begin)..span.end { x -= a[i*n+k]*rhs[k] }
+        }
+        rhs[i] = x/a[i*n+i]
+        if !rhs[i].is_finite() { return false }
+    }
+    true
+}
+
+priv fn solve_cameras(mut a: [f64], mut rhs: [f64], rows: [CameraRow]) -> bool {
+    let n = rhs.len()
+    if rows.is_empty() { return solve_linear(mut a,mut rhs,n) }
+    let diagonal = [a[i*n+i] for i in 0..n]
+    let saved = [x for x in rhs]
+    // Save the sparse upper triangle in the unused lower half. This costs
+    // one copy per connected camera block instead of a second Schur update
+    // for every point shared between the two cameras.
+    for i in 0..n {
+        for span in rows[i/6].spans {
+            for j in std.num.max(i+1,span.begin)..span.end { a[j*n+i] = a[i*n+j] }
+        }
+    }
+    if factor_cameras(mut a,mut rhs,rows) { return true }
+    // A poorly conditioned Schur complement may have a nonpositive
+    // pivot. Recover the unfactored system and try pivoted elimination.
+    for i in 0..n {
+        rhs[i] = saved[i]
+        a[i*n+i] = diagonal[i]
+        for j in (i+1)..n { a[i*n+j] = a[j*n+i] }
+    }
+    solve_linear(mut a,mut rhs,n)
+}

@@ -1,0 +1,133 @@
+namespace spatial.adjust
+
+priv fn sensor_delta(x: [f64], start: u64, alpha: f64) -> spatial.geometry.V3 {
+    spatial.geometry.v(x[start],x[start+1],x[start+2]).scale(alpha)
+}
+
+// Columns of x begin at the first gain. Pose increments are left
+// perturbations of rig-to-world q, in radians and world coordinates.
+priv fn sensor_step(state: SensorState, x: [f64], points: [spatial.geometry.V3], alpha: f64) -> SensorState {
+    let trial = state.clone()
+    for i in 0..state.frames.len() {
+        let base = 7*i
+        trial.frames[i].gain += alpha*x[base]
+        if i == 0 { continue }
+        let turn = spatial.geometry.exp_rotation(sensor_delta(x,base-3,alpha))
+        trial.frames[i].q = turn.mul(state.frames[i].q)
+        trial.frames[i].c = state.frames[i].c.add(sensor_delta(x,base-6,alpha))
+    }
+    trial.gravity = state.gravity.add(sensor_delta(x,x.len()-4,alpha))
+    trial.scale += alpha*x[x.len()-1]
+    for i in 0..points.len() { trial.points[i] = state.points[i].add(points[i].scale(alpha)) }
+    move trial
+}
+
+priv fn sensor_back_substitute(rows: Measurements, fit: [u64], back: [SensorBack], x: [f64])
+        -> Vec<spatial.geometry.V3> {
+    let steps = Vec.with_capacity<spatial.geometry.V3>(fit.len())
+    for k in 0..fit.len() {
+        let delta = back[k].bias
+        for i in 0..3u64 {
+            let slot = rows.slots[fit[k]+i]
+            if slot == 0 { continue }
+            for j in 0..6u64 { delta = delta.add(back[k].columns[6*i+j].scale(x[7*slot-6+j])) }
+        }
+        steps.push(delta.scale(-1.0))
+    }
+    move steps
+}
+
+priv fn sensor_optimize(mut state: SensorState, rows: Measurements, fit: [u64],
+                        f: SensorFactors, mut report: SensorReport) fails { SensorFailure } {
+    let size = 7*state.frames.len()+4-6
+    let trial_eval = sensor_assembly(0)
+    for iteration in 0..5u64 {
+        let eval = sensor_assembly(size)
+        let visual = sensor_visual(state,rows,fit,mut eval)?
+        let (motion,_) = sensor_motion(state,f,mut eval,false)
+        let cost = visual+motion
+        sensor_require(cost.is_finite(),"Invalid visual-inertial cost")?
+        if iteration == 0 { report.initial_cost = cost }
+        for i in 0..size { add_entry(mut eval.normal,i,i,1e-6) }
+        let .Some(solution) = normal_step(move eval.normal) else {
+            fail SensorFailure { reason:"Inaccurate visual-inertial linear solve" }
+        }
+        if solution.retried { report.pivot_fallbacks += 1 }
+        report.peak_fill = std.num.max(report.peak_fill,solution.fill)
+        report.max_residual = report.max_residual.max(solution.residual)
+        let points = sensor_back_substitute(rows,fit,eval.back,solution.x)
+        let next = cost
+        let alpha = 1.0
+        for _ in 0..4u64 {
+            let trial = sensor_step(state,solution.x,points,alpha)
+            let image = sensor_visual(trial,rows,fit,mut trial_eval)?
+            let (sensor_cost,_) = sensor_motion(trial,f,mut trial_eval,false)
+            if image+sensor_cost < cost {
+                next = image+sensor_cost
+                state = move trial
+                report.steps.push(next)
+                break
+            }
+            alpha *= 0.5
+        }
+        if next == cost || cost-next < 1e-5*cost { break }
+    }
+    sensor_require(!report.steps.is_empty(),"No decreasing visual-inertial update")?
+}
+
+priv fn sensor_validate(state: SensorState, rows: Measurements, sample: SensorSample, f: SensorFactors,
+                        mut report: SensorReport) fails { SensorFailure } {
+    let after = Vec.with_capacity<f64>(sample.before.len())
+    for start in sample.hold {
+        let track = sensor_triangulate(state.frames,rows,start)?
+        if !track.valid { report.validation_rejected += 1 }
+        for error in track.errors { after.push(error) }
+    }
+    let eval = sensor_assembly(0)
+    let (_,errors) = sensor_motion(state,f,mut eval,true)
+    let low = state.frames[0].gain
+    let high = low
+    for frame in state.frames {
+        low = low.min(frame.gain)
+        high = high.max(frame.gain)
+    }
+    report.validation_before_deg = percentile(sample.before,0.95)
+    report.validation_after_deg = percentile(after,0.95)
+    report.scale = state.scale
+    report.scale_range = [low,high]
+    report.max_step_m = errors.max_step_m
+    report.max_turn_deg = errors.max_turn_deg
+    report.final_force_median = percentile(errors.force,0.5)
+    report.final_gyro_p95_deg = percentile(errors.gyro_deg,0.95)
+    sensor_require(report.validation_rejected*50 <= report.held_out
+                   && report.validation_after_deg <= (1.08*report.validation_before_deg+0.007).min(0.36),
+                   "Visual holdout degraded")?
+    let ratio = state.scale/f.initial.scale
+    let gravity = state.gravity.norm()
+    sensor_require(low > 0.6 && high < 1.6 && ratio > 0.75 && ratio < 1.25 && gravity > 9.2 && gravity < 10.4
+                   && errors.max_step_m < 0.025 && errors.max_turn_deg < 0.35,"Excessive local change")?
+    sensor_require(report.final_force_median <= 1.05*report.initial_force_median+0.005
+                   && report.final_gyro_p95_deg <= 1.1*report.gyro_p95_deg+0.02,"Inertial consistency degraded")?
+    report.returns_after = move errors.loops
+    for i in 0..report.returns_before.len() {
+        let final = report.returns_after[i]
+        sensor_require(final.loss < report.returns_before[i].loss && final.center_over_span < 0.10
+                       && final.angle_deg < 10.0 && report.validation_after_deg <= report.validation_before_deg+0.005,
+                       "Loop did not improve consistent geometry")?
+    }
+}
+
+priv fn sensor_fit(poses: [spatial.geometry.Pose], rows: Measurements, motion: Motion,
+                   mut report: SensorReport) -> Vec<spatial.geometry.Pose> fails { SensorFailure } {
+    let f = sensor_prepare(poses,motion,mut report)?
+    let state = f.initial.clone()
+    let sample = sensor_sample(mut state,rows,mut report)?
+    sensor_optimize(mut state,rows,sample.fit,f,mut report)?
+    sensor_validate(state,rows,sample,f,mut report)?
+    let result = Vec.with_capacity<spatial.geometry.Pose>(poses.len())
+    result.push(poses[0])
+    for i in 1..poses.len() {
+        result.push(rig_pose(state.frames[i]))
+    }
+    move result
+}

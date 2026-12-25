@@ -1,0 +1,183 @@
+namespace spatial.splat
+
+/// Preserve center and variance along the major axis. Each child gets
+/// 76% of the optical depth to offset its narrower footprint. This keeps
+/// low-alpha mass near the original and avoids thinning opaque surfaces.
+pub fn split(g: Gaussian) -> (Gaussian,Gaussian) {
+    let s = g.log_scale
+    let k = if s.x >= s.y && s.x >= s.z { 0u64 } else if s.y >= s.z { 1u64 } else { 2u64 }
+    let d = g.rotation.axes().row(k).scale((1.0f64-0.70*0.70).sqrt()*s.at(k).exp())
+    let a = g.clone()
+    let shrink = 0.85f64.ln()
+    a.log_scale = s.add(spatial.geometry.v(shrink,shrink,shrink))
+        .add(spatial.geometry.identity().row(k).scale((0.70f64/0.85).ln()))
+    let depth = (1.0+g.logit.exp()).ln()
+    a.logit = ((0.76*depth).exp()-1.0).ln()
+    let b = a.clone()
+    a.center = g.center.sub(d)
+    b.center = g.center.add(d)
+    (move a,move b)
+}
+
+@derive(Copy)
+pub struct History {
+    priv birth: u64 = 0, priv seen: u32 = 0, priv conflicts: f32 = 0.0, priv peak: f64 = 0.0
+}
+
+pub fn histories(n: u64) -> Vec<History> { Vec.filled(n,History {}) }
+
+/// One decision window. Parent and destination slots are disjoint.
+/// Reuse low-value slots first, then append up to the growth budget.
+pub struct Plan {
+    pub parents: Vec<u32>, pub destinations: Vec<u32>
+    pub eligible: u64, pub weak: u64, pub recycled: u64, pub active: u64
+    pub disputed: u64 = 0, pub disputed_recycled: u64 = 0
+}
+
+// Sort positive float keys by their unsigned representation. A stable
+// slot tie break makes the choice independent of worker/scatter order.
+priv fn rank(score: f32, id: u64) -> u64 {
+    (score.to_bits().to_u64()<<32) | id
+}
+
+/// Each slot receives a sum of root weighted squared errors per tile,
+/// peak compositing weight, contributing views and projected views.
+/// All inputs come from the most recent training window only.
+pub fn plan(mut history: Vec<History>, evidence: [f32], logits: [f32],
+            step: u64, epoch: u64, cap: u64) -> Plan fails { Invalid } {
+    plan_with_visibility(mut history,evidence,logits,step,epoch,cap,false)?
+}
+
+/// Geometry uses signed per-view roots. A whole hit counts a resolved
+/// nonnegative view. Units of 1/512 count strong negative observations
+/// independently, exactly representable within a 500-view window.
+/// Peak weight and projected view count always include every footprint.
+/// Training shuffles each epoch once, collecting the first 500 steps
+/// together and each subsequent 100 steps as a separate window.
+pub fn plan_with_visibility(mut history: Vec<History>, evidence: [f32], logits: [f32],
+                            step: u64, epoch: u64, cap: u64, geometry: bool) -> Plan fails { Invalid } {
+    let ranks = Vec.new<u64>()
+    plan_reusing(mut history,mut ranks,evidence,logits,step,epoch,cap,geometry)?
+}
+
+/// As plan_with_visibility, retaining the candidate heap's storage across windows.
+/// Scratch contents are discarded at the start of every valid window.
+pub fn plan_reusing(mut history: Vec<History>, mut live: Vec<u64>, evidence: [f32], logits: [f32],
+                    step: u64, epoch: u64, cap: u64, geometry: bool) -> Plan fails { Invalid } {
+    let n = history.len()
+    if n == 0 || n > cap || cap > 1000000 || evidence.len != 4*n || logits.len != n || epoch == 0 {
+        fail Invalid { message:"Invalid density dimensions" }
+    }
+    live.clear()
+    let weak = Vec.new<u64>()
+    let decay = (-100.0*2.0f64.ln()/epoch.to_f64()).exp()
+    let conflict_decay = decay.max(0.85).to_f32()
+    // A single photograph contributes at most once per intersected
+    // epoch. Demand evidence beyond that bound, including on small fits.
+    let start = if !geometry || step <= 500 { 0u64 } else { step-100 }
+    let repeats = if geometry && step > 0 { 1+(step-1)/epoch-start/epoch } else { 1u64 }
+    let disputed = 0u64
+    for i in 0..n {
+        let score = evidence[4*i]
+        let peak = evidence[4*i+1]
+        let votes = evidence[4*i+2]
+        let hits = if geometry { votes.floor() } else { votes }
+        let negative = if geometry { 512.0f32*(votes-hits) } else { 0.0f32 }
+        let seen = evidence[4*i+3]
+        let logit = logits[i]
+        if !(score.is_finite() && (geometry || score >= 0.0) && peak >= 0.0 && peak <= 1.0 &&
+            (!geometry || (negative == negative.floor() && seen == seen.floor())) &&
+            logit.is_finite() && hits >= 0.0 && hits+negative <= seen && seen <= (step-start).to_f32() &&
+            history[i].birth <= step) {
+            fail Invalid { message:"Invalid training evidence" }
+        }
+        let age = step-history[i].birth
+        history[i].peak = (history[i].peak*decay).max(peak.to_f64())
+        // Eight is the only projection threshold. Saturating here leaves
+        // space for the dispute history in the original 24-byte record.
+        history[i].seen = std.num.min(8u32,history[i].seen+seen.min(8.0).to_u32())
+        let conflict = geometry && score < -0.01 && negative > repeats.to_f32() && peak >= 0.005
+        if geometry {
+            history[i].conflicts *= conflict_decay
+            if conflict { history[i].conflicts += 1.0; disputed += 1 }
+        }
+        let faint = logit < -5.293305f32
+        if age >= 2*epoch && history[i].seen >= 8 && history[i].peak < 0.005 &&
+            (faint || history[i].peak < 0.001) {
+            weak.push(rank(history[i].peak.to_f32(),i))
+        } else if conflict && history[i].conflicts > 2.0 && age >= 400 && history[i].seen >= 8 &&
+            history[i].peak < 0.20 && logit < -1.386294f32 {
+            // Positive float keys leave the high bit clear. Sort disputed
+            // replacements behind every ordinary stale destination.
+            weak.push(rank(history[i].peak.to_f32(),i) | (1u64<<63))
+        } else if (!geometry || history[i].conflicts < 1.5) && age >= 300 && hits >= 2.0 &&
+            peak >= 0.01 && logit >= -2.944439f32 && score > 0.0001 {
+            live.push(rank(score/(hits+negative).sqrt(),i))
+        }
+    }
+    let add = std.num.min(cap-n,(n+19)/20)
+    let recycle = std.num.min(n/50,weak.len())
+    let total = std.num.min(live.len(),add+recycle)
+    let parents = Vec.with_capacity<u32>(total)
+    let destinations = Vec.with_capacity<u32>(total)
+    let reused = std.num.min(total,recycle)
+    let eligible = live.len()
+    let disputed_recycled = 0u64
+    if total > 0 {
+        // A full model needs only a few replacements. Heapify in place,
+        // then take the highest score and slot in the same order as a sort.
+        let best = std.BinaryHeap.from_vec(std.mem.take(mut live))
+        if reused > 0 { weak.sort() }
+        for k in 0..total {
+            let .Some(key) = best.pop() else { fail Invalid { message:"Missing split candidate" } }
+            let source = key&0xffffffff
+            let dest = if k < reused { weak[k]&0xffffffff } else { n+(k-reused) }
+            if k < reused && weak[k]>>63 != 0 { disputed_recycled += 1 }
+            parents.push(source.to_u32())
+            destinations.push(dest.to_u32())
+            history[source] = History { birth:step }
+            if dest == history.len() { history.push(History { birth:step }) }
+            else { history[dest] = History { birth:step } }
+        }
+        live = std.BinaryHeap.into_vec(move best)
+    }
+    Plan { parents:move parents,destinations:move destinations,eligible,
+           weak:weak.len(),recycled:reused,active:history.len(),disputed,disputed_recycled }
+}
+
+/// Inherit a smaller scale limit from the lineage. Resetting the bound
+/// from a fitted radius would let a large parent grow again on every split.
+pub fn child_base(base: f64) -> f64 { (base+0.70f64.ln()).max(-26.0) }
+
+/// Replace only selected slots. Unaffected splats retain their Adam clocks.
+pub fn refine(mut scene: Vec<Gaussian>, mut states: Vec<Adam>, changes: Plan) fails { Invalid } {
+    refine_bounded(mut scene,mut states,changes,[])?
+}
+
+pub fn refine_bounded(mut scene: Vec<Gaussian>, mut states: Vec<Adam>, changes: Plan, patches: [Surface]) fails { Invalid } {
+    if (patches.len != 0 && patches.len != scene.len()) || scene.len() != states.len() || changes.parents.len() != changes.destinations.len() {
+        fail Invalid { message:"Invalid refinement dimensions" }
+    }
+    for i in 0..changes.parents.len() {
+        let a = changes.parents[i].to_u64()
+        let b = changes.destinations[i].to_u64()
+        if a >= scene.len() || b > scene.len() || a == b { fail Invalid { message:"Invalid refinement slot" } }
+        let (first,second) = split(scene[a])
+        let base = child_base(states[a].base)
+        if patches.len != 0 {
+            constrain(mut first,patches[a],base)
+            constrain(mut second,patches[a],base)
+        }
+        states[a] = optimizer(first)
+        states[a].base = base
+        scene[a] = move first
+        if b == scene.len() {
+            states.push(optimizer(second))
+            scene.push(move second)
+        } else {
+            states[b] = optimizer(second)
+            scene[b] = move second
+        }
+        states[b].base = base
+    }
+}

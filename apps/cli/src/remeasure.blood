@@ -1,0 +1,238 @@
+namespace bsfm
+
+// Start is the first revisit proposal in the ordered extension file.
+// Rechecking never displaces a previously accepted detector.
+@derive(std.Json)
+priv struct Recheck { images: str, masks: str, start: u64, guided: str = "" }
+
+priv struct PatchSource {
+    input: RigInput, media: RigMedia, keys: Vec<str>, domain: str, start: u64
+}
+
+@derive(std.Json)
+priv struct RecheckSummary {
+    selected: u64 = 0, clear: u64 = 0, measured: u64 = 0
+    aligned: ExtensionSummary = ExtensionSummary {}
+}
+
+// Only the frame, lens and exact subpixel location survive candidate
+// selection. Extension coordinates stay in the original strip.
+@derive(Copy)
+priv struct PatchSite { i: u64, sensor: u64, pixel: spatial.geometry.Pixel }
+
+priv fn patch_site(o: RigSample, w: u64) -> PatchSite {
+    PatchSite { i:o.i,sensor:o.sensor,pixel:lens_pixel(o,w) }
+}
+
+priv struct PatchPair {
+    a: PatchSite, b: PatchSite, ia: u64, ib: u64
+    edge: Extension, warp: spatial.vision.PatchMap
+}
+
+priv fn lens_pixel(o: RigSample, width: u64) -> spatial.geometry.Pixel {
+    spatial.geometry.Pixel { x:o.x-(o.sensor*width).to_f64(), y:o.y }
+}
+
+priv fn interior_pixel(o: RigSample, width: u64) -> bool {
+    let p = lens_pixel(o,width)
+    let r = width.to_f64()/2.0
+    let x = p.x-r
+    let y = p.y-r
+    x*x+y*y < (0.896*r)*(0.896*r)
+}
+
+priv fn view_offset(point: spatial.geometry.V3, o: RigSample, poses: [spatial.geometry.Pose],
+                    sensors: [spatial.camera.Sensor]) -> spatial.geometry.V3 {
+    let pose = poses[o.i]
+    let center = pose.r.transpose().apply(sensors[o.sensor].sensor_from_rig.center().sub(pose.t))
+    point.sub(center)
+}
+
+// Choose a measured reference with similar viewing direction and image
+// scale. Only the patch warp uses depth. Never snap to a projection.
+priv fn patch_partner(p: RigPoint, b: RigSample, poses: [spatial.geometry.Pose],
+                      sensors: [spatial.camera.Sensor], distant: bool = false, skip: u64 = std.u64.MAX)
+    -> Option<(RigSample,spatial.vision.PatchMap)> {
+    if p.obs.len() < 2 || !interior_pixel(b,sensors[0].width) { return .None }
+    let point = triple(p.xyz,0)
+    if p.obs.len() == 2 {
+        // Require at least three degrees of parallax and a precise
+        // original fit before remeasuring a two-view seed.
+        let u = view_offset(point,p.obs[0],poses,sensors)
+        let v = view_offset(point,p.obs[1],poses,sensors)
+        if !(u.dot(v).abs() < (3.0*std.f64.PI/180.0).cos()*u.norm()*v.norm() &&
+             p.obs[0].error_deg < 0.10 && p.obs[1].error_deg < 0.10) { return .None }
+    }
+    let d = view_offset(point,b,poses,sensors)
+    let length = d.norm()
+    if !(length > 0.0 && length.is_finite()) { return .None }
+    let best = std.f64.INFINITY
+    let a = p.obs[0]
+    for o in p.obs {
+        if o.i == b.i { return .None }
+        if o.i == skip || (distant && std.num.max(o.i,b.i)-std.num.min(o.i,b.i) <= 12) { continue }
+        if o.error_deg >= 0.14 || !interior_pixel(o,sensors[0].width) { continue }
+        let v = view_offset(point,o,poses,sensors)
+        let depth = v.norm()
+        if !(depth > 0.0 && depth.is_finite()) { continue }
+        let ratio = depth/length
+        let cosine = v.dot(d)/(length*depth)
+        if !(cosine > 0.93 && ratio > 0.75 && ratio < 1.33) { continue }
+        let score = 1.0-cosine+0.1*(ratio-1.0).abs()/(1.0+ratio)+0.04*o.error_deg
+        if score < best { a = o; best = score }
+    }
+    if !best.is_finite() { return .None }
+    let ref = spatial.sfm.patch_reference(sensors[a.sensor],poses[a.i],point)?
+    let warp = ref.differential(sensors[b.sensor],poses[b.i])?
+    // Both singular values must lie in (0.71,1.4). A flipped or
+    // near-singular map cannot provide a reliable inverse alignment.
+    let det = warp.xx*warp.yy-warp.xy*warp.yx
+    let trace = warp.xx*warp.xx+warp.xy*warp.xy+warp.yx*warp.yx+warp.yy*warp.yy
+    let high = 0.5*(trace+std.num.max(0.0,trace*trace-4.0*det*det).sqrt())
+    if !(det > 0.0 && high < 1.96 && det*det > 0.5041*high) { return .None }
+    .Some((a,warp))
+}
+
+priv fn revisit_patches(source: PatchSource, i: u64, obs: [PatchSite]) -> Option<Patches> needs { std.sys.Fs } {
+    let patches = Patches { offsets: Vec.filled(obs.len(),std.u64.MAX), pixels: Vec.with_capacity(obs.len()*289) }
+    if obs.is_empty() { return .Some(move patches) }
+    let .Ok(lenses) = load_frame(source.input,source.media,"",i,0) else { return .None }
+    if rig_feature_key(source.domain,lenses,false) != source.keys[i] { return .None }
+    let w = source.input.width
+    let gray = [luminance(l.image) for l in lenses]
+    for j in 0..obs.len() {
+        let s = obs[j].sensor
+        let p = obs[j].pixel
+        if !(p.x >= 8.0 && p.x+8.0 < w.to_f64() && p.y >= 8.0 && p.y+8.0 < source.input.height.to_f64()) { continue }
+        let x = p.x.to_u64()
+        let y = p.y.to_u64()
+        let mask = lenses[s].allowed
+        if !mask.is_empty() {
+            let blocked = for v in (y-8)..=(y+8) {
+                let start = v*w+x-8
+                if !unrestricted(mask[start..start+17]) { break true }
+            } else { false }
+            if blocked { continue }
+        }
+        patches.offsets[j] = patches.pixels.len()
+        for v in (y-8)..=(y+8) {
+            let start = v*w+x-8
+            patches.pixels.push_bytes(gray[s][start..start+17])
+        }
+    }
+    .Some(move patches)
+}
+
+priv fn measure_pair(pair: PatchPair, source: [u8], target: [u8], context: bool = false) -> Option<Extension> {
+    let p = patch_center(pair.a.pixel)
+    let q = patch_center(pair.b.pixel)
+    let m = pair.warp
+    let det = m.xx*m.yy-m.xy*m.yx
+    let inverse = spatial.vision.PatchMap { xx:m.yy/det, xy:-m.xy/det, yx:-m.yx/det, yy:m.xx/det }
+    let adjusted = spatial.vision.align_mapped(source,target,17,17,p,q,m)?
+    let dx = adjusted.x-q.x
+    let dy = adjusted.y-q.y
+    let shift = dx*dx+dy*dy
+    if !(shift > 0.0025 && shift <= 4.0) { return .None }
+    let back = spatial.vision.align_mapped(target,source,17,17,adjusted,p,inverse)?
+    let x = back.x-p.x
+    let y = back.y-p.y
+    if !(x*x+y*y < 0.16) { return .None }
+    if context && !spatial.vision.patch_context(source,target,17,17,p,adjusted,m) { return .None }
+    .Some(Extension { anchor:pair.edge.anchor, target:pair.edge.target, x:pair.edge.x+dx, y:pair.edge.y+dy })
+}
+
+priv fn agreement(first: Extension, second: Extension) -> Option<Extension> {
+    let dx = first.x-second.x
+    let dy = first.y-second.y
+    if !(dx*dx+dy*dy < 0.45*0.45) { return .None }
+    .Some(Extension { anchor:first.anchor,target:first.target,x:(first.x+second.x)*0.5,y:(first.y+second.y)*0.5 })
+}
+
+priv fn measure_unclaimed(source: PatchSource, pool: VisitPool, poses: [spatial.geometry.Pose],
+                          sensors: [spatial.camera.Sensor], owners: Map<u64,u64>, mut summary: RecheckSummary,
+                          guided: bool = false)
+    -> Option<Vec<Extension>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = poses.len()
+    let w = source.input.width
+    let queries: Vec<Vec<PatchSite>> = []
+    for _ in 0..n { queries.push([]) }
+    let cap = if guided { 262144u64 } else { 65536u64 }
+    let count = if guided { pool.guided.len() } else { pool.extensions.len() }
+    let pairs = Vec.with_capacity<PatchPair>(std.num.min(cap,count))
+    let checks = Vec.with_capacity<PatchPair>(if guided { std.num.min(cap,count) } else { 0u64 })
+    // Retain the original revisit-first order. Guided candidates are a
+    // separate pass over the remaining detectors with two references.
+    let seen: Set<u64> = Set.new()
+    for k in 0..count {
+        let e = if guided { pool.guided[k] } else { pool.extensions[(source.start+k)%count] }
+        let f = e.anchor/4294967296
+        let g = e.target/4294967296
+        if (!guided && std.num.max(f,g)-std.num.min(f,g) <= 12) || owners.contains(e.target) { continue }
+        if seen.contains(e.target) { continue }
+        let .Some(id) = owners.lookup(e.anchor) else { continue }
+        let .Some(b) = extension_observation(e,pool.counts,w,source.input.height) else { continue }
+        let .Some((a,warp)) = patch_partner(pool.held[id],b,poses,sensors,guided) else { continue }
+        let dst = patch_site(b,w)
+        if guided {
+            let .Some((c,other)) = patch_partner(pool.held[id],b,poses,sensors,false,a.i) else { continue }
+            let ref = patch_site(c,w)
+            checks.push(PatchPair { a:ref,b:dst,ia:queries[c.i].len(),ib:queries[b.i].len(),edge:e,warp:other })
+            queries[c.i].push(ref)
+        }
+        seen.insert(e.target)
+        let src = patch_site(a,w)
+        pairs.push(PatchPair { a:src,b:dst,ia:queries[a.i].len(),ib:queries[b.i].len(),edge:e,warp })
+        queries[a.i].push(src)
+        queries[b.i].push(dst)
+        if pairs.len() == cap { break }
+    }
+    seen = Set.new<u64>()
+    summary.selected = pairs.len()
+    if pairs.is_empty() { return .Some([]) }
+    let patches: Vec<Patches> = []
+    // Fusion already owns the complete set of live landmarks. Bound
+    // simultaneous decodes to four 1 MP rigs or one larger rig.
+    let batch = std.num.min(std.tasks.Tasks.width(),std.num.max(1u64,(4*1024*1024)/(w*source.input.height)))
+    while patches.len() < n {
+        let ids = [i for i in patches.len()..std.num.min(n,patches.len()+batch)]
+        let blocks = std.tasks.par_map(ids) { i => revisit_patches(source,i,queries[i]) }
+        for block in move blocks {
+            let .Some(data) = block else { return .None }
+            queries[patches.len()] = []
+            patches.push(move data)
+        }
+    }
+    let clear: Vec<u64> = []
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if guided && patches[checks[i].a.i].offsets[checks[i].ia] == std.u64.MAX { continue }
+        if patches[p.a.i].offsets[p.ia] != std.u64.MAX && patches[p.b.i].offsets[p.ib] != std.u64.MAX {
+            clear.push(i)
+        }
+    }
+    summary.clear = clear.len()
+    let attempts = std.tasks.par_map_dynamic(clear,32) { i =>
+        let p = pairs[i]
+        let a = patches[p.a.i]
+        let b = patches[p.b.i]
+        let x = a.offsets[p.ia]
+        let y = b.offsets[p.ib]
+        let first = measure_pair(p,a.pixels[x..x+289],b.pixels[y..y+289],guided)
+        if guided && first is .Some(one) {
+            let check = checks[i]
+            let c = patches[check.a.i]
+            let z = c.offsets[check.ia]
+            let other = measure_pair(check,c.pixels[z..z+289],b.pixels[y..y+289])
+            if other is .Some(two) { agreement(one,two) } else { other }
+        } else { first }
+    }
+    let extra: Vec<Extension> = []
+    for candidate in attempts {
+        if candidate is .Some(e) {
+            summary.measured += 1
+            if guided || pool.extensions.len()+extra.len() < 1000000 { extra.push(e) }
+        }
+    }
+    .Some(move extra)
+}

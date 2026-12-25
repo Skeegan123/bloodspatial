@@ -1,0 +1,87 @@
+namespace spatial.sfm
+
+/// A continuous sequence of poses in one gauge, or a separately measured
+/// rotation from exactly the preceding frame. Never compose across a cut.
+pub struct RoutePrior {
+    pub span: Option<u64>, pub r: Option<spatial.geometry.M3> = .None
+    pub previous: Option<spatial.geometry.M3> = .None
+}
+
+pub struct RouteVerification {
+    pub edges: Vec<Edge> = [], pub gyro: u64 = 0, pub attempted: u64 = 0
+    // Ordered pair indices into this section, packed as 256*a+b.
+    pub seeded: Vec<u64> = [], pub direct: Vec<u64> = []
+}
+
+// A preview provides only the relative orientation. Estimate translation,
+// refine both components and triangulate from full-resolution rays. Avoid
+// the unrestricted essential-matrix search only on a strong consensus.
+priv fn guided_edge(rays: [Vec<spatial.geometry.Ray>], pair: RigPair, width: f64, seed: u64,
+                    priors: [RoutePrior]) -> (Option<Edge>,bool,bool) {
+    if priors.len != rays.len || rays.len > 256 || pair.a >= pair.b || pair.b >= rays.len ||
+       pair.links.len() < 48 || !(width > 0.0 && width < 0.2) { return (.None,false,false) }
+    let left = priors[pair.a]
+    let right = priors[pair.b]
+    let same = left.span.is_some() && left.span == right.span
+    let direct = left.r.is_none() || right.r.is_none()
+    let guess = if direct {
+        // An unposed seed can lead into its own validated baseline. Two
+        // localized rows from different spans cannot guide each other.
+        if pair.b != pair.a+1 || (!same && left.span.is_some()) || right.span.is_none() { return (.None,false,false) }
+        let .Some(r) = right.previous else { return (.None,false,false) }
+        r
+    } else {
+        if !same { return (.None,false,false) }
+        let .Some(a) = left.r else { return (.None,false,false) }
+        let .Some(b) = right.r else { return (.None,false,false) }
+        b.mul(a.transpose())
+    }
+    let key = seed.wrapping_add(pair.a*256+pair.b)
+    let e = rig_edge(rays[pair.a],rays[pair.b],pair,width,key,.Some(guess))
+    if e is .Some(edge) {
+        if edge.links.len() >= 40 && 2*edge.links.len() >= pair.links.len() && edge.parallax > 1.8*width {
+            return (.Some(move edge),true,direct)
+        }
+    }
+    (.None,true,false)
+}
+
+/// Verified visual pairs, preserving input order. Missing or weak preview
+/// support always takes the ordinary path, including optional IMU retries.
+pub fn verify_from_route(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], width: f64, seed: u64,
+                         rotations: [spatial.geometry.M3], hints: [Option<spatial.geometry.M3>])
+    -> RouteVerification needs { std.tasks.Tasks } {
+    let priors = [RoutePrior { span:.Some(0),r:hint } for hint in hints]
+    verify_from_spans(rays,pairs,width,seed,rotations,priors)
+}
+
+/// Solve using visual rotations from continuous spans or direct pairs.
+pub fn verify_from_spans(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], width: f64, seed: u64,
+                         rotations: [spatial.geometry.M3], priors: [RoutePrior])
+    -> RouteVerification needs { std.tasks.Tasks } {
+    let checked = std.tasks.par_map_dynamic(pairs,1) { p =>
+        let (candidate,attempted,direct) = guided_edge(rays,p,width,seed,priors)
+        if candidate.is_some() { (move candidate,true,true,false,direct) }
+        else {
+            let ordinary = verify_rig_pair(rays,p,width,seed)
+            if ordinary.is_none() && rotations.len == rays.len && p.a < p.b && p.b < rays.len &&
+               rays.len <= 256 && width > 0.0 && width < 0.2 {
+                let r = rotations[p.b].mul(rotations[p.a].transpose())
+                let key = seed.wrapping_add(p.a*256+p.b)
+                (rig_edge(rays[p.a],rays[p.b],p,width,key,.Some(r)),attempted,false,true,false)
+            } else { (move ordinary,attempted,false,false,false) }
+        }
+    }
+    let result = RouteVerification {}
+    for item in move checked {
+        let (candidate,attempted,seeded,gyro,direct) = move item
+        if attempted { result.attempted += 1 }
+        if candidate is .Some(e) {
+            if gyro { result.gyro += 1 }
+            if seeded { result.seeded.push(256*e.a+e.b) }
+            if direct { result.direct.push(256*e.a+e.b) }
+            result.edges.push(move e)
+        }
+    }
+    move result
+}

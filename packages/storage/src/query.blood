@@ -1,0 +1,129 @@
+namespace spatial.storage
+
+priv fn copy_fields(mut w: std.json.Writer, object: std.json.Cursor, omit: [str], scalars: bool)
+    fails { std.json.Bad, Invalid } {
+    let fields = object
+    while fields.next_field()? is .Some(f) {
+        if scalars && f.value.kind()? == .Array { continue }
+        let key = f.key_str()?
+        let skip = false
+        for reserved in omit { if reserved == key { skip = true } }
+        if !skip { w.field_raw(key,archive_json(f.value)?)? }
+    }
+}
+
+pub fn query_info(root: str, rev: str, capture: str, cache_mib: u64, a: Option<Archive>, frame: Option<u64>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_raw("revision",rev)?
+    let lenses = std.json.Cursor.new(capture).field("lenses")?
+    let frames: u64 = 0
+    while lenses.next_elem()? is .Some(row) {
+        frames += 1
+        if frame == .Some(frames) { w.field_raw("samples",archive_json(row)?)? }
+    }
+    if frame is .Some(i) { require(i > 0 && i <= frames,"Frame outside capture")? }
+    w.field_u64("frames",frames)
+    w.field_u64("cache_mib",cache_mib)
+    if a is .Some(solution) {
+        w.field_raw("ground",archive_ground(root,solution)?)?
+        w.key("summary")
+        w.begin_object()
+        copy_fields(mut w,std.json.Cursor.new(solution.summary),[],true)?
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn query_poses(a: Archive, capture: str, revision: u64) -> str
+    fails { std.json.Bad, Invalid } {
+    let w = std.json.Writer.new()
+    let report = std.json.Cursor.new(a.header)
+    let lenses = std.json.Cursor.new(capture).field("lenses")?
+    let views = report.field("views")?
+    w.begin_object()
+    if report.opt_field("walk")? is .Some(walk) {
+        copy_fields(mut w,walk,["status","views","sensors","pairs","registered","revision"],false)?
+    }
+    w.field_str("status","accepted")
+    w.field_u64("revision",revision)
+    w.field_raw("sensors",archive_json(report.field("sensors")?)?)?
+    if report.get_field("pairs")? is .Some(pairs) {
+        w.field_raw("pairs",archive_json(pairs)?)?
+    } else { w.field_raw("pairs","[]")? }
+    let registered: u64 = 0
+    w.key("views")
+    w.begin_array()
+    while views.next_elem()? is .Some(camera) {
+        let .Some(row) = lenses.next_elem()? else { fail Invalid { message: "Missing source frame" } }
+        let sample = row.index(0)?
+        w.begin_object()
+        let solved = camera.field("registered")?.as_bool()?
+        if solved { registered += 1 }
+        w.field_raw("name",archive_json(camera.field("name")?)?)?
+        w.field_bool("registered",solved)
+        for key in ["r","t"] {
+            if camera.get_field(key)? is .Some(value) { w.field_raw(key,archive_json(value)?)? }
+            else { w.field_null(key) }
+        }
+        for key in ["frame","pts","time_base"] {
+            w.field_raw(key,archive_json(sample.field(key)?)?)?
+        }
+        w.end_object()
+    }
+    require(lenses.next_elem()?.is_none(),"Excess source frames")?
+    w.end_array()
+    w.field_u64("registered",registered)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_landmark(mut w: std.json.Writer, point: Landmark, floor: Option<FloorFrame>,
+                       samples: Option<std.json.Cursor>) fails { std.json.Bad, Invalid } {
+    w.begin_object()
+    if floor is .Some(g) {
+        let p = floor_position(g,archive_vector(point.xyz,0))?
+        write_coordinates(mut w,"xyz",[p.x,p.y,p.z])
+    } else {
+        w.field("xyz",point.xyz)
+    }
+    w.field("rgb",point.rgb)
+    w.key("obs")
+    w.begin_array()
+    let rows = samples ?? std.json.Cursor.new("[]")
+    let next: u64 = 0
+    for o in point.obs {
+        w.begin_object()
+        w.field_u64("i",o.i)
+        w.field_u64("sensor",o.sensor)
+        if o.feature != MISSING_FEATURE { w.field_u64("feature",o.feature) }
+        w.field_f64("x",o.x)
+        w.field_f64("y",o.y)
+        w.field_f64("u",o.u)
+        w.field_f64("v",o.v)
+        w.field_f64("error_deg",o.error_deg)
+        if samples.is_some() {
+            // Track positions strictly increase. Walk the capture once, even for wide tracks.
+            require(o.i >= next,"Out-of-order track")?
+            while next <= o.i {
+                let .Some(row) = rows.next_elem()? else { fail Invalid { message: "Missing source frame" } }
+                if next == o.i { w.field_raw("sample",archive_json(row.index(o.sensor)?)?)? }
+                next += 1
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn query_track(root: str, a: Archive, capture: str, index: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let point = archive_point(root,a,index)?
+    let lenses = std.json.Cursor.new(capture).field("lenses")?
+    let w = std.json.Writer.new()
+    write_landmark(mut w,point,.None,.Some(lenses))?
+    w.finish()
+}

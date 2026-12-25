@@ -1,0 +1,86 @@
+namespace spatial.camera
+
+/// Unified projection with the 13 Insta360 V6 distortion coefficients.
+/// Coordinates and focal lengths refer to one unrotated sensor raster.
+pub struct Mei {
+    pub fx: f64, pub fy: f64, pub cx: f64, pub cy: f64
+    pub xi: f64, pub max_angle: f64
+    pub d: [f64; 13]
+}
+
+pub fn Mei.valid(m: Mei) -> bool {
+    if !(m.fx > 0.0 && m.fy > 0.0 && m.fx.is_finite() && m.fy.is_finite() &&
+         m.cx.is_finite() && m.cy.is_finite() && m.xi >= 0.0 && m.xi.is_finite() &&
+         m.max_angle > 0.0 && m.max_angle < std.f64.PI) { return false }
+    for c in m.d { if !c.is_finite() { return false } }
+    // sin(theta)/(cos(theta)+xi) must increase over the calibrated field.
+    let z = m.max_angle.cos()
+    z+m.xi > 1e-12 && 1.0+m.xi*z > 1e-12
+}
+
+@derive(Copy)
+priv struct Warp {
+    x: f64, y: f64
+    xx: f64, xy: f64, yx: f64, yy: f64
+}
+
+// V6 coefficient order and axes follow the camera calibration, including
+// p2 before p1. Evaluate both derivatives alongside the forward distortion.
+priv fn warp(m: Mei, x: f64, y: f64) -> Warp {
+    let d = m.d
+    let s = x*x+y*y
+    let r = 1.0+s*(d[0]+s*(d[1]+s*(d[2]+s*(d[3]+s*d[4]))))
+    let dr = d[0]+s*(2.0*d[1]+s*(3.0*d[2]+s*(4.0*d[3]+s*5.0*d[4])))
+    let px = d[5]+s*d[7]
+    let py = d[6]+s*d[8]
+    let a = s+2.0*x*x
+    let b = s+2.0*y*y
+    let c = 2.0*x*y
+    let dx = 2.0*(x*dr+a*d[7]+c*d[8]+d[9]+2.0*s*d[11])
+    let dy = 2.0*(y*dr+b*d[8]+c*d[7]+d[10]+2.0*s*d[12])
+    let cross = 2.0*(y*px+x*py)
+    Warp {
+        x: x*r+a*px+c*py+s*(d[9]+s*d[11]),
+        y: y*r+b*py+c*px+s*(d[10]+s*d[12]),
+        xx: r+6.0*x*px+2.0*y*py+x*dx, xy: cross+y*dx,
+        yx: cross+x*dy, yy: r+6.0*y*py+2.0*x*px+y*dy
+    }
+}
+
+priv fn mei_project(m: Mei, p: spatial.geometry.V3, length: f64) -> Option<spatial.geometry.Pixel> {
+    if p.z < length*m.max_angle.cos() { return .None }
+    let scale = p.z + length*m.xi
+    let w = warp(m, p.x/scale, p.y/scale)
+    if !(w.xx > 0.0 && w.yy > 0.0 && w.xx*w.yy-w.xy*w.yx > 1e-12) { return .None }
+    .Some(spatial.geometry.Pixel { x: m.fx*w.x+m.cx, y: m.fy*w.y+m.cy })
+}
+
+priv fn mei_direction(m: Mei, p: spatial.geometry.Pixel) -> Option<spatial.geometry.V3> {
+    let u = (p.x-m.cx)/m.fx
+    let v = (p.y-m.cy)/m.fy
+    // Clamp the initial undistorted approximation to the valid
+    // normalized disk to avoid a folded polynomial beyond the lens.
+    let limit = m.max_angle.sin()/(m.max_angle.cos()+m.xi)
+    let radius = (u*u+v*v).sqrt()
+    let scale = if radius > limit { limit/radius } else { 1.0 }
+    let x = u*scale
+    let y = v*scale
+    for _ in 0..12u64 {
+        let w = warp(m, x, y)
+        let det = w.xx*w.yy - w.xy*w.yx
+        if !(w.xx > 0.0 && w.yy > 0.0 && det > 1e-12) { return .None }
+        let dx = w.x-u
+        let dy = w.y-v
+        if dx*dx+dy*dy < 1e-22 {
+            // The positive root selects the branch containing the axis.
+            let s = x*x+y*y
+            let q = 1.0+(1.0-m.xi*m.xi)*s
+            if q <= 0.0 || s > limit*limit { return .None }
+            let k = (m.xi+q.sqrt())/(1.0+s)
+            return .Some(spatial.geometry.v(k*x,k*y,k-m.xi))
+        }
+        x -= (w.yy*dx-w.xy*dy)/det
+        y -= (w.xx*dy-w.yx*dx)/det
+    }
+    .None
+}

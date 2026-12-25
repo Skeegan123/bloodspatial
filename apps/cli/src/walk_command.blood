@@ -1,0 +1,139 @@
+namespace bsfm
+
+priv const SLAM_USAGE: str = "Usage: bsfm slam RIG.json IMAGE_DIR NEW_DIR [--track-only] [--threads N] [--backend cpu|auto|metal|vulkan]\nTrack calibrated exposures in order, then reconstruct with verified map links. See NEW_DIR/slam.json and NEW_DIR/project."
+
+priv const WALK_USAGE: str = "Usage: bsfm walk VIDEO.insv NEW_DIR [--step N] [--limit SOURCE_FRAMES] [--retries 0..10] [--strict] [--loops] [--slam [--keyframes [--track-step N] [--revisits] [--preview-only [--start N] [--spool DIR]]]]\n       [--threads N] [--backend cpu|auto|metal|vulkan] [--decoder cpu|videotoolbox]\n       [--mask none|x5] [--imu auto|off|require] [--reuse PREPARED]\nThe default extraction step is 19 source frames. Strict mode forbids omitting an isolated exposure.\n--slam tracks prepared images. Add --keyframes for a calibrated video preview before image extraction instead.\nWith --keyframes, --step sets the extraction grid and --track-step sets the mapping interval (default up to 4). Every exposure is measured. See keyframes.json.\n--revisits requests a bounded experimental correction with --slam --keyframes --track-step 4. Inspect revisits.json.\n--preview-only checks paired clocks and tracks gray previews without preparing images or solving.\nFor a segment set --start DISPLAY_INDEX --limit FRAME_COUNT. --spool uses diagnostic grayscale and clock files from frame zero."
+
+priv fn walk_options(args: [str], start: u64) -> WalkRun
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, BackendSetup, NativeMatcher }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    x5_require(args.len() >= 2 && !args[0].starts_with("--") && !args[1].starts_with("--"),WALK_USAGE)?
+    let source = spatial.storage.absolute(args[0])?
+    let dest = spatial.storage.absolute(args[1])?
+    let binary = std.sys.Process.self_path()?
+    let maximum = std.num.min(std.os.cpu_count(),64u64)
+    let o = WalkOptions { threads:std.num.min(maximum,8u64),
+        decoder:if std.os.macos() { "videotoolbox" } else { "cpu" },mask:if std.os.macos() { "x5" } else { "none" } }
+    let flags = Set.new<str>()
+    let slam = false
+    let keyframes = false
+    let preview_only = false
+    let start_source = 0u64
+    let track_step = 0u64
+    let spool = ""
+    let opts = X5Options { source:source.clone(),output:"$dest/prepared",indices:"$dest/selected.json" }
+    let i = 2u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        x5_require(flags.insert(key.clone()),"Duplicate option $key")?
+        if key == "--revisits" { continue }
+        if key == "--preview-only" { preview_only = true; continue }
+        if key == "--keyframes" { keyframes = true; continue }
+        if key == "--slam" { slam = true; continue }
+        if key == "--strict" { o.strict = true; continue }
+        if key == "--loops" { o.loops = true; continue }
+        x5_require(i < args.len() && !args[i].starts_with("--"),WALK_USAGE)?
+        let v = args[i]
+        i += 1
+        if key == "--step" { o.step = spatial_number(v)? }
+        else if key == "--track-step" { track_step = spatial_number(v)? }
+        else if key == "--start" { start_source = spatial_number(v)? }
+        else if key == "--spool" { spool = spatial.storage.absolute(v)? }
+        else if key == "--retries" { o.retries = spatial_number(v)? }
+        else if key == "--limit" { o.limit = .Some(spatial_number(v)?) }
+        else if key == "--threads" { o.threads = spatial_number(v)? }
+        else if key == "--backend" { o.backend = v.clone() }
+        else if key == "--imu" { o.imu = v.clone() }
+        else if key == "--decoder" { o.decoder = v.clone() }
+        else if key == "--mask" { o.mask = v.clone() }
+        else if key == "--reuse" {
+            let dir = spatial.storage.absolute(v)?
+            spatial.storage.check_dir(dir)?
+            x5_require(dest != dir && !dest.starts_with("$dir/"),"Keep the new walk outside the reused preparation")?
+            opts.reuse.push(move dir)
+        } else { fail spatial.storage.Invalid { message:WALK_USAGE } }
+    }
+    x5_require(preview_only || (!flags.contains("--start") && spool.is_empty()),"--start and --spool require --preview-only")?
+    if flags.contains("--track-step") {
+        x5_require(keyframes && track_step >= 1 && track_step <= 8,"--track-step requires --keyframes and 1..8 frames")?
+    } else { track_step = std.num.min(4u64,o.step) }
+    x5_require(!preview_only || (keyframes && opts.reuse.is_empty()),"--preview-only requires --slam --keyframes without --reuse")?
+    let revisits = flags.contains("--revisits")
+    x5_require(!revisits || (slam && keyframes && flags.contains("--track-step") && track_step == 4),
+               "--revisits requires --slam --keyframes --track-step 4")?
+    x5_require(!keyframes || slam,"--keyframes requires --slam")?
+    x5_require(o.step >= 1 && o.step <= 255 && o.threads >= 1 && o.threads <= maximum && o.retries <= 10,WALK_USAGE)?
+    x5_require(o.decoder == "videotoolbox" || o.decoder == "cpu",WALK_USAGE)?
+    x5_require(o.imu == "auto" || o.imu == "off" || o.imu == "require",WALK_USAGE)?
+    x5_require(o.mask == "x5" || o.mask == "none",WALK_USAGE)?
+    x5_require(select_backend(o.backend).is_some(),"Unknown or unavailable descriptor backend")?
+    opts.decoder = o.decoder.clone()
+    opts.imu = o.imu.clone()
+    if o.mask == "x5" { opts.mode = "x5"; opts.padding = .Some(14) }
+    let original = std.sys.Fs.stat(source)?
+    let history = History { folder:"$dest/sections",step:o.step }
+    let report = Measurements { start,slam,keyframes,preview_only,revisits,options:move o,binary_sha256:spatial.storage.file_hash(binary)? }
+    spatial.storage.make_parents(std.path.parent(dest) ?? "")?
+    std.sys.Fs.create_dir_mode(dest,0o700)?
+    WalkRun { source,spool:move spool,start_source,track_step,project:"$dest/project",dest:move dest,binary,original,opts:move opts,history,report }
+}
+
+priv fn run_walk(args: [str], command: str) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock,
+            std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher, PersonVision } {
+    if args.is_empty() || args[0] == "--help" { std.sys.Stdio.eprintln(if command == "slam" { SLAM_USAGE } else { WALK_USAGE }); return 0 }
+    try {
+        if command == "walk-early" {
+            x5_require(args.len() == 1,WALK_USAGE)?
+            let _ = walk_early(args[0])?
+            return 0
+        }
+        let prepared = command == "slam"
+        let only = false
+        let options: Vec<str> = []
+        if prepared {
+            x5_require(args.len() >= 3,SLAM_USAGE)?
+            options = [args[0].clone(),args[2].clone(),"--slam","--imu","off","--retries","0"]
+            let k = 3u64
+            while k < args.len() {
+                if args[k] == "--track-only" && !only { only = true; k += 1; continue }
+                x5_require(k+1 < args.len() && (args[k] == "--threads" || args[k] == "--backend"),SLAM_USAGE)?
+                options.push(args[k].clone())
+                options.push(args[k+1].clone())
+                k += 2
+            }
+        }
+        let run = if prepared { walk_options(options,std.perf.now_ns())? } else { walk_options(args,std.perf.now_ns())? }
+        if prepared {
+            run.images = spatial.storage.absolute(args[1])?
+            run.report.track_only = only
+            run.report.options.decoder = "prepared"
+        }
+        let message = try { walk_video(mut run)?; "" } catch {
+            spatial.x5.Invalid { message } => move message,
+            spatial.storage.Invalid { message } => move message,
+            std.json.Bad { at,field,expected,.. } => {
+                let key = field ?? "value"
+                "Invalid walk JSON at $at in $key, expected $expected"
+            },
+            std.sys.IoError { path,kind } => "Could not access $path ($kind)",
+        }
+        if !message.is_empty() {
+            run.report.status = "rejected"
+            run.report.error = message.clone()
+            if run.report.keyframes { route_status(mut run,"rejected")? }
+            else if run.report.slam { slam_rejected(run.dest)? }
+        }
+        let seen = Set.new<str>()
+        run.report.retained = walk_bytes(run.dest,mut seen)?
+        let _ = walk_measurements(run.dest,run.report)?
+        x5_require(message.is_empty(),message)?
+        std.sys.Stdio.write_out("${run.report.result}\n")?
+        0u8
+    } catch {
+        spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.json.Bad { at,expected,.. } => { std.sys.Stdio.eprintln("Expected $expected at byte $at"); 2 },
+        std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("Could not access $path ($kind)"); 1 },
+    }
+}

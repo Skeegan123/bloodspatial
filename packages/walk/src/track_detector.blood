@@ -1,0 +1,274 @@
+namespace spatial.walk
+
+priv struct TrackDetector {
+    xy: Vec<spatial.geometry.Pixel>, rays: Vec<spatial.geometry.V3>, tree: Vec<TrackTree>
+    raw: Vec<f32>, norm: Vec<f32>, taken: Vec<u64>
+}
+
+priv fn track_detections(scene: Scene, t: TrackSet, visible: [u64], slot: u64, raw: [u8])
+    -> TrackDetector fails { Invalid } {
+    require(raw.len()%144 == 0 && raw.len() <= 65536*144,"Malformed detector record")?
+    let n = raw.len()/144
+    let d = TrackDetector {xy:Vec.with_capacity<spatial.geometry.Pixel>(n),rays:Vec.with_capacity<spatial.geometry.V3>(n),
+                           tree:[],raw:Vec.filled(n*128,0.0f32),norm:Vec.filled(n,1.0f32),taken:Vec.filled(n,std.u64.MAX)}
+    let cells: Vec<Vec<TrackTreeCell>> = [[],[]]
+    for i in 0..n {
+        let x = std.f64.from_bits(std.bytes.load_u64_le(raw,144*i))
+        let y = std.f64.from_bits(std.bytes.load_u64_le(raw,144*i+8))
+        let lens = if x >= scene.width.to_f64() { 1u64 } else { 0u64 }
+        let ray = measured(scene,lens,x,y)?
+        d.xy.push(spatial.geometry.Pixel {x,y})
+        d.rays.push(ray.direction)
+        cells[lens].push(TrackTreeCell {index:i,point:ray.direction})
+        for k in 0..128u64 { d.raw[i*128+k] = raw[i*144+16+k].to_f32() }
+        d.norm[i] = track_dot(d.raw[i*128..],d.raw[i*128..]).sqrt().max(1.0)
+    }
+    for lens in move cells { d.tree.push(track_tree(move lens)) }
+    for owner in visible {
+        let span = t.spans[owner]
+        for k in span.start..span.end {
+            let hit = t.hits[k]
+            if hit.slot == slot {
+                require(hit.feature < n && d.taken[hit.feature] == std.u64.MAX,"Missing or reused detector")?
+                d.taken[hit.feature] = owner
+                break
+            }
+        }
+    }
+    move d
+}
+
+@derive(Copy)
+priv struct TrackMatch {
+    source: u64, detector: u64, quality: f64
+    upright: bool = true, distance: f64 = 0.0, votes: u64 = 0
+}
+
+priv fn track_rotated(g: TrackGraph, d: TrackDetector, source: u64, angle: u64,
+                      near: TrackNear) -> (f32,f32) {
+    let source_row = g.local.descriptors[128*source..]
+    let u: [f32;128] = [0.0;128]
+    let v: [f32;128] = [0.0;128]
+    let w: [f32;128] = [0.0;128]
+    if angle != 0 { track_rotate(source_row,g.kernels[angle],mut u) }
+    let first = 0.0f32
+    let runner = -1.0f32
+    for k in 0..near.count {
+        let id = near.ids[k]
+        let raw = d.raw[128*id..]
+        for i in 0..128u64 { v[i] = raw[i]/d.norm[id] }
+        let score = if angle == 0 { track_dot(source_row,v) } else {
+            track_rotate(v,g.kernels[72-angle],mut w)
+            track_dot(u,w)
+        }
+        if k == 0 { first = score } else { runner = runner.max(score) }
+    }
+    ((1.0-first).max(0.0),1.0-runner)
+}
+
+priv fn track_lens(g: TrackGraph, d: TrackDetector, t: TrackSet, slot: u64, lens: u64, ids: [u64],
+                   mut matches: Vec<TrackMatch>) {
+    let tree = d.tree[lens]
+    if tree.cells.len() < 2 { return }
+    let camera = g.scene.sensors[lens]
+    let pose = g.poses[slot]
+    let rig = camera.sensor_from_rig
+    let lens_from_world = rig.r.mul(pose.r)
+    let origin = pose.center().add(pose.r.transpose().apply(rig.center()))
+    let limit = match camera.lens {
+        .Mei {calibration} => calibration.max_angle.cos(),
+        .Equidistant {max_angle,..} => max_angle.cos(),
+        .Equirectangular => -1.0,
+    }
+    let radius = 2.0*(0.39*std.f64.PI/360.0).sin()
+    let roll = 2.0*(0.24*std.f64.PI/360.0).sin()
+    let near = TrackNear {limit:2,radius:0.0}
+    for i in ids {
+        let span = t.spans[i]
+        let v = pose.r.apply(g.points[i].xyz.sub(origin))
+        let depth = v.norm()
+        if depth <= 0.05 || v.dot(rig.r.z) < limit*depth { continue }
+        let u = v.scale(1.0/depth)
+        near.count = 0
+        near.limit = 2
+        near.radius = radius*radius
+        track_query(tree,0,u,mut near)
+        if near.count == 0 { continue }
+        let dist = near.d[0]
+        let first = near.ids[0]
+        let row = t.descriptors[128*i..]
+        let cosine = track_dot(row,d.raw[128*first..])/d.norm[first]
+        let allow = dist < roll*roll && (track_gap(span.frame,slot) > 12 ||
+                    (!g.pass.revisit && span.end-span.start == 2 && g.points[i].spread > 0.026))
+        if 1.0-cosine >= 0.17 && !allow && (near.count == 1 || near.d[1] != dist) { continue }
+        // Competition includes occupied corners. Only the nearest angular
+        // measurement may win in appearance, against all eleven alternatives.
+        near.count = 0
+        near.limit = 12
+        near.radius = 5.0
+        track_query(tree,0,u,mut near)
+        let target = near.ids[0]
+        let runner = -1.0f32
+        for k in 1..near.count {
+            let other = near.ids[k]
+            runner = runner.max(track_dot(row,d.raw[128*other..])/d.norm[other])
+        }
+        let best = (1.0-track_dot(row,d.raw[128*target..])/d.norm[target]).max(0.0)
+        let next = 1.0-runner
+        let upright = best < 0.17 && best < 0.8*next
+        if !upright {
+            if !allow || best < 0.17 || next < 0.17 { continue }
+            let reference = if g.pass.revisit { g.pass.ref[i] } else { i }
+            if reference == std.u64.MAX { continue }
+            let q = track_axis(pose.r.transpose().apply(d.rays[target]),lens_from_world)
+            let .Some(angle) = track_turn(g.axis[reference],q,true) else { continue }
+            let (x,y) = track_rotated(g,d,reference,angle,near)
+            if !(x < 0.11 && x < 0.70*y) { continue }
+            best = x
+            next = y
+        }
+        let quality = ((next-best)/next).to_f64()*(1.0-0.4*dist/(radius*radius))
+        matches.push(TrackMatch {source:i,detector:target,quality:quality.to_f32().to_f64(),upright})
+    }
+}
+
+// A second contender within 80% of the best score disqualifies both.
+// Upright matches always take precedence over retries on a rotated lens.
+priv fn track_distinct(mut matches: Vec<TrackMatch>, mut total: u64) {
+    let upright = Set.new<u64>()
+    for hit in matches {
+        if hit.upright {
+            let _ = upright.insert(hit.source<<1)
+            let _ = upright.insert(2*hit.detector+1)
+        }
+    }
+    let best = Map.new<u64,f64>()
+    let second = Map.new<u64,f64>()
+    let count = 0u64
+    for i in 0..matches.len() {
+        let hit = matches[i]
+        if !hit.upright && (upright.contains(hit.source<<1) || upright.contains(2*hit.detector+1)) { continue }
+        matches[count] = hit
+        count += 1
+        let keys: [u64;2] = [hit.source<<1,2*hit.detector+1]
+        for key in keys {
+            let old = best.lookup(key) ?? -1.0
+            if old >= 0.0 {
+                let next = second.lookup(key) ?? -1.0
+                second.insert(key,next.max(old.min(hit.quality)))
+            }
+            if hit.quality > old { best.insert(key,hit.quality) }
+        }
+    }
+    total += count
+    let retained = 0u64
+    for i in 0..count {
+        let hit = matches[i]
+        if (second.lookup(hit.source<<1) ?? -1.0) < 0.8*hit.quality &&
+           (second.lookup(2*hit.detector+1) ?? -1.0) < 0.8*hit.quality {
+            matches[retained] = hit
+            retained += 1
+        }
+    }
+    matches.truncate(retained)
+}
+
+priv fn track_quota(mut proposals: Vec<TrackProposal>, quota: u64, sort: bool = false) {
+    if sort || proposals.len() > quota {
+        proposals.sort_by { a,b => b.score.cmp(a.score) }
+        if proposals.len() > quota { proposals.truncate(quota) }
+    }
+}
+
+priv fn track_sources(g: TrackGraph, t: TrackSet, slot: u64) -> Vec<u64> {
+    let stations = Vec.filled(g.poses.len(),false)
+    for j in g.peers[slot] {
+        if !g.pass.revisit || g.pass.refined || track_gap(j,slot) > 10 { stations[j] = true }
+    }
+    if !g.pass.revisit || g.pass.refined {
+        for j in slot.saturating_sub(12)..std.num.min(slot+13,g.poses.len()) { stations[j] = true }
+    }
+    let ids: Vec<u64> = []
+    for j in 0..stations.len() {
+        if !stations[j] { continue }
+        for i in g.pass.source[j] {
+            let span = t.spans[i]
+            let seen = false
+            if t.hits[span.start].slot <= slot && slot <= t.hits[span.end-1].slot {
+                for k in span.start..span.end {
+                    if t.hits[k].slot == slot { seen = true; break }
+                }
+            }
+            if !seen { ids.push(i) }
+        }
+    }
+    move ids
+}
+
+priv fn track_proposal(t: TrackSet, d: TrackDetector, slot: u64, hit: TrackMatch, score: f64) -> TrackProposal {
+    let xy = d.xy[hit.detector]
+    TrackProposal {anchor:t.hits[track_mid(t.spans[hit.source])],target:TrackHit {slot,feature:hit.detector},
+                   x:xy.x,y:xy.y,score}
+}
+
+priv fn track_frame(g: TrackGraph, t: TrackSet, folder: str, slot: u64) -> TrackBatch
+    needs {std.sys.Fs} fails {std.sys.IoError,Invalid} {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$folder/detections-$slot.bin",65536*144)?
+    let d = track_detections(g.scene,t,g.pass.visible[slot],slot,raw)?
+    let ids = track_sources(g,t,slot)
+    let batch = TrackBatch {predictions:ids.len()}
+    if g.pass.guided { batch.guided = track_guidance(g,t,d,slot) }
+    let matches: Vec<TrackMatch> = []
+    for lens in 0..2u64 { track_lens(g,d,t,slot,lens,ids,mut matches) }
+    track_distinct(mut matches,mut batch.matched)
+    for hit in matches {
+        let owner = d.taken[hit.detector]
+        if owner != std.u64.MAX {
+            if !g.pass.revisit { batch.votes.push(TrackPair {a:hit.source,b:owner}) }
+            continue
+        }
+        let span = t.spans[hit.source]
+        let scale = if span.end-span.start == 2 { 1.2f64 } else { 1.0f64 }
+        if track_gap(slot,span.frame) > 12 { scale += 0.1 }
+        batch.links.push(track_proposal(t,d,slot,hit,hit.quality*scale))
+    }
+    track_quota(mut batch.links,std.num.clamp(2000000/g.poses.len(),1u64,1024u64))
+    move batch
+}
+
+priv fn track_parallel(g: TrackGraph, t: TrackSet, folder: str, start: u64, end: u64) -> Vec<TrackBatch>
+    needs {std.sys.Fs,std.tasks.Tasks} fails {Invalid} {
+    let slots = [i for i in start..end]
+    let work: Vec<Result<TrackBatch,str>> = std.tasks.par_map_dynamic(slots,1) { slot =>
+        try { .Ok(track_frame(g,t,folder,slot)?) } catch {
+            std.sys.IoError { path,.. } => .Err("Unreadable detector file $path"),
+            Invalid { message } => .Err("Detector position $slot $message"),
+        }
+    }
+    let output: Vec<TrackBatch> = []
+    for part in move work {
+        match move part {
+            .Err(message) => fail Invalid {message:move message},
+            .Ok(row) => output.push(move row),
+        }
+    }
+    move output
+}
+
+/// Consume a contiguous detector batch. No returned value borrows the
+/// detector files. They can be removed as soon as the batch completes.
+pub fn track_batch(mut g: TrackGraph, folder: str, start: u64, end: u64)
+    needs {std.sys.Fs,std.tasks.Tasks} fails {Invalid} {
+    require(g.accepted && !g.finish && start == g.pass.next && start < end && end <= g.poses.len(),
+            "Missing or repeated detector positions")?
+    let results = if g.pass.revisit { track_parallel(g,g.fused,folder,start,end)? }
+                  else { track_parallel(g,g.local,folder,start,end)? }
+    for batch in move results {
+        g.pass.output.predictions += batch.predictions
+        g.pass.output.matched += batch.matched
+        g.pass.output.links.append_move(move batch.links)
+        g.pass.output.guided.append_move(move batch.guided)
+        g.pass.output.votes.append_move(move batch.votes)
+    }
+    g.pass.next = end
+}

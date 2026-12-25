@@ -1,0 +1,103 @@
+namespace bsfm
+
+priv const MASK_USAGE: str = "Usage: bsfm mask-all RIG FRAMES NEW_DIR [--mode accurate|balanced|fast|x5|sam] [--padding 0..128]"
+
+priv fn check_mask_input(data: [u8], side: u64) fails { spatial.storage.Invalid } {
+    x5_require(data.len() >= 45 && std.bytes.load_u64_be(data,0) == 0x89504e470d0a1a0a &&
+        std.bytes.load_u64_be(data,8) == 0x0000000d49484452 &&
+        std.bytes.load_u32_be(data,16).to_u64() == side && std.bytes.load_u32_be(data,20).to_u64() == side &&
+        std.bytes.load_u64_be(data,data.len()-8) == 0x49454e44ae426082, "Expected a complete ${side}x$side PNG")?
+}
+
+// Operate on prepared images in a fresh job directory. Preserve calibration,
+// frame identities and fields introduced by other importers verbatim.
+priv fn mask_all(args:[str])
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio,std.tasks.Tasks,PersonVision }
+    fails { std.sys.IoError,spatial.storage.Invalid,std.json.Bad } {
+    x5_require(args.len() >= 3 && args.len() % 2 == 1,MASK_USAGE)?
+    let mode = "accurate"
+    let padding:Option<u64> = .None
+    let flags = Set.new<str>()
+    let i = 3u64
+    while i < args.len() {
+        let key = args[i]
+        x5_require(flags.insert(key.clone()),MASK_USAGE)?
+        if key == "--mode" { mode = args[i+1].clone() }
+        else if key == "--padding" { padding = .Some(spatial_number(args[i+1])?) }
+        else { fail spatial.storage.Invalid {message:MASK_USAGE} }
+        i += 2
+    }
+    x5_require((padding ?? 0) <= 128 && (mode == "accurate" || mode == "fast" || mode == "balanced" ||
+               mode == "x5" || mode == "sam"),MASK_USAGE)?
+    let file = spatial.storage.absolute(args[0])?
+    let src = spatial.storage.absolute(args[1])?
+    let dst = spatial.storage.absolute(args[2])?
+    let text = x5_read(file)?
+    let rig = std.json.decode<RigInput>(text)?
+    let parent = std.path.parent(file) ?? ""
+    let clocks = "$parent/source-frames.json"
+    let timed = std.sys.Fs.exists(clocks)?
+    spatial.storage.require(rig.layout=="separate" && rig.width==rig.height && rig.sensors.len()==2 &&
+        rig.width >= 256 && rig.width <= 3840 && rig.frames.len() >= 2,"Expected at least two separate square lens pairs, side 256–3840")?
+    spatial.storage.check_dir(src)?
+    if mode == "sam" { let _ = sam_paths()? }
+    else { x5_require(PersonVision.available() == 1,"Vision person masking requires macOS")? }
+    if mode == "x5" { let _ = seam_cameras(rig.sensors,rig.width)? }
+    spatial.storage.make_parents(std.path.parent(dst) ?? "")?
+    std.sys.Fs.create_dir_mode(dst,0o700)?
+    if timed {
+        let records = x5_bytes(clocks)?
+        let _ = spatial.storage.prepared_clock_ids(text,records)?
+        std.sys.Fs.write_atomic("$dst/source-frames.json",records)?
+    }
+    let dir = "$dst/frames"
+    spatial.storage.make_parents("$dir/masks")?
+    let job = MaskJob {dir:dir.clone(),side:rig.width,mode:move mode,padding}
+    let w = std.json.Writer.new()
+    w.begin_object()
+    walk_fields(mut w,std.json.Cursor.new(text),["frames"])?
+    w.key("frames")
+    w.begin_array()
+    let rows = std.json.Cursor.new(text).field("frames")?
+    let seen = Set.new<str>()
+    for f in rig.frames {
+        x5_require(f.images.len() == 2,"Expected two images per frame")?
+        let .Some(row) = rows.next_elem()? else { fail spatial.storage.Invalid {message:"Missing frame"} }
+        for name in f.images {
+            spatial.storage.require(rig_basename(name) && std.text.ascii_lower_str(name).ends_with(".png"),"Invalid lens name")?
+            x5_require(seen.insert(std.text.ascii_lower_str(name)) && !std.sys.Fs.exists("$dir/$name")?,
+                       "Repeated lens image $name")?
+            let bytes = spatial.storage.read_file("$src/$name",spatial.storage.IMAGE_LIMIT)?
+            check_mask_input(bytes,rig.width)?
+            std.sys.Fs.write_atomic("$dir/$name",bytes)?
+        }
+        w.begin_object()
+        walk_fields(mut w,row,["masks"])?
+        w.field("masks",f.images)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let start = std.perf.now_ns()
+    let first = 0u64
+    let n = rig.frames.len()
+    while first<n {
+        std.sys.Stdio.eprintln("Progress masks $first/$n")
+        let end = if job.mode=="sam" {n} else {std.num.min(n,first+16)}
+        mask_batch(job,rig.sensors,rig.frames[first..end])?
+        first=end
+    }
+    for f in rig.frames {
+        for name in f.images {
+            let data = spatial.storage.read_file("$dir/masks/$name",spatial.storage.IMAGE_LIMIT)?
+            check_mask_input(data,rig.width)?
+            x5_require(data.view_of()[24] == 8 && data.view_of()[25] == 0,"Expected an 8-bit grayscale mask")?
+        }
+    }
+    let workers = mask_workers(job,n)
+    let report = X5Pipeline { graph_flag:"",job:move job,sensors:[],cache:X5Cache {},
+                              masked:n, workers, mask_ms:elapsed(start) }
+    std.sys.Fs.write_atomic("$dst/masking.json",mask_report(report))?
+    std.sys.Fs.write_atomic("$dst/rig.json",w.finish())?
+    std.sys.Stdio.eprintln("Progress masks $n/$n")
+}

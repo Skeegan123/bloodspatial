@@ -1,0 +1,190 @@
+namespace bsfm
+
+priv fn walk_fields(mut w: std.json.Writer, fields: std.json.Cursor, skip: [str])
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let iter = fields
+    while iter.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let ignore = for s in skip { if s == key { break true } } else { false }
+        if ignore { continue }
+        let raw = std.text.from_utf8_slice(f.value.raw()?) catch {
+            _ => fail spatial.storage.Invalid { message:"Invalid walk evidence" }
+        }
+        w.field_raw(key,raw)?
+    }
+}
+
+priv fn pair_rows(mut w: std.json.Writer, pairs: [WalkPair]) {
+    w.key("pairs")
+    w.begin_array()
+    for p in pairs {
+        w.begin_object()
+        w.field("a",p.a)
+        w.field("b",p.b)
+        w.field("shared_tracks",p.shared_tracks)
+        w.field("candidates",p.candidates)
+        w.field("revisit_links",p.revisit_links)
+        w.field("verified_inliers",p.verified_inliers)
+        w.field_opt("first_candidates",p.first_candidates)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn walk_algorithm(r: Walk) -> str {
+    let name = "overlap-sim3/v2"
+    if r.loops { name.push("+visual-loop/v1") }
+    if !r.evidence.tracks.is_empty() { name.push("+track-graph/v3") }
+    if r.adaptive { name.push("+adaptive/v2") }
+    if r.evidence.fusion.contains("\"recheck\":{") { name.push("+patches/v1") }
+    if r.evidence.fusion.contains("\"guided\":{") { name.push("+guided/v1") }
+    move name
+}
+
+priv fn walk_evidence(r: Walk, pairs: [WalkPair], error: str) -> str
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let w = std.json.Writer.new()
+    let e = r.evidence
+    w.begin_object()
+    w.field("algorithm",walk_algorithm(r))
+    w.field("algorithm_sha256",r.job.hash)
+    w.field("count",r.indices.len())
+    w.field("sections",e.sections)
+    w.field("sparse",e.sparse)
+    w.field("retries",e.retries)
+    w.field("omitted",r.history.omitted)
+    if !e.previous.is_empty() { w.field("retained_windows",true) }
+    let graph = std.json.Cursor.new(e.graph)
+    walk_fields(mut w,graph,["inertial","transforms"])?
+    if graph.opt_field("inertial")? is .Some(imu) {
+        w.key("inertial")
+        w.begin_object()
+        walk_fields(mut w,imu,["bundle","backbone"])?
+        w.field("backbone",if sparse_timing(r) { "sparse timing" } else { "attempted" })
+        if !e.bundle.is_empty() { w.field_raw("bundle",e.bundle)? }
+        w.end_object()
+    }
+    if !e.loops.is_empty() { w.field_raw("loops",e.loops)? }
+    if !e.tracks.is_empty() { w.field_raw("track_graph",e.tracks)? }
+    if !e.fusion.is_empty() {
+        w.field_raw("fusion",e.fusion)?
+        w.field("fusion_seconds",e.fusion_seconds)
+    }
+    if !error.is_empty() {
+        w.field("status","rejected")
+        w.field("reason",error)
+        w.field("source",r.source)
+        w.field("source_frames",r.indices)
+        w.field("registered",0u64)
+        w.field("weak_cuts",e.weak_cuts)
+        if !e.weak_fused.is_empty() { w.field("weak_fused",e.weak_fused) }
+        w.field_opt("failed_overlap",e.failed_overlap)
+        if e.failed_fusion { w.field("failed_fusion",true) }
+        if !e.candidate_poses.is_empty() { w.field("candidate_poses",e.candidate_poses) }
+        pair_rows(mut w,pairs)
+    } else {
+        w.field("scene_units",e.units)
+        w.field("transforms",e.transforms)
+        w.field("min_crossing3",e.min_crossing3)
+        if e.min_local3 > 0 { w.field("min_local3",e.min_local3) }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn walk_header(r: Walk, poses: [FusionPose], pairs: [WalkPair], counts: [Vec<u64>], median: f64)
+    -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let h = r.reports[0].clone()
+    h.views.clear()
+    h.pairs.clear()
+    let hits = r.row.native_reuse
+    h.registered = poses.len()
+    h.pair_window = r.options.window
+    h.peak_bytes = r.peak
+    h.tracks3 = r.tracks3
+    h.median_deg = .Some(median)
+    h.p95_deg = .Some(r.p95_deg)
+    h.features_reused = hits.frames
+    h.pairs_reused = hits.pairs
+    h.lens_features_reused = hits.features
+    h.lens_pairs_reused = hits.matches
+    h.revisit_pairs = hits.returns
+    h.cache_write_failures = hits.write_failures
+    for i in 0..r.reports.len() {
+        let part = r.reports[i]
+        if i > 0 {
+            h.aligned += part.aligned
+            h.pose_tracks += part.pose_tracks
+            h.patch_rejected_tracks += part.patch_rejected_tracks
+            h.projection_rejected_tracks += part.projection_rejected_tracks
+            h.projection_rejected_obs += part.projection_rejected_obs
+            h.quality_rejected_tracks += part.quality_rejected_tracks
+            h.quality_rejected_obs += part.quality_rejected_obs
+            h.revisit_verified += part.revisit_verified
+            h.revisit_inliers += part.revisit_inliers
+            h.gpu_pairs += part.gpu_pairs
+            h.gpu_revisit_pairs += part.gpu_revisit_pairs
+            h.gpu_expanded += part.gpu_expanded
+            h.gpu_fallbacks += part.gpu_fallbacks
+            h.verified_pairs += part.verified_pairs
+            h.backend_ms += part.backend_ms
+            h.verify_ms += part.verify_ms
+            h.decode_ms += part.decode_ms
+            h.features_ms += part.features_ms
+            h.match_ms += part.match_ms
+            h.map_ms += part.map_ms
+            h.refine_ms += part.refine_ms
+            h.gyro_pairs += part.gyro_pairs
+            h.gyro_factors += part.gyro_factors
+        }
+        for j in 0..part.views.len() {
+            let slot = r.local[i].start+j
+            if slot < h.views.len() { continue }
+            x5_require(slot == h.views.len() && slot < poses.len(),"Missing measured pose")?
+            let v = part.views[j].clone()
+            v.r = poses[slot].r.clone()
+            v.t = poses[slot].t.clone()
+            v.observations_per_sensor = counts[slot].clone()
+            h.views.push(move v)
+        }
+    }
+    x5_require(h.views.len() == poses.len(),"Incomplete pose graph")?
+    let w = std.json.Writer.new()
+    let text = std.json.encode(h)
+    w.begin_object()
+    walk_fields(mut w,std.json.Cursor.new(text),["points","pairs","repair"])?
+    pair_rows(mut w,pairs)
+    w.field_raw("walk",walk_evidence(r,pairs,"")?)?
+    w.end_object()
+    w.finish()
+}
+
+priv fn walk_lineage(r: Walk) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("walk_plan",record_plan(r))
+    if !r.route.is_empty() { w.field("slam_route_sha256",spatial.storage.digest(std.json.encode(r.route))) }
+    if !r.slam.is_empty() { w.field("slam_links_sha256",spatial.storage.digest(std.json.encode(r.slam))) }
+    w.key("settings")
+    w.begin_object()
+    w.field("backend",r.options.backend)
+    w.field("threads",r.options.threads)
+    w.field("window",r.options.window)
+    w.field("detector",r.options.detector)
+    w.field("loops",r.loops)
+    if !r.evidence.previous.is_empty() { w.field("windows_from_sha256",r.evidence.previous) }
+    w.end_object()
+    w.field("binary_sha256",r.job.hash)
+    w.field("algorithm",walk_algorithm(r))
+    w.field("algorithm_sha256",r.job.hash)
+    w.field("detector_schema","rig-features/v1")
+    w.field("pair_schema","lens-links/v1")
+    w.field("seed",r.reports[0].seed)
+    w.field("backend",r.reports[0].backend)
+    w.field("cached",r.job.budget > 0)
+    w.field("points",r.points)
+    w.field("registered",r.indices.len())
+    w.field("reused",r.row.native_reuse)
+    w.end_object()
+    w.finish()
+}

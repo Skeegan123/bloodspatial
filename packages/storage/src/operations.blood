@@ -1,0 +1,126 @@
+namespace spatial.storage
+
+pub enum Operation {
+    History,
+    Localize,
+    ClearCache,
+    Verify { offline: bool },
+    Info { frame: Option<u64> },
+    Poses,
+    Track { index: u64 },
+    Export { output: str, align: bool },
+    Insert { source: Prepared },
+    Mask { frame: u64, lens: u64, brush: Brush },
+    Masks { frame: u64, edits: Vec<LensEdit> },
+    Solve { options: SolveOptions },
+}
+
+priv fn solution(root: str, s: Snapshot) -> Archive
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let .Some(key) = s.rev.solution else { fail Invalid { message:"Revision ${s.rev.id} has no solution" } }
+    open_archive(root,key,capture_ids(s.capture)?)?
+}
+
+priv fn audit(p: Project, selected: Option<u64>, offline: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for id in 0..p.index.history.len() {
+        if selected.is_some() && selected != .Some(id) { continue }
+        let s = snapshot(p,id)?
+        check_capture(p.root,s.capture,s.constraints,if offline { .Offline } else { .Full })?
+        w.begin_object()
+        w.field("revision",id)
+        if s.rev.solution.is_some() {
+            let a = solution(p.root,s)?
+            verify_archive(p.root,a)?
+            w.field("points",a.count)
+            w.field("registered",std.json.Cursor.new(a.header).field("registered")?.as_u64()?)
+        } else {
+            w.field("constraints",std.json.decode<Map<str,str>>(s.constraints)?.len())
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn export_snapshot(root: str, s: Snapshot, output: str, align: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let path = absolute(output)?
+    require(path != root && !std.path.is_under_in(std.path.host_flavor(),path,root),"Export outside the project")?
+    require(!std.sys.Fs.exists(path)?,"Export destination already exists")?
+    let a = solution(root,s)?
+    make_parents(std.path.parent(path) ?? "")?
+    export_report(root,a,path,align)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("output",output)
+    w.field("revision",s.rev.id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn history(p: Project) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..p.index.history.len() {
+        let (text,_) = revision(p,i)?
+        w.raw(text)?
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Hold the same nonblocking directory lock as Studio for the entire operation.
+pub fn operate(path: str, selected: Option<u64>, action: Operation) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let root = absolute(path)?
+    let fd = walk_lock(root)?
+    defer std.sys.close_quiet(move fd)
+    let p = open_project(root)?
+    let id = selected ?? (p.index.history.len()-1)
+    require(id < p.index.history.len(),"Unknown revision $id")?
+    match action {
+        .History => history(p)?,
+        .Localize => {
+            require(selected.is_none(),"Localize includes every revision")?
+            localize(p)?
+        },
+        .ClearCache => {
+            let remaining = trim_cache(root,0)?
+            "{\"cache_bytes\":$remaining}"
+        },
+        .Verify { offline } => audit(p,selected,offline)?,
+        .Insert { source } => import_rig(p,source,.Some(id),"")?,
+        .Mask { frame, lens, brush } => edit_mask(p,snapshot(p,id)?,frame,lens,brush)?,
+        .Masks { frame, edits } => edit_masks(p,snapshot(p,id)?,frame,edits)?,
+        .Info { frame } => {
+            let s = snapshot(p,id)?
+            let a: Option<Archive> = if s.rev.solution.is_some() { .Some(solution(root,s)?) } else { .None }
+            query_info(root,s.text,s.capture,p.index.cache_mib,a,frame)?
+        },
+        .Poses => {
+            let s = snapshot(p,id)?
+            query_poses(solution(root,s)?,s.capture,id)?
+        },
+        .Track { index } => {
+            let s = snapshot(p,id)?
+            query_track(root,solution(root,s)?,s.capture,index)?
+        },
+        .Export { output, align } => export_snapshot(root,snapshot(p,id)?,output,align)?,
+        .Solve { options } => solve(p,snapshot(p,id)?,options)?,
+    }
+}
+
+/// Save a brush change without acquiring scheduling services for video import.
+pub fn save_masks(path: str, id: u64, frame: u64, edits: [LensEdit]) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let root = absolute(path)?
+    let fd = walk_lock(root)?
+    defer std.sys.close_quiet(move fd)
+    let p = open_project(root)?
+    require(id < p.index.history.len(),"Unknown revision $id")?
+    edit_masks(p,snapshot(p,id)?,frame,edits)?
+}

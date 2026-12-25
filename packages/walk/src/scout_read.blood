@@ -1,0 +1,76 @@
+namespace spatial.walk
+
+pub fn empty_scout_cache() -> ScoutCache { ScoutCache {} }
+
+priv fn scout_key(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if path.is_empty() { return "" }
+    let s = std.sys.Fs.lstat(path)?
+    require(s.kind == .File,"Expected an ordinary scout image")?
+    "${path.len()}:$path:${s.dev}:${s.inode}:${s.inode_hi}:${s.len}:${s.modified.ns}:${s.changed.ns}"
+}
+
+priv fn scout_path(root: str, name: str) -> str fails { Invalid } {
+    require(!name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains(":") &&
+            !name.contains("\0") && name != "." && name != "..",
+            "Invalid scout image name")?
+    "$root/$name"
+}
+
+priv struct ScoutJob { key: str, image: str, mask: str }
+
+priv fn scout_job(scene: Scene, job: ScoutJob) -> Patches needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid } {
+    let pixels = scout_load(job.image,scene.width,scene.height,false)?
+    let mask = if job.mask.is_empty() { Vec.filled(AREA,255u8) }
+               else { scout_load(job.mask,scene.width,scene.height,true)? }
+    scout_features(pixels,mask)
+}
+
+priv fn scout_read(scene: Scene, slots: [u64], mut index: [u64], mut cache: ScoutCache, mut stats: Distributed)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Invalid } {
+    let jobs = Vec.new<ScoutJob>()
+    let pending = Map.new<str,u64>()
+    for i in slots {
+        if index[2*i] != std.u64.MAX { continue }
+        let frame = scene.frames[i]
+        require(frame.images.len() == 2 && (frame.masks.is_empty() || frame.masks.len() == 2),"Expected two scout lenses")?
+        for j in 0..2u64 {
+            let image = scout_path(scene.images,frame.images[j])?
+            let mask = if frame.masks.is_empty() { "" } else { scout_path(scene.masks,frame.masks[j])? }
+            let source = scout_key(image)?
+            let allowed = scout_key(mask)?
+            let key = "${scene.width}:${scene.height}:$source:$allowed"
+            if cache.keys.lookup(key) is .Some(id) {
+                index[2*i+j] = id
+                stats.reused += 1
+            } else if pending.lookup(key) is .Some(id) {
+                index[2*i+j] = id
+                stats.reused += 1
+            } else {
+                let id = cache.data.len()+jobs.len()
+                index[2*i+j] = id
+                pending.insert(key.clone(),id)
+                jobs.push(ScoutJob { key:move key, image:move image, mask:move mask })
+            }
+        }
+    }
+    let found: Vec<Result<Patches,str>> = std.tasks.par_map_dynamic(jobs,1) { job =>
+        try { .Ok(scout_job(scene,job)?) } catch {
+            std.sys.IoError { path, .. } => .Err("Could not read scout $path"),
+            Invalid { message } => .Err(message.clone()),
+        }
+    }
+    let k = 0u64
+    for result in move found {
+        match move result {
+            .Err(message) => fail Invalid { message:move message },
+            .Ok(data) => {
+                cache.keys.insert(jobs[k].key.clone(),cache.data.len())
+                cache.data.push(move data)
+                stats.image_reads += 1
+                if !jobs[k].mask.is_empty() { stats.mask_reads += 1 }
+            },
+        }
+        k += 1
+    }
+}

@@ -1,0 +1,104 @@
+namespace spatial.camera
+
+/// Equidistant focal length is in pixels per radian. The half field of
+/// view max_angle is in radians and can exceed π/2 for overlapping lenses.
+pub enum Lens {
+    Equirectangular,
+    Mei { calibration: Mei },
+    Equidistant { f: f64, cx: f64, cy: f64, max_angle: f64 }
+}
+
+/// Sensor coordinates are x right, y down, z forward. The rigid extrinsic
+/// maps a point in the rig frame to the lens frame via R X + t.
+pub struct Sensor {
+    pub width: u64
+    pub height: u64
+    pub lens: Lens
+    pub sensor_from_rig: spatial.geometry.Pose
+}
+
+pub fn Sensor.valid(s: Sensor) -> bool {
+    let r = s.sensor_from_rig.r
+    if s.width == 0 || s.height == 0 || !s.sensor_from_rig.t.norm().is_finite() { return false }
+    // A reflection or a scale would corrupt both the ray and its origin.
+    if !((r.x.norm()-1.0).abs() < 1e-6 && (r.y.norm()-1.0).abs() < 1e-6 &&
+         r.x.dot(r.y).abs() < 1e-6 && r.x.cross(r.y).sub(r.z).norm() < 1e-6) { return false }
+    match s.lens {
+        .Equirectangular => true,
+        .Mei { calibration } => calibration.valid(),
+        .Equidistant { f, cx, cy, max_angle } => f > 0.0 && f.is_finite() &&
+            cx.is_finite() && cy.is_finite() && max_angle > 0.0 && max_angle < std.f64.PI
+    }
+}
+
+/// Unproject a pixel to a unit ray in the rig frame. Longitude wraps
+/// continuously. The top and bottom image boundaries are the two poles.
+pub fn Sensor.ray(s: Sensor, p: spatial.geometry.Pixel) -> Option<spatial.geometry.Ray> {
+    let w = s.width.to_f64()
+    let h = s.height.to_f64()
+    if !s.valid() || !p.x.is_finite() || !(p.y >= 0.0 && p.y <= h) { return .None }
+    let d = match s.lens {
+        .Equirectangular => {
+            let yaw = (p.x.rem_euclid(w)/w - 0.5)*2.0*std.f64.PI
+            let pitch = (p.y/h - 0.5)*std.f64.PI
+            if p.y == 0.0 || p.y == h {
+                spatial.geometry.v(0.0, if p.y == 0.0 { -1.0 } else { 1.0 }, 0.0)
+            } else {
+                spatial.geometry.v(yaw.sin()*pitch.cos(), pitch.sin(), yaw.cos()*pitch.cos())
+            }
+        },
+        .Mei { calibration } => {
+            if p.x < 0.0 || p.x >= w || p.y >= h { return .None }
+            let .Some(direction) = mei_direction(calibration, p) else { return .None }
+            direction
+        },
+        .Equidistant { f, cx, cy, max_angle } => {
+            if p.x < 0.0 || p.x >= w || p.y >= h { return .None }
+            let x = p.x-cx
+            let y = p.y-cy
+            let radius = (x*x+y*y).sqrt()
+            let angle = radius/f
+            if angle > max_angle { return .None }
+            let scale = if radius > 0.0 { angle.sin()/radius } else { 0.0 }
+            spatial.geometry.v(x*scale, y*scale, angle.cos())
+        }
+    }
+    let pose = s.sensor_from_rig
+    let u = pose.r.transpose().apply(d)
+    .Some(spatial.geometry.Ray { origin: pose.center(), direction: u.scale(1.0/u.norm()) })
+}
+
+/// Project a rig-frame point into this sensor. At a pole longitude is
+/// undefined, so return the middle column. Rear fisheye rays are valid
+/// only within the calibrated circle and the physical image rectangle.
+pub fn Sensor.project(s: Sensor, point: spatial.geometry.V3) -> Option<spatial.geometry.Pixel> {
+    let p = s.sensor_from_rig.apply(point)
+    let length = p.norm()
+    if !s.valid() || !length.is_finite() || length <= 0.0 { return .None }
+    let w = s.width.to_f64()
+    let h = s.height.to_f64()
+    match s.lens {
+        .Equirectangular => {
+            let radius = (p.x*p.x+p.z*p.z).sqrt()
+            let yaw = if radius <= 1e-14*length { 0.0 } else { p.x.atan2(p.z) }
+            let x = ((0.5 + yaw/(2.0*std.f64.PI))*w).rem_euclid(w)
+            let y = (0.5 + p.y.atan2(radius)/std.f64.PI)*h
+            .Some(spatial.geometry.Pixel { x, y })
+        },
+        .Mei { calibration } => {
+            let .Some(q) = mei_project(calibration, p, length) else { return .None }
+            if !(q.x >= 0.0 && q.x < w && q.y >= 0.0 && q.y < h) { return .None }
+            .Some(q)
+        },
+        .Equidistant { f, cx, cy, max_angle } => {
+            let radius = (p.x*p.x+p.y*p.y).sqrt()
+            let angle = radius.atan2(p.z)
+            if angle > max_angle { return .None }
+            let scale = if radius > 0.0 { f*angle/radius } else { 0.0 }
+            let x = cx+p.x*scale
+            let y = cy+p.y*scale
+            if !(x >= 0.0 && x < w && y >= 0.0 && y < h) { return .None }
+            .Some(spatial.geometry.Pixel { x, y })
+        }
+    }
+}

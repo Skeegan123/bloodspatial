@@ -1,0 +1,109 @@
+namespace bsfm
+
+priv fn mask_report(p: X5Pipeline) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("mode",p.job.mode)
+    w.field("padding_px",p.job.padding)
+    w.field("workers",p.workers)
+    w.field("frames",p.masked)
+    w.field("images",2*p.masked)
+    w.field_f64("elapsed_s",p.mask_ms/1000.0)
+    w.end_object()
+    w.finish()
+}
+
+priv fn preparation_report(opts: X5Options, plan: X5Plan, p: X5Pipeline, table: str, start: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("preparation_version",2)
+    w.field("decoder",opts.decoder)
+    w.field("lens_size",opts.size)
+    w.field("frames",plan.indices.len())
+    w.field("start",plan.indices[0])
+    if opts.extra.is_empty() { w.field("every",opts.every) } else { w.field_null("every") }
+    if opts.mode.is_empty() { w.field_null("mask_mode") } else { w.field("mask_mode",opts.mode) }
+    w.field("imu_status",plan.imu_status)
+    w.field("png_manifest_sha256",spatial.storage.digest(table))
+    w.field("mask_batches",p.batches)
+    w.field("sequential_retries",p.retries)
+    w.field("reused_frames",p.cache.images.len())
+    w.field("reused_mask_pairs",p.cache.masks.len())
+    w.field("new_png_bytes",p.new_bytes)
+    w.field("shared_png_bytes",p.shared_bytes)
+    w.field_f64("masking_s",p.mask_ms/1000.0)
+    w.field_f64("hashing_s",p.hash_ms/1000.0)
+    w.field_f64("decode_window_s",p.decode_ms/1000.0)
+    w.field_f64("overlap_window_s",p.overlap_ms/1000.0)
+    w.field_f64("preparation_s",elapsed(start)/1000.0)
+    w.end_object()
+    w.finish()
+}
+
+priv struct PreparedPrefix { dir: str = "", mask_ms: f64 = 0.0, workers: u64 = 0, batches: u64 = 0 }
+
+priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat, staged: PreparedPrefix = PreparedPrefix {}) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid, spatial.x5.Invalid, std.json.Bad } {
+    let started = std.perf.now_ns()
+    let plan = x5_plan(opts)?
+    if plan.motion == "null" { std.sys.Stdio.eprintln("Preparing visual frames only. IMU: ${plan.imu_status}") }
+    let (recipe,graph_flag) = x5_recipe(opts,original)?
+    let dir = "$root/frames"
+    spatial.storage.ensure_dir(dir)?
+    let masked = !opts.mode.is_empty()
+    if masked { spatial.storage.ensure_dir("$dir/masks")? }
+    let cache = x5_previous(opts,plan,recipe,dir)?
+    let p = X5Pipeline {
+        graph_flag:move graph_flag,
+        job:MaskJob { dir:dir.clone(), mode:opts.mode.clone(), side:opts.size, padding:opts.padding },
+        sensors:std.json.decode<Vec<SensorSpec>>(plan.sensors)?, cache:move cache
+    }
+    let frames = x5_frames(plan.indices,masked)
+    let spec = x5_rig(opts,plan.sensors,frames,"separate")?
+    x5_require(spec.len() <= spatial.storage.META_LIMIT && plan.samples.sidecar.len() <= spatial.storage.META_LIMIT,
+               "Selection exceeds project metadata limits. Prepare smaller sections.")?
+    std.sys.Fs.write_atomic("$root/source-frames.json",plan.samples.sidecar)?
+    let motion = x5_inspect(plan)?
+    std.sys.Fs.write_atomic("$root/motion.json",motion)?
+    if !staged.dir.is_empty() {
+        x5_require(opts.reuse.is_empty(),"Conflicting staged images")?
+        // A temporal preview stages candidate photos only. Mask the
+        // retained subset after selection and leave rejected photos in scratch.
+        p.staged_masks = masked && staged.batches != 0
+        for id in plan.indices {
+            let name = spatial.storage.video_name(id)
+            for lens in 0..2u64 {
+                let leaf = "$name-$lens.png"
+                std.sys.Fs.rename("${staged.dir}/$leaf","$dir/$leaf")?
+                if p.staged_masks { std.sys.Fs.rename("${staged.dir}/masks/$leaf","$dir/masks/$leaf")? }
+            }
+        }
+        p.mask_ms = staged.mask_ms
+        p.workers = staged.workers
+        p.batches = staged.batches
+        if p.staged_masks { p.masked = plan.indices.len() }
+        if opts.early is .Some(job) {
+            x5_require(!job.route.is_empty() && !p.staged_masks && opts.mode == "x5" && plan.indices.len() > 256,
+                       "Expected unmasked temporal images for early guidance")?
+            early_batches(mut p,opts,plan,spec,motion,job)?
+        } else { x5_finish(mut p,plan,plan.indices.len())? }
+    } else if opts.early is .Some(job) {
+        x5_require(job.route.is_empty(),"Early guidance requires staged images")?
+        early_batches(mut p,opts,plan,spec,motion,job)?
+    } else {
+        x5_batches(mut p,opts,plan)?
+    }
+    if masked { std.sys.Fs.write_atomic("$root/masking.json",mask_report(p))? }
+    for leaf in p.stamps.keys_view() {
+        let path = "$dir/$leaf"
+        x5_require(p.stamps.lookup(leaf) == .Some(std.sys.Fs.lstat(path)?),"PNG changed during preparation at $leaf")?
+    }
+    let table = std.json.encode(PngTable { version:2, recipe:move recipe, sha256:p.hashes.clone(), legacy_frames:[] })
+    x5_require(table.len() <= spatial.storage.META_LIMIT,"PNG table exceeds project metadata limits")?
+    std.sys.Fs.write_atomic("$root/png-manifest.json",table)?
+    std.sys.Fs.write_atomic("$root/rig.json",spec)?
+    let report = preparation_report(opts,plan,p,table,started)
+    std.sys.Fs.write_atomic("$root/preparation.json",report)?
+    move report
+}

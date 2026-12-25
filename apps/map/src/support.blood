@@ -1,0 +1,121 @@
+namespace bmap
+
+// Endpoints are zero-based. Entry k of a delta table changes the count at the
+// cut between positions k and k+1. Pair keys are a*positions+b with a < b.
+priv struct Support {
+    positions: u64, gap: u64, points: u64 = 0, tracks3: u64 = 0
+    crossing: Vec<i64>, crossing3: Vec<i64>, local3: Vec<i64>
+    // A landmark tracked through intermediate views also connects cameras that
+    // were never matched directly. Both maps keep first-seen order.
+    two_view: Map<u64,u64> = Map.new(), multi_view: Map<u64,u64> = Map.new()
+}
+
+priv fn support(positions: u64, gap: u64) -> Support fails { spatial.storage.Invalid } {
+    spatial.storage.require(gap >= 1,"Expected a positive maximum gap")?
+    spatial.storage.require(positions >= 2 && positions < 4294967296,"Expected at least two positions")?
+    Support { positions, gap, crossing:Vec.filled(positions,0), crossing3:Vec.filled(positions,0),
+              local3:Vec.filled(positions,0) }
+}
+
+priv fn span(mut deltas: Vec<i64>, a: u64, b: u64) {
+    deltas[a] += 1
+    deltas[b] -= 1
+}
+
+priv fn tally(mut counts: Map<u64,u64>, key: u64) {
+    let index = counts.ensure(key,0)
+    let values = counts.values_view_mut()
+    values[index] += 1
+}
+
+/// Count one landmark from its strictly increasing rig positions. Local support
+/// requires actual samples on either side at most `gap` positions apart.
+priv fn add_track(mut s: Support, track: [u64]) {
+    let n = track.len
+    let first = track[0]
+    let last = track[n-1]
+    s.points += 1
+    span(mut s.crossing,first,last)
+    if n == 2 {
+        tally(mut s.two_view,first*s.positions+last)
+        return
+    }
+    s.tracks3 += 1
+    span(mut s.crossing3,first,last)
+    for i in 0..n {
+        // Consecutive sample intervals are disjoint in cut space. Count a
+        // landmark once, even when many attempted pairs span a cut.
+        if i+1 < n && track[i+1]-track[i] <= s.gap { span(mut s.local3,track[i],track[i+1]) }
+        for j in (i+1)..n { tally(mut s.multi_view,track[i]*s.positions+track[j]) }
+    }
+}
+
+priv fn pair_count(counts: Map<u64,u64>, key: u64) -> u64 {
+    counts.lookup(key) ?? 0
+}
+
+// Drop the final entry, past the last position. It is always zero.
+priv fn at_cuts(deltas: [i64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(deltas.len-1)
+    let count: i64 = 0
+    for k in 0..(deltas.len-1) {
+        count += deltas[k]
+        out.push(count.to_u64())
+    }
+    move out
+}
+
+priv const NEIGHBORS: u64 = 12
+
+/// Twice the median, so a half-integer stays exact. `whole` marks an odd count.
+@derive(Copy)
+priv struct Baseline { twice: u64, whole: bool }
+
+priv struct Cut {
+    cut: u64, crossing: u64, crossing3: u64, local3: u64, nearby: Option<Baseline>, ratio: Option<f64>
+}
+
+priv fn nearby_median(local: [u64], k: u64) -> Option<Baseline> {
+    let near: Vec<u64> = []
+    let low = if k > NEIGHBORS { k-NEIGHBORS } else { 0u64 }
+    for i in low..std.num.min(local.len,k+1+NEIGHBORS) { if i != k { near.push(local[i]) } }
+    let n = near.len()
+    if n == 0 { return .None }
+    near.sort()
+    .Some(if n%2 == 1 { Baseline { twice:2*near[n/2], whole:true } }
+          else { Baseline { twice:near[n/2-1]+near[n/2], whole:false } })
+}
+
+priv fn measure_cuts(s: Support) -> Vec<Cut> {
+    let crossing = at_cuts(s.crossing)
+    let crossing3 = at_cuts(s.crossing3)
+    let local = at_cuts(s.local3)
+    let out = Vec.with_capacity<Cut>(local.len())
+    for k in 0..local.len() {
+        let nearby = nearby_median(local,k)
+        let ratio: Option<f64> = .None
+        if nearby is .Some(m) {
+            if m.twice > 0 { ratio = .Some((2*local[k]).to_f64()/m.twice.to_f64()) }
+        }
+        out.push(Cut { cut:k+1, crossing:crossing[k], crossing3:crossing3[k], local3:local[k], nearby, ratio })
+    }
+    move out
+}
+
+priv fn first_ten(cuts: [Cut]) -> Vec<u64> { [c.cut for c in cuts[..std.num.min(10u64,cuts.len)]] }
+
+priv fn weakest(cuts: Vec<Cut>) -> Vec<u64> {
+    let order = cuts.clone()
+    order.sort_by { a,b => if a.local3 == b.local3 { a.crossing3.cmp(b.crossing3) } else { a.local3.cmp(b.local3) } }
+    first_ten(order)
+}
+
+priv fn relative_weakest(cuts: Vec<Cut>) -> Vec<u64> {
+    let dips = [c.clone() for c in cuts if c.ratio.unwrap_or(1.0) < 1.0]
+    dips.sort_by { a,b =>
+        let x = a.ratio.unwrap_or(1.0)
+        let y = b.ratio.unwrap_or(1.0)
+        if x < y { Ordering.Less } else if y < x { Ordering.Greater } else { Ordering.Equal }
+    }
+    first_ten(dips)
+}

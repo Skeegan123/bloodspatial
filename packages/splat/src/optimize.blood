@@ -1,0 +1,93 @@
+namespace spatial.splat
+
+/// One Adam clock per contributing Gaussian. Occluded or masked parameters
+/// remain fixed, even in the presence of momentum from an earlier camera.
+pub struct Adam {
+    priv m: [f64;13], priv v: [f64;13], priv b1: f64, priv b2: f64, priv base: f64
+}
+
+pub fn optimizer(g: Gaussian) -> Adam {
+    Adam { m:[0.0;13],v:[0.0;13],b1:1.0,b2:1.0,base:g.log_scale.x }
+}
+
+// The footprint is a local affine camera. Hold its projection Jacobian
+// fixed during this step and recompute it for the next render.
+priv fn pullback(g: Gaussian, a: Visible, grad: [f64;9]) -> [f64;13] {
+    let p = a.du.scale(grad[0]).add(a.dv.scale(grad[1]))
+    let axes = lengths(g)
+    let scale: [f64;3] = [0.0;3]
+    let turn = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..3u64 {
+        let axis = axes.row(i)
+        let u = axis.dot(a.du)
+        let v = axis.dot(a.dv)
+        let force = a.du.scale(2.0*grad[2]*u+grad[3]*v).add(a.dv.scale(grad[3]*u+2.0*grad[4]*v))
+        scale[i] = force.dot(axis)
+        turn = turn.add(axis.cross(force))
+    }
+    [p.x,p.y,p.z,scale[0],scale[1],scale[2],turn.x,turn.y,turn.z,grad[5],grad[6],grad[7],grad[8]]
+}
+
+priv fn delta(step: [f64;13], i: u64, rate: f64) -> spatial.geometry.V3 {
+    spatial.geometry.v(step[i],step[i+1],step[i+2]).scale(-rate)
+}
+
+priv fn bound(a: spatial.geometry.V3, low: f64, high: f64) -> spatial.geometry.V3 {
+    spatial.geometry.v(std.num.clamp(a.x,low,high),std.num.clamp(a.y,low,high),std.num.clamp(a.z,low,high))
+}
+
+priv fn update(g: Gaussian, mut state: Adam, grad: [f64;13], rate: f64, patches: [Surface], id: u64) -> Gaussian fails { Invalid } {
+    state.b1 *= 0.9
+    state.b2 *= 0.999
+    let step: [f64;13] = [0.0;13]
+    for i in 0..13u64 {
+        if !grad[i].is_finite() { fail Invalid { message:"Nonfinite photometric derivative" } }
+        state.m[i] = 0.9*state.m[i]+0.1*grad[i]
+        state.v[i] = 0.999*state.v[i]+0.001*grad[i]*grad[i]
+        step[i] = rate*state.m[i]/(1.0-state.b1)/((state.v[i]/(1.0-state.b2)).sqrt()+1e-8)
+    }
+    let turn = delta(step,6,0.015)
+    let planar = patches.len != 0 && patches[id].band > 0.0
+    if planar {
+        let n = patches[id].normal
+        turn = n.scale(turn.dot(n))
+    }
+    let speed = if planar { 0.012f64 } else { 0.04f64 }
+    let next = Gaussian {
+        center:g.center.add(delta(step,0,speed*state.base.exp())),
+        log_scale:bound(g.log_scale.add(delta(step,3,0.026)),state.base-2.0,state.base+1.5),
+        rotation:adjust(g.rotation,turn),
+        logit:std.num.clamp(g.logit-0.045*step[9],-7.0,4.0),
+        rgb:bound(g.rgb.add(delta(step,10,0.012)),0.0,1.0)
+    }
+    if planar { constrain(mut next,patches[id],state.base) }
+    move next
+}
+
+/// Reduce tile-local derivatives in reference order on either backend.
+pub fn optimize(mut scene: [Gaussian], mut states: [Adam], t: Tiles, gradient: [f32], rate: f64)
+    -> u64 fails { Invalid } {
+    optimize_bounded(mut scene,mut states,t,gradient,rate,[])?
+}
+
+pub fn optimize_bounded(mut scene: [Gaussian], mut states: [Adam], t: Tiles, gradient: [f32],
+                        rate: f64, patches: [Surface]) -> u64 fails { Invalid } {
+    if (patches.len != 0 && patches.len != scene.len) || gradient.len != STRIDE*t.indices.len() || states.len != scene.len || !(rate > 0.0 && rate <= 1.0) {
+        fail Invalid { message:"Invalid optimizer dimensions or learning rate" }
+    }
+    let sum = Vec.filled(t.visible.len(),[0.0f64;9])
+    for j in 0..t.indices.len() {
+        let i = t.indices[j].to_u64()
+        for c in 0..STRIDE { sum[i][c] += gradient[j*STRIDE+c].to_f64() }
+    }
+    let changed: u64 = 0
+    for i in 0..t.visible.len() {
+        let a = t.visible[i]
+        let d = sum[i]
+        if d[6] == 0.0 && d[7] == 0.0 && d[8] == 0.0 && d[5] == 0.0 { continue }
+        let g = scene[a.id]
+        scene[a.id] = update(g,mut states[a.id],pullback(g,a,d),rate,patches,a.id)?
+        changed += 1
+    }
+    changed
+}

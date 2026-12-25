@@ -1,0 +1,67 @@
+namespace bsfm
+
+priv fn batch_image(i: u64) -> SlamImage {
+    let image = SlamImage { key:Keyframe { index:i,channels:[] },features:[],hash:"" }
+    let rng = std.rand.seeded(113+i)
+    for lens in 0..2u64 {
+        let gray = [rng.below(256).to_u8() for _ in 0..(96*96u64)]
+        let features = spatial.vision.feature_prefix(spatial.vision.extract(gray,96,96,[]),3+lens)
+        image.key.channels.push(Channel { features:move features,indices:[3*lens+k for k in 0..(3+lens)] })
+    }
+    move image
+}
+
+test "preview batch preserves reference order, excludes adjacency and breaks lens ties after ray filtering" {
+    let keys = [batch_image(2),batch_image(9)]
+    let current = batch_image(12)
+    let adjacent = spatial.sfm.RigPair { a:11,b:12,links:[spatial.vision.Link { a:4,b:5 }] }
+    let .Some(search) = preview_search(keys,current,[11,9,2]) else { assert false; return }
+    assert search.data.len() == 21*128 && search.words == 126
+    assert std.bytes.eq(search.data[14*128..17*128],keys[0].key.channels[0].features.descriptor_bytes())
+    assert search.jobs == [7u32,3,0,3,10,4,3,4,14,3,0,3,17,4,3,4,14,3,3,4,17,4,0,3]
+    let rows = Vec.filled(search.words,0u32)
+    // Each job has one distinctive mutual link and otherwise duplicate
+    // best distances. The two orders of the oldest key tie at two links.
+    let first = 0u64
+    for j in 0..6u64 {
+        let n = search.jobs[4*j+1].to_u64()
+        rows[first+2] = 128
+        rows[first+3*n+2] = 128
+        first += 3*(n+search.jobs[4*j+3].to_u64())
+    }
+    let stats = MatchStats {}
+    let tied = preview_pairs(keys,current,adjacent,search,rows,mut stats)
+    assert tied.len() == 3 && tied[0].a == 11 && tied[0].links[0].b == 5 && tied[1].a == 9 && tied[2].a == 2
+    assert tied[2].links.len() == 2 && tied[2].links[0].a == 0 && tied[2].links[0].b == 0
+    assert stats.gpu == 6 && stats.expanded == 0 && stats.fallbacks == 0
+    // Remove one ordinary match. The exchange must win but must retain
+    // physical lens indices, never renumbering either compacted ray.
+    rows[44] = 0
+    let swapped = preview_pairs(keys,current,adjacent,search,rows,mut stats)
+    assert swapped[2].links.len() == 2 && swapped[2].links[0].b == 3 && swapped[2].links[1].b == 0
+    current.key.channels[0].indices[0] = std.u64.MAX
+    let filtered = preview_pairs(keys,current,adjacent,search,rows,mut stats)
+    assert filtered[2].links.len() == 1 && filtered[2].links[0].a == 3 && filtered[2].links[0].b == 3
+}
+
+test "preview batch rejects incomplete output and accounts for every retried lens" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        let keys = [batch_image(2)]
+        let current = keys[0].clone()
+        current.key.index = 12
+        let adjacent = spatial.sfm.RigPair { a:11,b:12,links:[] }
+        assert preview_search(keys,current,[2,2,2,2,2]).is_none()
+        assert preview_search(keys,current,[11]).is_none()
+        assert preview_search(keys,current,[8]).is_none()
+        let .Some(search) = preview_search(keys,current,[2]) else { assert false; return }
+        let stats = MatchStats {}
+        let partial = Vec.filled(search.words-1,0u32)
+        let pairs = preview_pairs(keys,current,adjacent,search,partial,mut stats)
+        let expected = slam_match(keys[0],current,0,mut stats,true)
+        assert stats.gpu == 0 && stats.fallbacks == 4 && !expected.links.is_empty()
+        assert pairs.len() == 1 && pairs[0].links.len() == expected.links.len()
+        for i in 0..expected.links.len() {
+            assert pairs[0].links[i].a == expected.links[i].a && pairs[0].links[i].b == expected.links[i].b
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace spatial.session
+
+/// Give a rig and frames for a legacy project. Leave both empty to reopen a
+/// versioned project, or a legacy project previously saved by this package.
+pub struct Options {
+    pub root: str, pub rig: str = "", pub frames: str = "", pub binary: str = ""
+    pub name: str = "", pub run: str = "", pub left: str = "", pub right: str = "", pub cache: str = ""
+    pub revision: Option<u64> = .None
+    /// Modes implemented by the binary's mask-all command. Empty disables automatic masks.
+    pub mask_modes: Vec<str> = []
+}
+
+@derive(Copy)
+pub enum Format { Versioned, Legacy }
+
+@derive(Copy)
+pub struct Clock { pub frame: Option<u64> = .None, pub pts: Option<i64> = .None, pub num: u64 = 0, pub den: u64 = 0 }
+
+/// Paths are absolute. INSP frames have one image for two lenses.
+/// Masks are empty or have one entry per lens.
+pub struct Frame {
+    pub name: str, pub images: Vec<str>, pub masks: Vec<str> = [], pub clocks: Vec<Clock> = []
+    priv hashes: Vec<str> = []
+}
+
+/// Original frames or a mask edit. Its ID is a saved revision for versioned
+/// projects and zero or a job number for legacy projects.
+pub struct Input {
+    pub id: u64, pub label: str, pub frame_set: u64 = 0
+    /// The result to show when opening this input on its own.
+    pub solution: Option<u64> = .None
+    priv capture: str = "", priv constraints: str = "", priv fingerprint: str = ""
+}
+
+pub enum Location {
+    /// Pass root, key and the session's lens identities to spatial.storage.open_archive.
+    Archive { root: str, key: str },
+    /// Directory containing run.json, cloud.ply and view-N.jpg.
+    Run { path: str },
+}
+
+pub struct Solution { pub id: u64, pub label: str, pub input: u64, pub frame_set: u64 = 0, pub location: Location }
+
+@derive(Copy, std.Eq)
+pub enum Kind { Reconstruct, Repair, Brush, Automask }
+
+@derive(Copy, std.Eq)
+pub enum Status { Running, Done, Partial, Failed, Cancelled, Interrupted }
+
+/// Repair endpoints are inclusive and start at one.
+pub struct Settings {
+    pub kind: Kind = .Reconstruct, pub input: u64 = 0
+    pub window: u64 = 5, pub threads: u64 = 8, pub backend: str = "auto", pub detector: str = "default"
+    pub first: u64 = 0, pub last: u64 = 0, pub overlap: u64 = 5, pub reuse: bool = true
+    pub mode: str = "", pub padding: Option<u64> = .None, pub frame: u64 = 0
+}
+
+pub struct Counter { pub name: str, pub done: u64, pub total: u64 }
+
+@derive(std.Json, Copy)
+pub struct Reuse {
+    pub features: u64 = 0, pub feature_total: u64 = 0, pub matches: u64 = 0, pub match_total: u64 = 0
+}
+
+pub struct Job {
+    pub id: u64, pub settings: Settings, pub status: Status, pub stage: str
+    pub progress: Vec<Counter> = [], pub log: Vec<str> = []
+    pub left: str = "", pub right: str = "", pub started: f64 = 0.0, pub elapsed: f64 = 0.0
+    pub input: Option<u64> = .None, pub solution: Option<u64> = .None, pub revision: Option<u64> = .None
+    pub registered: Option<u64> = .None, pub backend: str = "", pub reused: Option<Reuse> = .None
+    // Rows from another process stay byte for byte unchanged on save.
+    priv raw: str = "", priv fingerprint: str = ""
+}
+
+@derive(std.Json)
+pub struct Devices { pub cpu: bool, pub metal: bool, pub vulkan: bool, pub preferred: str }
+
+@derive(Copy)
+pub struct Gap { pub first: u64, pub last: u64, pub overlap: u64 }
+
+/// Plain UI state. The project lock and child process belong to Control.
+pub struct Session {
+    pub format: Format, pub root: str, pub name: str, pub binary: str
+    pub width: u64, pub height: u64, pub lenses: u64
+    /// Frames and lens identities of the selected input.
+    pub frames: Vec<Frame>, pub ids: Vec<Vec<str>> = []
+    pub inputs: Vec<Input> = [], pub solutions: Vec<Solution> = [], pub jobs: Vec<Job> = []
+    pub input: u64 = 0, pub solution: Option<u64> = .None
+    pub devices: Option<Devices> = .None, pub mask_modes: Vec<str> = []
+    pub can_repair: bool = false, pub max_threads: u64 = 1
+    pub gap: Gap
+    priv images: str = "", priv rig: str = "", priv rig_path: str = "", priv cache: str = "", priv initial: str = ""
+    priv left: str = "", priv right: str = "", priv history: Vec<str> = []
+}
+
+priv fn invalid(message: str) fails { spatial.storage.Invalid } {
+    fail spatial.storage.Invalid { message:message.clone() }
+}
+
+priv fn need(ok: bool, message: str) fails { spatial.storage.Invalid } { spatial.storage.require(ok,message)? }
+
+pub fn find_input(s: Session, id: u64) -> Option<u64> { s.inputs.view_of().find_index { x => x.id == id } }
+pub fn find_solution(s: Session, id: u64) -> Option<u64> { s.solutions.view_of().find_index { x => x.id == id } }
+
+pub fn running(s: Session) -> Option<u64> {
+    if s.jobs.is_empty() || s.jobs[s.jobs.len()-1].status != .Running { return .None }
+    .Some(s.jobs.len()-1)
+}
+
+/// The first reason a job cannot start, suitable for a form.
+pub fn problem(s: Session, o: Settings) -> Option<str> {
+    if find_input(s,o.input).is_none() { return .Some("Choose an input from this project.") }
+    if running(s).is_some() { return .Some("Wait for the current job or cancel it.") }
+    match o.kind {
+        .Brush => return .Some("Save a mask instead of starting a job."),
+        .Automask => {
+            if !s.mask_modes.contains(o.mode) { return .Some("This masking mode is unavailable.") }
+            if (o.padding ?? 0) > 128 { return .Some("Use 0–128 pixels of padding.") }
+            return .None
+        },
+        .Reconstruct | .Repair => {},
+    }
+    if o.window < 1 || o.window > 63 { return .Some("Use a match window from 1 to 63.") }
+    if o.threads < 1 || o.threads > s.max_threads { return .Some("Use 1–${s.max_threads} CPU threads.") }
+    let detectors: Vec<str> = ["default","standard","adaptive","detail"]
+    if !detectors.contains(o.detector) { return .Some("Choose a detector from the list.") }
+    let backends: Vec<str> = ["auto","cpu","metal","vulkan"]
+    if !backends.contains(o.backend) { return .Some("Choose a compute backend from the list.") }
+    if s.devices is .Some(d) {
+        if (o.backend == "metal" && !d.metal) || (o.backend == "vulkan" && !d.vulkan) {
+            return .Some("This device is unavailable. Choose Auto or another compute option.")
+        }
+    }
+    if o.kind != .Repair { return .None }
+    let n = s.frames.len()
+    if !s.can_repair { return .Some("Gap repair needs a legacy project with refined tracks and at least seven frames.") }
+    if o.overlap < 3 || o.overlap > 31 { return .Some("Use 3–31 frames of overlap.") }
+    if o.first < 1 || o.first > o.last || o.last > n { return .Some("The first frame must precede or equal the last.") }
+    if o.first <= o.overlap || o.last+o.overlap > n { return .Some("Leave at least ${o.overlap} frames on each side of the gap.") }
+    if o.last-o.first+1+2*o.overlap > 64 { return .Some("The gap and both overlaps must fit within 64 frames.") }
+    .None
+}
+
+/// Initial form values for the selected input.
+pub fn defaults(s: Session, kind: Kind) -> Settings {
+    let o = Settings { kind, input:s.input, threads:std.num.min(s.max_threads,8u64),
+                       first:s.gap.first, last:s.gap.last, overlap:s.gap.overlap }
+    if kind == .Automask && !s.mask_modes.is_empty() { o.mode = s.mask_modes[0].clone() }
+    move o
+}

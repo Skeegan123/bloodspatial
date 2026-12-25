@@ -1,0 +1,103 @@
+namespace spatial.walk
+
+priv fn scout_supported(h: Neighbor) -> bool {
+    h.score >= 7.0 && h.cells[0]+h.cells[1] >= 4 && (h.cells[0] >= 3 || h.cells[1] >= 3)
+}
+
+priv fn scout_trial(p: Proposal, index: [u64], cache: ScoutCache) -> Vec<Proposal> {
+    let hits = Vec.new<Proposal>()
+    for swapped in [false,true] {
+        let h = scout_pair(p.a,p.b,swapped,index,cache)
+        if !scout_supported(h) { continue }
+        let row = propose(h)
+        row.origin = p.origin.clone()
+        row.strides = p.strides
+        if row.origin == "appearance" { row.similarity = p.score }
+        hits.push(move row)
+    }
+    move hits
+}
+
+priv fn scout_confirm(p: Proposal, index: [u64], cache: ScoutCache) -> Option<Proposal> {
+    let best = 0.0f64
+    let other: Option<Neighbor> = .None
+    for a in [p.a-2,p.a+2] {
+        for b in [p.b-2,p.b+2] {
+            let h = scout_pair(a,b,p.swapped,index,cache)
+            if h.score > best && scout_supported(h) {
+                best = h.score
+                other = .Some(move h)
+            }
+        }
+    }
+    if best == 0.0 { return .None }
+    let row = p.clone()
+    row.score = (p.score*best).sqrt()
+    row.neighbor = move other
+    .Some(move row)
+}
+
+/// Combine near returns in rig space with masked visual retrieval, testing
+/// both lens orders. Require a second match two exposures away on each arm.
+pub fn distributed(scene: Scene, sections: [Section], poses: [spatial.geometry.Pose], times: [f64], mut cache: ScoutCache)
+    -> Distributed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let n = poses.len()
+    require(scene.frames.len() == n && times.len() == n,"Invalid revisit exposure count")?
+    for i in 0..n {
+        require(times[i].is_finite() && (i == 0 || times[i] > times[i-1]),"Invalid revisit exposure sequence")?
+    }
+    if n < 26 || scene.sensors.len() != 2 || scene.layout != "separate" { return Distributed {} }
+    require(spatial.adjust.valid_poses(poses),"Invalid rig pose in revisit search")?
+    let t = [v-times[0] for v in times]
+    let elapsed = t[n-1]
+    require(elapsed <= 4294967295.0,"Invalid revisit duration")?
+    let slots = scout_sites(sections,t)?
+    let stats = Distributed { sites:slots.len() }
+    if slots.len() < 3 || elapsed < 10.0 { return stats }
+    stats.budget = (elapsed/25.0).ceil().to_u64()
+    stats.appearance.budget = (elapsed/45.0).ceil().to_u64()
+    let centers = [p.center() for p in poses]
+    let nearby = scout_proximity(scene,slots,poses,t,mut centers)
+    stats.neighbors = nearby.len()
+    let pairs = scout_spread(move nearby,t,9*stats.budget,2.0,5.0,[],[])
+    stats.pairs = pairs.len()
+    let index = Vec.filled(2*n,std.u64.MAX)
+    scout_read(scene,slots,mut index,mut cache,mut stats)?
+    let matches = scout_appearance(slots,index,cache,t)
+    let visual = scout_spread(move matches,t,12*stats.appearance.budget,2.0,5.0,[],[])
+    for p in move visual {
+        if for q in pairs { if p.a == q.a && p.b == q.b { break false } } else { true } {
+            stats.appearance.pairs += 1
+            pairs.push(move p)
+        }
+    }
+    let hits = std.tasks.par_map_dynamic(pairs,4) { p => scout_trial(p,index,cache) }
+    let second = Set.new<u64>()
+    let supported = Vec.new<Proposal>()
+    for row in move hits {
+        for p in move row {
+            for i in [p.a-2,p.a+2,p.b-2,p.b+2] { let _ = second.insert(i) }
+            if p.origin == "proximity" { stats.supported += 1 }
+            else { stats.appearance.supported += 1 }
+            supported.push(move p)
+        }
+    }
+    scout_read(scene,second.items_view(),mut index,mut cache,mut stats)?
+    let results = std.tasks.par_map_dynamic(supported,4) { p => scout_confirm(p,index,cache) }
+    let close = Vec.new<Proposal>()
+    let distant = Vec.new<Proposal>()
+    for result in move results {
+        if result is .Some(p) {
+            if p.origin == "proximity" { close.push(move p) }
+            else { distant.push(move p) }
+        }
+    }
+    stats.corroborated = close.len()
+    stats.appearance.corroborated = distant.len()
+    let base = scout_spread(move close,t,stats.budget,6.0,20.0,centers,[])
+    let more = scout_spread(move distant,t,stats.appearance.budget,6.0,20.0,[],base)
+    stats.appearance.selected = more.len()
+    for p in move more { base.push(move p) }
+    stats.proposals = move base
+    move stats
+}

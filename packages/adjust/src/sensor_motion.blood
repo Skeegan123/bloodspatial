@@ -1,0 +1,177 @@
+namespace spatial.adjust
+
+// Three residuals per vector. At most three 6-DOF frames, gravity and
+// scale participate. Column indices include the six fixed coordinates.
+priv struct SensorJacobian {
+    count: u64 = 0
+    index: [u64; 22] = [0; 22]
+    columns: [spatial.geometry.V3; 22]
+}
+
+priv fn sensor_jacobian() -> SensorJacobian {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    SensorJacobian { columns:[zero; 22] }
+}
+
+priv fn SensorJacobian.push(mut j: SensorJacobian, slot: u64, v: spatial.geometry.V3) {
+    if slot < 6 { return }
+    j.index[j.count] = slot-6
+    j.columns[j.count] = v
+    j.count += 1
+}
+
+priv fn SensorJacobian.block(mut j: SensorJacobian, start: u64, a: spatial.geometry.M3) {
+    let t = a.transpose()
+    j.push(start,t.x)
+    j.push(start+1,t.y)
+    j.push(start+2,t.z)
+}
+
+priv fn SensorJacobian.accumulate(j: SensorJacobian, mut normal: RigNormal,
+                                 residual: spatial.geometry.V3, weight: f64) {
+    for i in 0..j.count {
+        let column = j.columns[i].scale(weight*weight)
+        let row = j.index[i]
+        normal.rhs[row] -= column.dot(residual)
+        for k in 0..=i { add_entry(mut normal,row,j.index[k],column.dot(j.columns[k])) }
+    }
+}
+
+// The trial cost and iteratively reweighted step use the same vector
+// norm. Robustifying coordinates separately would depend on world axes.
+priv fn sensor_robust(residual: spatial.geometry.V3, sigma: f64) -> (f64,f64) {
+    let strength = (1.0+residual.dot(residual)/(4.0*sigma*sigma)).sqrt()
+    (8.0*(strength-1.0),1.0/(sigma*strength.sqrt()))
+}
+
+priv fn sensor_shift(mut normal: RigNormal, a: u64, b: u64, shift: spatial.geometry.V3,
+                     velocity: Option<spatial.geometry.V3>, residual: spatial.geometry.V3, weight: f64) {
+    let j = sensor_jacobian()
+    let identity = spatial.geometry.identity()
+    j.block(7*a,identity.scale(-1.0))
+    j.block(7*a+3,spatial.geometry.skew(shift))
+    if velocity is .Some(v) { j.push(7*a+6,v.scale(-1.0)) }
+    j.block(7*b,identity)
+    j.accumulate(mut normal,residual,weight)
+}
+
+// First-order SO(3) log differential for the small accepted increments.
+priv fn sensor_angle(mut normal: RigNormal, a: u64, b: u64, angle: spatial.geometry.V3, weight: f64) {
+    let j = sensor_jacobian()
+    j.block(7*a+3,spatial.geometry.identity().scale(-1.0))
+    j.block(7*b+3,spatial.geometry.identity())
+    j.accumulate(mut normal,angle,weight)
+}
+
+priv fn sensor_loop(frames: [RigFrame], visit: SensorLoop, mut eval: SensorAssembly) -> SensorReturn {
+    let stats = SensorReturn {}
+    for pair in visit.pairs {
+        let a = frames[pair.a]
+        let b = frames[pair.b]
+        let shift = a.q.apply(pair.shift)
+        let offset = b.c.sub(a.c).sub(shift)
+        let angle = sensor_turn(a,b,pair.relative)
+        let (center_loss,wc) = sensor_robust(offset,visit.sigma)
+        let (angle_loss,wa) = sensor_robust(angle,0.25*SENSOR_RAD)
+        stats.loss += center_loss+angle_loss
+        stats.center_over_span = stats.center_over_span.max(offset.norm()/visit.span)
+        stats.angle_deg = stats.angle_deg.max(angle.norm()/SENSOR_RAD)
+        if eval.linearize {
+            sensor_shift(mut eval.normal,pair.a,pair.b,shift,.None,offset,wc)
+            sensor_angle(mut eval.normal,pair.a,pair.b,angle,wa)
+        }
+    }
+    move stats
+}
+
+priv fn sensor_acceleration(frames: [RigFrame], f: SensorForce, lever: spatial.geometry.V3)
+        -> (spatial.geometry.V3,spatial.geometry.V3,spatial.geometry.V3) {
+    let a = spatial.geometry.v(0.0,0.0,0.0)
+    let arm = a
+    for i in 0..3u64 {
+        let frame = frames[f.slots[i]]
+        a = a.add(frame.c.scale(f.coeff[i]))
+        arm = arm.add(frame.q.apply(lever).scale(f.coeff[i]))
+    }
+    (a,arm,frames[f.slots[1]].q.apply(f.force))
+}
+
+priv struct SensorErrors {
+    gyro_deg: Vec<f64> = []
+    force: Vec<f64> = []
+    max_step_m: f64 = 0.0
+    max_turn_deg: f64 = 0.0
+    loops: Vec<SensorReturn> = []
+}
+
+priv fn sensor_motion(state: SensorState, f: SensorFactors, mut eval: SensorAssembly,
+                      validate: bool) -> (f64,SensorErrors) {
+    let errors = SensorErrors {}
+    let n = state.frames.len()
+    let wc = f.initial.scale/0.0015
+    let wa = 1.0/(0.035*SENSOR_RAD)
+    let smooth = 1.0/(0.006*0.006)
+    let prior = 1.0/(0.25*0.25)
+    let cost = 0.0
+    let basis = state.frames[0].q.mul(f.initial.frames[0].q.transpose())
+    for i in 0..(n-1) {
+        let a = state.frames[i]
+        let b = state.frames[i+1]
+        let next = b.q.mul(f.initial.frames[i+1].q.transpose())
+        let velocity = basis.apply(f.initial.frames[i+1].c.sub(f.initial.frames[i].c))
+        let shift = velocity.scale(a.gain)
+        let offset = b.c.sub(a.c).sub(shift)
+        let angle = spatial.geometry.log_rotation(next.mul(basis.transpose()))
+        basis = next
+        let gyro = sensor_turn(a,b,f.gyro[i])
+        let (loss,wg) = sensor_robust(gyro,0.13*SENSOR_RAD)
+        let diff = b.gain-a.gain
+        let bias = a.gain-1.0
+        cost += offset.dot(offset)*wc*wc + angle.dot(angle)*wa*wa + smooth*diff*diff + prior*bias*bias + loss
+        if validate {
+            errors.gyro_deg.push(gyro.norm()/SENSOR_RAD)
+            errors.max_step_m = errors.max_step_m.max(offset.norm()*state.scale)
+            errors.max_turn_deg = errors.max_turn_deg.max(angle.norm()/SENSOR_RAD)
+        }
+        if eval.linearize {
+            sensor_shift(mut eval.normal,i,i+1,shift,.Some(velocity),offset,wc)
+            sensor_angle(mut eval.normal,i,i+1,angle,wa)
+            sensor_angle(mut eval.normal,i,i+1,gyro,wg)
+            // Gain is the seventh parameter. Removing the anchor's six
+            // pose coordinates leaves gain 0 at reduced column 0.
+            let g = 7*i
+            add_entry(mut eval.normal,g,g,smooth+prior)
+            add_entry(mut eval.normal,g+7,g+7,smooth)
+            add_entry(mut eval.normal,g,g+7,-smooth)
+            eval.normal.rhs[g] += smooth*diff-prior*bias
+            eval.normal.rhs[g+7] -= smooth*diff
+        }
+    }
+    for force in f.forces {
+        let (a,arm,effect) = sensor_acceleration(state.frames,force,f.lever)
+        let residual = a.scale(state.scale).add(arm).add(state.gravity).sub(effect)
+        let (loss,w) = sensor_robust(residual,0.09)
+        cost += loss
+        if validate { errors.force.push(residual.norm()) }
+        if eval.linearize {
+            let j = sensor_jacobian()
+            for i in 0..3u64 {
+                let slot = force.slots[i]
+                let lever = state.frames[slot].q.apply(f.lever)
+                let turn = spatial.geometry.skew(lever).scale(-force.coeff[i])
+                if i == 1 { turn = turn.add(spatial.geometry.skew(effect)) }
+                j.block(7*slot,spatial.geometry.identity().scale(state.scale*force.coeff[i]))
+                j.block(7*slot+3,turn)
+            }
+            j.block(7*n,spatial.geometry.identity())
+            j.push(7*n+3,a)
+            j.accumulate(mut eval.normal,residual,w)
+        }
+    }
+    for visit in f.loops {
+        let stats = sensor_loop(state.frames,visit,mut eval)
+        cost += stats.loss
+        if validate { errors.loops.push(move stats) }
+    }
+    (cost,move errors)
+}

@@ -1,0 +1,105 @@
+namespace bmap
+
+/// One exhaustive two-visit solve. Its private verification cloud supplies
+/// evidence for the graph as a whole. None of it belongs to an individual pair
+/// or a fused track. Recorded values stay raw JSON, null when absent.
+priv struct Trial {
+    id: str, slots: Vec<u64>, pairs: u64, crossing: str, strict_crossing: str, verified: str
+    graph_accepted: str, fused: str, outside: str, reason: str
+}
+
+priv fn json_text(c: std.json.Cursor) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let bytes = c.raw()?
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail spatial.storage.Invalid { message:"Invalid UTF-8 in solution" }
+    }
+}
+
+priv fn recorded(object: Option<std.json.Cursor>, key: str) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let .Some(c) = object else { return "null" }
+    if c.get_field(key)? is .Some(value) { json_text(value)? } else { "null" }
+}
+
+priv fn nested(object: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(c) = object else { return .None }
+    c.opt_field(key)?
+}
+
+/// Attempted pairs in header order. A repeated pair shares one label list.
+priv struct Attempts { index: Map<u64,u64> = Map.new(), labels: Vec<Vec<str>> = [] }
+
+priv fn attempts(header: std.json.Cursor, positions: u64) -> Attempts fails { std.json.Bad, spatial.storage.Invalid } {
+    let out = Attempts {}
+    let .Some(pairs) = header.get_field("pairs")? else { return move out }
+    while pairs.next_elem()? is .Some(p) {
+        let a = p.field("a")?.as_u64()?
+        let b = p.field("b")?.as_u64()?
+        spatial.storage.require(a < b && b < positions,"Invalid frame pair")?
+        let next = out.labels.len()
+        if out.index.ensure(a*positions+b,next) == next { out.labels.push([]) }
+    }
+    move out
+}
+
+priv fn trial(solve: std.json.Cursor, move id: str, positions: u64, mut pairs: Attempts) -> Trial
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let slots = solve.field("slots")?.decode<Vec<u64>>()?
+    let half = slots.len()/2
+    let ordered = half > 0 && slots.len() == 2*half && slots[slots.len()-1] < positions
+    for i in 1..slots.len() { if slots[i-1] >= slots[i] { ordered = false } }
+    spatial.storage.require(ordered,"Expected two equal ordered loop visits")?
+    let count: u64 = 0
+    for a in slots.view_of()[..half] {
+        for b in slots.view_of()[half..] {
+            if pairs.index.lookup(a*positions+b) is .Some(at) {
+                pairs.labels[at].push(id.clone())
+                count += 1
+            }
+        }
+    }
+    let geometry = solve.opt_field("geometry")?
+    let own = solve.get_field("reason")?.is_some()
+    Trial { id:move id, slots:move slots, pairs:count, crossing:recorded(geometry,"crossing")?,
+            strict_crossing:recorded(geometry,"strict_crossing")?, verified:recorded(geometry,"accepted")?,
+            graph_accepted:recorded(.Some(solve),"accepted")?, fused:recorded(.Some(solve),"fused")?,
+            outside:recorded(solve.opt_field("section_support")?,"outside")?,
+            reason:recorded(if own { .Some(solve) } else { geometry },"reason")? }
+}
+
+/// Tag the attempted cross-visit pairs of every recorded loop solve. A is the
+/// joint solve, B its confirmations and C any earlier incomplete checks.
+priv fn loop_trials(walk: Option<std.json.Cursor>, positions: u64, mut pairs: Attempts) -> Vec<Trial>
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let out: Vec<Trial> = []
+    let .Some(solves) = nested(nested(walk,"loops")?,"attempts")? else { return move out }
+    let index: u64 = 0
+    while solves.next_elem()? is .Some(attempt) {
+        index += 1
+        out.push(trial(attempt,"${index}A",positions,mut pairs)?)
+        for (kind,key) in [("B","confirmations"),("C","incomplete_checks")] {
+            let .Some(checks) = attempt.get_field(key)? else { continue }
+            let i: u64 = 0
+            while checks.next_elem()? is .Some(solve) {
+                i += 1
+                out.push(trial(solve,"$index$kind$i",positions,mut pairs)?)
+            }
+        }
+    }
+    move out
+}
+
+priv fn add_joins(mut cuts: Set<u64>, owner: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let .Some(joins) = nested(owner,"joins")? else { return }
+    while joins.next_elem()? is .Some(j) { let _ = cuts.insert(j.field("cut")?.as_u64()?) }
+}
+
+priv fn track_blocks(graph: Option<std.json.Cursor>, positions: u64) -> Vec<Vec<u64>>
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let .Some(c) = nested(graph,"blocks")? else { return [] }
+    let rows = c.decode<Vec<Vec<u64>>>()?
+    for row in rows {
+        spatial.storage.require(row.len() == 5 && row[0] < row[1] && row[1] < positions &&
+                                row[0]%4 == 0 && row[1]%4 == 0,"Expected ordered four-position track groups")?
+    }
+    move rows
+}

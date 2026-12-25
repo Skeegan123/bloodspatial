@@ -1,0 +1,190 @@
+namespace bsfm
+
+// A balanced tree bounds FFmpeg's filter depth even on nonuniform motion selections.
+priv fn x5_predicate(axis: str, values: [u64]) -> str {
+    let n = values.len()
+    let first = values[0]
+    let last = values[n-1]
+    if n == 1 { return "eq($axis,$first)" }
+    if last-first == n-1 { return "between($axis,$first,$last)" }
+    let m = n/2
+    let left = x5_predicate(axis,values[0..m])
+    let right = x5_predicate(axis,values[m..n])
+    "if(lt($axis,${values[m]}),$left,$right)"
+}
+
+priv fn x5_seconds(stream: spatial.x5.Stream, i: u64) -> f64 {
+    stream.ticks[i].to_f64()*stream.num.to_f64()/stream.den.to_f64()
+}
+
+priv fn x5_decode_cmd(opts: X5Options, rec: spatial.storage.Recording, graph_flag: str, ids: [u64], dir: str, seek: bool, dual: bool, gray: u64 = 0, rgb: bool = false)
+    -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
+    x5_decode_grid(opts,rec,graph_flag,ids,dir,seek,dual,gray,rgb,[])?
+}
+
+// The second selection follows the dense display filter. Its n is local
+// to this batch even when the decoder had to seek to an earlier keyframe.
+priv fn x5_grid_predicate(first: u64, grid: [u64]) -> str {
+    x5_predicate("n",[id-first for id in grid])
+}
+
+priv fn x5_png_output(mut cmd: std.sys.Command, lens: u64, count: u64, threads: str, prefix: str) {
+    for arg in ["-map","[out$lens]","-fps_mode","passthrough","-frames:v","$count","-threads:v",threads.clone(),
+                "-stats_enc_pre","$prefix$lens.txt","-stats_enc_pre_fmt","{ni} {ptsi} {tbi}","-start_number","0","$prefix$lens-%08d.png"] {
+        cmd.args.push(arg.clone())
+    }
+}
+
+// A sparse extraction grid may share the dense preview decode. Encode
+// candidates directly with the same scale, metadata and PNG settings as
+// regular preparation. Both branches must agree on the decoder origin.
+priv fn x5_decode_grid(opts: X5Options, rec: spatial.storage.Recording, graph_flag: str, ids: [u64], dir: str,
+                       seek: bool, dual: bool, gray: u64, rgb: bool, grid: [u64])
+    -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.cwd = dir.clone()
+    cmd.args = ["-nostdin","-v","error","-xerror","-n","-copyts","-protocol_whitelist","file","-f","mov"]
+    let count = ids.len()
+    if seek {
+        let us = std.num.max(0.0,x5_seconds(rec.streams[0],ids[0])*1000000.0-200000.0).to_u64()
+        for arg in ["-seek_timestamp","1","-ss","${us}us","-noaccurate_seek"] { cmd.args.push(arg.clone()) }
+    }
+    let hw = opts.decoder == "videotoolbox"
+    if hw {
+        for arg in ["-threads:v","1","-filter_complex_threads","4","-hwaccel","videotoolbox",
+                    "-hwaccel_output_format","videotoolbox_vld"] { cmd.args.push(arg.clone()) }
+    }
+    for arg in ["-noautorotate","-i",opts.source.clone(),graph_flag.clone(),"graph"] { cmd.args.push(arg.clone()) }
+    if !grid.is_empty() { std.sys.Fs.create_dir_mode("$dir/grid",0o700)? }
+    let graph = ""
+    for i in 0..rec.streams.len() {
+        let stream = rec.streams[i]
+        let first = ids[0]
+        let last = ids[count-1]
+        if seek {
+            let end = stream.ticks[last].to_u64()
+            let expr = if last-first == count-1 {
+                "between(pts,${stream.ticks[first]},$end)"
+            } else { x5_predicate("pts",[stream.ticks[j].to_u64() for j in ids]) }
+            graph.push("[0:${stream.index}]trim=end_pts=${end+1},select='$expr'")
+        } else {
+            let expr = x5_predicate("n",ids)
+            graph.push("[0:${stream.index}]trim=end_frame=${last+1},select='$expr'")
+        }
+        if hw { graph.push(",hwdownload,format=nv12") }
+        if rec.streams.len() == 2 { graph.push("[lens$i];") }
+        else {
+            graph.push(",split=2[left][right];[left]crop=ih:ih:0:0:exact=1[lens0];[right]crop=ih:ih:ih:0:exact=1[lens1];")
+        }
+    }
+    let threads = if hw { if dual { "2" } else { "4" } } else { "1" }
+    for i in 0..2u64 {
+        if i == 1 { graph.push(";") }
+        if gray > 0 {
+            if !grid.is_empty() {
+                let expr = x5_grid_predicate(ids[0],grid)
+                graph.push("[lens$i]split=2[small$i][large$i];[large$i]select='$expr',scale=${opts.size}:${opts.size}:flags=lanczos,format=rgb24[out$i];")
+                x5_png_output(mut cmd,i,grid.len,threads,"grid/")
+                graph.push("[small$i]")
+            } else if rgb {
+                graph.push("[lens$i]split=2[small$i][large$i];[large$i]scale=${opts.size}:${opts.size}:flags=lanczos,format=rgb24,split=2[rgb$i][check$i];[check$i]trim=end_frame=1[reference$i];")
+                for arg in ["-map","[rgb$i]","-fps_mode","passthrough","-frames:v","$count","-threads:v","1",
+                            "-stats_enc_pre","$i.rgb.txt","-stats_enc_pre_fmt","{ni} {ptsi} {tbi}",
+                            "-c:v","rawvideo","-f","rawvideo","$i.rgb",
+                            "-map","[reference$i]","-fps_mode","passthrough","-frames:v","1","-threads:v",threads.clone(),
+                            "-update","1","reference-$i.png"] { cmd.args.push(arg.clone()) }
+                graph.push("[small$i]")
+            } else { graph.push("[lens$i]") }
+            graph.push("scale=$gray:$gray:flags=bilinear,format=gray[gray$i]")
+            for arg in ["-map","[gray$i]","-fps_mode","passthrough","-frames:v","$count","-threads:v","1",
+                        "-stats_enc_pre","$i.txt","-stats_enc_pre_fmt","{ni} {ptsi} {tbi}",
+                        "-c:v","rawvideo","-f","rawvideo","$i.gray"] { cmd.args.push(arg.clone()) }
+            continue
+        }
+        graph.push("[lens$i]scale=${opts.size}:${opts.size}:flags=lanczos,format=rgb24[out$i]")
+        x5_png_output(mut cmd,i,count,threads,"")
+    }
+    std.sys.Fs.write_atomic("$dir/graph",graph)?
+    move cmd
+}
+
+// Encoder stats still contain the input time base and display number before rounding.
+// Only the origin of the display number can change when seeking to a keyframe.
+priv fn x5_log_origin(log: str, stream: spatial.x5.Stream, ids: [u64], seek: bool) -> Option<u64> {
+    let i = 0u64
+    let offset = 0u64
+    let base = "${stream.num}/${stream.den}"
+    for line in log.lines() {
+        if i >= ids.len() { return .None }
+        let fields = line.split(" ")
+        if fields.len() != 3 || fields[2] != base { return .None }
+        let n = std.num.parse_u64(fields[0]) ?? std.u64.MAX
+        if i == 0 && seek {
+            if n > ids[0] { return .None }
+            offset = ids[0]-n
+        }
+        if ids[i] >= stream.ticks.len() || ids[i] < offset || n != ids[i]-offset || fields[1] != "${stream.ticks[ids[i]]}" { return .None }
+        i += 1
+    }
+    if i > 0 && i == ids.len() { .Some(offset) } else { .None }
+}
+
+priv fn x5_log_matches(log: str, stream: spatial.x5.Stream, ids: [u64], seek: bool) -> bool {
+    x5_log_origin(log,stream,ids,seek).is_some()
+}
+
+priv fn x5_origins(rec: spatial.storage.Recording, ids: [u64], dir: str, seek: bool)
+    -> Option<[u64; 2]> needs { std.sys.Fs } {
+    let origins: [u64; 2] = [0; 2]
+    for lens in 0..2u64 {
+        let stream = rec.streams[lens%rec.streams.len()]
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/$lens.txt",spatial.storage.META_LIMIT)
+            else { return .None }
+        let .Some(offset) = x5_log_origin(bytes.to_str() ?? "",stream,ids,seek) else { return .None }
+        origins[lens] = offset
+    }
+    // A packed image has a single decoder. Independent streams can seek
+    // to different keyframes, even when both requested ticks are exact.
+    if rec.streams.len() == 1 && origins[0] != origins[1] { return .None }
+    .Some(origins)
+}
+
+// Check both ends without rereading every compressed image in full. The
+// retained files are still hashed and checked by x5_hash_leaf.
+priv fn x5_png_complete(path: str, side: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File || stat.len < 45 || stat.len > side*side*4+65536 { return false }
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move file)
+    let head = std.bytes.Bytes.with_capacity(26)
+    let tail = std.bytes.Bytes.with_capacity(8)
+    std.sys.Fs.read_at(file,0,26,mut head)? == 26 && std.sys.Fs.read_at(file,stat.len-8,8,mut tail)? == 8 &&
+        x5_png_shape(head.view_of(),tail.view_of(),side,false)
+}
+
+priv fn x5_collect(rec: spatial.storage.Recording, ids: [u64], seek: bool, work: str, dir: str, side: u64,
+                   gray: Option<[u64; 2]> = .None) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(png) = x5_origins(rec,ids,work,seek) else { return false }
+    if gray is .Some(origin) {
+        if origin[0] != png[0] || origin[1] != png[1] { return false }
+    }
+    // No moves before the entire batch passes. A missing final lens must
+    // leave the destination empty so the decoder can retry by index.
+    let numbers = Vec.with_capacity<str>(ids.len())
+    for j in 0..ids.len() {
+        let number = ""
+        std.text.push_u64_pad_start(mut number,j,8,std.text.Char('0'))
+        for lens in 0..2u64 {
+            if !x5_png_complete("$work/$lens-$number.png",side)? { return false }
+        }
+        numbers.push(move number)
+    }
+    for j in 0..ids.len() {
+        let name = spatial.storage.video_name(ids[j])
+        for lens in 0..2u64 {
+            std.sys.Fs.rename("$work/$lens-${numbers[j]}.png","$dir/$name-$lens.png")?
+        }
+    }
+    true
+}

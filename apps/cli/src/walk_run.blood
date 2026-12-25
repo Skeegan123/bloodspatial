@@ -1,0 +1,341 @@
+namespace bsfm
+
+priv struct WalkRun {
+    spool: str = "", start_source: u64 = 0, track_step: u64 = 1
+    images: str = "", selection: Selection = Selection {}
+    source: str, dest: str, project: str, binary: str, original: std.sys.Stat
+    opts: X5Options, report: Measurements, history: History
+}
+
+priv fn walk_unchanged(run: WalkRun) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    x5_require(std.sys.Fs.stat(run.source)? == run.original,"Source recording changed during reconstruction")?
+    x5_require(spatial.storage.file_hash(run.binary)? == run.report.binary_sha256,"Solver changed during reconstruction")?
+}
+
+priv fn select_walk(mut run: WalkRun, stage: str) needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, NativeMatcher, BackendSetup, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    let rec = spatial.storage.open_recording(run.source)?
+    let o = run.report.options
+    let begin = run.start_source
+    x5_require(begin < rec.count,"Invalid recording start")?
+    let length = o.limit ?? (rec.count-begin)
+    x5_require(length >= 2 && length <= rec.count-begin,"Invalid recording prefix")?
+    let stop = begin+length
+    let grid = walk_slots(begin,stop,o.step)
+    run.report.source_frames = rec.count
+    run.report.grid = grid.len()
+    if o.imu != "off" {
+        let raw: Option<spatial.x5.Motion> = try { .Some(spatial.x5.read_motion(run.source,rec.count)?) } catch {
+            spatial.x5.Invalid { message } => {
+                if o.imu == "require" { fail spatial.x5.Invalid { message } }
+                run.report.imu_rejected = move message
+                .None
+            },
+            _ => ?,
+        }
+        if raw is .Some(m) {
+            let selection = spatial.x5.select(m,o.step)?
+            selection.retain { k => k >= begin && k < stop }
+            run.report.motion = spatial.x5.summary(m)
+            run.report.selected = move selection
+        }
+    }
+    if run.report.motion == "null" { run.report.selected = move grid }
+    if run.report.keyframes {
+        if run.report.preview_only && run.report.selected.len() < 2 { run.report.selected = [begin,stop-1] }
+        x5_require(run.report.selected.len() >= 2,"Use a smaller step to select at least two exposures")?
+        let plan = select_keyframes(run,rec,stage)?
+        walk_unchanged(run)?
+        run.report.tracking = plan.tracking.clone()
+        run.report.selected = plan.selected.clone()
+        std.sys.Stdio.eprintln("Preview · ${plan.tracking} · ${plan.poses} poses · ${plan.direct_pairs} verified adjacent rotations")
+        std.sys.Fs.write_atomic("${run.dest}/keyframes.json",std.json.encode(plan))?
+        run.selection = move plan
+    }
+    let count = run.report.selected.len()
+    x5_require(count >= 2,"Use a smaller step to select at least two exposures")?
+    run.report.initial = count
+    run.report.measured = if run.report.preview_only { 0 } else { count }
+    run.report.selection_s = seconds(run.report.start)
+    let _ = walk_measurements(run.dest,run.report)?
+    std.sys.Stdio.eprintln("Selected $count positions from $length source frames")
+    std.sys.Fs.write_atomic(run.opts.indices,std.json.encode(run.report.selected))?
+}
+
+priv fn walk_source(run: WalkRun) -> spatial.storage.Prepared {
+    let path = run.opts.output
+    spatial.storage.Prepared { rig:"$path/rig.json",images:"$path/frames",video:run.source.clone() }
+}
+
+priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PersonVision, NativeMatcher, BackendSetup }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    if !run.images.is_empty() {
+        let start = std.perf.now_ns()
+        let src = spatial.storage.Prepared { rig:run.source.clone(),images:run.images.clone() }
+        let _ = spatial.storage.initialize(run.project,src,"",512)?
+        let spec = std.json.decode_bytes<RigInput>(spatial.storage.read_file(run.source,16*1024*1024)?)?
+        let n = spec.frames.len()
+        run.report.selected = [i for i in 0..n]
+        run.report.initial = n
+        run.report.measured = n
+        run.report.grid = n
+        run.report.source_frames = n
+        for f in spec.frames { run.report.prepared_masks += f.masks.len() }
+        run.report.options.mask = if run.report.prepared_masks > 0 { "prepared" } else { "none" }
+        run.report.import_s = seconds(start)
+        run.history.step = 0
+        std.sys.Fs.create_dir_mode(run.history.folder,0o700)?
+        return
+    }
+    let early = spatial.storage.scratch_dir(run.dest)?
+    defer { let _ = try std.sys.Fs.remove_tree(early) }
+    select_walk(mut run,early)?
+    if run.report.preview_only { return }
+    if run.report.keyframes && !run.selection.single_decode && !run.selection.decode_fallback.is_empty() {
+        // A late color failure can leave a nearly complete grid here.
+        // Release it before a fresh pass writes the selected exposures.
+        std.sys.Fs.remove_tree(early)?
+        std.sys.Fs.create_dir_mode(early,0o700)?
+    }
+    let opts = run.opts.clone()
+    std.sys.Fs.create_dir_mode(opts.output,0o700)?
+    std.sys.Fs.create_dir_mode(run.history.folder,0o700)?
+    if opts.reuse.is_empty() && run.report.initial > 256 && opts.decoder == "videotoolbox" && opts.mode == "x5" {
+        let route = if run.report.keyframes { early_guidance(run.selection,run.report.selected)? } else { "" }
+        if !run.report.slam || !route.is_empty() {
+            // Keep provisional cache and masks separate from discarded
+            // candidate images. Retries use the unchanged run.opts.
+            let dir = if route.is_empty() { early.clone() } else { spatial.storage.scratch_dir(early)? }
+            opts.early = .Some(EarlyJob { dir:move dir,options:std.json.encode(run.report.options),
+                                          threads:run.report.options.threads,route:move route })
+        }
+    }
+    let staged = if run.selection.single_decode {
+        PreparedPrefix { dir:early.clone(),mask_ms:1000.0*run.selection.mask_s,
+                         workers:run.selection.mask_workers,batches:run.selection.mask_batches }
+    } else { PreparedPrefix {} }
+    let prep = prepare_video(opts,opts.output,run.original,staged)?
+    run.report.preparation = move prep
+    walk_unchanged(run)?
+    let _ = walk_measurements(run.dest,run.report)?
+    let start = std.perf.now_ns()
+    let _ = spatial.storage.initialize(run.project,walk_source(run),"",4096)?
+    if opts.early is .Some(job) {
+        run.report.overlap_positions = take_early(job,run.project,mut run.history)?
+        run.report.overlap_count = run.history.early.len()
+        for row in run.history.early {
+            run.report.overlap_s += row.seconds
+        }
+    }
+    run.report.import_s = seconds(start)
+}
+
+priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, NativeMatcher, BackendSetup }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let o = run.report.options
+    let spec = spatial.storage.SolveOptions { binary:run.binary.clone(),threads:o.threads,backend:o.backend.clone() }
+    if run.selection.candidates > 64 { spec.detector = "adaptive" }
+    let lock = spatial.storage.walk_lock(run.project)?
+    defer std.sys.close_quiet(move lock)
+    let job = spatial.storage.walk_job(run.project,.None,spec)?
+    let work = spatial.storage.scratch_dir("${run.project}/scratch")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let started = std.perf.now_ns()
+    let pass: Option<SlamPass> = .None
+    if run.report.slam && !run.report.keyframes {
+        let measured = slam_track(job,o.backend,run.dest)?
+        if !run.images.is_empty() {
+            let cap = std.json.decode<WalkCapture>(job.capture)?
+            run.report.selected = [cap.lenses[k][0].frame ?? k for k in 0..cap.lenses.len()]
+        }
+        if run.report.track_only {
+            run.report.attempts[i].solve_s = seconds(started)
+            let trace = move measured.trace
+            trace.status = "tracking only"
+            std.sys.Fs.write_atomic("${run.dest}/slam.json",std.json.encode(trace))?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field("localized",trace.localized)
+            w.field("lost",trace.lost)
+            w.field("recovered",trace.recovered)
+            w.end_object()
+            run.report.result = w.finish()
+            return true
+        }
+        pass = .Some(move measured)
+    }
+    let frames = run.report.selected
+    let route: Vec<RoutePose> = []
+    if run.report.keyframes { route = route_for(run.selection,frames) }
+    if frames.len() <= 256 {
+        let row = Attempt { positions:frames.len(),revision:job.id }
+        defer { row.solve_s = seconds(started); run.report.attempts[i] = move row }
+        if pass is .Some(m) { spec.slam_links = std.json.encode(m.edges) }
+        if !route.is_empty() { spec.slam_route = std.json.encode(route) }
+        spec.force_revisits = o.loops
+        let text = spatial.storage.solve_short(job,spec)?
+        if pass is .Some(m) {
+            let a = spatial.storage.published_walk(job,text)?
+            let trace = move m.trace
+            let pairs = std.json.Cursor.new(a.header).field("pairs")?.decode<Vec<RigPairRow>>()?
+            slam_usage(mut trace,pairs,0,[],spec.window)
+            slam_finish(mut trace,run.dest)?
+            if !run.images.is_empty() { let _ = spatial.storage.export_report(job.root,a,"${run.dest}/run.json",false)? }
+        }
+        if run.report.keyframes {
+            let a = spatial.storage.published_walk(job,text)?
+            route_usage(mut run.selection,i,a.header)?
+        }
+        run.report.result = walk_result(job,text)?
+        return true
+    }
+    let motion = walk_motion(run.source,frames,o.step,o.imu)?
+    let history = run.history.clone()
+    let r = walk_input(move job,work,spec,move history,move motion,run.images.is_empty(),o.loops,true,"")?
+    r.route = move route
+    if pass is .Some(m) { r.slam = m.edges.clone() }
+    x5_require(r.indices == frames,"Source indices changed between selection and solving")?
+    if run.images.is_empty() {
+        r.recording = run.source.clone()
+        r.original = .Some(run.original)
+    }
+    defer {
+        r.row.solve_s = seconds(started)
+        run.report.attempts[i] = move r.row
+        run.history = move r.history
+        run.history.early.clear()
+    }
+    let text = solve_walk(mut r) catch {
+        spatial.storage.Invalid { message } => {
+            let pairs = current_pairs(mut r)
+            let evidence = walk_evidence(r,pairs,message)?
+            std.sys.Fs.write_atomic("$folder/rejected.json",evidence)?
+            r.row.error = message.clone()
+            let failed = for part in r.evidence.sections { if !part.accepted { break true } } else { false }
+            if i >= o.retries || !(failed || r.evidence.failed_overlap.is_some() || r.evidence.failed_fusion) {
+                fail spatial.storage.Invalid { message }
+            }
+            expand_walk(mut r.history.windows,r.evidence,frames,r.history.omitted,o.strict,i,mut r.row,!r.route.is_empty())?
+            if r.row.added.is_empty() && r.row.omitted.is_empty() && r.row.trimmed_duplicates.is_empty() {
+                fail spatial.storage.Invalid { message }
+            }
+            return false
+        },
+        _ => ?,
+    }
+    if pass is .Some(m) {
+        let trace = move m.trace
+        for k in 0..r.reports.len() {
+            let section = r.evidence.sections[k]
+            slam_usage(mut trace,r.reports[k].pairs,section.start,section.gaps,r.reports[k].pair_window)
+        }
+        slam_finish(mut trace,run.dest)?
+    }
+    if run.report.keyframes {
+        for part in r.local { route_usage(mut run.selection,i,spatial.storage.section_header(part.path)?)? }
+    }
+    run.report.result = walk_result(r.job,text)?
+    true
+}
+
+priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, PersonVision }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    let row = run.report.attempts[i].clone()
+    let skipped = Set.new<u64>()
+    if !row.omitted.is_empty() {
+        let _ = spatial.storage.omit(run.project,row.revision,row.omitted)?
+        for o in row.omitted {
+            run.history.omitted.push(o.clone())
+            run.report.omitted.push(o.clone())
+            let _ = skipped.insert(o.frame)
+        }
+    }
+    let frames = [f for f in run.report.selected if !skipped.contains(f)]
+    if !row.added.is_empty() {
+        let start = std.perf.now_ns()
+        std.sys.Stdio.eprintln("Adding ${row.added.len()} measured positions")
+        for f in row.added { frames.push(f) }
+        frames.sort()
+        let previous = run.opts.output.clone()
+        run.opts.output = "$folder/prepared"
+        run.opts.indices = "$folder/selected.json"
+        run.opts.reuse = [move previous]
+        std.sys.Fs.write_atomic(run.opts.indices,std.json.encode(frames))?
+        std.sys.Fs.create_dir_mode(run.opts.output,0o700)?
+        let data = prepare_video(run.opts,run.opts.output,run.original)?
+        let prep = std.json.Cursor.new(data)
+        row.extraction_s = prep.field("decode_window_s")?.as_f64()?
+        row.masking_s = prep.field("masking_s")?.as_f64()?
+        walk_unchanged(run)?
+        let _ = spatial.storage.operate(run.project,.None,.Insert(walk_source(run)))?
+        run.report.measured += row.added.len()
+        row.insertion_s = seconds(start)
+        run.report.attempts[i] = move row
+    }
+    let plan = remap(run.history.windows,run.report.selected,frames)?
+    run.history.windows = move plan
+    run.report.selected = move frames
+}
+
+priv fn walk_video(mut run: WalkRun) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, PersonVision, NativeMatcher, BackendSetup }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    prepare_walk(mut run)?
+    if run.report.preview_only {
+        run.report.status = "preview only"
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field("preview_views",run.selection.views.len())
+        w.field("tracked_poses",run.selection.poses)
+        w.field("start",run.selection.start)
+        w.field("track_step",run.selection.track_step)
+        w.field("mapping_views",run.selection.mapping_views)
+        w.field("tracking_keys",run.selection.tracking_keys)
+        w.field("flow_poses",run.selection.flow_poses)
+        w.field("flow_updates",run.selection.flow_updates)
+        w.field("longest_flow_update_run",run.selection.longest_flow_update_run)
+        w.field("peak_gyro_error_deg",run.selection.peak_gyro_error_deg)
+        w.field("post_bootstrap_missing",run.selection.post_bootstrap_missing)
+        w.field("continuous",run.selection.continuous)
+        w.field("longest_span",run.selection.longest_span)
+        w.field("losses",run.selection.losses)
+        w.field("recoveries",run.selection.recoveries)
+        w.field("reliable_poses",run.selection.reliable_poses)
+        w.field("direct_pairs",run.selection.direct_pairs)
+        w.field("submaps",run.selection.submaps.len())
+        w.field("selection_fallback",run.selection.fallback)
+        w.end_object()
+        run.report.result = w.finish()
+        return
+    }
+    let retries = run.report.options.retries
+    for i in 0..=retries {
+        let folder = "${run.dest}/attempt-$i"
+        std.sys.Fs.create_dir_mode(folder,0o700)?
+        let positions = run.report.selected.len()
+        run.report.attempts.push(Attempt { positions, revision:0 })
+        if run.report.keyframes {
+            run.selection.attempts.push(RouteAttempt { frames:run.report.selected.clone() })
+        }
+        route_status(mut run,"incomplete")?
+        let _ = walk_measurements(run.dest,run.report)?
+        std.sys.Stdio.eprintln("Round ${i+1} · $positions positions")
+        walk_unchanged(run)?
+        if walk_attempt(mut run,folder,i)? {
+            route_status(mut run,"accepted")?
+            if run.report.keyframes {
+                std.sys.Stdio.eprintln("Reconstruction · ${run.report.guidance} · ${run.report.seeded_pairs} guided pairs")
+            }
+            run.report.through_save_s = seconds(run.report.start)
+            run.report.status = if run.report.track_only { "tracked" } else { "accepted" }
+            return
+        }
+        if run.report.keyframes { route_status(mut run,"retry")? }
+        else if run.report.slam {
+            slam_rejected(run.dest)?
+            std.sys.Fs.rename("${run.dest}/slam.json","$folder/slam.json")?
+        }
+        let _ = walk_measurements(run.dest,run.report)?
+        walk_insert(mut run,folder,i)?
+    }
+    fail spatial.storage.Invalid { message:"Exhausted retries" }
+}

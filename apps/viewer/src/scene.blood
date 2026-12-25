@@ -1,0 +1,156 @@
+namespace viewer
+
+// One little-endian record per packed run, written by apps/pack/src/records.blood.
+// Change MAGIC with the layout. World coordinates are f32, poses are f64.
+//   header  magic, views, points, observations, lenses, width, height, flags : u32
+//           fx, fy, cx, cy : f64, display axes : 9 f64, floor origin : 3 f64
+//   view    registered : f64, world-to-rig rotation : 9 f64, translation : 3 f64
+//   point   x, y, z : f32, RGB and strict flag : 4 u8, RMS : f32, observations : u32
+//   row     frame*lenses+sensor : u32, x, y, u, v, error : f32
+const MAGIC: u32 = 0x31565342
+const HEADER: u64 = 160
+const VIEW: u64 = 104
+const ROW: u64 = 24
+const RIG: u32 = 1
+const FLOOR: u32 = 2
+const WALLS: u32 = 4
+const LEVEL: u32 = 8
+
+@derive(Copy)
+struct Row { point: u32, slot: u32, x: f32, y: f32, u: f32, v: f32, error: f32 }
+
+struct Scene {
+    points: Vec<spatial.inspection.Point>, cameras: Vec<spatial.inspection.Camera>
+    // Rows stay in track order. `order` lists them by frame, from `frames[i]`.
+    rows: Vec<Row>, tracks: Vec<u32>, order: Vec<u32>, frames: Vec<u32>
+    lenses: u64, rig: bool, span: f64
+    corners: Vec<spatial.geometry.V3>
+    ground: Option<spatial.inspection.Ground>, floor: Option<spatial.inspection.Ground>
+}
+
+fn word(data: [u8], at: u64) -> u32 { std.bytes.load_u32_le(data,at) }
+fn single(data: [u8], at: u64) -> f32 { std.f32.from_bits(word(data,at)) }
+fn double(data: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(data,at)) }
+fn vector(data: [u8], at: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(double(data,at),double(data,at+8),double(data,at+16))
+}
+fn matrix(data: [u8], at: u64) -> spatial.geometry.M3 {
+    spatial.geometry.M3 { x:vector(data,at), y:vector(data,at+24), z:vector(data,at+48) }
+}
+
+/// Middle 98% of the points along one axis, extended to every camera.
+fn reach(s: Scene, axis: spatial.geometry.V3) -> (f64,f64) {
+    let values: Vec<f64> = []
+    for p in s.points { values.push(spatial.viewport.position(p).dot(axis)) }
+    std.slice.sort_f64(mut values.view_of_mut())
+    let low: f64 = std.f64.from_bits(std.f64.INF)
+    let high: f64 = 0.0-low
+    if !values.is_empty() {
+        let trim = values.len()/100
+        low = values[trim]
+        high = values[values.len()-1-trim]
+    }
+    for c in s.cameras {
+        if !c.registered { continue }
+        let d = c.pose.center().dot(axis)
+        low = std.num.min(low,d)
+        high = std.num.max(high,d)
+    }
+    if low > high { (-1.0,1.0) } else { (low,high) }
+}
+
+fn parse(data: [u8]) -> Option<Scene> {
+    if data.len() < HEADER || word(data,0) != MAGIC { return .None }
+    let views = word(data,4).to_u64()
+    let count = word(data,8).to_u64()
+    let total = word(data,12).to_u64()
+    let lenses = word(data,16).to_u64()
+    let flags = word(data,28)
+    let rows_at = HEADER+views*VIEW+count*ROW
+    if lenses == 0 || data.len() != rows_at+total*ROW { return .None }
+
+    let rig = flags & RIG != 0
+    let s = Scene { points:[], cameras:[], rows:[], tracks:[], order:Vec.filled(total,0u32), frames:Vec.filled(views+1,0u32),
+                    lenses, rig, span:1.0, corners:[], ground:.None, floor:.None }
+    for i in 0..views {
+        let at = HEADER+i*VIEW
+        s.cameras.push(spatial.inspection.Camera {
+            registered:double(data,at) != 0.0
+            pose:spatial.geometry.Pose { r:matrix(data,at+8), t:vector(data,at+80) }
+        })
+    }
+    s.rows.reserve(total)
+    s.points.reserve(count)
+    for i in 0..count {
+        let at = HEADER+views*VIEW+i*ROW
+        let first = s.rows.len()
+        let n = word(data,at+20).to_u64()
+        if n == 0 || n > total-first { return .None }
+        s.tracks.push(first.to_u32())
+        let low = std.u32.MAX
+        let high: u32 = 0
+        let distinct: u32 = 0
+        for k in first..(first+n) {
+            let q = rows_at+k*ROW
+            let slot = word(data,q)
+            let frame = slot/lenses.to_u32()
+            // The packer keeps every track in frame order.
+            if frame.to_u64() >= views || (k > first && frame < high) { return .None }
+            if k == first || frame != high { distinct += 1 }
+            low = std.num.min(low,frame)
+            high = frame
+            s.frames[frame.to_u64()+1] += 1
+            s.rows.push(Row { point:i.to_u32(), slot, x:single(data,q+4), y:single(data,q+8),
+                              u:single(data,q+12), v:single(data,q+16), error:single(data,q+20) })
+        }
+        let color = word(data,at+12)
+        s.points.push(spatial.inspection.Point {
+            x:single(data,at), y:single(data,at+4), z:single(data,at+8), rgba:color | 0xff000000
+            count:distinct, first:low, last:high, rms:single(data,at+16), strict:(color >> 24) != 0
+        })
+    }
+    if s.rows.len() != total { return .None }
+    s.tracks.push(total.to_u32())
+    for i in 0..views { s.frames[i+1] += s.frames[i] }
+    let next = s.frames.clone()
+    for k in 0..total {
+        let frame = s.rows[k].slot.to_u64()/lenses
+        s.order[next[frame].to_u64()] = k.to_u32()
+        next[frame] += 1
+    }
+
+    let axes = matrix(data,64)
+    if flags & FLOOR != 0 {
+        let g = spatial.inspection.Ground { axes, origin:vector(data,136), walls:flags & WALLS != 0 }
+        s.ground = .Some(g)
+        s.floor = .Some(g)
+    }
+    // Camera poses choose the horizon unless a floor or gravity is known. The
+    // level grid sits under the scene, without claiming a measured floor.
+    let (x0,x1) = reach(s,axes.x)
+    let (y0,y1) = reach(s,axes.y)
+    let (z0,z1) = reach(s,axes.z)
+    let widest = std.num.max(x1-x0,std.num.max(y1-y0,z1-z0))
+    if widest > 0.0 && widest.is_finite() { s.span = widest }
+    if flags & LEVEL != 0 {
+        let origin = axes.transpose().apply(spatial.geometry.v((x0+x1)/2.0,(y0+y1)/2.0,z0))
+        s.ground = .Some(spatial.inspection.Ground { axes, origin, walls:false })
+    }
+    if !rig {
+        let w = word(data,20).to_f64()
+        let h = word(data,24).to_f64()
+        let (fx,fy) = (double(data,32),double(data,40))
+        let (cx,cy) = (double(data,48),double(data,56))
+        if !(fx > 0.0 && fy > 0.0) { return .None }
+        for c in s.cameras {
+            let world = c.pose.r.transpose()
+            for k in 0..4u64 {
+                let px: f64 = if k == 1 || k == 2 { w } else { 0.0 }
+                let py: f64 = if k >= 2 { h } else { 0.0 }
+                let ray = spatial.geometry.v((px-cx)/fx,(py-cy)/fy,1.0)
+                s.corners.push(c.pose.center().add(world.apply(ray).scale(s.span*0.078)))
+            }
+        }
+    }
+    .Some(s)
+}

@@ -1,0 +1,77 @@
+namespace spatial.storage
+
+const FUSION_SHARD_LIMIT: u64 = 1536*1024*1024
+
+@derive(Copy)
+priv enum ArrayStep { Open, First, Next, Record, Separator, Done }
+
+/// An internal fusion shard is a single JSON array. The last one may
+/// contain tracks from every section. Carry only a split value between pages.
+pub struct FusionShard {
+    priv path: str, priv before: Option<std.sys.Stat> = .None, priv offset: u64 = 0
+    priv frame: std.json.Framer, priv step: ArrayStep = .Open
+}
+
+pub fn fusion_shard(folder: str, index: u64) -> FusionShard {
+    let frame = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes:.Some(FUSION_SHARD_LIMIT) })
+    FusionShard { path:"$folder/points-$index.json",frame:move frame }
+}
+
+priv fn consume_page<T: std.Json>(mut s: FusionShard, data: [u8], mut rows: Vec<T>)
+    fails { std.json.Bad, Invalid } {
+    let at = 0u64
+    while at < data.len {
+        if s.step is .Record {
+            let rest = data[at..]
+            match s.frame.feed(rest) {
+                .Value { span,consumed } => {
+                    rows.push(std.json.decode_bytes<T>(s.frame.value(rest,span))?)
+                    s.step = .Separator
+                    at += consumed
+                    continue
+                },
+                .NeedMore => break,
+                _ => fail Invalid { message:"Invalid fused point" },
+            }
+        }
+        at = std.json.skip_ws(data,at)
+        if at == data.len { break }
+        let c = data[at]
+        if s.step is .Open && c == '[' { s.step = .First }
+        else if (s.step is .First || s.step is .Separator) && c == ']' { s.step = .Done }
+        else if (s.step is .First || s.step is .Next) && c == '{' { s.step = .Record; continue }
+        else if s.step is .Separator && c == ',' { s.step = .Next }
+        else { fail Invalid { message:"Invalid fusion array" } }
+        at += 1
+    }
+}
+
+priv fn read_page<T: std.Json>(mut s: FusionShard, size: u64) -> Vec<T>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let fd = std.sys.Fs.open(s.path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    require(before.kind == .File && before.len <= FUSION_SHARD_LIMIT,"Invalid or oversized fusion shard")?
+    if s.before.is_none() { s.before = .Some(before) }
+    require(s.before == .Some(before),"Fusion shard changed between pages")?
+    let block = std.bytes.Bytes.with_capacity(std.num.min(size,before.len-s.offset))
+    let rows: Vec<T> = []
+    while s.offset < before.len && rows.is_empty() {
+        let n = std.sys.Fs.read_at(fd,s.offset,std.num.min(size,before.len-s.offset),mut block)?
+        require(n > 0,"Incomplete fusion shard")?
+        consume_page<T>(mut s,block,mut rows)?
+        s.offset += n
+        block.clear()
+    }
+    require(s.before == .Some(std.sys.Fs.stat_fd(fd)?),"Fusion shard changed while reading")?
+    require(s.offset < before.len || s.step is .Done,"Incomplete fusion array")?
+    move rows
+}
+
+/// Read a page of JSON objects (storage or walk landmarks). Other
+/// top-level values are invalid. Empty means a complete array. Drain it to
+/// validate trailing bytes and detect changes between reads.
+pub fn fusion_page<T: std.Json>(mut s: FusionShard) -> Vec<T>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    read_page<T>(mut s,1048576)?
+}

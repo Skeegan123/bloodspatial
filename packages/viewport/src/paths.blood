@@ -1,0 +1,127 @@
+namespace spatial.viewport
+
+/// Center gap as a fraction of the current path's diameter, and orientation gap
+/// in degrees, after one global similarity.
+@derive(Copy)
+pub struct Difference { pub fraction: f64, pub angle: f64 }
+
+pub struct Comparison {
+    pub path: Vec<Option<spatial.geometry.V3>>
+    pub frames: Vec<Option<Difference>>
+    pub peak: u64, pub count: u64, pub rms: f64
+}
+
+// Horn's absolute orientation, source to target. A nearly repeated largest
+// eigenvalue leaves the rotation undefined. Quaternions exclude reflections.
+fn path_rotation(x: [spatial.geometry.V3], y: [spatial.geometry.V3]) -> Option<spatial.geometry.M3> {
+    let m = spatial.geometry.identity().scale(0.0)
+    for i in 0..x.len() { m = m.add(spatial.geometry.outer(x[i],y[i])) }
+    let t = m.x.x+m.y.y+m.z.z
+    let c = spatial.geometry.v(m.y.z-m.z.y,m.z.x-m.x.z,m.x.y-m.y.x)
+    let a: [f64;16] = [
+        t,c.x,c.y,c.z,
+        c.x,2.0*m.x.x-t,m.x.y+m.y.x,m.x.z+m.z.x,
+        c.y,m.x.y+m.y.x,2.0*m.y.y-t,m.y.z+m.z.y,
+        c.z,m.x.z+m.z.x,m.y.z+m.z.y,2.0*m.z.z-t
+    ]
+    let norm: f64 = 0.0
+    for v in a {
+        if !v.is_finite() { return .None }
+        norm = std.num.max(norm,v.abs())
+    }
+    if !(norm > 0.0) { return .None }
+    let e: [f64;16] = [0.0;16]
+    spatial.geometry.symmetric_eigen(mut a,mut e,4)
+    let k: u64 = 0
+    for i in 1..4u64 { if a[5*i] > a[5*k] { k = i } }
+    for i in 0..4u64 { if i != k && a[5*k]-a[5*i] <= norm*1e-10 { return .None } }
+    let s = spatial.geometry.skew(spatial.geometry.v(e[4+k],e[8+k],e[12+k]))
+    .Some(spatial.geometry.identity().add(s.scale(2.0*e[k])).add(s.mul(s).scale(2.0)))
+}
+
+fn mean(x: [spatial.geometry.V3]) -> spatial.geometry.V3 requires !x.is_empty() {
+    let sum = spatial.geometry.v(0.0,0.0,0.0)
+    for p in x { sum = sum.add(p) }
+    sum.scale(1.0/x.len().to_f64())
+}
+
+// Exact squared diameter of centered points. Visiting far points first bounds
+// every remaining pair by the sum of its radii, so long paths stop early.
+fn diameter(x: [spatial.geometry.V3]) -> f64 {
+    let far = x.to_vec()
+    far.sort_by() { (a: spatial.geometry.V3, b: spatial.geometry.V3) -> Ordering => b.dot(b).cmp(a.dot(a)) }
+    let best: f64 = 0.0
+    for i in 1..far.len() {
+        for j in 0..i {
+            let reach = far[i].norm()+far[j].norm()
+            if reach*reach <= best { break }
+            let d = far[i].sub(far[j])
+            best = std.num.max(best,d.dot(d))
+        }
+        let limit = far[i].norm()+far[0].norm()
+        if limit*limit <= best { break }
+    }
+    best
+}
+
+/// Fit one positive similarity from reference to current using the frames that
+/// both runs register. The slices must describe the same frames in order.
+/// Straight paths use the rig axes to resolve roll.
+pub fn compare(current: [spatial.inspection.Camera], reference: [spatial.inspection.Camera]) -> Option<Comparison> {
+    if current.len() != reference.len() { return .None }
+    let common: Vec<u64> = []
+    let x: Vec<spatial.geometry.V3> = []
+    let y: Vec<spatial.geometry.V3> = []
+    for i in 0..current.len() {
+        if !(current[i].registered && reference[i].registered) { continue }
+        common.push(i)
+        x.push(reference[i].pose.center())
+        y.push(current[i].pose.center())
+    }
+    if common.len() < 3 { return .None }
+    let origin = mean(x)
+    let target = mean(y)
+    let energy: f64 = 0.0
+    for k in 0..x.len() {
+        x[k] = x[k].sub(origin)
+        y[k] = y[k].sub(target)
+        if !(x[k].finite() && y[k].finite()) { return .None }
+        energy += x[k].dot(x[k])
+    }
+    let span = diameter(y)
+    if !(span > 0.0 && energy > 0.0 && energy.is_finite()) { return .None }
+    let fitted = path_rotation(x,y)
+    if fitted.is_none() {
+        let a: Vec<spatial.geometry.V3> = []
+        let b: Vec<spatial.geometry.V3> = []
+        for i in common {
+            for k in 0..3u64 { a.push(reference[i].pose.r.row(k)); b.push(current[i].pose.r.row(k)) }
+        }
+        fitted = path_rotation(a,b)
+    }
+    let .Some(q) = fitted else { return .None }
+    let scale: f64 = 0.0
+    for k in 0..x.len() { scale += q.apply(x[k]).dot(y[k]) }
+    scale = scale/energy
+    if !(scale > 0.0 && scale.is_finite()) { return .None }
+
+    let path = Vec.filled<Option<spatial.geometry.V3>>(current.len(),.None)
+    let frames = Vec.filled<Option<Difference>>(current.len(),.None)
+    let peak = common[0]
+    let worst: f64 = -1.0
+    let total: f64 = 0.0
+    for k in 0..common.len() {
+        let i = common[k]
+        let p = q.apply(x[k]).scale(scale)
+        let gap = p.sub(y[k])
+        let fraction = (gap.dot(gap)/span).sqrt()
+        let turn = current[i].pose.r.mul(q.mul(reference[i].pose.r.transpose()))
+        let angle = spatial.geometry.log_rotation(turn).norm()*180.0/std.f64.PI
+        if !(fraction.is_finite() && angle.is_finite()) { return .None }
+        path[i] = .Some(p.add(target))
+        frames[i] = .Some(Difference { fraction, angle })
+        if fraction > worst { worst = fraction; peak = i }
+        total += fraction*fraction
+    }
+    .Some(Comparison { path, frames, peak, count:common.len(), rms:(total/common.len().to_f64()).sqrt() })
+}

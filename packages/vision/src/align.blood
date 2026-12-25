@@ -1,0 +1,207 @@
+namespace spatial.vision
+
+// Bilinear sampling at pixel centers. Reserve one extra sample on the right
+// and bottom so every interpolation uses four in-bounds neighbors.
+priv fn patch(image: [u8], w: u64, h: u64, p: spatial.geometry.Pixel) -> Option<[f64; 81]> {
+    if !(p.x >= 4.5 && p.y >= 4.5 && p.x < w.to_f64()-4.5 && p.y < h.to_f64()-4.5) {
+        return .None
+    }
+    let x = (p.x-0.5).to_u64()
+    let y = (p.y-0.5).to_u64()
+    let u = p.x-0.5-x.to_f64()
+    let v = p.y-0.5-y.to_f64()
+    // Adjacent patch rows share their horizontal interpolants. Preserve
+    // the original horizontal-then-vertical order at subpixel centers.
+    let start = (y-4)*w + (x-4)
+    let first = image[start..start+10]
+    let top: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 {
+        top[i] = (1.0-u)*first[i].to_f64() + u*first[i+1].to_f64()
+    }
+    let data: [f64; 81] = [0.0; 81]
+    for j in 0..9u64 {
+        let at = start+(j+1)*w
+        let row = image[at..at+10]
+        for i in 0..9u64 {
+            let bottom = (1.0-u)*row[i].to_f64() + u*row[i+1].to_f64()
+            data[j*9+i] = (1.0-v)*top[i] + v*bottom
+            top[i] = bottom
+        }
+    }
+    .Some(data)
+}
+
+/// Differential from target to reference pixel offsets. The target is
+/// still sampled on a regular grid. Identity gives pure translation.
+@derive(Copy)
+pub struct PatchMap {
+    pub xx: f64 = 1.0, pub xy: f64 = 0.0
+    pub yx: f64 = 0.0, pub yy: f64 = 1.0
+}
+
+priv fn interpolate(image: [u8], w: u64, h: u64, x: f64, y: f64) -> Option<f64> {
+    if !(x >= 0.0 && x < w.to_f64()-1.0 && y >= 0.0 && y < h.to_f64()-1.0) { return .None }
+    let u = x-x.floor()
+    let v = y-y.floor()
+    let k = y.to_u64()*w+x.to_u64()
+    let top = (1.0-u)*image[k].to_f64() + u*image[k+1].to_f64()
+    let bottom = (1.0-u)*image[k+w].to_f64() + u*image[k+w+1].to_f64()
+    .Some((1.0-v)*top+v*bottom)
+}
+
+/// Check the context beyond the 7 × 7 alignment window without refining
+/// the match again. Pixel centers and the map follow align_mapped.
+pub fn patch_context(a: [u8], b: [u8], w: u64, h: u64, p: spatial.geometry.Pixel,
+                     q: spatial.geometry.Pixel, m: PatchMap) -> bool {
+    if w < 11 || h < 11 || a.len() != b.len() || a.len()/w != h || a.len()%w != 0 { return false }
+    let sa = 0.0
+    let sb = 0.0
+    let aa = 0.0
+    let ab = 0.0
+    let bb = 0.0
+    for i in 0..20u64 {
+        let d = (i%5).to_f64()-2.0
+        let side = if i%10 < 5 { -5.0 } else { 5.0 }
+        let x = if i < 10 { d } else { side }
+        let y = if i < 10 { side } else { d }
+        let .Some(u) = interpolate(a,w,h,p.x-0.5+m.xx*x+m.xy*y,p.y-0.5+m.yx*x+m.yy*y) else { return false }
+        let .Some(v) = interpolate(b,w,h,q.x-0.5+x,q.y-0.5+y) else { return false }
+        sa += u
+        sb += v
+        aa += u*u
+        ab += u*v
+        bb += v*v
+    }
+    aa -= sa*sa/20.0
+    bb -= sb*sb/20.0
+    ab -= sa*sb/20.0
+    aa > 20.0*16.0 && bb > 20.0*16.0 && ab > 0.60*(aa*bb).sqrt()
+}
+
+priv fn mapped_patch(image: [u8], w: u64, h: u64, p: spatial.geometry.Pixel, m: PatchMap) -> Option<[f64; 81]> {
+    let data: [f64; 81] = [0.0; 81]
+    for j in 0..9u64 {
+        for i in 0..9u64 {
+            let col = i.to_f64()-4.0
+            let row = j.to_f64()-4.0
+            let x = p.x-0.5 + m.xx*col + m.xy*row
+            let y = p.y-0.5 + m.yx*col + m.yy*row
+            data[j*9+i] = interpolate(image,w,h,x,y)?
+        }
+    }
+    .Some(data)
+}
+
+/// Refine a matched center q in grayscale image b, keeping p in a fixed.
+/// Coordinates are in pixels with the first center at (0.5, 0.5). Reject
+/// ambiguous patches, poor agreement and corrections beyond two pixels.
+pub fn align_patch(a: [u8], b: [u8], width: u64, height: u64,
+                   p: spatial.geometry.Pixel, q: spatial.geometry.Pixel) -> Option<spatial.geometry.Pixel> {
+    align_mapped(a,b,width,height,p,q,PatchMap {})
+}
+
+/// As above, using the target-to-reference pixel differential at the
+/// current world point. Keep the map fixed during translation updates.
+pub fn align_mapped(a: [u8], b: [u8], width: u64, height: u64, p: spatial.geometry.Pixel,
+                    q: spatial.geometry.Pixel, m: PatchMap) -> Option<spatial.geometry.Pixel> {
+    let .Some((pixel,_)) = align_local(a,b,width,height,p,q,m,false) else { return .None }
+    .Some(pixel)
+}
+
+/// Estimate a center and its relative precision on a 4–255 scale. Allows
+/// corrections up to three pixels and lower contrast than align_mapped.
+/// Use only when the caller protects this margin around masks and accounts
+/// for the returned precision in the geometric fit.
+pub fn align_weighted(a: [u8], b: [u8], width: u64, height: u64, p: spatial.geometry.Pixel,
+                      q: spatial.geometry.Pixel, m: PatchMap) -> Option<(spatial.geometry.Pixel,u8)> {
+    align_local(a,b,width,height,p,q,m,true)
+}
+
+priv fn align_local(a: [u8], b: [u8], width: u64, height: u64, p: spatial.geometry.Pixel,
+                    q: spatial.geometry.Pixel, m: PatchMap, weighted: bool) -> Option<(spatial.geometry.Pixel,u8)> {
+    let radius2 = if weighted { 9.0 } else { 4.0 }
+    let min_correlation = if weighted { 0.75 } else { 0.85 }
+    let min_strength = if weighted { 1.0 } else { 16.0 }
+    if width < 10 || height < 10 || a.len() != b.len() ||
+       a.len()/width != height || a.len()%width != 0 { return .None }
+    let warped = if m.xx == 1.0 && m.yy == 1.0 && m.xy == 0.0 && m.yx == 0.0 {
+        patch(a,width,height,p)
+    } else {
+        mapped_patch(a,width,height,p,m)
+    }
+    let .Some(ref) = warped else { return .None }
+    let center = q
+    for _ in 0..20u64 {
+        let .Some(cur) = patch(b, width, height, center) else { return .None }
+        // Lucas-Kanade translation fit on a 7x7 window. Average both
+        // images' gradients to reduce bias from choosing either reference.
+        let sx = 0.0
+        let sy = 0.0
+        let sa = 0.0
+        let sb = 0.0
+        let xx = 0.0
+        let xy = 0.0
+        let yy = 0.0
+        let rx = 0.0
+        let ry = 0.0
+        let aa = 0.0
+        let ab = 0.0
+        let bb = 0.0
+        // A separable tent gives nearby pixels more weight on depth
+        // boundaries. Both 1-D kernels sum to 4, hence total weight 16.
+        let kernel: [f64; 7] = [0.25,0.5,0.75,1.0,0.75,0.5,0.25]
+        for j in 1..8u64 {
+            for i in 1..8u64 {
+                let k = j*9+i
+                let x = 0.25*(ref[k+1]-ref[k-1]+cur[k+1]-cur[k-1])
+                let y = 0.25*(ref[k+9]-ref[k-9]+cur[k+9]-cur[k-9])
+                let w = kernel[j-1]*kernel[i-1]
+                sx += w*x
+                sy += w*y
+                sa += w*ref[k]
+                sb += w*cur[k]
+                xx += w*(x*x)
+                xy += w*(x*y)
+                yy += w*(y*y)
+                rx += w*(x*(ref[k]-cur[k]))
+                ry += w*(y*(ref[k]-cur[k]))
+                aa += w*(ref[k]*ref[k])
+                ab += w*(ref[k]*cur[k])
+                bb += w*(cur[k]*cur[k])
+            }
+        }
+        // Remove the unknown brightness offset. det / trace bounds the
+        // smaller eigenvalue from below. With total weight 16, the RMS
+        // gradient floor is 1 level/px, or 0.25 with precision weighting.
+        xx -= sx*sx/16.0
+        xy -= sx*sy/16.0
+        yy -= sy*sy/16.0
+        let det = xx*yy-xy*xy
+        if det <= min_strength*(xx+yy) { return .None }
+        rx -= sx*(sa-sb)/16.0
+        ry -= sy*(sa-sb)/16.0
+        let dx = (yy*rx-xy*ry)/det
+        let dy = (xx*ry-xy*rx)/det
+        if dx*dx+dy*dy < 0.0001 {
+            aa -= sa*sa/16.0
+            ab -= sa*sb/16.0
+            bb -= sb*sb/16.0
+            if aa <= 0.0 || bb <= 0.0 || ab < min_correlation*(aa*bb).sqrt() { return .None }
+            if !weighted { return .Some((center,255u8)) }
+            // Approximate translation variance by mean squared residual
+            // times trace(H^-1). Add half a gray level RMS for quantization,
+            // then a 0.1 px floor to limit the influence of a perfect fit.
+            let variance = (aa+bb-2.0*ab+4.0)*(xx+yy)/(16.0*det)
+            let precision = 255.0/(1.0+variance/0.01)
+            return .Some((center,std.num.min(255.0f64,std.num.max(4.0f64,precision)).to_u8()))
+        }
+        // The central differences understate the gradient of sharp
+        // corners. Half steps prevent oscillation there.
+        center.x += dx*0.5
+        center.y += dy*0.5
+        let u = center.x-q.x
+        let v = center.y-q.y
+        if u*u+v*v > radius2 { return .None }
+    }
+    .None
+}

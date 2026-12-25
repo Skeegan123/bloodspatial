@@ -1,0 +1,84 @@
+namespace bsplat
+
+priv const SH_DC: f64 = 0.28209479177387814
+priv const BYTES: u64 = 68
+
+// One canonical binary little-endian Gaussian PLY layout. Bind the
+// coordinate system to the project revision in a standard PLY comment.
+priv fn header(record: str, count: u64, checksum: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ply\nformat binary_little_endian 1.0\ncomment BloodSplat revision $record\ncomment vertex_sha256 $checksum\nelement vertex $count\n")
+    for key in ["x","y","z","nx","ny","nz","f_dc_0","f_dc_1","f_dc_2","opacity",
+                "scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"] {
+        b.push_str("property float $key\n")
+    }
+    b.push_str("end_header\n")
+    b.to_str() ?? ""
+}
+
+priv fn append_vertex(mut out: std.bytes.Bytes, g: spatial.splat.Gaussian) fails { spatial.storage.Invalid } {
+    let p = g.center
+    let s = g.log_scale
+    let q = g.rotation
+    for x in [p.x,p.y,p.z,0.0,0.0,0.0,(g.rgb.x-0.5)/SH_DC,(g.rgb.y-0.5)/SH_DC,(g.rgb.z-0.5)/SH_DC,
+              g.logit,s.x,s.y,s.z,q.w,q.v.x,q.v.y,q.v.z] {
+        if !x.to_f32().is_finite() { fail spatial.storage.Invalid { message:"Nonfinite Gaussian parameter" } }
+        out.push_u32_le(x.to_f32().to_bits())
+    }
+}
+
+// The checksum is always 64 hex digits. Reserve its place and fill
+// the header once the body is complete, without copying the vertices.
+priv fn encode(scene: [spatial.splat.Gaussian], record: str) -> std.bytes.Bytes fails { spatial.storage.Invalid } {
+    let count = scene.len
+    let start = header(record,count,"").len()+64
+    let out = std.bytes.Bytes.with_capacity(start+BYTES*count)
+    out.resize(start,0)
+    for g in scene { append_vertex(mut out,g)? }
+    let prefix = header(record,count,spatial.storage.digest(out.view_of()[start..]))
+    out.copy_from_str(0,prefix,0,prefix.len())
+    move out
+}
+
+priv fn checked_vertices(data: [u8], record: str, limit: u64) -> [u8] from data fails { spatial.storage.Invalid } {
+    let base = header(record,0,"").len()+64-1
+    spatial.storage.require(data.len > base+BYTES,"Truncated Gaussian PLY")?
+    let count = (data.len-base)/BYTES
+    let start = data.len-count*BYTES
+    spatial.storage.require(count <= limit && count > 0,"Gaussian PLY exceeds active count")?
+    let expected = header(record,count,spatial.storage.digest(data[start..]))
+    spatial.storage.require(start == expected.len() &&
+        (std.text.from_utf8_slice(data[..expected.len()]) ?? "") == expected,
+        "Corrupt Gaussian PLY or wrong project revision")?
+    data[start..]
+}
+
+priv fn read_vertex(data: [u8], at: u64) -> spatial.splat.Gaussian fails { spatial.storage.Invalid } {
+    let a: [f64;17] = [0.0;17]
+    for j in 0..17u64 {
+        a[j] = std.f32.from_bits(std.bytes.load_u32_le(data,at+4*j)).to_f64()
+        if !a[j].is_finite() { fail spatial.storage.Invalid { message:"Nonfinite PLY parameter" } }
+    }
+    let q = spatial.splat.Rotation { w:a[13],v:spatial.geometry.v(a[14],a[15],a[16]) }
+    let rgb = spatial.geometry.v(a[6],a[7],a[8]).scale(SH_DC).add(spatial.geometry.v(0.5,0.5,0.5))
+    if !((q.w*q.w+q.v.dot(q.v)-1.0).abs() < 1e-5 && a[9].abs() <= 10.0 &&
+        a[10].abs() < 30.0 && a[11].abs() < 30.0 && a[12].abs() < 30.0 &&
+        a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0) {
+        fail spatial.storage.Invalid { message:"Invalid rotation, opacity, normals or scales in Gaussian PLY" }
+    }
+    for c in 0..3u64 {
+        if !(rgb.at(c) >= -1e-6 && rgb.at(c) <= 1.000001 && a[c].abs() < 1e12) {
+            fail spatial.storage.Invalid { message:"Invalid Gaussian color or center" }
+        }
+    }
+    spatial.splat.Gaussian { center:spatial.geometry.v(a[0],a[1],a[2]),rgb,logit:a[9],
+        log_scale:spatial.geometry.v(a[10],a[11],a[12]),rotation:q.unit() }
+}
+
+priv fn decode(data: [u8], record: str, limit: u64) -> Vec<spatial.splat.Gaussian> fails { spatial.storage.Invalid } {
+    let body = checked_vertices(data,record,limit)?
+    let count = body.len/BYTES
+    let scene = Vec.with_capacity<spatial.splat.Gaussian>(count)
+    for i in 0..count { scene.push(read_vertex(body,i*BYTES)?) }
+    move scene
+}

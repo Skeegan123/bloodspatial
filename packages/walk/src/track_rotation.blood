@@ -1,0 +1,111 @@
+namespace spatial.walk
+
+@derive(Copy)
+priv struct TrackAxis { ray: spatial.geometry.V3, tangent: spatial.geometry.V3 }
+
+priv fn track_transport(p: spatial.geometry.V3, x: spatial.geometry.V3, q: spatial.geometry.V3)
+    -> spatial.geometry.V3 {
+    let d = 1.0+p.dot(q)
+    if d <= 1e-6 { return spatial.geometry.v(0.0,0.0,0.0) }
+    x.sub(p.add(q).scale(x.dot(q)/d))
+}
+
+priv fn track_axis(ray: spatial.geometry.V3, lens_from_world: spatial.geometry.M3) -> TrackAxis {
+    TrackAxis { ray, tangent:track_transport(lens_from_world.z,lens_from_world.x,ray) }
+}
+
+@derive(Copy)
+priv struct TrackBearing { ray: spatial.geometry.V3, lens: u64, frame: u64 }
+
+priv fn track_bearings(t: TrackSet) -> Vec<TrackBearing> {
+    let bearings = Vec.with_capacity<TrackBearing>(t.spans.len())
+    for span in t.spans {
+        let k = track_mid(span)
+        bearings.push(TrackBearing {ray:t.rays[k],lens:t.lens[k],frame:span.frame})
+    }
+    move bearings
+}
+
+priv fn track_axes(bearings: [TrackBearing], scene: Scene, poses: [spatial.geometry.Pose]) -> Vec<TrackAxis> {
+    let axes = Vec.with_capacity<TrackAxis>(bearings.len())
+    for b in bearings {
+        let r = poses[b.frame].r
+        axes.push(track_axis(r.transpose().apply(b.ray),scene.sensors[b.lens].sensor_from_rig.r.mul(r)))
+    }
+    move axes
+}
+
+// The closest 5° roll between the two transported image tangents. For
+// detector checks share the rotation equally to avoid one-sided blur.
+priv fn track_turn(p: TrackAxis, q: TrackAxis, half: bool) -> Option<u64> {
+    let x = track_transport(p.ray,p.tangent,q.ray)
+    let a = x.dot(q.tangent)
+    let b = x.dot(q.ray.cross(q.tangent))
+    if a*a+b*b <= 0.5 { return .None }
+    let steps = if half {18.0} else {36.0}
+    .Some((b.atan2(a)*steps/std.f64.PI).round_ties_even().rem_euclid(72.0).to_u64())
+}
+
+@derive(Copy)
+priv struct TrackCell {
+    from_cell: u64, to_cell: u64
+    w0: f32, w1: f32
+}
+
+priv struct TrackKernel { shift: u64, cells: Vec<TrackCell> }
+
+priv fn track_kernels() -> Vec<TrackKernel> {
+    let kernels: Vec<TrackKernel> = []
+    for k in 0..72u64 {
+        let angle = k.to_f64()*std.f64.PI/36.0
+        let frac = (k%9).to_f64()/9.0
+        let cells: Vec<TrackCell> = []
+        for i in 0..16u64 {
+            let x = (i%4).to_f64()-1.5
+            let y = (i/4).to_f64()-1.5
+            let u = angle.cos()*x-angle.sin()*y+1.5
+            let v = angle.sin()*x+angle.cos()*y+1.5
+            for j in 0..16u64 {
+                let w = (1.0-(u-(j%4).to_f64()).abs()).max(0.0)*(1.0-(v-(j/4).to_f64()).abs()).max(0.0)
+                if w > 1e-12 {
+                    cells.push(TrackCell {from_cell:i*8,to_cell:j*8,w0:(w*(1.0-frac)).to_f32(),w1:(w*frac).to_f32()})
+                }
+            }
+        }
+        kernels.push(TrackKernel {shift:k/9,cells:move cells})
+    }
+    move kernels
+}
+
+priv fn track_rotate(x: [f32], kernel: TrackKernel, mut y: [f32]) {
+    for i in 0..128u64 { y[i] = 0.0 }
+    for cell in kernel.cells {
+        for b in 0..8u64 {
+            let s = x[cell.from_cell+b]
+            let j = b+kernel.shift
+            y[cell.to_cell+(j&7)] = s.fma(cell.w0,y[cell.to_cell+(j&7)])
+            y[cell.to_cell+((j+1)&7)] = s.fma(cell.w1,y[cell.to_cell+((j+1)&7)])
+        }
+    }
+    track_unit(mut y,1e-8)
+}
+
+// Rows already follow block order. Preserve the original kernel and f32
+// reduction by rotating from one non-aliasing scratch row at a time.
+priv fn track_orient(mut rows: [f32], order: [u64], axis: [TrackAxis], poses: [spatial.geometry.Pose],
+                     kernels: [TrackKernel]) {
+    let pole = spatial.geometry.v(0.0,0.0,0.0)
+    for pose in poses { pole = pole.add(pose.r.y) }
+    if pole.norm() < 1e-6*poses.len().to_f64() { pole = poses[0].r.y }
+    pole = pole.scale(1.0/pole.norm())
+    let source: [f32;128] = [0.0;128]
+    for j in 0..order.len() {
+        let i = order[j]
+        let p = axis[i]
+        let x = pole.cross(p.ray)
+        let q = TrackAxis {ray:p.ray,tangent:x.scale(1.0/x.norm().max(1e-8))}
+        let k = track_turn(p,q,false) ?? 0u64
+        track_copy(mut source,rows[128*j..])
+        track_rotate(source,kernels[k],mut rows[128*j..])
+    }
+}

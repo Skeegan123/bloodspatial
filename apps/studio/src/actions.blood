@@ -1,0 +1,224 @@
+namespace studio
+
+priv fn job_status(s:spatial.session.Status) -> str {
+    match s {
+        .Running => "running", .Done => "done", .Partial => "partial",
+        .Failed => "failed", .Cancelled => "cancelled", .Interrupted => "interrupted",
+    }
+}
+
+priv fn job_name(k:spatial.session.Kind) -> str {
+    match k { .Reconstruct => "Reconstruct all", .Repair => "Repair gap", .Automask => "Mask all frames", .Brush => "Edit mask" }
+}
+
+priv fn switch_panel(mut a:App,name:str) {
+    a.screen.panel = name.clone()
+    a.screen.scroll = 0.0
+    a.screen.entry = ""
+    a.screen.typing = false
+    a.screen.focus = false
+    layout(mut a)
+    invalidate(mut a)
+}
+
+priv fn configure(mut a:App,e:Command) fails {spatial.storage.Invalid} {
+    if e.value!="" {
+        let kind:spatial.session.Kind = match e.value {
+            "reconstruct" => .Reconstruct, "repair" => .Repair, "automask" => .Automask,
+            _ => fail spatial.storage.Invalid {message:"Unknown job type"},
+        }
+        if kind != a.settings.kind {
+            a.settings.kind = kind
+            if kind == .Automask && !a.session.mask_modes.is_empty() { a.settings.mode = a.session.mask_modes[0].clone() }
+        }
+    }
+    a.settings.input = a.session.input
+    if e.threads is .Some(n) { a.settings.threads = n }
+    if e.window is .Some(n) { a.settings.window = n }
+    if e.first is .Some(n) { a.settings.first=n }
+    if e.last is .Some(n) { a.settings.last=n }
+    if e.overlap is .Some(n) { a.settings.overlap=n }
+    if e.reuse is .Some(b) { a.settings.reuse=b }
+    if e.padding.is_some() { a.settings.padding=e.padding }
+    if !e.mode.is_empty() { a.settings.mode=e.mode.clone() }
+    if !e.detector.is_empty() { a.settings.detector=e.detector.clone() }
+    if !e.backend.is_empty() { a.settings.backend=e.backend.clone() }
+}
+
+priv fn service_job(mut a:App,mut c:spatial.session.Control) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let update = spatial.session.poll(mut a.session,mut c)?
+    if update is .Idle { return }
+    a.dirty = true
+    if update is .Finished {job} {
+        for j in a.session.jobs {
+            if j.id!=job { continue }
+            if j.status == .Done && j.settings.kind == .Automask {
+                a.photos = Photos {}
+                a.settings.input = a.session.input
+                a.show_mask = true
+            }
+            let failed = j.status == .Failed
+            banner(mut a,"Job $job  ·  ${j.stage}  ·  See Log",failed)
+            break
+        }
+    }
+}
+
+priv fn clean(a:App) fails {spatial.storage.Invalid} {
+    need(!pending(a),"Save or discard the mask first")?
+}
+
+priv fn move_view(mut a:App,e:Command) {
+    let b = a.screen.view
+    if e.op=="orbit" { a.orbit=spatial.viewport.orbit(a.orbit,e.dx,e.dy) }
+    else if e.op=="pan" { a.orbit=spatial.viewport.pan(a.orbit,e.dx,e.dy) }
+    else {
+        let x = if e.x<0.0 {b.w/2.0} else {e.x}
+        let y = if e.y<0.0 {b.h/2.0} else {e.y}
+        let factor = if e.op=="pinch" { (e.dy).exp() } else { (-e.dy*0.0008).exp() }
+        a.orbit=spatial.viewport.zoom(a.orbit,factor,x,y,b.w,b.h)
+    }
+    a.motion=stamp(); a.moving=true
+    invalidate(mut a)
+}
+
+priv fn step(a:u64,n:u64,forward:bool) -> u64 {
+    if forward { std.num.min(n-1,a+1) } else { std.num.max(1u64,a)-1 }
+}
+
+priv fn track_slot(a:App) -> Option<u64> {
+    for j in 0..a.track.len() {
+        if a.track[j].frame==a.selection && a.track[j].sensor==a.lens { return .Some(j) }
+    }
+    .None
+}
+
+priv fn change(mut a:App,mut c:spatial.session.Control,e:Command) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let id=e.id
+    let value=e.value
+    a.dirty=true
+    a.screen.message=""
+    a.screen.bad=false
+    match e.op {
+        "orbit" | "pan" | "scroll" | "pinch" => move_view(mut a,e),
+        "fit" | "reset" | "top" => { reset_view(mut a,e.op); a.source=a.scene.is_empty() },
+        "focus" => { a.screen.focus = !a.screen.focus; layout(mut a); invalidate(mut a) },
+        "source" => { a.source = !a.source; a.screen.wide=false; invalidate(mut a) },
+        "cameras" => { a.cameras = !a.cameras; invalidate(mut a) },
+        "grid" => { a.grid = !a.grid; invalidate(mut a) },
+        "marks" => { a.marks = !a.marks },
+        "photo" => { a.screen.wide = !a.screen.wide; a.scale=1.0; a.photo_dx=0.0; a.photo_dy=0.0 },
+        "mask" => { a.show_mask = !a.show_mask },
+        "edit" => { need(!busy(a),"Job in progress")?; a.screen.wide=true; a.editing=true; a.show_mask=true },
+        "restore-tool" => { a.restore = true }, "exclude-tool" => { a.restore=false },
+        "radius" => { a.brush=clamp(a.brush+e.dx,1.0,512.0) },
+        "lens" => { need(id<a.session.lenses,"Lens index out of range")?; a.lens=id },
+        "select" => select_frame(mut a,id)?,
+        "next" | "prev" => select_frame(mut a,step(a.selection,a.session.frames.len(),e.op=="next"))?,
+        "pick-mode" => {
+            need(complete(a),"Wait for the full cloud")?
+            a.pick = !a.pick
+            if !a.pick { no_pick(mut a) }
+            a.marks=a.pick
+            invalidate(mut a)
+        },
+        "pick" => inspect_point(mut a,id)?,
+        "center" => {
+            need(complete(a) && id<a.scene[0].points.len(),"Point unavailable")?
+            a.orbit = spatial.viewport.focus(a.orbit,spatial.viewport.position(a.scene[0].points[id]))
+            invalidate(mut a)
+        },
+        "observation" => {
+            need(id<a.track.len(),"No observation")?
+            select_frame(mut a,a.track[id].frame)?
+            a.lens=a.track[id].sensor
+        },
+        "cut" => {
+            need(id<a.session.frames.len()-1,"Invalid cut")?
+            select_frame(mut a,id,false)?
+            a.cut=id
+            if a.filter.cut.is_some() { set_filter(mut a,spatial.inspection.Filter {cut:.Some(id)})? }
+        },
+        "range" => {
+            need(a.session.can_repair,"Local repair needs a legacy rig")?
+            a.settings.kind=.Repair
+            a.settings.first=std.num.max(3u64,a.cut+1)-2
+            a.settings.last=std.num.min(a.session.frames.len(),a.cut+4)
+            switch_panel(mut a,"settings")
+        },
+        "filter" => {
+            let f:spatial.inspection.Filter = match value {
+                "all" => spatial.inspection.Filter {}, "3" => spatial.inspection.Filter { minimum:3 },
+                "strict" => spatial.inspection.Filter {strict:true}, "cut" => spatial.inspection.Filter {cut:.Some(a.cut)},
+                "prior" => a.prior, _ => fail spatial.storage.Invalid {message:"Unknown filter"},
+            }
+            set_filter(mut a,f)?
+        },
+        "color" => {
+            a.color = match value { "tracks" => .Tracks,"error" => .Error,_ => .Original }
+            invalidate(mut a)
+        },
+        "panel" => switch_panel(mut a,value),
+        "page" => { a.screen.page=id; a.screen.scroll=0.0 },
+        "input" | "revision" | "solution" | "reload" => {
+            clean(a)?
+            let old = a.session.solution
+            if e.op=="revision" { spatial.session.select_revision(mut a.session,id)? }
+            if e.op=="input" { spatial.session.use_input(mut a.session,id)? }
+            if e.op=="solution" { spatial.session.open_solution(mut a.session,id)? }
+            a.editing=false; a.screen.wide=false
+            if e.op=="input" && old==a.session.solution {
+                a.settings.input=id; a.photos=Photos {}
+            } else { open_data(mut a)?; first_cloud(mut a)? }
+        },
+        "compare" => reference(mut a,id)?,
+        "uncompare" => { a.other=.None; a.compare.clear(); a.reference_support.clear(); invalidate(mut a) },
+        "brush" | "restore" => {
+            let x2=if e.x2<0.0 {e.x} else {e.x2}
+            let y2=if e.y2<0.0 {e.y} else {e.y2}
+            stroke(mut a,e.x,e.y,x2,y2,e.radius,e.op=="restore",true)?
+        },
+        "undo" => undo(mut a)?,
+        "discard" => { a.photos.undo.clear(); a.photos.older=false; a.photos.frame=.None; a.editing=false; a.screen.wide=false },
+        "save" => save_edits(mut a,mut c)?,
+        "settings" => { configure(mut a,e)?; switch_panel(mut a,"settings") },
+        "reuse" => { a.settings.reuse = !a.settings.reuse },
+        "retry" => {
+            clean(a)?
+            need(id<a.session.jobs.len(),"Unknown job")?
+            need(a.session.jobs[id].settings.kind!=.Brush,"Choose a solve or masking job")?
+            let settings=a.session.jobs[id].settings.clone()
+            spatial.session.use_input(mut a.session,settings.input)?
+            open_data(mut a)?; first_cloud(mut a)?
+            a.settings=move settings
+            switch_panel(mut a,"settings")
+        },
+        "start" => {
+            clean(a)?
+            configure(mut a,e)?
+            let job = spatial.session.start(mut a.session,mut c,a.settings)?
+            a.selected_job=.Some(job)
+            switch_panel(mut a,"progress")
+        },
+        "cancel" => {
+            let .Some(i)=spatial.session.running(a.session) else {fail spatial.storage.Invalid {message:"No active job"}}
+            spatial.session.cancel(mut a.session,mut c,a.session.jobs[i].id)?
+        },
+        "wait" => {
+            while busy(a) { service_job(mut a,mut c)?; if busy(a) { std.sys.Clock.sleep(std.time.millis(40)) } }
+        },
+        "expect" => {
+            let n=a.session.jobs.len()
+            need(n>0 && job_status(a.session.jobs[n-1].status)==value,"Unexpected job state, expected $value")?
+        },
+        "export" => {
+            need(complete(a),"Load the full cloud before export")?
+            let name=if e.name.is_empty() {"cloud"} else {e.name.clone()}
+            need(!name.contains("/") && !name.contains("\\") && !name.contains("\0"),"Use a file name without folders")?
+            let path="${a.output}/$name.ply"
+            let n=spatial.inspection.export_ply(a.scene[0],path,a.filter,e.aligned)?
+            banner(mut a,"Saved ${number(n)} points  ·  $path")
+        },
+        _ => fail spatial.storage.Invalid {message:"Unknown action ${e.op}"},
+    }
+}

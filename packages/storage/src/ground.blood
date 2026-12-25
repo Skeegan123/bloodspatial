@@ -1,0 +1,158 @@
+namespace spatial.storage
+
+priv struct FloorFrame {
+    axes: spatial.geometry.M3, origin: spatial.geometry.V3
+}
+
+priv struct FloorFit {
+    frame: FloorFrame, walls: bool, support: u64
+    tilt_deg: f64, median_error: f64, camera_height: f64
+}
+
+// Inertial observations are section-local upward specific force. A section
+// contributes at most once and only after the inertial bundle was accepted.
+priv fn gravity_up(report: std.json.Cursor) -> Option<spatial.geometry.V3> fails { std.json.Bad, Invalid } {
+    let walk = report.field("walk")?
+    let inertial = walk.field("inertial")?
+    if !inertial.field("bundle")?.field("accepted")?.as_bool()? { return .None }
+    let transforms = walk.field("transforms")?
+    let rotations: Vec<spatial.geometry.M3> = []
+    while transforms.next_elem()? is .Some(section) {
+        let r: Vec<f64> = section.field("r")?.decode()?
+        rotations.push(archive_pose(r,[0.0,0.0,0.0])?.r)
+    }
+    let votes: Vec<Option<spatial.geometry.V3>> = Vec.filled(rotations.len(),.None)
+    let observations = inertial.field("observations")?
+    while observations.next_elem()? is .Some(row) {
+        let i = row.field("section")?.as_u64()?
+        if i >= rotations.len() { continue }
+        let vector: Vec<f64> = row.field("gravity")?.decode()?
+        if vector.len() != 3 { return .None }
+        let vote = rotations[i].apply(archive_vector(vector,0))
+        let length = vote.norm()
+        if length > 0.98 && length < 1.02 { votes[i] = .Some(vote) }
+    }
+    let up = spatial.geometry.v(0.0,0.0,0.0)
+    let count: u64 = 0
+    for vote in votes {
+        if vote is .Some(v) {
+            up = up.add(v)
+            count += 1
+        }
+    }
+    if count < 2 { return .None }
+    up = up.scale(1.0/count.to_f64())
+    let length = up.norm()
+    if length > 0.98 && length < 1.02 { .Some(up.scale(1.0/length)) } else { .None }
+}
+
+priv fn horizontal_axes(normal: spatial.geometry.V3, right: spatial.geometry.V3) -> spatial.geometry.M3 {
+    let x = right
+    if right.dot(normal).abs() > 0.95 {
+        let unit = spatial.geometry.identity()
+        x = unit.x
+        for v in [unit.y,unit.z] {
+            if normal.dot(v).abs() < normal.dot(x).abs() { x = v }
+        }
+    }
+    x = x.sub(normal.scale(x.dot(normal)))
+    x = x.scale(1.0/x.norm())
+    spatial.geometry.M3 { x,y:normal.cross(x),z:normal }
+}
+
+priv fn trimmed_center(points: [spatial.geometry.V3], axis: spatial.geometry.V3) -> f64 {
+    let values = projected(points,axis)
+    0.5*(std.perf.stats.quantile_sorted(values,0.02)+std.perf.stats.quantile_sorted(values,0.98))
+}
+
+priv fn fit_floor(points: [spatial.geometry.V3], centers: [spatial.geometry.V3], right: spatial.geometry.V3,
+                  up: spatial.geometry.V3, gravity: bool) -> Option<FloorFit> {
+    let unit = spatial.geometry.identity()
+    let origin = spatial.geometry.v(std.perf.stats.median_sorted(projected(centers,unit.x)),
+                                    std.perf.stats.median_sorted(projected(centers,unit.y)),
+                                    std.perf.stats.median_sorted(projected(centers,unit.z)))
+    let cameras: Vec<spatial.geometry.V3> = []
+    for center in centers { cameras.push(center.sub(origin)) }
+    origin = origin.add(up.scale(std.perf.stats.median_sorted(projected(cameras,up))))
+    let x: Vec<spatial.geometry.V3> = []
+    for p in points { x.push(p.sub(origin)) }
+    let scale = -std.perf.stats.quantile_sorted(projected(x,up),0.035)
+    if !(scale > 0.0 && scale.is_finite()) { return .None }
+    for p in mut x {
+        p = p.scale(1.0/scale)
+        if !p.norm().is_finite() { return .None }
+    }
+    for i in 0..centers.len() {
+        cameras[i] = centers[i].sub(origin).scale(1.0/scale)
+        if !cameras[i].norm().is_finite() { return .None }
+    }
+    let limit = ((if gravity { 8.0 } else { 45.0 })*std.f64.PI/180.0).cos()
+    let .Some(plane) = fit_plane(x,cameras,up,limit) else { return .None }
+    let axes = horizontal_axes(plane.normal,right)
+    let heading = wall_heading(x,axes,plane.height)
+    if heading is .Some(angle) {
+        let c = angle.cos()
+        let s = angle.sin()
+        axes = spatial.geometry.M3 {
+            x:axes.x.scale(c).add(axes.y.scale(s)), y:axes.y.scale(c).sub(axes.x.scale(s)), z:axes.z
+        }
+    }
+    let camera_height = plane.height*scale
+    let center = axes.x.scale(trimmed_center(x,axes.x)).add(axes.y.scale(trimmed_center(x,axes.y)))
+    origin = origin.add(center.scale(scale)).sub(plane.normal.scale(camera_height))
+    if !origin.norm().is_finite() || !camera_height.is_finite() || camera_height <= 0.0 { return .None }
+    let tilt_deg = std.num.clamp(plane.normal.dot(up),-1.0,1.0).acos()*180.0/std.f64.PI
+    .Some(FloorFit {
+        frame:FloorFrame { axes,origin }, walls:heading.is_some(), support:plane.support, tilt_deg,
+        median_error:plane.error*camera_height, camera_height
+    })
+}
+
+/// Estimate row-major world-to-floor axes and the floor origin in world units.
+/// Preserve scale. Return JSON null for an ambiguous vertical or unsupported plane.
+pub fn estimate_ground(header: str, xyz: [Vec<f64>]) -> str fails { std.json.Bad, Invalid } {
+    if xyz.len() < 96 { return "null" }
+    let report = std.json.Cursor.new(header)
+    if report.bool_or("suspect_scale",false)? { return "null" }
+    let views = report.field("views")?
+    let centers: Vec<spatial.geometry.V3> = []
+    let rights: Vec<spatial.geometry.V3> = []
+    let up = spatial.geometry.v(0.0,0.0,0.0)
+    while views.next_elem()? is .Some(camera) {
+        if !camera.field("registered")?.as_bool()? { continue }
+        let pose = read_pose(camera,"t")?
+        centers.push(pose.center())
+        rights.push(pose.r.x)
+        up = up.sub(pose.r.y)
+    }
+    if centers.len() < 3 { return "null" }
+    // Older reports may contain only partial section diagnostics.
+    let gravity = gravity_up(report) ?? .None
+    if gravity is .Some(direction) {
+        up = direction
+    } else {
+        let length = up.norm()
+        if !(length > 0.55*centers.len().to_f64()) { return "null" }
+        up = up.scale(1.0/length)
+    }
+    let points: Vec<spatial.geometry.V3> = []
+    for p in xyz {
+        require(p.len() == 3,"Invalid ground sample")?
+        points.push(archive_vector(p,0))
+    }
+    let .Some(fit) = fit_floor(points,centers,rights[centers.len()/2],up,gravity.is_some()) else { return "null" }
+    let origin = fit.frame.origin
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_axes(mut w,fit.frame.axes)
+    write_coordinates(mut w,"origin",[origin.x,origin.y,origin.z])
+    w.field_str("reference",if gravity.is_some() { "gravity" } else { "cameras" })
+    w.field_bool("walls",fit.walls)
+    w.field_u64("support",fit.support)
+    w.field_u64("sampled",xyz.len())
+    w.field_f64("tilt_deg",fit.tilt_deg)
+    w.field_f64("median_error",fit.median_error)
+    w.field_f64("camera_height",fit.camera_height)
+    w.end_object()
+    w.finish()
+}

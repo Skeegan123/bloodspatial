@@ -1,0 +1,165 @@
+namespace studio
+
+priv struct Stroke { lens:u64, before:Vec<u8> }
+priv struct Thumb { index:u64, pixels:Vec<u8> }
+priv struct Photos {
+    frame:Option<u64> = .None, lens:u64 = 0, pixels:Vec<u8> = [], overlay:Vec<u8> = []
+    masks:Vec<Vec<u8>> = [], undo:Vec<Stroke> = [], older:bool=false, strip:Vec<Thumb> = []
+}
+
+priv fn pending(a:App) -> bool { a.photos.older || !a.photos.undo.is_empty() }
+
+priv fn photo_pixels(s:spatial.session.Session,i:u64,lens:u64) -> Vec<u8>
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let combined = s.frames[i].images.len()==1 && s.lenses>1
+    let data = spatial.session.read_photo(s,i,if combined {0u64} else {lens})?
+    let w = s.width
+    let h = s.height
+    let expected = if combined { w*s.lenses } else {w}
+    let im = image.decode(data.view_of(),image.Caps {max_pixels:expected*h}) catch {
+        _ => fail spatial.storage.Invalid {message:"Could not decode frame ${i+1}"}
+    }
+    need(im.w.to_u64()==expected && im.h.to_u64()==h,"Source dimensions changed")?
+    if !combined { return move im.pixels }
+    let pixels = Vec.filled(w*h*4,0u8)
+    for y in 0..h {
+        let offset = (y*expected+lens*w)*4
+        for x in 0..(w*4) { pixels[y*w*4+x]=im.pixels[offset+x] }
+    }
+    move pixels
+}
+
+priv fn tint(mut p:Photos) {
+    if p.pixels.is_empty() { return }
+    p.overlay = p.pixels.clone()
+    for i in 0..p.masks[p.lens].len() {
+        if p.masks[p.lens][i] < 128 {
+            p.overlay[4*i] = p.pixels[4*i]/2+127
+            p.overlay[4*i+1] = p.pixels[4*i+1]/2+13
+            p.overlay[4*i+2] = p.pixels[4*i+2]/2+23
+        }
+    }
+}
+
+priv fn load_photo(mut a:App) needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let p = a.photos.frame
+    if p == .Some(a.selection) && a.photos.lens==a.lens { return }
+    let pixels = photo_pixels(a.session,a.selection,a.lens)?
+    if p != .Some(a.selection) {
+        let masks:Vec<Vec<u8>> = []
+        for lens in 0..a.session.lenses { masks.push(spatial.session.read_mask(a.session,a.selection,lens)?) }
+        a.photos.masks = move masks
+        a.photos.frame = .Some(a.selection)
+    }
+    a.photos.lens = a.lens
+    a.photos.pixels = move pixels
+    tint(mut a.photos)
+}
+
+priv fn thumbnail(mut a:App,i:u64) needs {std.sys.Fs} {
+    let pixels = photo_pixels(a.session,i,0) catch {
+        std.sys.IoError {..} | spatial.storage.Invalid {..} => {
+            banner(mut a,"Thumbnail unavailable for frame ${i+1}",true)
+            []
+        }
+    }
+    let thumb:Vec<u8> = []
+    if !pixels.is_empty() {
+        thumb.reserve(96*96*4)
+        for y in 0..96u64 {
+            let row = (y*a.session.height/96)*a.session.width
+            for x in 0..96u64 {
+                let j = (row+x*a.session.width/96)*4
+                for k in 0..4u64 { thumb.push(pixels[j+k]) }
+            }
+        }
+    }
+    let (first,end) = strip_range(a)
+    if a.photos.strip.len()>=std.num.max(40u64,end-first) { let _ = a.photos.strip.try_remove(0) }
+    a.photos.strip.push(Thumb {index:i,pixels:move thumb})
+    a.dirty = true
+}
+
+priv fn strip_range(a:App) -> (u64,u64) {
+    let n = a.session.frames.len()
+    let count = std.num.min(n,((a.screen.view.w-94.0)/66.0).floor().to_u64())
+    let first = std.num.min(n-count,std.num.max(a.selection,count/2)-count/2)
+    (first,first+count)
+}
+
+priv fn fill_strip(mut a:App) -> bool needs {std.sys.Fs} {
+    if a.screen.focus { return false }
+    let (first,end) = strip_range(a)
+    for i in first..end {
+        if !a.photos.strip.view_of().any({ t => t.index==i }) {
+            thumbnail(mut a,i)
+            return true
+        }
+    }
+    false
+}
+
+// A drag is one undo step even if the event loop receives many samples.
+// Rasterize the swept disk, clipped to this lens at pixel centers.
+priv fn stroke(mut a:App,x:f64,y:f64,x2:f64,y2:f64,r:f64,erase:bool,begin:bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(!busy(a),"Wait for the job to finish before painting")?
+    load_photo(mut a)?
+    let w = a.session.width
+    let h = a.session.height
+    need(r>=0.5 && r<=512.0 && x.is_finite() && y.is_finite() && x2.is_finite() && y2.is_finite(),"Invalid brush stroke")?
+    if begin {
+        if a.photos.undo.len()>=16 {
+            let _ = a.photos.undo.try_remove(0)
+            a.photos.older = true
+        }
+        a.photos.undo.push(Stroke {lens:a.lens,before:a.photos.masks[a.lens].clone()})
+    }
+    brush_pixels(mut a.photos.masks[a.lens].view_of_mut(),w,h,x,y,x2,y2,r,erase)
+    a.editing = true; a.show_mask = true; a.screen.wide = true
+    tint(mut a.photos)
+    a.dirty = true
+}
+
+priv fn brush_pixels(mut mask:[u8],w:u64,h:u64,x:f64,y:f64,x2:f64,y2:f64,r:f64,erase:bool)
+    requires w>0 && h>0 && mask.len/w==h && mask.len%w==0 {
+    let left = clamp(std.num.min(x,x2)-r,0.0,w.to_f64()).floor().to_u64()
+    let top = clamp(std.num.min(y,y2)-r,0.0,h.to_f64()).floor().to_u64()
+    let right = clamp(std.num.max(x,x2)+r,0.0,w.to_f64()).ceil().to_u64()
+    let bottom = clamp(std.num.max(y,y2)+r,0.0,h.to_f64()).ceil().to_u64()
+    let dx = x2-x; let dy = y2-y
+    let den = std.num.max(1e-12,dx*dx+dy*dy)
+    for j in top..bottom {
+        for i in left..right {
+            let u = i.to_f64()+0.5-x; let v = j.to_f64()+0.5-y
+            let t = clamp((u*dx+v*dy)/den,0.0,1.0)
+            if (u-dx*t)*(u-dx*t)+(v-dy*t)*(v-dy*t) <= r*r {
+                mask[j*w+i] = if erase {255u8} else {0u8}
+            }
+        }
+    }
+}
+
+priv fn undo(mut a:App) needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    if a.photos.undo.try_pop() is .Some(old) {
+        a.lens = old.lens
+        a.photos.masks[a.lens] = move old.before
+        load_photo(mut a)?
+        tint(mut a.photos)
+        a.dirty = true
+    } else if a.photos.older {banner(mut a,"Undo limit reached. Discard to revert all strokes.",true)}
+}
+
+priv fn save_edits(mut a:App,mut c:spatial.session.Control) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    need(pending(a),"Paint a mask before saving")?
+    let edits:Vec<spatial.session.LensMask> = []
+    for i in 0..a.photos.masks.len() {
+        edits.push(spatial.session.LensMask {lens:i,pixels:a.photos.masks[i].clone()})
+    }
+    let id = spatial.session.save_mask(mut a.session,mut c,a.session.input,a.selection,edits)?
+    a.settings.input = id
+    a.photos.undo.clear()
+    a.photos.older=false
+    a.editing = false
+    banner(mut a,"Mask saved to input $id  ·  Solve to update geometry")
+}

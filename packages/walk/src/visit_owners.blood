@@ -1,0 +1,98 @@
+namespace spatial.walk
+
+// Local tracks are related only by their original detector IDs. No
+// nearest-point search is allowed to manufacture a corroboration.
+priv struct VisitLink { left: Vec<u64>, right: Vec<u64> }
+priv struct PendingVisit { index: u64, a: u64, b: u64, links: Vec<VisitLink> }
+
+priv struct VisitOwners {
+    needed: Set<u64> = Set.new<u64>()
+    ids: Map<u64,u64> = Map.new<u64,u64>()
+    points: Vec<Landmark> = []
+}
+
+priv fn visit_key(slot: u64, o: Observation) -> u64 fails { Invalid } {
+    require(slot <= 4294967295 && o.feature <= 4294967295,"Invalid visit detector ID")?
+    (slot<<32)+o.feature
+}
+
+priv fn visit_links(visit: Control, a: u64, b: u64, mut owners: [VisitOwners]) -> Vec<VisitLink>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let half = visit.slots.len()/2
+    let links = Vec.new<VisitLink>()
+    let points = section_points(visit.path)?
+    for p in points {
+        let last = p.obs[p.obs.len()-1].i
+        require(last < visit.slots.len(),"Invalid visit observation")?
+        if p.obs[0].i >= half || last < half { continue }
+        let link = VisitLink { left:[],right:[] }
+        for o in p.obs {
+            let key = visit_key(visit.slots[o.i],o)?
+            if o.i < half {
+                let _ = owners[a].needed.insert(key)
+                link.left.push(key)
+            } else {
+                let _ = owners[b].needed.insert(key)
+                link.right.push(key)
+            }
+        }
+        links.push(move link)
+    }
+    move links
+}
+
+priv fn visit_collect(section: Section, mut owners: VisitOwners)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if owners.needed.len() == 0 { return }
+    let points = section_points(section.path)?
+    for p in move points {
+        if p.obs[p.obs.len()-1].i >= section.views.len() { fail Invalid { message:"Invalid section observation" } }
+        let usable = for o in p.obs { if o.error_deg > 0.2 { break false } } else { true }
+        if !usable { continue }
+        let found = false
+        for o in p.obs {
+            let key = visit_key(section.start+o.i,o)?
+            if owners.needed.contains(key) {
+                require(!owners.ids.contains(key),"Duplicate local detector owner")?
+                owners.ids.insert(key,owners.points.len())
+                found = true
+            }
+        }
+        if found { owners.points.push(move p) }
+    }
+}
+
+priv fn visit_owner(owners: VisitOwners, keys: [u64]) -> Option<u64> {
+    let id: Option<u64> = .None
+    for k in keys {
+        if owners.ids.lookup(k) is .Some(i) {
+            if id is .Some(j) && i != j { return .None }
+            id = .Some(i)
+        }
+    }
+    id
+}
+
+@derive(Copy)
+priv struct VisitPair { link: u64, a: u64, b: u64 }
+
+priv fn visit_pairs(pending: PendingVisit, owners: [VisitOwners], sections: [Section]) -> Vec<VisitPair> {
+    let a = owners[pending.a]
+    let b = owners[pending.b]
+    let ca = Vec.filled(a.points.len(),0u64)
+    let cb = Vec.filled(b.points.len(),0u64)
+    let pairs = Vec.new<VisitPair>()
+    for i in 0..pending.links.len() {
+        let .Some(x) = visit_owner(a,pending.links[i].left) else { continue }
+        let .Some(y) = visit_owner(b,pending.links[i].right) else { continue }
+        let obs = a.points[x].obs
+        let last = sections[pending.a].start+obs[obs.len()-1].i
+        let first = sections[pending.b].start+b.points[y].obs[0].i
+        if last >= first { continue }
+        ca[x] += 1
+        cb[y] += 1
+        pairs.push(VisitPair { link:i, a:x, b:y })
+    }
+    pairs.retain { p => ca[p.a] == 1 && cb[p.b] == 1 }
+    move pairs
+}

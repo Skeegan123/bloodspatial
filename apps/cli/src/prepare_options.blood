@@ -1,0 +1,90 @@
+namespace bsfm
+
+priv const X5_USAGE: str = "Usage: bsfm x5 inspect SOURCE | prepare SOURCE OUTPUT\n  --imu auto|off|require  --size 256..3840  --decoder cpu|videotoolbox\n  --step N | --indices FILE | --every N [--start I]\n  --limit N   --extra FILE   --reuse PREPARED (repeatable)\n  --mask-people | --mask-mode accurate|balanced|fast|x5|sam  --mask-padding 0..128\n  --local-only  --high-detail  --raw-tracks\nSOURCE is an INSV video or a directory of INSP stills. Index files are sorted JSON arrays of zero-based exposure numbers."
+
+priv fn x5_options(args: [str]) -> X5Options needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    x5_require(args.len() >= 2 && (args[0] == "inspect" || args[0] == "prepare"),X5_USAGE)?
+    let preparing = args[0] == "prepare"
+    let i = if preparing { 3u64 } else { 2u64 }
+    x5_require(args.len() >= i && !args[i-1].starts_with("--"),X5_USAGE)?
+    let opts = X5Options { source:spatial.storage.absolute(args[1])? }
+    if preparing { opts.output = spatial.storage.absolute(args[2])? }
+    let flags = Set.new<str>()
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        x5_require(flags.insert(key.clone()) || key == "--reuse","Duplicate flag $key")?
+        if key == "--mask-people" { continue }
+        if key == "--high-detail" { opts.high_detail = true; continue }
+        if key == "--raw-tracks" { opts.raw_tracks = true; continue }
+        if key == "--local-only" { opts.revisits = false; continue }
+        x5_require(i < args.len() && !args[i].is_empty() && !args[i].starts_with("--"),X5_USAGE)?
+        let value = args[i]
+        if key == "--reuse" && preparing { opts.reuse.push(spatial.storage.absolute(value)?) }
+        else if key == "--size" { opts.size = spatial_number(value)? }
+        else if key == "--decoder" { opts.decoder = value.clone() }
+        else if key == "--imu" { opts.imu = value.clone() }
+        else if key == "--step" { opts.step = spatial_number(value)? }
+        else if key == "--every" { opts.every = .Some(spatial_number(value)?) }
+        else if key == "--start" { opts.start = spatial_number(value)? }
+        else if key == "--limit" { opts.limit = .Some(spatial_number(value)?) }
+        else if key == "--indices" { opts.indices = spatial.storage.absolute(value)? }
+        else if key == "--extra" { opts.extra = spatial.storage.absolute(value)? }
+        else if key == "--mask-mode" { opts.mode = value.clone() }
+        else if key == "--mask-padding" { opts.padding = .Some(spatial_number(value)?) }
+        else { fail spatial.storage.Invalid { message:X5_USAGE } }
+        i += 1
+    }
+    if (flags.contains("--mask-people") || opts.padding.is_some()) && opts.mode.is_empty() { opts.mode = "accurate" }
+    let uniform = opts.every.is_some() || flags.contains("--start")
+    if uniform && opts.every.is_none() { opts.every = .Some(1) }
+    x5_require(!(uniform && flags.contains("--step")) && (opts.indices.is_empty() || (!uniform && !flags.contains("--step"))),
+               "Choose one sampling method")?
+    x5_require(opts.step > 0 && opts.step <= 100000000 && (opts.every ?? 1) > 0 && (opts.limit ?? 2) >= 2,
+               "Use positive intervals and at least two positions")?
+    x5_require(opts.size >= 256 && opts.size <= 3840 && (opts.padding ?? 0) <= 128,X5_USAGE)?
+    x5_require(opts.imu == "auto" || opts.imu == "off" || opts.imu == "require",X5_USAGE)?
+    x5_require(opts.decoder == "cpu" || opts.decoder == "videotoolbox",X5_USAGE)?
+    x5_require(opts.mode == "" || opts.mode == "accurate" || opts.mode == "balanced" || opts.mode == "fast" ||
+               opts.mode == "x5" || opts.mode == "sam",X5_USAGE)?
+    if std.sys.Fs.stat(opts.source)?.kind == .Dir {
+        x5_require(!flags.contains("--step") && opts.imu != "require" && opts.mode.is_empty() && opts.decoder == "cpu" && opts.reuse.is_empty(),
+                   "Motion sampling, masks, VideoToolbox and reuse require an INSV video")?
+        if opts.every.is_none() && opts.indices.is_empty() { opts.every = .Some(1) }
+    }
+    move opts
+}
+
+priv fn manual_indices(path: str, count: u64) -> Vec<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    let values = std.json.decode<Vec<u64>>(x5_read(path)?)?
+    for i in 0..values.len() {
+        x5_require(values[i] < count && (i == 0 || values[i-1] < values[i]),"Expected increasing in-range exposure indices")?
+    }
+    move values
+}
+
+priv fn requested_indices(opts: X5Options, count: u64, move automatic: Vec<u64>) -> Vec<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    let ids = move automatic
+    if !opts.indices.is_empty() { ids = manual_indices(opts.indices,count)? }
+    if ids.is_empty() && opts.indices.is_empty() {
+        let stride = opts.every ?? opts.step
+        let i = opts.start
+        while i < count {
+            ids.push(i)
+            if stride >= count-i { break }
+            i += stride
+        }
+    }
+    if opts.limit is .Some(n) { if n < ids.len() { ids.truncate(n) } }
+    if !opts.extra.is_empty() {
+        let extra = manual_indices(opts.extra,count)?
+        let seen = Set.new<u64>()
+        for id in ids { let _ = seen.insert(id) }
+        for id in extra { if seen.insert(id) { ids.push(id) } }
+        ids.sort()
+    }
+    x5_require(ids.len() >= 2, "Select at least two exposures")?
+    move ids
+}

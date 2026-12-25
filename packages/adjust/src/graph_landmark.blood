@@ -1,0 +1,140 @@
+namespace spatial.adjust
+
+@derive(Copy)
+priv struct GraphTrack { begin: u64, end: u64, remote: bool }
+
+// X = anchor + (axis + x*tangent.x + y*tangent.y) / rho.
+// The rows of frame are the two tangents and axis, fixed in world space.
+// Only the anchor translates with the first observing rig center.
+priv struct GraphLandmark {
+    track: GraphTrack
+    anchor: spatial.geometry.V3
+    frame: spatial.geometry.M3
+    point: spatial.geometry.V3
+}
+
+priv fn graph_frame(axis: spatial.geometry.V3) -> spatial.geometry.M3 {
+    let k = 0u64
+    if axis.y.abs() < axis.x.abs() { k = 1 }
+    if axis.z.abs() < axis.at(k).abs() { k = 2 }
+    let t = axis.cross(spatial.geometry.identity().row(k))
+    let x = t.scale(1.0/t.norm())
+    spatial.geometry.M3 { x, y: axis.cross(x), z: axis }
+}
+
+// If unconstrained inverse depth goes negative, condition both bearing
+// coordinates on rho = 0. Clamping depth alone loses their correlation.
+priv fn graph_bound(delta: spatial.geometry.V3, inverse: spatial.geometry.M3,
+                    depth: f64) -> spatial.geometry.V3 {
+    if delta.z >= -depth { return delta }
+    let result = delta.sub(inverse.transpose().z.scale((delta.z+depth)/inverse.z.z))
+    result.z = -depth
+    result
+}
+
+priv fn GraphLandmark.basis(p: GraphLandmark, origin: spatial.geometry.V3) -> spatial.geometry.M3 {
+    spatial.geometry.M3 { x: p.frame.x, y: p.frame.y, z: p.anchor.sub(origin) }.transpose()
+}
+
+// Linear ray intersection in inverse depth keeps parallel rays at infinity.
+priv fn graph_landmark(rig: [RigFrame], rows: Measurements, track: GraphTrack)
+    -> GraphLandmark fails { GraphFailure } {
+    let first = rig[rows.slots[track.begin]]
+    let axis = first.q.apply(rows.rays[track.begin])
+    let p = GraphLandmark {
+        track, frame: graph_frame(axis), anchor: first.c.add(first.q.apply(rows.origins[track.begin]))
+        point: spatial.geometry.v(0.0,0.0,0.0)
+    }
+    let h = spatial.geometry.identity().scale(1e-9)
+    let rhs = spatial.geometry.v(0.0,0.0,0.0)
+    for j in track.begin..track.end {
+        let r = rig[rows.slots[j]]
+        let observed = r.q.apply(rows.rays[j])
+        let basis = p.basis(r.c.add(r.q.apply(rows.origins[j])))
+        let jac = basis.sub(spatial.geometry.outer(observed,basis.transpose().apply(observed)))
+        h = h.add(jac.transpose().mul(jac))
+        rhs = rhs.sub(jac.transpose().apply(axis))
+    }
+    let .Some(inv) = h.inverse() else { fail GraphFailure { reason: "Singular graph landmark" } }
+    p.point = graph_bound(inv.apply(rhs),inv,0.0)
+    p
+}
+
+priv struct GraphProjection {
+    error: spatial.geometry.V3
+    unit: spatial.geometry.V3
+    distance: f64
+    v: spatial.geometry.V3
+    origin: spatial.geometry.V3
+}
+
+priv fn graph_project(p: GraphLandmark, r: RigFrame, rows: Measurements, j: u64)
+    -> GraphProjection {
+    let lever = r.q.apply(rows.origins[j])
+    let axis = p.frame.z.add(p.frame.x.scale(p.point.x)).add(p.frame.y.scale(p.point.y))
+    let v = axis.add(p.anchor.sub(r.c).scale(p.point.z))
+    let w = v.sub(lever.scale(p.point.z))
+    let distance = w.norm()
+    let unit = w.scale(1.0/distance)
+    GraphProjection { error: unit.sub(r.q.apply(rows.rays[j])), unit, distance, v, origin: r.c.add(lever) }
+}
+
+priv fn graph_angle(p: GraphLandmark, rig: [RigFrame], rows: Measurements, j: u64)
+    -> f64 fails { GraphFailure } {
+    let half = graph_project(p,rig[rows.slots[j]],rows,j).error.norm()*0.5
+    if !half.is_finite() { fail GraphFailure { reason: "Invalid graph projection" } }
+    2.0*std.num.min(1.0f64,half).asin()*180.0/std.f64.PI
+}
+
+priv fn graph_width(p: GraphLandmark, cutoff: f64) -> f64 {
+    (if p.track.remote { cutoff } else { 0.18 })*std.f64.PI/180.0
+}
+
+priv const GRAPH_SIGMA: f64 = 0.10*std.f64.PI/180.0
+
+priv fn graph_ratio(p: GraphProjection, width: f64) -> f64 {
+    p.error.dot(p.error)/(width*width)
+}
+
+priv fn graph_loss(p: GraphProjection, width: f64) -> f64 {
+    width*width*graph_ratio(p,width).log1p()/(GRAPH_SIGMA*GRAPH_SIGMA)
+}
+
+priv struct GraphJacobian {
+    residual: spatial.geometry.V3
+    point: spatial.geometry.M3
+    center: spatial.geometry.M3
+    turn: spatial.geometry.M3
+}
+
+// Differentiate a body-frame error expressed in current world axes.
+// The lens lever stays fixed in the body, so rotation acts on v.
+priv fn graph_linearize(p: GraphLandmark, s: GraphProjection, width: f64) -> GraphJacobian {
+    let weight = 1.0/(GRAPH_SIGMA*(1.0+graph_ratio(s,width)).sqrt())
+    let g = bearing_projector(s.unit).scale(weight/s.distance)
+    GraphJacobian {
+        residual: s.error.scale(weight), point: g.mul(p.basis(s.origin))
+        center: g.scale(-p.point.z), turn: g.mul(spatial.geometry.skew(s.v))
+    }
+}
+
+priv fn graph_camera(j: GraphJacobian, d: GraphDelta) -> spatial.geometry.V3 {
+    j.center.apply(d.center).add(j.turn.apply(d.turn))
+}
+
+// Differentiate a change of anchor before conditioning inverse depth.
+// This cancels common translation even if the shift exceeds the range.
+priv fn graph_relative(p: GraphLandmark, delta: spatial.geometry.V3,
+                       shift: spatial.geometry.V3) -> spatial.geometry.V3 {
+    let offset = p.frame.apply(shift.scale(p.point.z))
+    delta.add(p.point.scale(offset.z)).sub(spatial.geometry.v(offset.x,offset.y,0.0))
+}
+
+priv fn graph_shift(p: GraphLandmark, shift: spatial.geometry.V3, delta: spatial.geometry.V3,
+                    alpha: f64) -> GraphLandmark {
+    GraphLandmark {
+        anchor: p.anchor.add(shift.scale(alpha))
+        point: p.point.add(delta.scale(alpha))
+        ..p
+    }
+}

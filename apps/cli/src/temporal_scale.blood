@@ -1,0 +1,140 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct MotionScale {
+    first: u64, last: u64, submap: u64, metres_per_unit: f64, sigma: f64
+    gravity: Vec<f64>, excitation: f64, median_error: f64, gyro_p95_deg: f64
+}
+
+priv struct MotionProfile {
+    keys: Vec<u64>, sparse: spatial.adjust.Motion, poses: Vec<spatial.geometry.Pose> = []
+    next: u64 = 0, span: Option<u64> = .None, target: Option<f64> = .None
+}
+
+priv fn profile_for(motion: spatial.adjust.Motion) -> MotionProfile {
+    let keys = motion.keyframes
+    let sparse = spatial.adjust.Motion {
+        keyframes:[i for i in 0..keys.len()],times:[motion.times[i] for i in keys],
+        rotations:[motion.rotations[i] for i in keys],lever:motion.lever,
+        key_forces:motion.key_forces.clone(),returns:[]
+    }
+    MotionProfile { keys:keys.clone(),sparse:move sparse }
+}
+
+// Keep force samples on a coarser clock than the optical flow. Taking
+// second differences over 33 ms would amplify millimetre noise into g's.
+priv fn check_motion_scale(mut plan: Selection, mut profile: MotionProfile) {
+    let i = plan.views.len()-1
+    let current = plan.views[i]
+    if current.span != profile.span {
+        profile.poses.clear()
+        profile.target = .None
+        profile.span = current.span
+    }
+    let j = profile.next
+    if j >= profile.keys.len() || profile.keys[j] != i { return }
+    profile.next += 1
+    let .Some(pose) = fusion_pose(current.r,current.t) else { profile.poses.clear(); return }
+    profile.poses.push(pose)
+    let n = profile.poses.len()
+    if n < 32 || n%16 != 0 { return }
+    let first = j+1-32
+    plan.scale_checks += 1
+    let .Some(map) = current.submap else { return }
+    let .Some(obs) = spatial.adjust.observe_temporal(first,profile.poses[n-32..n],profile.sparse) else { return }
+    plan.scale_windows.push(MotionScale { first:plan.views[profile.keys[first]].frame,last:current.frame,submap:map,
+        metres_per_unit:obs.scale,sigma:obs.sigma,gravity:coords(obs.gravity),
+        excitation:obs.excitation,median_error:obs.median_error,gyro_p95_deg:obs.gyro_p95_deg })
+    let m = plan.scale_windows.len()
+    if m < 3 { return }
+    let .Some(start) = current.span else { return }
+    let a = plan.scale_windows[m-3]
+    let b = plan.scale_windows[m-2]
+    if a.first < start || current.frame-a.last > 512 { return }
+    let mid = spatial.adjust.percentile([a.metres_per_unit,b.metres_per_unit,obs.scale],0.5)
+    if (obs.scale/mid-1.0).abs() > 0.10 || (b.metres_per_unit/mid-1.0).abs() > 0.10 ||
+       obs.gravity.sub(triple(b.gravity,0)).norm() > 0.05 { return }
+    profile.target = .Some(mid)
+}
+
+// Change the internal metric conversion only after several force windows
+// agree. Re-triangulation preserves the original gauge of published poses.
+priv fn apply_motion_scale(mut tracking: PreviewMap, mut plan: Selection, mut profile: MotionProfile) {
+    check_motion_scale(mut plan,mut profile)
+    let i = plan.views.len()-1
+    if !plan.views[i].key || plan.views[i].span.is_none() { return }
+    let .Some(scale) = profile.target else { return }
+    profile.target = .None
+    if tracking.live.tracker.condition_units(scale,0.012) {
+        plan.views[i].map_units = .Some(scale)
+        plan.views[i].reconditioned = true
+        let supported = tracking.live.tracker.supported(tracking.flow.anchor)
+        tracking.flow.points.retain { p => p.feature < supported.len() && supported[p.feature] }
+    }
+}
+
+// For a recovered map, retain a common visual gauge and emit metric
+// estimates separately for each supported span. Never integrate a gap.
+priv fn stabilize_preview(mut plan: Selection, motion: spatial.adjust.Motion) {
+    let first = 0u64
+    while first < plan.views.len() {
+        let start = first
+        first += 1
+        let .Some(id) = plan.views[start].submap else { continue }
+        while first < plan.views.len() && plan.views[first].span == plan.views[start].span { first += 1 }
+        if first-start < 256 { continue }
+        let .Some(k) = (for j in 0..plan.submaps.len() {
+            if plan.submaps[j].anchor == id { break Option<u64>.Some(j) }
+        } else { .None }) else { continue }
+        let shared = plan.submaps[k].poses != first-start
+        let samples = Vec.new<spatial.adjust.ScaleSample>()
+        for check in plan.scale_windows {
+            if check.submap != id || check.first < plan.views[start].frame ||
+               check.last > plan.views[first-1].frame { continue }
+            let scale = check.metres_per_unit
+            let map = plan.submaps[k]
+            let low = std.num.min(map.min_scale ?? scale,scale)
+            let high = std.num.max(map.max_scale ?? scale,scale)
+            let jump = map.largest_scale_change ?? 1.0
+            if !samples.is_empty() {
+                let previous = samples[samples.len()-1].scale
+                jump = std.num.max(jump,std.num.max(scale/previous,previous/scale))
+            }
+            plan.submaps[k].min_scale = .Some(low)
+            plan.submaps[k].max_scale = .Some(high)
+            plan.submaps[k].largest_scale_change = .Some(jump)
+            let index = check.first+(check.last-check.first)/2-plan.views[start].frame
+            samples.push(spatial.adjust.ScaleSample { index,scale:check.metres_per_unit,vertical:triple(check.gravity,0) })
+        }
+        if samples.len() < 4 { continue }
+        let poses = Vec.new<spatial.geometry.Pose>()
+        for i in start..first {
+            let v = plan.views[i]
+            let .Some(p) = fusion_pose(v.r,v.t) else { break }
+            poses.push(p)
+        }
+        if poses.len() != first-start { continue }
+        let changes = spatial.adjust.scale_ramps(poses,samples,start,motion)
+        let fitted = spatial.adjust.stabilize_profile(poses,samples,changes)
+        if fitted.len() != poses.len() { continue }
+        if shared {
+            let origin = fitted[0].center()
+            let local = Vec.new<MetricPose>()
+            for p in fitted {
+                local.push(MetricPose { r:rows(p.r),t:coords(p.t.add(p.r.apply(origin))) })
+            }
+            plan.submaps[k].scale_source = "span-local"
+            plan.submaps[k].metric_spans.push(MetricSpan { first:plan.views[start].frame,last:plan.views[first-1].frame,
+                                                            poses:move local,ramps:move changes })
+            continue
+        }
+        plan.submaps[k].ramps = move changes
+        plan.submaps[k].calibration_units_per_unit = .Some(1.0)
+        plan.submaps[k].scale_source = "visual-inertial"
+        if k == 0 { plan.calibration_units_per_unit = .Some(1.0) }
+        for i in start..first {
+            plan.views[i].visual_r = std.mem.replace(mut plan.views[i].r,rows(fitted[i-start].r))
+            plan.views[i].visual_t = std.mem.replace(mut plan.views[i].t,coords(fitted[i-start].t))
+        }
+    }
+}

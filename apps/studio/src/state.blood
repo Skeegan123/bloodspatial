@@ -1,0 +1,178 @@
+namespace studio
+
+@derive(Copy)
+priv struct Box { x: f64, y: f64, w: f64, h: f64 }
+priv fn box(x:f64,y:f64,w:f64,h:f64) -> Box { Box {x,y,w,h} }
+priv fn inside(b: Box, x: f64, y: f64) -> bool {
+    x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h
+}
+
+priv struct Area { rect: Box, op: str, id: u64 = 0, value: str = "" }
+
+@derive(std.Json)
+priv struct Command {
+    op: str, id: u64 = 0, value: str = "", name: str = ""
+    x: f64 = -1.0, y: f64 = -1.0, x2: f64 = -1.0, y2: f64 = -1.0
+    dx: f64 = 0.0, dy: f64 = 0.0, radius: f64 = 16.0, aligned: bool = false
+    first: Option<u64> = .None, last: Option<u64> = .None, overlap: Option<u64> = .None
+    window: Option<u64> = .None, threads: Option<u64> = .None, reuse: Option<bool> = .None
+    backend: str = "", detector: str = "", mode: str = "", padding: Option<u64> = .None
+}
+
+priv struct Screen {
+    w: f64 = 1440.0, h: f64 = 900.0, ratio: f64 = 1.0
+    view: Box = Box {x:0.0,y:0.0,w:0.0,h:0.0}
+    photo: Box = Box {x:0.0,y:0.0,w:0.0,h:0.0}
+    zones: Vec<Area> = []
+    menu_offset: u64 = 0, anchor: Box = Box{x:0.0,y:0.0,w:0.0,h:0.0}, scroll: f64 = 0.0, scroll_max: f64 = 0.0, page: u64 = 0
+    panel: str = "progress", pop: str = "", focus: bool = false, wide: bool = false
+    cursor_x: f64 = -1.0, cursor_y: f64 = -1.0, drag: str = ""
+    drag_x: f64 = 0.0, drag_y: f64 = 0.0, last_x: f64 = 0.0, last_y: f64 = 0.0
+    moved: bool = false, cloud_focus:bool = true, hover: str = "", entry: str = "", typing: bool = false
+    message: str = "", bad: bool = false
+}
+
+priv struct App {
+    session: spatial.session.Session, settings: spatial.session.Settings
+    // Empty for source-only projects. Keep the last good scene through a job.
+    scene: Vec<spatial.inspection.Reader> = []
+    orbit: spatial.viewport.Orbit, raster: spatial.viewport.Raster
+    compare: Vec<spatial.viewport.Comparison> = [], other: Option<u64> = .None
+    reference_support: Vec<u64> = [], reference_stats: Stats = Stats {}
+    stats: Stats = Stats {}, selection: u64 = 0, lens: u64 = 0, cut: u64 = 0
+    pick: bool = false, point: Option<u64> = .None, track: Vec<spatial.inspection.Hit> = []
+    rays: Vec<u64> = [], hits: Vec<spatial.inspection.Hit> = []
+    filter: spatial.inspection.Filter = spatial.inspection.Filter {}
+    prior: spatial.inspection.Filter = spatial.inspection.Filter {}
+    color: spatial.viewport.Color = .Original, visible: u64 = 0
+    grid: bool = true, cameras: bool = true, source: bool = false
+    dirty: bool = true, cloud_dirty: bool = true, moving: bool = false
+    motion: u64 = 0, generation: u64 = 0, failed: bool = false
+    photos: Photos = Photos {}, screen: Screen, output: str = ""
+    editing: bool = false, show_mask: bool = false, marks: bool = false
+    brush: f64 = 24.0, restore: bool = false, scale: f64 = 1.0
+    photo_dx: f64 = 0.0, photo_dy: f64 = 0.0
+    selected_job: Option<u64> = .None
+}
+
+priv fn need(ok: bool,msg: str) fails {spatial.storage.Invalid} { spatial.storage.require(ok,msg)? }
+priv fn clamp(x:f64,a:f64,b:f64) -> f64 { std.num.max(a,std.num.min(x,b)) }
+priv fn complete(a: App) -> bool { !a.scene.is_empty() && a.scene[0].complete }
+priv fn loading(a: App) -> bool { !a.failed && !a.scene.is_empty() && !a.scene[0].complete }
+priv fn busy(a: App) -> bool { spatial.session.running(a.session).is_some() }
+priv fn stamp() -> u64 { std.perf.now_ns() }
+priv fn elapsed(start:u64) -> f64 { (stamp()-start).to_f64()*0.000001 }
+
+priv fn invalidate(mut a: App) {
+    a.dirty = true
+    a.cloud_dirty = true
+}
+
+priv fn banner(mut a: App,message:str,bad:bool = false) {
+    a.screen.message = message.clone()
+    a.screen.bad = bad
+    a.dirty = true
+}
+
+priv fn number(n:u64) -> str {
+    if n < 1000 { return "$n" }
+    let high = number(n/1000)
+    let low = n%1000
+    let fill = if low < 10 {"00"} else if low < 100 {"0"} else {""}
+    "$high,$fill$low"
+}
+
+priv fn dec(x: f64, places: u64 = 2) -> str {
+    if !x.is_finite() || x.abs() > 1e12 { return "—" }
+    let mul = 1u64
+    for _ in 0..places { mul *= 10 }
+    let n = (x.abs()*mul.to_f64()+0.5).floor().to_u64()
+    let sign = if x < 0.0 {"−"} else {""}
+    let s = "$sign${n/mul}"
+    if places > 0 {
+        s.push(".")
+        while mul > 1 {
+            mul /= 10
+            s.push("${(n/mul)%10}")
+        }
+    }
+    move s
+}
+
+priv fn layout(mut a: App) {
+    let w = a.screen.w
+    let h = a.screen.h
+    let side = if a.screen.focus {0.0} else if w < 1120.0 {298.0} else {344.0}
+    let top = if a.screen.focus {0.0} else {64.0}
+    let foot = if a.screen.focus {0.0} else if h < 660.0 {153.0} else {188.0}
+    a.screen.view = box(side,top,w-side,h-top-foot)
+}
+
+priv fn in_versioned(s:spatial.session.Session) -> bool { s.format is .Versioned }
+
+priv fn no_pick(mut a:App) {
+    a.point = .None
+    a.track.clear()
+    a.rays.clear()
+}
+
+priv fn read_scene(s:spatial.session.Session,id:u64) -> spatial.inspection.Reader
+    needs {std.sys.Fs} fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(k) = spatial.session.find_solution(s,id) else {
+        fail spatial.storage.Invalid {message:"Unknown solution"}
+    }
+    if s.solutions[k].location is .Run {path} {
+        return spatial.inspection.open_run("$path/run.json")?
+    }
+    spatial.inspection.open_project(s.root,.Some(id))?
+}
+
+priv fn select_frame(mut a:App,i:u64,follow:bool = true) fails {spatial.storage.Invalid} {
+    need(i < a.session.frames.len(),"Frame index outside project")?
+    if i != a.selection {
+        need(!pending(a),"Save or discard your mask before changing frames")?
+        a.photos.frame = .None
+        a.selection = i
+        a.photo_dx = 0.0; a.photo_dy = 0.0
+        if follow && a.filter.cut.is_none() { a.cut = std.num.min(i,a.session.frames.len()-2) }
+    }
+    a.hits.clear()
+    if complete(a) { a.hits = spatial.inspection.frame(a.scene[0],i) }
+    invalidate(mut a)
+}
+
+priv fn set_filter(mut a: App,f:spatial.inspection.Filter) fails {spatial.storage.Invalid} {
+    need(complete(a),"Wait for the full cloud")?
+    if f.cut is .Some(k) {
+        need(k < a.scene[0].crossing.len(),"Cut outside project")?
+        if a.filter.cut.is_none() { a.prior = a.filter }
+        a.cut = k
+    }
+    a.filter = f
+    a.visible = spatial.inspection.count(a.scene[0].points,f)
+    if a.point is .Some(i) && !spatial.inspection.visible(a.scene[0].points[i],f) { no_pick(mut a) }
+    invalidate(mut a)
+}
+
+priv fn inspect_point(mut a: App,id:u64) fails {spatial.storage.Invalid} {
+    need(complete(a) && id < a.scene[0].points.len(),"Point unavailable")?
+    need(spatial.inspection.visible(a.scene[0].points[id],a.filter),"Point hidden by filter")?
+    let hits = spatial.inspection.track(a.scene[0],id)
+    need(!hits.is_empty(),"No observations for point")?
+    let nearest = 0u64
+    let distance = std.u64.MAX
+    let rays: Vec<u64> = []
+    for j in 0..hits.len() {
+        let k = hits[j].frame
+        let d = std.num.max(k,a.selection)-std.num.min(k,a.selection)
+        if d < distance { nearest = j; distance = d }
+        if rays.is_empty() || rays[rays.len()-1] != k { rays.push(k) }
+    }
+    select_frame(mut a,hits[nearest].frame)?
+    a.lens = hits[nearest].sensor
+    a.track = move hits
+    a.point = .Some(id)
+    a.rays = move rays
+    a.pick = true
+    a.marks = true
+}

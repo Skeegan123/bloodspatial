@@ -1,0 +1,246 @@
+namespace bsfm
+
+priv fn safe_plan(plan: [Span], n: u64, overlap: u64) -> bool {
+    if plan.is_empty() || plan[0].start != 0 || plan[plan.len()-1].end != n { return false }
+    for i in 0..plan.len() {
+        let w = plan[i]
+        if w.end <= w.start+1 || w.end > n || w.end-w.start > 256 { return false }
+        if i > 0 {
+            let last = plan[i-1]
+            if last.start >= w.start || w.start+overlap > last.end || last.end >= w.end { return false }
+        }
+    }
+    true
+}
+
+priv fn remap(plan: [Span], old: [u64], frames: [u64]) -> Vec<Span> fails { spatial.storage.Invalid } {
+    let next: Vec<Span> = []
+    for w in plan {
+        let lo = lower_frame(frames,old[w.start])
+        let hi = lower_frame(frames,old[w.end-1]+1)
+        for part in windows(hi-lo) {
+            let item = Span { start:lo+part.start,end:lo+part.end }
+            if !next.is_empty() && next[next.len()-1].end >= item.end { continue }
+            while !next.is_empty() && next[next.len()-1].start >= item.start {
+                let n = next.len()-1
+                next.truncate(n)
+            }
+            next.push(item)
+        }
+    }
+    x5_require(safe_plan(next,frames.len(),8),"Retry has no safe overlap")?
+    move next
+}
+
+@derive(std.Json)
+priv struct PreviousPart { start:u64, count:u64, accepted:bool }
+
+@derive(std.Json)
+priv struct PreviousPlan { status:str, count:u64, source:str, source_frames:Vec<u64>, sections:Vec<PreviousPart> }
+
+priv fn retained_plan(data: str, source: str, ids: [u64]) -> Vec<Span> fails { std.json.Bad, spatial.storage.Invalid } {
+    let p = std.json.decode<PreviousPlan>(data)?
+    for j in 1..ids.len() { x5_require(ids[j] > ids[j-1],"Retained windows require ordered exposure numbers")? }
+    let frames = p.source_frames
+    x5_require(p.status == "rejected" && !source.is_empty() && source == p.source && frames.len() == p.count &&
+               p.count > 256 && frames[0] == ids[0] && frames[p.count-1] == ids[ids.len()-1],
+               "Expected rejected long-walk evidence from the same capture")?
+    let index: Vec<u64> = []
+    for i in 0..frames.len() {
+        let slot = lower_frame(ids,frames[i])
+        x5_require(slot < ids.len() && ids[slot] == frames[i] && (i == 0 || index[i-1] < slot),
+                   "Retry must preserve every original position")?
+        index.push(slot)
+    }
+    let result = windows(ids.len())
+    let old: Vec<Span> = []
+    let mapped: Vec<Span> = []
+    let balance = p.sections.len() == result.len()
+    for i in 0..p.sections.len() {
+        let row = p.sections[i]
+        let a = row.start
+        x5_require(a < frames.len() && row.count >= 2 && row.count <= frames.len()-a,"Invalid previous section")?
+        let b = a+row.count
+        old.push(Span { start:a,end:b })
+        let w = Span { start:index[a],end:index[b-1]+1 }
+        mapped.push(w)
+        if !balance { continue }
+        let d = result[i]
+        balance = w.start <= d.start+12 && d.start <= w.start+12 && w.end <= d.end+12 && d.end <= w.end+12
+        if balance && row.accepted && w.end-w.start == row.count {
+            result[i] = w
+            if !safe_plan(result,ids.len(),36) { result[i] = d }
+        }
+    }
+    x5_require(safe_plan(old,frames.len(),36),"Incomplete previous section plan")?
+    if balance { return move result }
+    if safe_plan(mapped,ids.len(),36) { return move mapped }
+    windows(ids.len())
+}
+
+priv fn collect_missing(mut plan: [Span], sections: [SectionLog], frames: [u64], strict: bool,
+                        mut cuts: [bool], mut trimmed: Vec<Trimmed>) -> Vec<u64> {
+    let isolated = Vec.filled(frames.len(),false)
+    for i in 0..plan.len() {
+        let a = plan[i].start
+        let b = plan[i].end
+        let missing = sections[i].missing
+        if sections[i].accepted { continue }
+        if missing.len() == 1 {
+            let k = missing[0]
+            if k == a && i > 0 && sections[i-1].accepted && plan[i-1].end > a+36 {
+                plan[i].start += 1
+                trimmed.push(Trimmed { section:i,frame:frames[k] })
+                continue
+            }
+            if k+1 == b && i+1 < plan.len() && sections[i+1].accepted && plan[i+1].start+36 < b {
+                plan[i].end -= 1
+                trimmed.push(Trimmed { section:i,frame:frames[k] })
+                continue
+            }
+            if !strict && k >= a+2 && k+2 < b {
+                let absent = true
+                for s in sections {
+                    if k >= s.start && k < s.start+s.count && !s.missing.contains(k) { absent = false }
+                }
+                isolated[k] = absent
+            }
+        }
+        for k in a+1..b {
+            if missing.contains(k-1) != missing.contains(k) { cuts[k] = true }
+        }
+    }
+    let result: Vec<u64> = []
+    for i in 0..isolated.len() { if isolated[i] { result.push(i) } }
+    move result
+}
+
+priv const RETRY_RADIUS: u64 = 3
+priv const RETRY_CORE: u64 = 1
+priv const RETRY_PARTS: u64 = 3
+
+priv fn retry_neighbors(frames: [u64], cuts: [bool], mut seen: Set<u64>, mut added: Vec<u64>) {
+    let n = frames.len
+    for k in 1..n {
+        if !cuts[k] { continue }
+        let lo = if k > RETRY_RADIUS { k-RETRY_RADIUS } else { 1u64 }
+        for j in lo..std.num.min(n,k+RETRY_RADIUS+1) {
+            let a = frames[j-1]
+            let gap = frames[j]-a
+            let parts = std.num.min(gap,if j+RETRY_CORE >= k && j <= k+RETRY_CORE { RETRY_PARTS } else { 2u64 })
+            for x in 1..parts {
+                let value = a+rounded_ratio(gap*x,parts)
+                if seen.insert(value) { added.push(value) }
+            }
+        }
+    }
+}
+
+// A failed join can contain distinct weak cuts on opposite sides. Where
+// their outer neighborhoods overlap, both sections request the same
+// midpoint. Identify these gaps from the measured cuts and the actual
+// first-pass insertions. A synthetic whole-overlap retry supplies no proof.
+priv fn join_retry_extras(plan: [Span], e: Evidence, frames: [u64], added: [u64], mut seen: Set<u64>) -> Vec<u64> {
+    let .Some(join) = e.failed_overlap else { return [] }
+    if !e.weak_fused.is_empty() || join.count < 2 || join.start >= frames.len ||
+       join.count > frames.len-join.start { return [] }
+    let end = join.start+join.count
+    let right = for i in 1..plan.len {
+        if plan[i].start == join.start && plan[i-1].end == end { break i }
+    } else { plan.len }
+    if right == plan.len { return [] }
+    for i in (right-1)..(right+1) {
+        let part = e.sections[i]
+        if !part.accepted || part.suspect_scale || part.registered != part.count || !part.missing.is_empty() ||
+           part.start != plan[i].start || part.count != plan[i].end-plan[i].start { return [] }
+    }
+    let sides = Vec.filled(join.count,0u8)
+    for w in e.weak_cuts {
+        if w.crossing3 >= 20 || w.cut <= join.start || w.cut >= end { continue }
+        if w.section == right-1 { sides[w.cut-join.start] |= 1u8 }
+        if w.section == right { sides[w.cut-join.start] |= 2u8 }
+    }
+    let overlap = [frames[i] for i in join.start..end]
+    let begin = lower_frame(added,frames[join.start])
+    let stop = lower_frame(added,frames[end-1])
+    if join.count+stop-begin > 256 { return [] }
+    for i in begin..stop { overlap.push(added[i]) }
+    overlap.sort()
+    let cuts = Vec.filled(overlap.len(),false)
+    let prev = 0u64
+    for k in 1..join.count {
+        if sides[k] == 0 { continue }
+        if prev > 0 && (sides[prev] | sides[k]) == 3u8 {
+            for j in (prev+1)..k {
+                if std.num.min(j-prev,k-j) <= RETRY_CORE || std.num.max(j-prev,k-j) > RETRY_RADIUS { continue }
+                let a = lower_frame(overlap,frames[join.start+j-1])
+                let b = lower_frame(overlap,frames[join.start+j])
+                if b != a+2 || overlap[a+1] != overlap[a]+rounded_ratio(overlap[b]-overlap[a],2) { continue }
+                // Both residual intervals must admit the full dense split.
+                if overlap[a+1]-overlap[a] < RETRY_PARTS || overlap[b]-overlap[a+1] < RETRY_PARTS { continue }
+                cuts[a+1] = true
+                cuts[b] = true
+            }
+        }
+        prev = k
+    }
+    // Exactly one further pass, clipped to this shared span. New samples
+    // never become evidence for a further expansion in this attempt.
+    let extra: Vec<u64> = []
+    retry_neighbors(overlap,cuts,mut seen,mut extra)
+    if extra.is_empty() { return [] }
+    extra.sort()
+    // Check every affected window, including any third section sharing
+    // those exposures. Do not force a section split for optional work.
+    for w in plan {
+        let first = frames[w.start]
+        let last = frames[w.end-1]
+        let count = lower_frame(extra,last)-lower_frame(extra,first)
+        if count == 0 { continue }
+        let pending = lower_frame(added,last)-lower_frame(added,first)
+        if w.end-w.start+pending+count > 256 { return [] }
+    }
+    move extra
+}
+
+priv fn expand_walk(mut plan: [Span], e: Evidence, frames: [u64], excluded: [spatial.storage.Omission],
+                    strict: bool, attempt: u64, mut row: Attempt, guided: bool = false) fails { spatial.storage.Invalid } {
+    x5_require(plan.len() == e.sections.len() && safe_plan(plan,frames.len(),8),"Incomplete retry evidence")?
+    let n = frames.len()
+    let cuts = Vec.filled(n,false)
+    let isolated = collect_missing(mut plan,e.sections,frames,strict,mut cuts,mut row.trimmed_duplicates)
+    if !e.weak_fused.is_empty() {
+        for k in e.weak_fused { cuts[k] = true }
+    } else {
+        for w in e.weak_cuts { if w.crossing3 < 40 { cuts[w.cut] = true } }
+        if e.failed_overlap is .Some(join) {
+            let lo = join.start+1
+            let hi = join.start+join.count
+            let weak = for k in lo..hi { if cuts[k] { break true } } else { false }
+            if !weak { for k in lo..hi { cuts[k] = true } }
+        }
+    }
+    let seen = Set.new<u64>()
+    for o in excluded { let _ = seen.insert(o.frame) }
+    let next = 0u64
+    for i in isolated {
+        if i < next { continue }
+        let near = false
+        for o in excluded { if frames[i-2] <= o.frame && o.frame <= frames[i+2] { near = true } }
+        if near { continue }
+        next = i+4
+        row.omitted.push(spatial.storage.Omission {
+            frame:frames[i],slot:i,left:frames[i-1],right:frames[i+1],attempt,
+            reason:"Single unregistered exposure after wide retry"
+        })
+    }
+    retry_neighbors(frames,cuts,mut seen,mut row.added)
+    row.added.sort()
+    if guided && row.omitted.is_empty() && row.trimmed_duplicates.is_empty() {
+        let extra = join_retry_extras(plan,e,frames,row.added,mut seen)
+        if !extra.is_empty() {
+            row.added.append_move(move extra)
+            row.added.sort()
+        }
+    }
+}

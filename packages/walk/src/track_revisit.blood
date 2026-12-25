@@ -1,0 +1,131 @@
+namespace spatial.walk
+
+priv fn track_owner_table(t: TrackSet, count: u64) -> Vec<Vec<u32>> {
+    let lengths = Vec.filled(count,0u64)
+    for h in t.hits { lengths[h.slot] = std.num.max(lengths[h.slot],h.feature+1) }
+    let table = [Vec.filled(n,std.u32.MAX) for n in lengths]
+    for i in 0..t.spans.len() {
+        let s = t.spans[i]
+        for h in t.hits[s.start..s.end] { table[h.slot][h.feature] = i.to_u32() }
+    }
+    move table
+}
+
+priv struct TrackPreview {
+    fused: TrackSet = TrackSet {}, points: Vec<TrackPoint> = []
+    reference: Vec<u64> = [], support: u64 = 0
+}
+
+// Pairwise summation matches the original strided reduction. Its last
+// rounding bit can change detector order when two proposals are tied.
+priv fn track_sum(features: [f32], owners: [u64], mut total: [f32]) {
+    let n = owners.len()
+    if n > 128 {
+        let half = (n/16)*8
+        let rest: [f32;128] = [0.0;128]
+        track_sum(features,owners[..half],mut total)
+        track_sum(features,owners[half..],mut rest)
+        track_add(mut total,rest)
+        return
+    }
+    let stop = n/8*8
+    if stop >= 8 {
+        let partial: [f32;1024] = [0.0;1024]
+        for i in 0..stop { track_add(mut partial[(i%8)*128..],features[owners[i]*128..]) }
+        for i in 0..128u64 {
+            let left = (partial[i]+partial[i+128])+(partial[i+256]+partial[i+384])
+            let right = (partial[i+512]+partial[i+640])+(partial[i+768]+partial[i+896])
+            total[i] = left+right
+        }
+    }
+    for i in stop..n { track_add(mut total,features[owners[i]*128..]) }
+}
+
+// Pool original descriptor support in observation order. Newly recovered
+// detectors have no owner in this table and cannot reinforce themselves.
+// The 100k boundary preserves the reduction order of the reference batches.
+priv fn track_pool(local: TrackSet, owners: [u64], mut preview: TrackPreview) {
+    let d: [f32;128] = [0.0;128]
+    let first = 0u64
+    while first < owners.len() {
+        let end = std.num.min(first+100000-preview.support%100000,owners.len())
+        let part: [f32;128] = [0.0;128]
+        track_sum(local.descriptors,owners[first+1..end],mut part)
+        track_add(mut part,local.descriptors[owners[first]*128..])
+        track_add(mut d,part)
+        preview.support += end-first
+        first = end
+    }
+    track_normalize(mut d)
+    for x in d { preview.fused.descriptors.push(x) }
+    preview.reference.push(if owners.is_empty() { std.u64.MAX } else { owners[owners.len()/2] })
+}
+
+priv fn track_preview(g: TrackGraph, folder: str) -> TrackPreview
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let table = track_owner_table(g.local,g.poses.len())
+    let preview = TrackPreview {}
+    preview.fused.descriptors.reserve(g.local.descriptors.len())
+    let owners: Vec<u64> = []
+    for section in 0..g.sections {
+        let shard = spatial.storage.fusion_shard(folder,section)
+        loop {
+            let rows = fused_page(mut shard)?
+            if rows.is_empty() { break }
+            for p in rows {
+                let start = preview.fused.hits.len()
+                let worst = 0.0f64
+                owners.clear()
+                for o in p.obs {
+                    require(o.i < table.len() && o.feature < 65536,"Invalid fused detector")?
+                    if o.feature < table[o.i].len() {
+                        let owner = table[o.i][o.feature]
+                        if owner != std.u32.MAX { owners.push(owner.to_u64()) }
+                    }
+                    worst = worst.max(o.error_deg)
+                    preview.fused.hits.push(TrackHit {slot:o.i,feature:o.feature})
+                }
+                let end = preview.fused.hits.len()
+                let frame = p.obs[p.obs.len()/2].i
+                let xyz = track_vector(p.xyz,0)
+                let a = track_direction(xyz,g.poses[p.obs[0].i],1e-9)
+                let b = track_direction(xyz,g.poses[p.obs[p.obs.len()-1].i],1e-9)
+                preview.fused.spans.push(TrackSpan {start,end,frame})
+                preview.points.push(TrackPoint {xyz,direction:a,distance:0.0,spread:a.sub(b).norm()*0.5,
+                                                error:worst*std.f64.PI/180.0})
+                track_pool(g.local,owners,mut preview)
+            }
+        }
+    }
+    move preview
+}
+
+/// Start one final pass on the caller-selected fusion. Use the refined
+/// trajectory only after its independent consistency checks have passed.
+pub fn track_revisit(mut g: TrackGraph, folder: str, times: [f64], accepted: bool, guided: bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    require(g.accepted && g.finish && !g.revisited && (!accepted || g.refined),"No valid preview to revisit")?
+    track_times(times,g.poses.len())?
+    g.pass_start = std.perf.now_ns()
+    if accepted {
+        g.poses = std.mem.take(mut g.candidate)
+        g.axis = track_axes(g.bearings,g.scene,g.poses)
+    } else if g.refined {
+        g.refinement.accepted = false
+        g.refinement.reason = "Refinement rejected by preview checks"
+        g.refined = false
+    }
+    let preview = track_preview(g,folder)?
+    // Rotated proposals still reference the original descriptors and axes.
+    // All hit and span lookups now use the fused tracks.
+    g.bearings = []
+    g.local.hits = []
+    g.local.spans = []
+    g.fused = move preview.fused
+    g.points = move preview.points
+    track_extra_peers(g.fused,mut g.peers)
+    g.pass = track_projection(g.fused,g.points,times,true,accepted,guided)
+    g.pass.ref = move preview.reference
+    g.revisited = true
+    g.finish = false
+}

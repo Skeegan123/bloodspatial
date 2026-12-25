@@ -1,0 +1,347 @@
+namespace bsfm
+
+priv struct Timeline {
+    profiles: Vec<MotionProfile> = []
+    before: Map<u64,spatial.geometry.V3> = Map.new<u64,spatial.geometry.V3>()
+    middle: Map<u64,spatial.geometry.V3> = Map.new<u64,spatial.geometry.V3>()
+    map: Selection, rotations: Vec<spatial.geometry.M3> = [], grid: u64 = 0
+    previous: Option<PreviewPair> = .None, last: u64 = 0, lost: u64 = 0
+}
+
+// Prepare independent lens work in a bounded window. The map still consumes
+// every exposure in order, including unscheduled attempts after failed flow.
+priv const TEMPORAL_WINDOW: u64 = 16
+
+priv struct TemporalLens {
+    image: Option<spatial.vision.FlowImage> = .None, detection: Option<PreviewLens> = .None
+}
+
+priv fn temporal_lens(sensor: spatial.camera.Sensor, gray: [u8], detect: bool, flow: bool) -> TemporalLens {
+    let lens = TemporalLens {}
+    if flow { lens.image = spatial.vision.flow_image(gray,PREVIEW_SIDE,PREVIEW_SIDE) }
+    if detect { lens.detection = .Some(preview_lens(sensor,gray)) }
+    move lens
+}
+
+priv fn temporal_prepare(sensors: [spatial.camera.Sensor], left: [u8], right: [u8], detect: [bool], flow: bool)
+    -> Vec<TemporalLens> needs { std.tasks.Tasks } {
+    let length = PREVIEW_SIDE*PREVIEW_SIDE
+    let jobs = [i for i in 0..(2*detect.len)]
+    std.tasks.par_map_dynamic(jobs,1) { j =>
+        let k = j/2
+        let start = k*length
+        if j%2 == 0 { temporal_lens(sensors[0],left[start..start+length],detect[k],flow) }
+        else { temporal_lens(sensors[1],right[start..start+length],detect[k],flow) }
+    }
+}
+
+priv fn temporal_pair(tracking: PreviewMap, i: u64, mut prepared: [TemporalLens], a: [u8], b: [u8]) -> PreviewPair {
+    if prepared[0].detection.take() is .Some(x) {
+        if prepared[1].detection.take() is .Some(y) { return preview_pair(i,move x,move y) }
+    }
+    preview_extract(tracking,i,a,b)
+}
+
+priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection,
+                       frame: u64, candidate: bool, move lenses: Vec<std.json.Value>, a: [u8], b: [u8],
+                       mut prepared: [TemporalLens])
+    needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid,std.sys.IoError } {
+    let i = plan.views.len()
+    let images = Vec.new<spatial.vision.FlowImage>()
+    if plan.track_step > 1 {
+        for j in 0..2u64 {
+            let .Some(image) = prepared[j].image.take() else {
+                fail spatial.storage.Invalid { message:"Missing preview lens" }
+            }
+            images.push(move image)
+        }
+    }
+    let scheduled = i%plan.track_step == 0
+    let gyro: Option<spatial.geometry.M3> = if time.rotations.is_empty() || i == 0 { .None }
+        else { .Some(time.rotations[i].mul(time.rotations[i-1].transpose())) }
+    let flow = if i > 0 && plan.track_step > 1 {
+        flow_view(mut tracking,time.map,frame,[],images,gyro)
+    } else { Preview { frame } }
+    tracking.flow.images = move images
+    let direct: Option<PreviewPair> = .None
+    let view = if scheduled || flow.state == "lost" || (plan.poses > 0 && flow.state == "waiting") {
+        tracking.turn = .None
+        if !time.rotations.is_empty() && !time.map.views.is_empty() {
+            let j = time.map.views[time.map.views.len()-1].frame-plan.start
+            tracking.turn = .Some(time.rotations[i].mul(time.rotations[j].transpose()))
+        }
+        let pair = temporal_pair(tracking,time.map.views.len(),mut prepared,a,b)
+        if scheduled && !tracking.revisits.dir.is_empty() {
+            revisit_capture(mut tracking.revisits,i,frame,pair)?
+        }
+        // A verified bridge can replace the map image with optical tracks.
+        // Candidate rotations always use the original detector responses.
+        if candidate { direct = .Some(pair.clone()) }
+        preview_image(mut tracking,mut time.map,frame,move lenses,move pair)?
+        let k = time.map.views.len()-1
+        let mapped = time.map.views[k]
+        let index = Preview { frame,submap:mapped.submap,span:mapped.span,active:mapped.active }
+        std.mem.replace(mut time.map.views[k],move index)
+    } else {
+        flow.lenses = move lenses
+        if !flow.r.is_empty() { plan.flow_poses += 1 }
+        move flow
+    }
+    view.candidate = candidate
+    view.keep = false
+    view.decision = "tracking only"
+    view.bridge_front = 0
+    view.bridge_rear = 0
+    view.bridge_parallax = 0.0
+    if plan.poses > 0 && view.submap.is_none() { time.lost += 1 }
+    if view.submap.is_some() {
+        let same = i > 0 && view.state == "tracked" && plan.views[i-1].submap == view.submap
+        view.span = if same { plan.views[i-1].span } else { .Some(frame) }
+        plan.poses += 1
+    }
+    if candidate {
+        candidate_overlap(mut time,tracking,mut plan,view)
+        let raw = match move direct {
+            .Some(pair) => move pair,
+            .None => temporal_pair(tracking,i,mut prepared,a,b),
+        }
+        raw.image.key.index = i
+        if time.previous is .Some(prev) {
+            let old = plan.views[time.last]
+            if view.span.is_some() && old.span == view.span {
+                let pair = slam_match(prev.image,raw.image,tracking.backend,mut tracking.stats,false)
+                if spatial.sfm.preview_turn(prev.rays,raw.rays,raw.split,pair,0.012) is .Some(turn) {
+                    view.direct = .Some(DirectTurn { from:old.frame,r:rows(turn.r),candidates:pair.links.len(),
+                        fitted:turn.fitted,held:turn.held,confirmed:turn.confirmed,front:turn.front,rear:turn.rear,
+                        parallax:turn.parallax })
+                    plan.direct_pairs += 1
+                }
+            }
+        }
+        time.previous = .Some(move raw)
+        time.last = i
+        time.grid += 1
+    }
+    plan.views.push(move view)
+}
+
+// The spool is diagnostic-only. Both source time bases, every display
+// number and both byte lengths must agree with the original recording.
+priv fn check_spool(rec: spatial.storage.Recording, dir: str, stop: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let length = PREVIEW_SIDE*PREVIEW_SIDE
+    let n = std.sys.Fs.lstat("$dir/0.gray")?.len/length
+    x5_require(n >= stop && n <= rec.count,"Invalid preview spool length")?
+    let ids = walk_slots(0,n,1)
+    for i in 0..2u64 {
+        let stream = rec.streams[i%rec.streams.len()]
+        x5_require(std.sys.Fs.lstat("$dir/$i.gray")?.len == length*n &&
+                   x5_log_matches(x5_read("$dir/$i.txt")?,stream,ids,false),"Preview spool clocks or lengths disagree")?
+    }
+}
+
+priv const TEMPORAL_BATCH: u64 = 384
+
+priv fn temporal_decode(rec: spatial.storage.Recording, opts: X5Options, flag: str, ids: [u64], dir: str, seek: bool, grid: [u64])
+    -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    let cmd = x5_decode_grid(opts,rec,flag,ids,dir,seek,false,PREVIEW_SIDE,false,grid)?
+    x5_start(cmd)?
+}
+
+priv fn temporal_gray(rec: spatial.storage.Recording, ids: [u64], dir: str, seek: bool)
+    -> Option<[u64; 2]> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(gray) = x5_origins(rec,ids,dir,seek) else { return .None }
+    for lens in 0..2u64 {
+        let path = "$dir/$lens.gray"
+        if !std.sys.Fs.exists(path)? { return .None }
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind != .File || stat.len != PREVIEW_SIDE*PREVIEW_SIDE*ids.len { return .None }
+    }
+    .Some(gray)
+}
+
+priv fn temporal_collect(rec: spatial.storage.Recording, ids: [u64], grid: [u64], dir: str, seek: bool, stage: str, side: u64)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(gray) = temporal_gray(rec,ids,dir,seek)? else { return false }
+    grid.is_empty() || x5_collect(rec,grid,seek,"$dir/grid",stage,side,.Some(gray))?
+}
+
+priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                       grid: [u64], ids: [u64], dir: str, total: u64)
+    needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let length = plan.side*plan.side
+    let samples = spatial.storage.exposure_data(rec,ids)?
+    let lenses = std.json.decode<Vec<Vec<std.json.Value>>>(samples.lenses)?
+    let a = std.sys.Fs.open("$dir/0.gray",.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move a)
+    let b = std.sys.Fs.open("$dir/1.gray",.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move b)
+    let start = std.perf.now_ns()
+    let begin = 0u64
+    while begin < ids.len {
+        let n = std.num.min(TEMPORAL_WINDOW,ids.len-begin)
+        let offset = if plan.spool { ids[begin]*length } else { begin*length }
+        let left = std.bytes.Bytes.with_capacity(n*length)
+        let right = std.bytes.Bytes.with_capacity(n*length)
+        x5_require(std.sys.Fs.read_at(a,offset,n*length,mut left)? == n*length &&
+                   std.sys.Fs.read_at(b,offset,n*length,mut right)? == n*length,"Truncated preview pair")?
+        let detect = Vec.new<bool>()
+        let next = time.grid
+        for j in 0..n {
+            let candidate = next < grid.len() && grid[next] == ids[begin+j]
+            detect.push(candidate || (plan.views.len()+j)%plan.track_step == 0)
+            if candidate { next += 1 }
+        }
+        let prepared = temporal_prepare(tracking.sensors,left.view_of(),right.view_of(),detect,plan.track_step > 1)
+        for j in 0..n {
+            let k = begin+j
+            let frame = ids[k]
+            let x = left.view_of()[j*length..(j+1)*length]
+            let y = right.view_of()[j*length..(j+1)*length]
+            // A unit-stride spool or segment follows the fused RGB selector.
+            if !tracking.temporal {
+                let pair = temporal_pair(tracking,plan.views.len(),mut prepared[2*j..2*j+2],x,y)
+                preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k]),move pair)?
+                let count = plan.views.len()
+                if count%PREVIEW_BATCH == 0 || count == grid.len() {
+                    choose_frames(mut plan,((count-1)/PREVIEW_BATCH)*PREVIEW_BATCH)
+                }
+                time.grid += 1
+                continue
+            }
+            let candidate = time.grid < grid.len() && grid[time.grid] == frame
+            temporal_image(mut tracking,mut time,mut plan,frame,candidate,std.mem.take(mut lenses[k]),x,y,
+                           mut prepared[2*j..2*j+2])?
+            if !time.profiles.is_empty() { apply_motion_scale(mut tracking,mut plan,mut time.profiles[0]) }
+        }
+        begin += n
+    }
+    plan.tracking_s += seconds(start)
+    let end = plan.views.len()
+    if tracking.temporal {
+        std.sys.Stdio.eprintln("Tracking $end/$total · ${plan.poses} poses · ${time.lost} missing · ${time.map.submaps.len()} maps")
+    } else { std.sys.Stdio.eprintln("Preview $end/$total paired exposures") }
+}
+
+// Only a clock- and length-verified batch can advance the map. Overlap it
+// with one decoder, and always reap that child before reusing its directory.
+// As in RGB preview, decode_s includes work performed while the child runs.
+priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                       run: WalkRun, flag: str, all: [u64], stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let scratch = spatial.storage.scratch_dir(run.dest)?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let grid = run.report.selected
+    // Limit speculative PNGs to sparse grids. Dense selection can discard a
+    // large part of a walk and is better served by a separate color decode.
+    plan.single_decode = !run.report.preview_only && run.opts.reuse.is_empty() && grid.len() <= all.len/2
+    if run.opts.decoder == "videotoolbox" && all.len >= 2*TEMPORAL_BATCH {
+        temporal_dual(mut tracking,mut time,mut plan,rec,run,flag,all,stage,scratch)?
+        return
+    }
+    let next = 0u64
+    let pending = ""
+    let ready = 0u64
+    let first = 0u64
+    while first < all.len {
+        let end = std.num.min(first+TEMPORAL_BATCH,all.len)
+        let ids = all[first..end]
+        let decode = std.perf.now_ns()
+        let seek = ids[0] > 0 && x5_seekable(rec,ids)
+        let dir = "$scratch/$first"
+        let start = next
+        if plan.single_decode {
+            while next < grid.len() && grid[next] <= ids[ids.len-1] { next += 1 }
+        }
+        let frames = grid[start..next]
+        let child = temporal_decode(rec,run.opts,flag,ids,dir,seek,frames)?
+        {
+            errdefer child.abort()
+            if ready < first {
+                temporal_track(mut tracking,mut time,mut plan,rec,run.report.selected,all[ready..first],pending,all.len)?
+                std.sys.Fs.remove_tree(pending)?
+            }
+        }
+        let result = child.wait()?
+        let valid = result == .Code(0) && temporal_collect(rec,ids,frames,dir,seek,stage,run.opts.size)?
+        if !valid && seek {
+            std.sys.Fs.remove_tree(dir)?
+            let retry = temporal_decode(rec,run.opts,flag,ids,dir,false,frames)?
+            valid = retry.wait()? == .Code(0) && temporal_collect(rec,ids,frames,dir,false,stage,run.opts.size)?
+            if plan.decode_fallback.is_empty() { plan.decode_fallback = "decoder retry by display index" }
+        }
+        if !valid && !frames.is_empty() {
+            // Discard the entire speculative prefix, including earlier good
+            // batches. Preparation will decode only the final selection.
+            temporal_separate(mut plan)
+            std.sys.Fs.remove_tree(dir)?
+            let retry = temporal_decode(rec,run.opts,flag,ids,dir,false,[])?
+            valid = retry.wait()? == .Code(0) && temporal_collect(rec,ids,[],dir,false,stage,run.opts.size)?
+        }
+        x5_require(valid,"Invalid preview display times")?
+        plan.decode_s += seconds(decode)
+        plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(end-ready)*plan.side*plan.side)
+        pending = move dir
+        ready = first
+        first = end
+    }
+    x5_require(!plan.single_decode || next == grid.len(),"Incomplete candidate images")?
+    if ready < first {
+        temporal_track(mut tracking,mut time,mut plan,rec,run.report.selected,all[ready..first],pending,all.len)?
+    }
+}
+
+priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording,
+                         run: WalkRun, flag: str, stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let o = run.report.options
+    let stop = plan.start+(o.limit ?? (rec.count-plan.start))
+    let all = walk_slots(plan.start,stop,1)
+    let time = Timeline { map:Selection { side:plan.side } }
+    let motion = walk_motion(run.source,all,8,o.imu)?
+    if motion is .Some(m) {
+        time.rotations = m.rotations.clone()
+        time.profiles.push(profile_for(m))
+        plan.gyro_prediction = true
+    }
+    let grid = run.report.selected
+    if plan.spool {
+        check_spool(rec,run.spool,stop)?
+        let first = 0u64
+        while first < all.len() {
+            let end = std.num.min(first+TEMPORAL_BATCH,all.len())
+            temporal_track(mut tracking,mut time,mut plan,rec,grid,all[first..end],run.spool,all.len())?
+            first = end
+        }
+    } else {
+        temporal_video(mut tracking,mut time,mut plan,rec,run,flag,all,stage)?
+    }
+    x5_require(time.grid == grid.len(),"Incomplete extraction grid")?
+    if !tracking.temporal { return }
+    plan.anchor = time.map.anchor
+    plan.submaps = move time.map.submaps
+    // No metric declaration from a single short and weakly conditioned
+    // lens baseline. Only accepted force observations can supply metres.
+    for map in mut plan.submaps { map.calibration_units_per_unit = .None; map.poses = 0 }
+    let counts = Map.new<u64,u64>()
+    for v in plan.views {
+        if v.submap is .Some(id) { counts.insert(id,(counts.lookup(id) ?? 0)+1) }
+    }
+    for map in mut plan.submaps { map.poses = counts.lookup(map.anchor) ?? 0 }
+    if motion is .Some(m) { stabilize_preview(mut plan,m) }
+    let selection = Selection { step:plan.step }
+    for frame in grid {
+        let v = plan.views[frame-plan.start].clone()
+        v.keep = true
+        selection.views.push(move v)
+        let n = selection.views.len()
+        if n%PREVIEW_BATCH == 0 || n == grid.len() { choose_frames(mut selection,((n-1)/PREVIEW_BATCH)*PREVIEW_BATCH) }
+    }
+    for v in move selection.views { plan.views[v.frame-plan.start] = move v }
+    plan.candidates = grid.len()
+    plan.selected = move selection.selected
+}

@@ -1,0 +1,131 @@
+namespace bsfm
+
+test "A single gap remains mandatory in strict mode and recovery splits oversized windows" {
+    let ids = [i*19 for i in 0..289u64]
+    let plan = windows(ids.len())
+    let e = Evidence {}
+    for part in plan {
+        let n = part.end-part.start
+        e.sections.push(SectionLog {
+            start:part.start,count:n,stride:.Some(1),gaps:[],roll:false,wide:true,accepted:part.start != 0,
+            cached_section:false,section_key:"",seconds:0.0,reused:Reuse {},verified_pairs:0,attempted_pairs:0,
+            registered:if part.start == 0 { n-1 } else { n },suspect_scale:false,rejected_quality:0,
+            rejected_projection:0,peak_bytes:0,p95_deg:.None,missing:if part.start == 0 { [62] } else { [] }
+        })
+    }
+    for i in 20..88u64 { e.weak_cuts.push(WeakCut { section:0,cut:i,crossing3:0 }) }
+    for strict in [true,false] {
+        let row = Attempt { revision:0,positions:ids.len() }
+        expand_walk(mut plan,e,ids,[],strict,0,mut row) catch { _ => { assert false; return } }
+        assert row.omitted.len() == (if strict { 0u64 } else { 1u64 })
+        if !strict { assert row.omitted[0].frame == ids[62] }
+        let frames = ids.clone()
+        if !strict { frames.retain { f => f != ids[62] } }
+        for value in row.added { frames.push(value) }
+        frames.sort()
+        let split = remap(plan,ids,frames) catch { _ => { assert false; return } }
+        assert split.len() > plan.len() && safe_plan(split,frames.len(),8)
+    }
+}
+
+test "Distinct 64-bit source pairs survive retries with their first candidate count" {
+    let h = History {}
+    let ids: Vec<u64> = [1,2,4294967297,4294967298]
+    let pairs: Vec<RigPairRow> = [RigPairRow { a:0,b:1,candidates:3 },RigPairRow { a:2,b:3,candidates:4 }]
+    remember_pairs(mut h,ids,[0,1,2,3],pairs) catch { _ => { assert false; return } }
+    remember_pairs(mut h,ids,[2,3],[RigPairRow { a:0,b:1,candidates:5 }]) catch { _ => { assert false; return } }
+    assert h.pairs.len() == 2 && h.pairs[0].candidates == 3 && h.pairs[1].first_candidates == .Some(4)
+}
+
+priv fn failed_join_fixture(plan: [Span], left: u64, right: u64) -> Evidence {
+    let e = Evidence { failed_overlap:.Some(FailedJoin { start:plan[1].start,count:plan[0].end-plan[1].start }),
+                       weak_cuts:[WeakCut { section:0,cut:left,crossing3:12 },WeakCut { section:1,cut:right,crossing3:7 }] }
+    for w in plan {
+        let n = w.end-w.start
+        e.sections.push(SectionLog { start:w.start,count:n,stride:.Some(1),gaps:[],roll:true,wide:true,accepted:true,
+            cached_section:false,section_key:"",seconds:0.0,reused:Reuse {},verified_pairs:0,attempted_pairs:0,
+            registered:n,suspect_scale:false,rejected_quality:0,rejected_projection:0,peak_bytes:0,p95_deg:.None })
+    }
+    move e
+}
+
+priv fn retry_selection(plan: [Span], e: Evidence, ids: [u64], guided: bool, excluded: [spatial.storage.Omission]) -> Vec<u64> {
+    let spans = [w for w in plan]
+    let row = Attempt { revision:0,positions:ids.len }
+    expand_walk(mut spans,e,ids,excluded,true,0,mut row,guided) catch { _ => { assert false; return [] } }
+    assert row.omitted.is_empty() && row.trimmed_duplicates.is_empty()
+    move row.added
+}
+
+test "opposite weak cuts share one midpoint and both residual gaps get one more measured retry" {
+    let ids = [24*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let e = failed_join_fixture(plan,162,158)
+    let base = retry_selection(plan,e,ids,false,[])
+    let guided = retry_selection(plan,e,ids,true,[])
+    let a = ids[159]
+    assert base.contains(a+12) && !base.contains(a+4) && !base.contains(a+20)
+    for d in [4u64,8,12,16,20] { assert guided.contains(a+d) }
+    for f in base { assert guided.contains(f) }
+    for i in 0..guided.len() {
+        assert !ids.contains(guided[i]) && (i == 0 || guided[i-1] < guided[i])
+        assert guided[i] > ids[0] && guided[i] < ids[ids.len()-1]
+    }
+    let cut = e.weak_cuts[0]
+    e.weak_cuts[0] = e.weak_cuts[1]
+    e.weak_cuts[1] = cut
+    e.weak_cuts.push(cut)
+    assert retry_selection(plan,e,ids,true,[]) == guided
+    let prior = spatial.storage.Omission { frame:a+4,slot:160,left:a,right:ids[160],attempt:0,reason:"Previously excluded" }
+    let safe = retry_selection(plan,e,ids,true,[prior])
+    assert !safe.contains(a+4) && safe.len()+1 == guided.len()
+}
+
+test "one-sided or unrelated evidence cannot trigger extra guided infill" {
+    let ids = [24*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let e = failed_join_fixture(plan,158,162)
+    e.weak_cuts[1].section = 0
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    e.weak_cuts[1].section = 1
+    e.weak_cuts[1].crossing3 = 20
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    e.weak_cuts[1].crossing3 = 7
+    e.weak_cuts[1].cut = 173
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    e.weak_cuts.clear()
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    let intact = failed_join_fixture(plan,158,162)
+    intact.failed_overlap = .None
+    assert retry_selection(plan,intact,ids,true,[]) == retry_selection(plan,intact,ids,false,[])
+}
+
+test "guided infill stays inside the shared endpoints and rejects unsplittable halves" {
+    let plan = [Span { start:0,end:9 },Span { start:1,end:10 }]
+    let e = failed_join_fixture(plan,2,6)
+    for step in [1u64,2,3,4,5,24] {
+        let ids = [step*i for i in 0..10u64]
+        let base = retry_selection(plan,e,ids,false,[])
+        let guided = retry_selection(plan,e,ids,true,[])
+        if step < 6 { assert guided == base }
+        else { assert guided.len() > base.len() }
+        for f in guided {
+            if !base.contains(f) { assert f > ids[1] && f < ids[8] }
+        }
+    }
+}
+
+test "a third section can veto extra join work and exactly 256 positions still fit" {
+    let ids = [24*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let e = failed_join_fixture(plan,162,158)
+    let base = retry_selection(plan,e,ids,false,[])
+    let guided = retry_selection(plan,e,ids,true,[])
+    let exact = [Span { start:0,end:256-guided.len() },plan[1]]
+    assert retry_selection(exact,failed_join_fixture(exact,162,158),ids,true,[]) == guided
+    let n = 150+256-base.len()
+    let longer = [24*i for i in 0..n]
+    let triple = [plan[0],Span { start:144,end:216 },Span { start:150,end:n }]
+    let guarded = failed_join_fixture(triple,162,158)
+    assert retry_selection(triple,guarded,longer,true,[]) == base
+}

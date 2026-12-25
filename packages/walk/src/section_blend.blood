@@ -1,0 +1,153 @@
+namespace spatial.walk
+
+priv fn drift_slopes(prev: f64, next: f64, boundary: bool) -> f64 {
+    if !boundary {
+        if prev*next <= 0.0 { return 0.0 }
+        return 2.0*prev*next/(prev+next)
+    }
+    let slope = (3.0*prev-next)*0.5
+    if slope*prev <= 0.0 { return 0.0 }
+    if prev*next < 0.0 && slope.abs() > 3.0*prev.abs() { return 3.0*prev }
+    slope
+}
+
+priv fn drift_tangent(points: [spatial.geometry.V3], i: u64) -> spatial.geometry.V3 {
+    let last = points.len()-1
+    let j = std.num.clamp(i,1u64,last-1)
+    let a = points[j].sub(points[j-1])
+    let b = points[j+1].sub(points[j])
+    if i == last { let t = a; a = b; b = t }
+    let edge = i == 0 || i == last
+    spatial.geometry.v(drift_slopes(a.x,b.x,edge),drift_slopes(a.y,b.y,edge),drift_slopes(a.z,b.z,edge))
+}
+
+// Only interpolate a smooth correction supported by the measured backbone.
+// The cubic Hermite slopes are in units per control interval, not per frame.
+priv fn section_drift(slots: [u64], errors: [spatial.geometry.V3], change: [f64], bound: f64)
+        -> Option<Vec<spatial.geometry.V3>> {
+    let n = slots.len()
+    for lag in 1..3u64 {
+        let miss = 0.0f64
+        let total = 0.0f64
+        for j in lag..(n-lag) {
+            let d = errors[j].sub(errors[j-lag].add(errors[j+lag]).scale(0.5))
+            miss += d.dot(d)
+            total += errors[j].dot(errors[j])
+        }
+        if 4.0*miss >= total { return .None }
+    }
+    let filtered = Vec.with_capacity<spatial.geometry.V3>(n)
+    filtered.push(errors[1])
+    for i in 1..(n-1) { filtered.push(spatial.adjust.median_center(errors[i-1..i+2])) }
+    filtered.push(errors[n-2])
+    let smooth = Vec.with_capacity<spatial.geometry.V3>(n)
+    for i in 0..n {
+        let sum = spatial.geometry.v(0.0,0.0,0.0)
+        let weight = 0.0f64
+        for k in 0..17u64 {
+            let j = std.num.clamp(i+k,8u64,n+7)-8
+            let x = k.to_f64()-8.0
+            let w = (-x*x/8.0).exp()
+            weight += w
+            sum = sum.add(filtered[j].scale(w))
+        }
+        smooth.push(sum.scale(1.0/weight))
+    }
+    let tangent = [drift_tangent(smooth,i) for i in 0..n]
+    let stride = slots[1]-slots[0]
+    let result = Vec.with_capacity<spatial.geometry.V3>(change.len()+1)
+    for k in 0..(change.len()+1) {
+        let slot = std.num.clamp(k,slots[0],slots[n-1])
+        let i = std.num.min((slot-slots[0])/stride,n-2)
+        let t = (slot-slots[i]).to_f64()/stride.to_f64()
+        let s = t*t*(3.0-2.0*t)
+        let v = smooth[i].scale(1.0-s).add(smooth[i+1].scale(s))
+                  .add(tangent[i].scale(t*(1.0-t)*(1.0-t))).sub(tangent[i+1].scale(t*t*(1.0-t)))
+        if v.norm() > bound || (k > 0 && v.sub(result[k-1]).norm() > change[k-1]) { return .None }
+        result.push(v)
+    }
+    .Some(move result)
+}
+
+priv fn section_correct(a: Control, mut status: SectionControl, mut centers: [spatial.geometry.V3],
+                        mut rotations: [spatial.geometry.M3]) {
+    let n = a.slots.len()
+    if n < 16 { return }
+    for e in status.links { if e.pairs.len() < 8 { return } }
+    let stride = a.slots[1]-a.slots[0]
+    if a.slots[0] >= stride || centers.len()-1-a.slots[n-1] >= stride { return }
+    for j in 1..n { if a.slots[j]-a.slots[j-1] != stride { return } }
+    let spacing = [a.views[j].center().sub(a.views[j-1].center()).norm() for j in 1..n]
+    let steps = [0.05*centers[j].sub(centers[j-1]).norm() for j in 1..centers.len()]
+    let limit = 0.25*spatial.adjust.percentile(spacing,0.5)
+    let errors = [a.views[j].center().sub(centers[a.slots[j]]) for j in 0..n]
+    let shifts = section_drift(a.slots,errors,steps,limit)
+    status.center_drift = .Some(shifts.is_some())
+    if shifts is .Some(dx) {
+        for i in 0..centers.len() { centers[i] = centers[i].add(dx[i]) }
+    }
+    let delta = [spatial.geometry.log_rotation(a.views[j].r.transpose().mul(rotations[a.slots[j]])) for j in 0..n]
+    let max_turn = Vec.filled(steps.len(),0.01*std.f64.PI/180.0)
+    let turns = section_drift(a.slots,delta,max_turn,0.25*std.f64.PI/180.0)
+    status.rotation_drift = .Some(turns.is_some())
+    if turns is .Some(dw) {
+        for i in 0..rotations.len() {
+            rotations[i] = rotations[i].mul(spatial.geometry.exp_rotation(dw[i]).transpose())
+        }
+    }
+}
+
+// The proper polar factor is the nearest orthogonal matrix to a weighted
+// sum of rotations. Mandatory overlaps already bound the angular spread.
+priv fn section_rotation(sum: spatial.geometry.M3) -> spatial.geometry.M3 fails { Invalid } {
+    let r = sum
+    for pass in 0..6u64 {
+        let .Some(inverse) = r.inverse() else { fail Invalid { message:"Singular overlap orientation" } }
+        r = r.add(inverse.transpose()).scale(0.5)
+    }
+    require(spatial.geometry.valid_rotation(r),"Ambiguous orientation in overlap")?
+    r
+}
+
+priv fn section_blend(local: [Section], fit: [spatial.adjust.Similarity], anchors: Option<Control>,
+                      mut controls: [SectionControl]) -> Vec<spatial.geometry.Pose> fails { Invalid } {
+    let n = local.len()
+    let count = local[n-1].start+local[n-1].views.len()
+    let weights = Vec.filled(count,0.0f64)
+    let centers = Vec.filled(count,spatial.geometry.v(0.0,0.0,0.0))
+    let rotations = Vec.filled(count,spatial.geometry.identity().scale(0.0))
+    for i in 0..n {
+        let part = local[i]
+        let end = part.start+part.views.len()
+        let prev = if i == 0 { 0u64 } else { local[i-1].start+local[i-1].views.len()-part.start }
+        let next = if i+1 == n { end } else { local[i+1].start }
+        for k in part.start..end {
+            let j = k-part.start
+            let view = part.views[j]
+            let w = 1.0f64
+            if j < prev { w *= j.to_f64()/(prev-1).to_f64() }
+            if k >= next { w *= (end-1-k).to_f64()/(end-next-1).to_f64() }
+            w = w*w*(3.0-2.0*w)
+            weights[k] += w
+            centers[k] = centers[k].add(fit[i].apply(view.center()).scale(w))
+            rotations[k] = rotations[k].add(view.r.mul(fit[i].q.transpose()).scale(w))
+        }
+    }
+    for k in 0..count {
+        require(weights[k] > 0.0,"Unobserved pose in section graph")?
+        centers[k] = centers[k].scale(1.0/weights[k])
+        rotations[k] = section_rotation(rotations[k].scale(1.0/weights[k]))?
+    }
+    if anchors is .Some(a) {
+        if controls[0].links.len() == n && n >= 2 {
+            section_correct(a,mut controls[0],mut centers,mut rotations)
+        }
+    }
+    let result = Vec.with_capacity<spatial.geometry.Pose>(count)
+    for i in 0..count {
+        let r = rotations[i]
+        require(centers[i].finite(),"Non-finite blended center")?
+        result.push(spatial.geometry.Pose { r,t:r.apply(centers[i]).scale(-1.0) })
+    }
+    move result
+}

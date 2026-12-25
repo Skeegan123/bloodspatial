@@ -1,0 +1,376 @@
+namespace spatial.storage
+
+/// Absolute prepared paths. An insertion supplies the parent capture and constraints JSON together.
+pub struct CaptureInput {
+    pub rig: str, pub images: str, pub video: str
+    pub old: str, pub previous: str
+}
+
+/// Every mode checks stored identities and masks. Full also verifies any linked source video.
+@derive(Copy, std.Eq)
+pub enum Check { Offline, Images, Full }
+
+@derive(std.Json, std.Eq)
+priv struct RigFrame { name: str, images: Vec<str>, masks: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct PreparedRig {
+    width: u64, height: u64, layout: str = "separate"
+    sensors: Vec<Map<str,std.json.Value>>, frames: Vec<RigFrame>
+}
+
+@derive(std.Json)
+priv struct SavedCapture {
+    spec: PreparedRig, images: str, hashes: Map<str,str>
+    lenses: Vec<Vec<LensSample>>, video: Option<str>
+}
+
+priv fn simple_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c < 32 || c == '/' || c == '\\' || c == ':' { return false }
+    }
+    true
+}
+
+priv fn validate_rig(rig: PreparedRig) fails { Invalid } {
+    require(rig.width >= 32 && rig.width <= 65535 && rig.height >= 32 && rig.height <= 65535,
+            "Expected lens dimensions between 32 and 65535")?
+    let count = rig.sensors.len()
+    require(count > 0 && count <= 65535/rig.width && count*rig.width*rig.height <= 33554432,
+            "Frame exceeds the combined pixel limit")?
+    for sensor in rig.sensors {
+        let .Some(model) = sensor.get_view("model") else { fail Invalid { message:"Missing sensor model" } }
+        require(model.is_str(), "Expected a sensor model")?
+    }
+    require(rig.layout == "separate", "Prepare separate lens images for a spatial project")?
+    require(rig.frames.len() >= 2, "Expected at least two rig positions")?
+    let names = Set.new<str>()
+    let files = Set.new<str>()
+    for frame in rig.frames {
+        require(!frame.name.is_empty() && names.insert(frame.name.clone()), "Expected unique frame names")?
+        require(frame.images.len() == count && (frame.masks.is_empty() || frame.masks.len() == count),
+                "Expected one image per lens and optionally a mask for each lens")?
+        for name in frame.images {
+            require(simple_name(name) && files.insert(name.clone()), "Expected unique image filenames")?
+        }
+        for name in frame.masks { require(simple_name(name), "Expected a simple mask filename")? }
+    }
+}
+
+priv fn same_parameter(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.as_i64() is .Some(x) { if b.as_i64() is .Some(y) { return x == y } }
+    if a.as_f64() is .Some(x) { return b.as_f64() == .Some(x) }
+    if !a.is_array() || !b.is_array() || a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let .Some(x) = a.at_view(i) else { return false }
+        let .Some(y) = b.at_view(i) else { return false }
+        if !same_parameter(x,y) { return false }
+    }
+    true
+}
+
+priv fn same_sensors(a: Vec<Map<str,std.json.Value>>, b: Vec<Map<str,std.json.Value>>, expand: bool) -> bool
+fails { std.json.Bad } {
+    if a.len() != b.len() { return false }
+    // A published solver report expands omitted SensorSpec defaults.
+    let defaults = std.json.decode<Map<str,std.json.Value>>("""
+        {"fx":0,"fy":0,"xi":-1,"d":[],"f":0,"cx":0,"cy":0,"max_angle_deg":0,
+         "r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]}
+        """)?
+    for i in 0..a.len() {
+        let left = a[i].clone()
+        let right = b[i].clone()
+        if expand {
+            for key in defaults.keys_view() {
+                let .Some(value) = defaults.get_view(key) else { return false }
+                if !left.contains(key) { left.insert(key.clone(),value.to_owned()) }
+                if !right.contains(key) { right.insert(key.clone(),value.to_owned()) }
+            }
+        }
+        if left.len() != right.len() { return false }
+        for key in left.keys_view() {
+            let .Some(x) = left.get_view(key) else { return false }
+            let .Some(y) = right.get_view(key) else { return false }
+            if !same_parameter(x,y) { return false }
+        }
+    }
+    true
+}
+
+pub fn compatible_report(header: str, spec: str) fails { std.json.Bad, Invalid } {
+    let rig = std.json.decode<PreparedRig>(spec)?
+    validate_rig(rig)?
+    let report = std.json.Cursor.new(header)
+    let views = report.field("views")?.decode<Vec<RigFrame>>()?
+    let sensors = report.field("sensors")?.decode<Vec<Map<str,std.json.Value>>>()?
+    require(report.field("layout")?.as_str()? == rig.layout && report.field("height")?.as_u64()? == rig.height &&
+            report.field("width")?.as_u64()? == rig.width*rig.sensors.len() && views == rig.frames &&
+            same_sensors(sensors,rig.sensors,true)?, "Saved run differs from rig calibration, order or mask names")?
+}
+
+priv fn disjoint_images(root: str, images: str) fails { Invalid } {
+    let host = std.path.host_flavor()
+    require(std.path.is_abs_in(host,images) && std.path.normalize(images) == images && !images.contains("\0") &&
+            root != images && !std.path.is_under_in(host,images,root) && !std.path.is_under_in(host,root,images),
+            "Keep the prepared images outside the project")?
+}
+
+priv fn image_hash(images: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let path = std.path.join(images,name)
+    let info = std.sys.Fs.stat(path)?
+    require(info.kind == .File && info.len > 0 && info.len <= IMAGE_LIMIT, "Expected a regular image up to 256 MiB")?
+    file_hash(path)?
+}
+
+priv fn inspect_capture(root: str, cap: SavedCapture, masks: Map<str,str>, check: Check, images: str = "")
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    validate_rig(cap.spec)?
+    disjoint_images(root,cap.images)?
+    validate_lenses(cap.spec,cap.lenses)?
+    if check != .Offline { check_dir(images)? }
+    let checked = Set.new<str>()
+    let bound: u64 = 0
+    for i in 0..cap.lenses.len() {
+        require(cap.spec.frames[i].masks.is_empty(), "Store project masks in the constraints record")?
+        let masked = masks.contains(cap.lenses[i][0].id)
+        for sample in cap.lenses[i] {
+            let .Some(expected) = cap.hashes.get_view(sample.image) else {
+                fail Invalid { message:"Missing source image hash" }
+            }
+            require(valid_key(expected), "Invalid source image hash")?
+            if check != .Offline {
+                require(image_hash(images,sample.image)? == expected, "Source image changed: ${sample.image}")?
+            }
+            require(masks.contains(sample.id) == masked, "Incomplete frame masks")?
+            if masks.get_view(sample.id) is .Some(key) {
+                bound += 1
+                if checked.insert(key.to_owned()) {
+                    let _ = get_object("$root/masks",key,".png",IMAGE_LIMIT)?
+                }
+            }
+        }
+    }
+    require(bound == masks.len() && cap.hashes.len() == cap.spec.frames.len()*cap.spec.sensors.len(),
+            "Unbound mask or image hash")?
+    if cap.video is .Some(path) {
+        validate_video_path(path)?
+        require(cap.lenses[0][0].frame.is_some(), "Missing source video clocks")?
+        if check == .Full { require(video_samples(cap.spec,path)? == cap.lenses, "Source video or sample clocks changed")? }
+    }
+}
+
+pub fn check_capture(root: str, capture: str, constraints: str, check: Check)
+needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let _ = checked_images(root,capture,constraints,check)?
+}
+
+priv fn checked_images(root: str, capture: str, constraints: str, check: Check) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let cap = std.json.decode<SavedCapture>(capture)?
+    let images = if check == .Offline { "" } else { capture_images(root,digest(capture),cap.images)? }
+    inspect_capture(root,cap,std.json.decode<Map<str,str>>(constraints)?,check,images)?
+    move images
+}
+
+pub fn capture_ids(capture: str) -> Vec<Vec<str>> fails { std.json.Bad, Invalid } {
+    let cap = std.json.decode<SavedCapture>(capture)?
+    validate_rig(cap.spec)?
+    validate_lenses(cap.spec,cap.lenses)?
+    [[sample.id.clone() for sample in row] for row in cap.lenses]
+}
+
+priv fn inherited_frames(old: SavedCapture, rig: PreparedRig, rows: Vec<Vec<LensSample>>, hashes: Map<str,str>)
+-> Set<str> fails { std.json.Bad, Invalid } {
+    require(old.spec.width == rig.width && old.spec.height == rig.height && same_sensors(old.spec.sensors,rig.sensors,false)?,
+            "Insertion changed calibration")?
+    let inherited = Set.new<str>()
+    for row in old.lenses { let _ = inherited.insert(row[0].id.clone()) }
+    let slot: u64 = 0
+    for row in rows {
+        if !inherited.contains(row[0].id) { continue }
+        require(slot < old.lenses.len(), "Unexpected inherited frame")?
+        for j in 0..row.len() {
+            let before = old.lenses[slot][j]
+            require(before.id == row[j].id, "Insertion must preserve the existing lens IDs and order")?
+            require(before.pts == row[j].pts && before.time_base == row[j].time_base,
+                    "Insertion changed an existing source timestamp")?
+            require(old.hashes.lookup(before.image) == hashes.lookup(row[j].image), "Insertion changed existing pixels")?
+        }
+        slot += 1
+    }
+    require(slot == old.lenses.len() && slot < rows.len(), "Insertion must preserve the existing lens IDs and order")?
+    inherited
+}
+
+// Preserve preparation-specific fields and exact numbers. The masks now belong to the revision.
+priv fn capture_text(rig: str, images: str, hashes: Map<str,str>, rows: Vec<Vec<LensSample>>, video: Option<str>)
+-> str fails { std.json.Bad } {
+    let spec = std.json.Cursor.new(rig)
+    let doc = std.json.Writer.new()
+    doc.begin_object()
+    doc.field("images",images)
+    doc.field("video",video)
+    doc.field("hashes",hashes)
+    doc.field("lenses",rows)
+    doc.key("spec")
+    doc.begin_object()
+    while spec.next_field()? is .Some(field) {
+        if field.key_eq("frames") {
+            let frames = field.value
+            doc.key("frames")
+            doc.begin_array()
+            while frames.next_elem()? is .Some(frame) {
+                let values = frame.decode<Map<str,std.json.Value>>()?
+                let _ = values.remove("masks")
+                doc.value(values)
+            }
+            doc.end_array()
+        } else {
+            doc.field(field.key_str()?,field.value.decode<std.json.Value>()?)
+        }
+    }
+    doc.end_object()
+    doc.end_object()
+    doc.finish()
+}
+
+priv enum FrameHashes {
+    Ready(Vec<str>),
+    Unreadable { path: str, kind: std.sys.IoKind },
+    Rejected(str),
+}
+
+priv fn hash_frame(images: str, frame: RigFrame) -> FrameHashes needs { std.sys.Fs } {
+    let keys = Vec.new<str>()
+    for name in frame.images {
+        let key = image_hash(images,name) catch {
+            std.sys.IoError { path,kind } => return .Unreadable { path,kind },
+            Invalid { message } => return .Rejected(move message),
+        }
+        keys.push(move key)
+    }
+    .Ready(move keys)
+}
+
+priv fn import_hashes(images: str, mask_dir: str, frames: [RigFrame], lanes: u64) -> Map<str,str>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Invalid } {
+    let hashes = Map.new<str,str>()
+    let checked_masks = false
+    // One streaming block per worker. Consume all results in rig order,
+    // including the mask checks between frames, before reading source clocks.
+    let first = 0u64
+    while first < frames.len {
+        let end = std.num.min(first+lanes,frames.len)
+        let group = std.tasks.par_map(frames[first..end]) { frame => hash_frame(images,frame) }
+        for result in move group {
+            let frame = frames[first]
+            match move result {
+                .Unreadable { path,kind } => fail std.sys.IoError { path,kind },
+                .Rejected(message) => fail Invalid { message:move message },
+                .Ready(keys) => {
+                    let lens = 0u64
+                    for key in move keys {
+                        hashes.insert(frame.images[lens].clone(),move key)
+                        lens += 1
+                    }
+                },
+            }
+            if !frame.masks.is_empty() && !checked_masks { check_dir(mask_dir)?; checked_masks = true }
+            for name in frame.masks {
+                let info = std.sys.Fs.stat("$mask_dir/$name")?
+                require(info.kind == .File && info.len > 0 && info.len <= IMAGE_LIMIT, "Expected a regular mask up to 256 MiB")?
+            }
+            first += 1
+        }
+    }
+    move hashes
+}
+
+priv struct PendingMask { id: str, data: std.bytes.Bytes }
+
+priv fn mask_problem(data: [u8], width: u64, height: u64) -> Option<str> {
+    let _ = decode_mask(data,width,height) catch { Invalid { message } => return .Some(move message) }
+    .None
+}
+
+priv fn store_masks(folder: str, width: u64, height: u64, mut batch: Vec<PendingMask>, mut constraints: Map<str,str>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Invalid } {
+    if batch.is_empty() { return }
+    let errors = std.tasks.par_map(batch) { item => mask_problem(item.data,width,height) }
+    // Repeated keys are legal. Only the caller may create or verify objects.
+    for i in 0..batch.len() {
+        if errors[i] is .Some(message) { fail Invalid { message:message.clone() } }
+        let key = put_object(folder,batch[i].data,".png",IMAGE_LIMIT)?
+        constraints.insert(batch[i].id.clone(),move key)
+    }
+    batch.clear()
+}
+
+pub fn import_capture(root: str, input: CaptureInput) -> Imported
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    require(input.old.is_empty() == input.previous.is_empty(), "Expected parent capture and constraints together")?
+    let rig = input.rig
+    let images = input.images
+    let video = input.video
+    disjoint_images(root,images)?
+    check_dir(images)?
+    let bytes = read_file(rig,META_LIMIT)?
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Invalid { message:"Expected UTF-8 rig" } }
+    let spec = std.json.decode<PreparedRig>(text)?
+    validate_rig(spec)?
+    let mask_dir = "$images/masks"
+    let lanes = std.num.min(8u64,std.num.max(1u64,std.tasks.Tasks.width()))
+    let hashes = import_hashes(images,mask_dir,spec.frames,lanes)?
+    let parent = std.path.parent(rig) catch { NotFound { .. } => fail Invalid { message:"Expected rig path" } }
+    let rows = source_samples(spec,"$parent/source-frames.json",video)?
+    validate_lenses(spec,rows)?
+    let source: Option<str> = if video.is_empty() { .None } else { .Some(video.clone()) }
+    let constraints = Map.new<str,str>()
+    let inherited = Set.new<str>()
+    if !input.old.is_empty() {
+        let base = std.json.decode<SavedCapture>(input.old)?
+        constraints = std.json.decode<Map<str,str>>(input.previous)?
+        inspect_capture(root,base,constraints,.Offline)?
+        inherited = inherited_frames(base,spec,rows,hashes)?
+        if source.is_none() { source = base.video.clone() }
+    }
+    // At most 8 Mi pixels per group, or one larger lens. Group only small
+    // encoded buffers by allocated capacity, independent of earlier stat sizes.
+    let width = spec.width
+    let height = spec.height
+    let limit = std.num.min(lanes,std.num.max(1u64,8388608/(width*height)))
+    let batch = Vec.new<PendingMask>()
+    let folder = "$root/masks"
+    for i in 0..rows.len() {
+        if inherited.contains(rows[i][0].id) { continue }
+        let names = spec.frames[i].masks
+        for j in 0..names.len() {
+            // A later read failure must not hide an earlier decode or write failure.
+            let data = read_file("$mask_dir/${names[j]}",IMAGE_LIMIT) catch {
+                std.sys.IoError { path,kind } => {
+                    store_masks(folder,width,height,mut batch,mut constraints)?
+                    fail std.sys.IoError { path,kind }
+                },
+                Invalid { message } => {
+                    store_masks(folder,width,height,mut batch,mut constraints)?
+                    fail Invalid { message:move message }
+                },
+            }
+            if data.cap() > 1048576 || limit == 1 {
+                store_masks(folder,width,height,mut batch,mut constraints)?
+                let _ = decode_mask(data,width,height)?
+                constraints.insert(rows[i][j].id.clone(),put_object(folder,data,".png",IMAGE_LIMIT)?)
+                continue
+            }
+            batch.push(PendingMask { id:rows[i][j].id.clone(),data:move data })
+            if batch.len() == limit { store_masks(folder,width,height,mut batch,mut constraints)? }
+        }
+    }
+    store_masks(folder,width,height,mut batch,mut constraints)?
+    Imported {
+        capture:capture_text(text,images,hashes,rows,source)?, constraints:std.json.encode(constraints),
+        spec:move text, added:rows.len()-inherited.len(), rig_sha256:digest(bytes)
+    }
+}

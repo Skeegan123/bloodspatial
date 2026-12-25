@@ -1,0 +1,108 @@
+namespace spatial.walk
+
+// Match the frozen sampling sequence (PCG64 seed 871). The high half
+// gives the interval index, rejecting the short tail to avoid modulo bias.
+priv fn track_index_sample(mut rng: Pcg64, count: u64) -> u64 {
+    let threshold = 4294967296u64%count
+    loop {
+        let word = pcg32(mut rng).to_u64()*count
+        if (word & 4294967295) >= threshold { return word >> 32 }
+    }
+}
+
+priv fn track_shuffle(mut rows: [u64], count: u64, mut rng: Pcg64) {
+    for k in 0..std.num.min(count,rows.len()-1) {
+        let i = rows.len()-1-k
+        let j = track_index_sample(mut rng,i+1)
+        let u = rows[j]
+        rows[j] = rows[i]
+        rows[i] = u
+    }
+}
+
+priv fn track_sample_ids(n: u64, count: u64) -> Vec<u64> {
+    let rng = Pcg64 { hi:7944529202918854353, lo:16698841217084688764, inc_hi:66129272178407523, inc_lo:8992158677836500227 }
+    if n > 10000 && count > n/50 {
+        let rows = [i for i in 0..n]
+        track_shuffle(mut rows,count,mut rng)
+        return rows.slice(n-count,n)
+    }
+    let seen = Set.new<u64>()
+    let rows = Vec.with_capacity<u64>(count)
+    for i in (n-count)..n {
+        let id = track_index_sample(mut rng,i+1)
+        if !seen.insert(id) {
+            let _ = seen.insert(i)
+            rows.push(i)
+        } else { rows.push(id) }
+    }
+    track_shuffle(mut rows,count,mut rng)
+    move rows
+}
+
+@derive(Copy)
+priv struct TrackWinner {
+    best: f32 = -1.0, next: f32 = -1.0, index: u64 = 0, runner: u64 = 0
+}
+
+priv fn track_score(mut hit: TrackWinner, index: u64, score: f32) {
+    if score > hit.best {
+        hit.runner = hit.index
+        hit.next = hit.best
+        hit.index = index
+        hit.best = score
+    } else if score > hit.next {
+        hit.next = score
+        hit.runner = index
+    }
+}
+
+@derive(Copy)
+priv struct TrackWord { first: u64, second: u64 }
+
+priv fn track_labels(rows: [f32], centers: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
+    let n = rows.len()/128
+    let k = centers.len()/128
+    let starts = [i*2048 for i in 0..((n+2047)/2048)]
+    let chunks = std.tasks.par_map_dynamic(starts,1) { first =>
+        let count = std.num.min(n-first,2048u64)
+        let scores = Vec.filled(k*count,0.0f32)
+        let votes = Vec.with_capacity<TrackWord>(count)
+        if track_scores(rows[first*128..(first+count)*128],centers,mut scores) {
+            for i in 0..count {
+                let hit = TrackWinner {}
+                for j in 0..k { track_score(mut hit,j,scores[i*k+j]) }
+                votes.push(TrackWord {first:hit.index,second:hit.runner})
+            }
+        }
+        move votes
+    }
+    let labels = Vec.with_capacity<TrackWord>(n)
+    for batch in move chunks { labels.append_move(move batch) }
+    require(labels.len() == n,"Invalid visual vocabulary dimensions")?
+    move labels
+}
+
+priv fn track_words(features: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
+    let n = features.len()/128
+    let k = std.num.clamp(n/256,2u64,4096u64)
+    let centers = {
+        let ids = track_sample_ids(n,std.num.min(n,k*16))
+        let sample = track_gather(features,ids)
+        let centers = track_gather(features,ids[..k])
+        for _ in 0..3u64 {
+            let labels = track_labels(sample,centers)?
+            let totals = Vec.filled(k*128,0.0f32)
+            for i in 0..ids.len() { track_add(mut totals[labels[i].first*128..],sample[i*128..]) }
+            for i in 0..k {
+                let j = i*128
+                if track_dot(totals[j..],totals[j..]) > 0.0 {
+                    track_normalize(mut totals[j..])
+                    track_copy(mut centers[j..],totals[j..])
+                }
+            }
+        }
+        move centers
+    }
+    track_labels(features,centers)?
+}

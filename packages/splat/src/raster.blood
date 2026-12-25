@@ -1,0 +1,172 @@
+namespace spatial.splat
+
+pub struct Raster {
+    pub rgb: Vec<f32>, pub gradient: Vec<f32>
+}
+
+pub fn buffers(t: Tiles, train: bool) -> Raster {
+    Raster { rgb:Vec.filled(3*t.width*t.height,0.0f32),
+        gradient:Vec.filled(if train { STRIDE*t.indices.len() } else { 0 },0.0f32) }
+}
+
+priv fn triple(a: [f32], j: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(a[j].to_f64(),a[j+1].to_f64(),a[j+2].to_f64())
+}
+
+@derive(Copy)
+pub enum Loss { Squared, Charbonnier, Structural }
+
+priv fn robust(e: f64) -> f64 { e/(e*e+0.0016).sqrt() }
+
+/// Composite on black, optionally differentiating half squared error.
+pub fn raster(t: Tiles, target: [f32], train: bool) -> Raster fails { Invalid } {
+    let evidence = Vec.new<f32>()
+    composite(t,target,train,.Squared,mut evidence)?
+}
+
+/// Differentiate the selected RGB objective per channel. Charbonnier
+/// uses sqrt(error² + 0.04²) on unit intensity values.
+pub fn raster_with_loss(t: Tiles, target: [f32], loss: Loss) -> Raster fails { Invalid } {
+    let evidence = Vec.new<f32>()
+    composite(t,target,true,loss,mut evidence)?
+}
+
+// Subtracting the composited prefix gives the entire attenuated suffix
+// in a second traversal without a per-pixel contributor list.
+pub fn composite(t: Tiles, target: [f32], train: bool, loss: Loss, mut evidence: [f32]) -> Raster fails { Invalid } {
+    composite_ranges(t,target,train,loss,[],mut evidence)?
+}
+
+/// Charge opacity in free space before a measured range. Range and depth
+/// order are fixed for one derivative step. A 5% tolerance protects
+/// finite footprints and small triangulation errors.
+priv fn occlusion(depth: f64, measured: f64, surface: bool = true) -> f64 {
+    if measured <= 0.0 { return 0.0 }
+    if !surface { return 2.0*std.num.clamp((0.95-depth/measured)/0.15,0.0,1.0) }
+    // A measured surface can hide valid layers behind it. Charge a
+    // small cost only to their visible mass. A miss pays the same
+    // surcharge so removing the back layer cannot beat covering a ray.
+    let ratio = depth/measured
+    2.0*std.num.clamp((0.95-ratio)/0.15,0.0,1.0)+
+        0.12*std.num.clamp((ratio-1.10)/0.20,0.0,1.0)
+}
+
+/// Use the original free-space penalty by default. Surface mode
+/// prices visible mass behind the recorded distance,
+/// encourages coverage and enables signed density evidence. With
+/// surface disabled, measured rays only penalize free-space violations.
+pub fn composite_ranges(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
+                        mut evidence: [f32], surface: bool = false) -> Raster fails { Invalid } {
+    if ranges.len != 0 && ranges.len != t.width*t.height { fail Invalid { message:"Invalid range grid" } }
+    if target.len != 4*t.width*t.height { fail Invalid { message:"Expected an RGB and validity tuple per pixel" } }
+    if train && loss is .Structural {
+        let predicted = paint(t,target,false,.Squared,[],[],mut evidence,surface)?
+        let extra = structure(predicted.rgb,target,t.width,t.height)
+        return paint(t,target,true,loss,extra,ranges,mut evidence,surface)?
+    }
+    paint(t,target,train,loss,[],ranges,mut evidence,surface)?
+}
+
+priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ranges: [f32],
+              mut evidence: [f32], surface: bool) -> Raster fails { Invalid } {
+    let out = buffers(t,train)
+    let collect = train && evidence.len != 0
+    let stats = Vec.filled(if collect { t.visible.len()*2 } else { 0u64 },0.0f32)
+    let nx = (t.width+TILE-1)/TILE
+    for y in 0..t.height {
+        for x in 0..t.width {
+            let pixel = y*t.width+x
+            if target[4*pixel+3] == 0.0 { continue }
+            let tile_id = (y/TILE)*nx+x/TILE
+            let final_rgb = spatial.geometry.v(0.0,0.0,0.0)
+            let error = final_rgb
+            let energy = 0.0f64
+            let measured = if ranges.len != 0 { ranges[pixel].to_f64() } else { 0.0 }
+            let cost = 0.0f64
+            let passes = if train { 2u64 } else { 1u64 }
+            for pass in 0..passes {
+                let trans = 1.0f64
+                let penalty = 0.0f64
+                let prefix = spatial.geometry.v(0.0,0.0,0.0)
+                for j in t.offsets[tile_id].to_u64()..t.offsets[tile_id+1].to_u64() {
+                    if trans < 0.0001 { break }
+                    let k = STRIDE*t.indices[j].to_u64()
+                    let dx = x.to_f64()+0.5-t.screen[k].to_f64()
+                    let dy = y.to_f64()+0.5-t.screen[k+1].to_f64()
+                    let u = t.screen[k+2].to_f64()*dx+t.screen[k+3].to_f64()*dy
+                    let v = t.screen[k+3].to_f64()*dx+t.screen[k+4].to_f64()*dy
+                    let distance = u*dx+v*dy
+                    if distance > 9.0 { continue }
+                    let opacity = t.screen[k+5].to_f64()
+                    let alpha = opacity*(-0.5*distance).exp()
+                    let weight = trans*alpha
+                    let color = triple(t.screen,k+6)
+                    prefix = prefix.add(color.scale(weight))
+                    let price = if measured > 0.0 { occlusion(t.visible[t.indices[j].to_u64()].depth,measured,surface) } else { 0.0 }
+                    penalty += weight*price
+                    if pass == 1 {
+                        if collect {
+                            let id = 2*t.indices[j].to_u64()
+                            // Test only visible two-sigma cores in measured
+                            // free space. This vote never changes a gradient.
+                            let vote = if surface && price > 0.6 && distance <= 4.0 && weight >= 0.005 {
+                                energy-0.5*(price-0.6)
+                            } else { energy }
+                            stats[id] += (weight*vote).to_f32()
+                            stats[id+1] = stats[id+1].max(weight.to_f32())
+                        }
+                        let d = error.dot(color.scale(trans).sub(final_rgb.sub(prefix).scale(1.0/(1.0-alpha))))*alpha
+                        if ranges.len != 0 {
+                            d += alpha*(trans*price-(cost-penalty)/(1.0-alpha))
+                        }
+                        let g = [d*u,d*v,0.5*d*u*u,d*u*v,0.5*d*v*v,d*(1.0-opacity),
+                                 weight*error.x,weight*error.y,weight*error.z]
+                        for c in 0..STRIDE { out.gradient[j*STRIDE+c] += g[c].to_f32() }
+                    }
+                    trans *= 1.0-alpha
+                }
+                if pass == 0 {
+                    let terminal = if !surface { 0.12 } else if measured > 0.0 { 0.36 } else { 0.24 }
+                    cost = penalty+terminal*trans
+                    final_rgb = prefix
+                    error = prefix.sub(triple(target,4*pixel))
+                    if collect { energy = error.dot(error).min(0.27) }
+                    if train && !(loss is .Squared) {
+                        error = spatial.geometry.v(robust(error.x),robust(error.y),robust(error.z))
+                        if loss is .Structural { error = error.add(triple(extra,3*pixel)) }
+                    }
+                }
+            }
+            for c in 0..3u64 { out.rgb[3*pixel+c] = final_rgb.at(c).to_f32() }
+        }
+    }
+    if collect {
+        for i in 0..t.visible.len() {
+            let j = 4*t.visible[i].id
+            if j+3 >= evidence.len { fail Invalid { message:"Missing density slot" } }
+            let peak = stats[2*i+1]
+            let v = t.visible[i]
+            let tiles = (v.right-v.left)*(v.bottom-v.top)
+            let k = STRIDE*i
+            let det = t.screen[k+2]*t.screen[k+4]-t.screen[k+3]*t.screen[k+3]
+            let residual = stats[2*i]
+            if surface && ranges.len != 0 && residual < 0.0 {
+                // Even a wide or unresolved footprint can violate clearance.
+                // Exact fractions count up to 500 negative observations.
+                // They can never supply a whole resolved hit toward a split.
+                let strength = (-residual/tiles.to_f32()).sqrt()
+                evidence[j] -= strength
+                let hits = evidence[j+2]
+                if strength > 0.005 && hits-hits.floor() < 500.0f32/512.0 {
+                    evidence[j+2] += 1.0f32/512.0
+                }
+            } else if tiles <= 128 && det <= 1.0 {
+                evidence[j] += (residual/tiles.to_f32()).sqrt()
+                if peak > 0.0001 { evidence[j+2] += 1.0 }
+            }
+            evidence[j+1] = evidence[j+1].max(peak)
+            evidence[j+3] += 1.0
+        }
+    }
+    move out
+}

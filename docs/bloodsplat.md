@@ -1,0 +1,947 @@
+# BloodSplat
+
+Train a 3D Gaussian scene from a solved BloodSpatial rig project. BloodSplat
+fits colored, oriented ellipsoids to the original lens photographs.
+It reads one immutable revision, writes a separate directory and runs without
+Python or an external trainer.
+
+## Train, inspect and replay
+
+Build with [Blood 0.0.22](../README.md#build). Choose a solved project with
+available prepared photographs. A [localized project](project-storage.md)
+also works after the originals move. Pick a fresh output directory with an
+existing parent outside the project and the image directory.
+
+~~~sh
+blood build --release --opt 3 --lto full bsplat.main -o bin/bsplat
+scene="$HOME/BloodSpatial/Projects/scene"
+out="$HOME/BloodSpatial/Projects/scene-splat"
+bin/bsplat train "$scene" "$out"
+bin/bsplat render "$scene" "$out-replay" --model "$out/model.ply"
+~~~
+
+To try finer local spacing, train again in a new directory with
+`bin/bsplat train "$scene" "$out-detail" --detail`. Compare the same
+held-out views side by side. Sparse regions can lose coverage with smaller
+ellipsoids, even when overall image quality improves.
+
+For a fit that uses measured distances, start with `--detail --geometry`.
+It keeps the established fit and reduced total training time on the
+house benchmark. Try `--detail --geometry --surface` in a
+separate directory if haze in front of walls or holes along the route
+are a problem. Check fine detail and plain walls before choosing a model.
+In the [house comparison](#house-comparison), the extra constraints
+reduced foreground opacity but cost 0.21 dB on interleaved images.
+
+For a quick visual check, open `initial/4-0.png` and `final/4-0.png` from
+the training directory. These show the same held-out camera before and after
+training. Its other lens is `4-1.png`. Filenames use zero-based project slots
+and lens indices. Black in a preview can mean either a rejected pixel or no
+coverage. White in the corresponding `masks/` PNG marks the pixels scored.
+Previews and models may contain private information.
+
+The two snapshots are `initial.ply` and `model.ply`. Either works with
+`render`, which puts the replay in `final/` and scores the same held-out
+views. Use the same revision, size, split, cap and backend to reproduce a render.
+Leave `--detail`, `--geometry` and `--surface` off the render command.
+The trained PLY is published only after all final images are written and
+scored. **Only a directory with a complete `run.json` is a finished run.**
+A stopped run can leave partial images, a private staging file or even
+`model.ply` if publication finished just before the interruption. Inspect
+the directory and use a fresh output path for the next attempt.
+
+## Adaptive training
+
+Use `--limit` to choose how many landmarks seed the fit. Set
+`--max-splats` above that count to let training add Gaussians where
+photographs show persistent errors. The cap is an upper bound. A short
+run or a scene with little supported error may finish below it.
+Omitting the option keeps the original fixed-count fit.
+
+For a long run on 1,024-pixel or larger lens images, use a fresh output
+directory and pin the solved revision. Change `rev` to match your project.
+
+~~~sh
+rev=0
+fit="$HOME/BloodSpatial/Projects/scene-adaptive"
+bin/bsplat train "$scene" "$fit" --revision "$rev" --backend metal \
+  --detail --steps 15000 --size 1024 --limit 129601 --max-splats 1000000 \
+  --holdout 8 --offset 4 --seed 3571 --memory-mib 3072 --output-mib 1024
+bin/bsplat render "$scene" "$fit-replay" --model "$fit/model.ply" \
+  --revision "$rev" --backend metal --size 1024 --max-splats 1000000 \
+  --holdout 8 --offset 4 --memory-mib 3072 --output-mib 1024
+~~~
+
+Pass the same cap on replay so the reader admits the trained model
+and uses the same tile budget. Without a cap the reader accepts up to
+the number of initial seeds selected by `--limit`. The PLY layout is
+unchanged. It stores a scene for rendering, without optimizer history.
+
+The following rules also apply to `--geometry`. Adding `--surface`
+lets [visibility affect split and recycling decisions](#growth-with-geometry).
+
+* The first decision follows step 500. Later decisions are 100 steps
+  apart. Reserve the last quarter of the run, up to 2,500 steps, for
+  fitting without further splits. The default 256-step run has no
+  density changes even with a larger cap.
+* Each valid training pixel votes for the Gaussians that contributed
+  to its color. Weight the squared RGB error, clipped at 0.27, by
+  transmittance times alpha. For each view take the square root of
+  this sum divided by the number of bounding-box tiles. A projection
+  over 128 tiles contributes no error score. This keeps a near-camera
+  footprint from winning on size alone.
+* Suppress split votes below one square pixel in the product of the two
+  filtered screen standard deviations. In the accepted footprint range,
+  count a training visit if its peak compositing weight exceeds 0.0001.
+  Rank the accumulated scores divided by the square root of that
+  count, breaking ties by slot. Require at least two such visits, peak
+  weight of 0.01, opacity of 0.05, accumulated error score above 0.0001
+  and at least 300 steps of age. Use up to 5% more slots per round,
+  rounded up and clamped to the cap.
+* Reuse up to 2% of existing slots per round, including at the cap.
+  Require two epochs of age, eight projections and a decaying peak
+  weight below 0.005. Either opacity must also be below 0.005 or the
+  decaying peak below 0.001. The peak has a one-epoch half-life. A
+  replacement needs a qualifying split parent. Projections with no
+  visible contribution count toward the eight, including occluded ones.
+* Place two children symmetrically along the longest rotated axis.
+  Multiply its standard deviation by 0.70 and offset each center by
+  √(1 − 0.70²) times the old standard deviation to preserve variance on
+  that axis. Multiply the other two widths by 0.85 and set each child's
+  opacity to `1 − (1 − α)^0.76` for parent opacity α. This reduces
+  opacity proportionally less on already opaque surfaces.
+  Each generation inherits 70% of its parent's reference radius for
+  center updates and scale bounds, with a numerical lower bound. Reset
+  Adam only for the two children. All other slots keep their moments
+  and update clocks.
+
+The progress log reports the active count after each decision. In
+`run.json`, `initial_active` and `active` count vertices in each snapshot.
+`training[].active` counts the Gaussians used for that step. Each
+`density` row gives the step, count before the decision, eligible parents,
+weak slots, splits, recycled slots and resulting count. The increase
+equals `split - recycled`. Only the training pool supplies these scores.
+
+## Geometry constraints
+
+Use `--geometry` to discourage foreground haze and limit drift away from
+planes supported by neighboring landmarks. Add `--surface` to restrict
+how hints cross edges, penalize visible layers behind a measured surface
+and put more weight on coverage. Both modes work with fixed counts or
+adaptive growth, with or without `--detail`. For a matched comparison
+change only the destination and the extra flag. The renderer applies
+no extra filtering.
+
+Each seed starts in the solved coordinate system. A landmark supports
+the fit if two reliable training observations have at least 1.5° of
+parallax away from parallel or antiparallel. Compare the first reliable
+observation with later ones. Reliability requires an angular residual
+at most 0.18°. Ranges are radial distances from the individual lens in
+scene units. The trainer keeps up to 16 measurements per supported
+seed, sampled across the track in order. It requires at least three
+supported landmarks.
+
+* Fit a plane to up to 16 nearby supported points within six initial
+  radii. Reject neighborhoods with fewer than seven points, line-like
+  or volumetric covariance, or a plane more than one radius from the
+  seed. A reliable plane sets the center and orientation. Thickness
+  starts at 25% of the seed radius and cannot exceed half the current
+  generation's reference radius. Adam can rotate within that plane.
+  In units of the initial major radius, the normal displacement limit
+  is the local RMS plane residual clamped to 0.12–0.45. Lateral
+  displacement is bounded at 3.5 radii. Planar seeds use 30% of the
+  usual center step.
+* With no reliable plane, use the ordinary center, scale and rotation
+  updates. This lets the optimizer fill regions with few features,
+  such as plain walls and ceilings. Both groups receive the visibility
+  and coverage terms. Each split carries the parent's support to both
+  children, including when a child reuses a weak slot.
+
+### Where range hints apply
+
+Only training observations provide range hints. Convert the packed
+measurement to local lens coordinates and scale it to the training
+grid. Masked or invalid centers supply no hint. In both modes, masked
+pixels contribute no training loss.
+
+**With `--geometry` alone**, spread each measurement over a square of
+radius `floor(size / 384)` pixels, clipped at the image boundary. At
+1,024 pixels this covers up to 5 × 5 pixels. The shortest range wins
+where squares overlap, even at another measurement's center. A square
+can extend across a mask or a color edge.
+
+**With `--geometry --surface`**, keep the nearest measurement at each
+pixel. The maximum radius is `min(5, floor(size / 192))`. Below 192
+pixels on the long edge, a measurement covers just its own pixel.
+At 1,024 pixels it can cover up to 11 × 11 pixels. For a nonzero
+radius the trainer requires a usable local projection derivative and
+a fitted projection inside the grid within 1.5 pixels per axis of the
+observation.
+
+Each pixel in the rectangle between a measurement and a candidate
+neighbor must be valid and within 0.08 of the center color per channel
+on the unit scale. Where a pixel has another measured range, the
+smaller range must be at least 90% of the larger. This prevents a hint
+from crossing a mask or a color edge to reach a similar patch beyond
+it. Discard the whole hint if the fitted projection falls outside the
+connected region.
+
+The radial bound shortens with distance from the measured pixel.
+For each pixel step along an axis, subtract a fraction of the original
+range equal to twice the local radians per pixel along that axis,
+rounded up to the next multiple of 1/4,096. Use the shortest overlapping
+bound. An accepted center keeps its measured range.
+
+### Visibility loss
+
+At a pixel with bound R, let r = z/R for a layer at radial lens
+distance z. Multiply each penalty below by the layer's visible weight
+(incoming transmittance times alpha). A fully hidden layer adds no cost.
+
+Both modes charge `2 × clamp((0.95 − r) / 0.15, 0, 1)` for visible
+opacity in front of the bound. Only `--surface` adds a penalty behind
+it, `0.12 × clamp((r − 1.10) / 0.20, 0, 1)`. Without a bound, omit
+both layer penalties.
+
+Each valid training pixel also pays for the final transmittance left
+after compositing. Multiply it by the corresponding weight below.
+
+| Weight in `run.json` | `--geometry` | `--geometry --surface` |
+| --- | ---: | ---: |
+| No bound (`uncovered_weight`) | 0.12 | 0.24 |
+| Bound present (`measured_uncovered_weight`) | 0.12 | 0.36 |
+
+The extra 0.12 on measured pixels in surface mode keeps an empty ray
+more costly than a visible layer behind the surface. The derivative
+holds layer order and ranges fixed and accounts for attenuation of
+all later layers and the remaining background.
+
+### Growth with geometry
+
+With `--geometry` alone, growth still uses ordinary image error.
+During adaptive training with `--surface`, visible opacity in front of
+a measured surface can count against splitting a Gaussian. A pixel must lie
+within two standard deviations of its center, have visible weight
+at least 0.005 and incur a foreground penalty above 0.6 before
+weighting. Subtract half the excess over 0.6 from the clipped RGB
+error before weighting the split vote. This adjustment affects
+growth decisions only.
+
+For a negative sum S, the view contributes `−sqrt(|S| / tile_count)`
+even for broad or unresolved footprints. Count scores below −0.005
+in the ranking denominator alongside positive visits. A dispute
+requires a window score below −0.01, a peak weight of at least 0.005
+and more such negative views than one photograph could supply across
+the epochs in that window.
+
+Each dispute adds one to a decaying count. At 1.5 or above, the
+Gaussian cannot split. If the count exceeds 2 after a dispute, the
+trainer can replace the Gaussian once it has aged 400 steps and been
+projected at least eight times. Both opacity and decaying peak weight
+must be below 0.20. Ordinary stale slots have priority. The same growth
+and recycling caps apply.
+
+### Read the geometry diagnostics
+
+For a geometry fit, `run.json` records `surface` and `geometry_policy`.
+The established mode reports `nearest_v1` with `range_filter` set to
+`nearest_square`. Adding `--surface` selects `surface_v1` and
+`connected_rgb`. The `range_radius` is the maximum reach in pixels.
+
+| Field in `run.json` | Meaning |
+| --- | --- |
+| `supported_seeds` | Landmarks that passed the training parallax check. |
+| `planar_seeds` | Locations with a usable local plane, including those supported by neighbors. |
+| `measured_rays` | Selected training rays after initial projection checks, including unscheduled photographs. |
+| `accepted_scheduled_rays` | Rays retained on scheduled photographs after the center mask check and any additional surface checks. |
+| `range_samples_before_overlap` | Sum of accepted footprint sizes before merging overlaps. Repeated epochs do not multiply this count. |
+| `disputed_splat_windows` | Disputes across all growth windows. A slot can count more than once. |
+| `disputed_recycled` | Slots replaced under the additional dispute rule. |
+
+The last two totals appear when growth decisions occur. They and
+`split_violation_weight` are zero without `--surface`. The corresponding
+per-window counts are `density[].disputed` and `density[].disputed_recycled`.
+
+The saved poses, colors and point cloud still originate from an SfM
+solution using the full capture. The seed radius uses the mean distance
+to all its observing lenses, including those held out. It also sets
+the scale of the displacement bounds. The constraints can preserve
+errors in that solution. They do not estimate new camera poses or
+infer the contents of unseen spaces.
+
+## Controls
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--revision` | latest | Require an accepted solution on this exact revision. Pending edits stop the run. |
+| `--size` | 256 | Output long edge in pixels, 16–1024 and at most the native resolution. |
+| `--steps` | 256 | One training photograph per step, from 1 to 100,000. |
+| `--seed` | 3571 | Shuffle the training pool without replacement within each epoch. |
+| `--holdout`, `--offset` | 8, 4 | Reserve all lenses at slots whose remainder is 4 modulo 8. |
+| `--holdout-width` | 1 | Reserve this many consecutive positions starting at the offset. The block must fit within the period and leave a training position. |
+| `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 300,000. |
+| `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 1,000,000. |
+| `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
+| `--geometry` | off | Train with local plane constraints and nearest-range squares. |
+| `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
+| `--backend` | auto | Try Metal on Apple Silicon, otherwise CPU. An explicit `metal` requires a working device. |
+| `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
+| `--memory-mib` | 2048 | Preflight ceiling applied separately to working buffers and worst-case target storage. |
+| `--output-mib` | 512 | Preflight allocation for PLYs, masks, logs and images. |
+
+For a smaller capture, choose a split with at least one registered position on
+each side, for example `--holdout 3 --offset 1`. To omit both lenses at
+positions 8 through 13 in a 24-position capture, pass
+`--holdout 24 --offset 8 --holdout-width 6` to training and replay.
+The split controls training photographs and measured range hints.
+SfM used all views to estimate cameras, geometry and initial landmark
+colors. No held-out pixels or scores take part in the optimizer,
+stopping rule or snapshot selection.
+
+The estimates are admission checks. They do not reserve disk or cap total
+process RSS. Every source photograph is hashed. Registered images and masks
+are decoded in bounded batches, including views the shuffle never visits.
+Only scheduled targets and held-out targets are retained. For integral
+boxes of at most 256 source pixels, each group of 32 output pixels uses
+an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48
+bits, enough to preserve the three sums exactly. Other sizes use 16 bytes
+per output pixel for the weighted averages and validity.
+
+Metal can prepare the next target and its range grid while training
+on the current photograph. The cache budget counts retained targets.
+The working-buffer estimate also allows for range samples and grids.
+Excess targets go into a private file beside the output directory.
+The file is unlinked before the first pixel is written. Its space is
+released when the process exits, even on interruption. Reads verify each
+block's length and SHA-256. Allow room for this scratch space in addition
+to the export budget. Each PLY uses 68 bytes per Gaussian plus its
+header. Reduce `--size` first if a long walk exceeds a
+budget. Each image can use up to 2,097,152 ellipse-to-tile references,
+or 4,194,304 above 262,144 output pixels. The larger ceiling adds 128 MiB
+to the preflight estimate. Above a 300,000-Gaussian cap, allow 16 times
+the cap in tile references, up to 16 million. The preflight uses this
+upper bound even before training starts. A view that exceeds the ceiling
+stops the run.
+For disposable experiments, [reserve space](../benchmarks/README.md#experiment-storage)
+before starting.
+
+## What gets fitted
+
+* Each seed starts at a saved scene point. Its default largest standard deviation is
+  2.3% of mean observed lens distance. The other log scales start 0.08 and
+  0.16 lower. Initial opacity is sigmoid(−1.25). Positions and scales stay
+  in the solved scene's units.
+* With `--detail`, the largest standard deviation becomes 75% of the RMS
+  distance to the three nearest other active seeds, clamped to 18–125%
+  of the original radius. Fewer than four seeds keep their radii. The
+  log-scale offsets stay the same and initial opacity is sigmoid(−0.70).
+* For a world point X, apply the saved world-to-rig transform, then the
+  sensor-from-rig transform, including both translations. The supported
+  separate sensors are equidistant and 13-coefficient Mei. Zero distortion
+  and xi = 0 give a pinhole. A flat perspective report or an equirectangular
+  image alone is outside this workflow.
+* The center of pixel (x,y) maps to ((x+0.5)W/w, (y+0.5)H/h) in the
+  original W × H sensor. The valid field comes from calibrated inverse
+  projection, including rays behind the lens plane. RGB is the exact
+  box average of the encoded source samples scaled to [0,1]. Any overlapping
+  nonopaque source pixel or mask luminance below 128 invalidates the bin.
+* Project the three principal axes through the local camera Jacobian.
+  The screen covariance is JΣJᵀ + 0.3I in squared pixels. Clip at three
+  standard deviations. Composite front to back on black by radial distance
+  with seed order breaking ties. Stop below 0.0001 transmittance.
+* The Blood CPU reference and Metal both differentiate color through the
+  complete composited suffix. On Metal the model and Adam moments stay
+  on the GPU. At adaptive decisions Blood reads the per-slot statistics
+  and opacity logits, gathers the chosen parents and writes back the
+  changed slots. Each step uploads the camera and target, plus a range
+  grid with `--geometry`. Metal projects,
+  bins and sorts by radial depth and seed ordinal, then renders 8 × 8
+  tiles. Only layers reached before a tile stops compositing need
+  gradient storage. If a buffer needs to grow within the reference
+  ceiling, Metal repeats the view before applying Adam. It sums each
+  Gaussian's gradients in row-major tile order. Training returns tile
+  errors and counts. Scoring returns RGB.
+  Both backends update center, three log scales, rotation, opacity logit
+  and RGB. Rotation uses a three-dimensional tangent increment and a
+  normalized quaternion. The local projection Jacobian, ordering and
+  visibility stay fixed within a derivative step and are recomputed
+  at the next render.
+* By default the optimizer differentiates half the summed squared RGB
+  error per image. With `--detail` it sums the Charbonnier loss
+  √(e² + 0.04²) over valid channels, where e is the channel error on
+  the unit intensity scale. Adaptive detail runs add a structural term
+  throughout training, including after growth stops. For each RGB channel
+  of each 8 × 8 tile, add 0.2 N (1 − SSIM) / 2 for N valid pixels.
+  Use population moments over valid pixels, constants 0.01² and 0.03²,
+  and skip the structural term for tiles with fewer than eight valid
+  pixels. This local training loss is separate from independent scoring
+  on held-out images. All modes report mean squared error per
+  valid channel. Pooled PSNR is −10 log₁₀(MSE), capped at 160 dB.
+  MSE uses unrounded floating-point renders. Comparing the saved 8-bit
+  PNGs introduces rounding error.
+* With zero-based step fraction t = step index / total steps, the default
+  Adam rate multiplier is 1 − 0.75t. Detail mode holds full rate for
+  two-thirds of training and then tapers toward 0.1.
+
+`run.json` records the revision, capture, constraints and solution digests,
+exposure IDs, image and mask hashes, valid counts, training sequence, losses,
+update counts, backend, budgets, model hashes and per-view scores.
+`cache_bytes` and `temporary_target_bytes` count retained and spilled
+payloads at preparation. `timing` gives milliseconds per stage, including
+device setup. Training steps record bounding-box tile references before
+empty corners are culled. The PLY is binary little-endian with 17 float32
+values per vertex in standard order.
+After XYZ and zero normals come SH DC RGB, opacity logit, three natural log
+standard deviations and a local-to-world unit quaternion in wxyz order.
+DC is (RGB − 0.5) / 0.28209479177387814. The reader requires the emitted
+layout and the two PLY comments binding revision and vertex checksum.
+
+For the final Metal export, the trainer releases the optimizer buffers
+and reads up to 4,096 vertices at a time. One pass computes the vertex
+checksum for the header. A second writes a private PLY. The trainer
+reloads those bytes in blocks, validates the complete file and scores
+the decoded model. It rechecks file identity, length and digest before
+publishing `model.ply` without replacing an existing file.
+
+## Checks and limits
+
+[Replay the masked-room check](../benchmarks/README.md#bloodsplat-check).
+On 24 generated positions with two different masks, training used 32
+of 42 available photographs at 100 × 100. The six held-out images improved
+from 11.86 to 19.29 dB on CPU and Metal. Both exported 8,725 Gaussians.
+With `--detail` the same split went from 14.92 to 24.72 dB. Repeating the
+standard run with no resident cache reproduced each backend's model hash.
+The CPU uses double precision for projection and optimization. Metal uses
+float32. Rounding, tile boundaries and accumulated updates can differ
+between backends and devices.
+
+A second control used the five [Fountain images](../datasets/fountain-p11.json)
+at half resolution, with intrinsics scaled by 0.5 in a single-sensor
+zero-distortion Mei rig. The CPU solved five positions and seeded 13,065
+Gaussians. With 32 steps at 120 × 80 the one held-out image improved from
+14.32 to 18.64 dB on both backends. Detail mode improved from 12.98 to
+18.15 dB, below the standard result. Each saved model replayed its own
+previews byte for byte.
+
+With `--adaptive` the fixture check also trains for 1,000 steps with
+1,024 seeds and a cap of 1,150. Both backends reached the cap at step
+700 and reproduced both sets of final images and masks exactly on
+replay. Independent 8-bit room scores reached 31.92 dB on CPU and
+31.93 dB on Metal. The single held-out Fountain view reached 23.53 and
+23.50 dB respectively, from 10.90 dB. At the same 1,000 steps and
+starting vertices, fixed-count detail scored 24.22 and 24.19 dB.
+The first adaptive trial scored 24.56 and 24.61 dB. The revision that
+improved the house below lost quality on this small perspective case.
+
+## Matched fixed-count measurements
+
+We used a Mac with an M4 Pro and 48 GiB of memory. The main X5 control
+had 256 positions, 129,601 fixed Gaussians and 512,999 SfM observations.
+The split kept both lenses together, leaving 448 training photographs
+and 64 held-out images. See the [measurement protocol](../benchmarks/README.md#bloodsplat-check)
+for the flags and quality thresholds.
+
+Each BloodSplat run includes reading the solved project, checking and
+preparing photographs, Metal setup, fitting, scoring and saving initial
+and final snapshots. Capture import and SfM are outside the timer.
+Evaluation matched held-out views by filename without alignment. Independent
+scoring compared saved renders with exact box averages of the source images.
+The table averages per-view PSNR and SSIM. The pooled floating-point PSNR
+in `run.json` weights errors differently. Detail correlation compares the
+luminance residual after subtracting a Gaussian blur with σ = 1 pixel.
+
+BloodSplat used Blood 0.0.22, `--release --opt 3 --lto full`, Metal and
+`BLOOD_THREADS=8`. Spirula Studio 2026.12.15 (`3b01378`) used Vulkan
+`train 360-camera`. All rows used SH0 color, sampling seed 3571 and the
+full starting point count as the cap. Spirula refinement began beyond
+the training budget (`--refine-start-iter 1025` for 1,024 steps).
+Its `--train-resolution-divisor` was 4, 2 or 1 for 256, 512 or 1,024 pixels,
+respectively, with progressive resolution disabled and
+`--mask-mode ignore --mask-boundary-offset 0`.
+
+On the same control before these changes (`dca5749`), 256 steps at
+256 × 256 took 12.75 s with 904 MiB peak RSS. At 1,024 steps the
+corresponding run took 34.38 s and reached 940 MiB. These are individual
+measurements of the earlier version.
+
+### Release comparison
+
+The table shows medians from 45 timed runs, three interleaved trials per
+row. Each size is the square lens image edge in pixels. House uses the
+256-position control above. Indoor uses 64 positions, 31,428 Gaussians,
+112 training images and 16 held-out images. Seconds are process wall time.
+Peak resident memory (RSS) and physical footprint are separate readings
+from macOS `/usr/bin/time -l`, both in MiB. Physical footprint does not
+measure total VRAM. Runs left OS caches intact. P10 is the tenth percentile of
+per-image PSNR in dB. Higher is better for PSNR, SSIM and P10.
+
+| Scene | Size | Steps | Trainer | Seconds | RSS | Footprint | PSNR (dB) | SSIM | P10 |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| House | 256 | 256 | BloodSplat | 2.66 | 251 | 355 | 16.785 | 0.5482 | 12.119 |
+| House | 256 | 256 | BloodSplat detail | 2.69 | 248 | 352 | 18.225 | 0.6281 | 15.513 |
+| House | 256 | 256 | Spirula direct | 4.86 | 478 | 615 | 16.027 | 0.6021 | 12.955 |
+| House | 256 | 256 | Spirula direct, warm | 4.36 | 383 | 520 | 16.076 | 0.6034 | 13.111 |
+| House | 256 | 256 | Spirula split, SH0 | 8.30 | 436 | 652 | 15.078 | 0.5643 | 11.488 |
+| House | 256 | 1,024 | BloodSplat | 5.70 | 253 | 357 | 21.198 | 0.7080 | 19.014 |
+| House | 256 | 1,024 | BloodSplat detail | 5.41 | 251 | 354 | 21.694 | 0.7466 | 18.829 |
+| House | 256 | 1,024 | Spirula direct | 14.56 | 482 | 616 | 19.585 | 0.7398 | 16.833 |
+| House | 256 | 1,024 | Spirula direct, warm | 14.11 | 403 | 536 | 19.586 | 0.7391 | 16.850 |
+| House | 512 | 1,024 | BloodSplat | 7.48 | 254 | 382 | 20.874 | 0.7261 | 18.783 |
+| House | 512 | 1,024 | BloodSplat detail | 6.56 | 257 | 398 | 21.422 | 0.7565 | 19.072 |
+| House | 512 | 1,024 | Spirula direct | 14.17 | 532 | 688 | 19.236 | 0.7528 | 16.757 |
+| Indoor | 256 | 256 | BloodSplat | 0.87 | 141 | 226 | 20.297 | 0.5728 | 18.662 |
+| Indoor | 256 | 256 | BloodSplat detail | 0.92 | 142 | 221 | 20.930 | 0.6249 | 19.445 |
+| Indoor | 256 | 256 | Spirula direct | 2.04 | 421 | 514 | 19.465 | 0.6170 | 18.070 |
+
+Spirula direct used native fisheyes with `--warp-to-pinhole 0`. Warm
+runs reused previously prepared JPEGs. Split used perspective views with
+degree-zero spherical harmonics. The two tools shared poses and starting
+point positions and colors. The calibration check gave a 95th-percentile
+difference of 0.139 pixels. In the short House run the direct fisheye
+masks included extra pixels around the common calibrated field. All scores
+used the common valid pixels without color alignment. The private
+photographs are excluded from the repository.
+
+The standard trainer used less time and memory than Spirula direct in
+these tests, with lower SSIM. Detail mode improved mean PSNR and SSIM
+over both on these two captures. Fine structure remains a tradeoff.
+Correlation of high-frequency image content on House was lower than
+Spirula direct at all three settings (0.321 vs 0.330, 0.494 vs 0.519,
+and 0.362 vs 0.376, respectively). At 256 pixels and 1,024 steps, P10
+fell by 0.185 dB from standard to detail. Together with the Fountain
+result, this is why detail remains optional.
+
+The 64 MiB target cache used 0, 37.2 and 279.4 MiB of temporary storage
+on the three House workloads in table order. Within each setting all
+three BloodSplat runs reproduced their PLYs and PNGs byte for byte.
+Swapping the held-out photos changed evaluation scores and left the
+trained model unchanged on CPU and Metal. Independent checks covered
+64 held-out replays and 12 failure cases.
+
+The SHA-256 digests identify the exact executables tested.
+
+| Executable | SHA-256 |
+| --- | --- |
+| BloodSplat | `bb0219f73b87410fc7ff3141c052510590344ad57ede2373cddeb3443d2dd1e9` |
+| Spirula | `53d92b20b832c3dc872a3ac70142df6929603dee04e93941e4297583085fbb12` |
+
+### Native lens resolution
+
+A separate six-run series used the same House revision and executables
+at 1,024 × 1,024 for 1,024 steps. BloodSplat used `--detail --output-mib 1024`.
+Each row gives the median of three interleaved runs, with memory in MiB.
+All six runs included all 64 held-out images and all 43,570,171 pixels
+in the common calibrated mask.
+
+| Trainer | Seconds | RSS | Footprint | PSNR (dB) | SSIM | P10 (dB) | Rim PSNR (dB) | Detail correlation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BloodSplat detail | 17.00 | 317 | 527 | 21.155 | 0.7717 | 19.039 | 20.529 | 0.2158 |
+| Spirula direct | 27.25 | 635 | 831 | 18.999 | 0.7653 | 16.726 | 18.548 | 0.2217 |
+
+BloodSplat used 1,062 MiB of temporary target storage and reproduced
+the same model three times. In the second Spirula trial, the training
+log and checkpoint reported 129,601 active Gaussians. The exported PLY
+header and its 68-byte vertex records both gave 129,600. The other five
+exports contained 129,601 vertices. We retained the discrepant trial
+and scored every render.
+
+## Adaptive house results
+
+On the same 256-position X5 house revision we used the [long-run
+settings](#adaptive-training) with 448 training photographs and 64
+held-out images. Both lenses of a position stayed together. Every
+BloodSplat run started from the same 129,601 landmarks. The comparison
+uses the intersection of the native masks and the saved Spirula
+evaluation masks, 43,294,916 pixels across all 64 views. All values
+below are averages over views except P10, the tenth percentile of PSNR.
+The holdout is photometric only. SfM saw the whole capture.
+
+| 15,000 steps at 1,024 pixels | Mean PSNR (dB) | SSIM | Detail correlation | P10 (dB) |
+| --- | ---: | ---: | ---: | ---: |
+| BloodSplat detail, fixed count | 23.618 | 0.8113 | 0.3692 | 20.382 |
+| First adaptive trial | 23.818 | 0.8036 | 0.3903 | 20.121 |
+| BloodSplat adaptive detail | 23.932 | 0.8372 | 0.4641 | 20.211 |
+| Earlier Spirula, split faces and SH3 | 22.658 | 0.8324 | 0.3817 | 19.227 |
+
+The first adaptive trial introduced grain on smooth surfaces. The
+revision added the masked structural term, excluded unresolved
+projections from split votes and changed the child widths and opacity.
+Both adaptive runs reached one million at step 4,600. These changes
+were tested together, so the measurements do not isolate their
+individual effects. We used the first result to guide development.
+The second result is a repeat on the same capture, with no held-out
+pixels or scores in the fitting loop.
+
+Against fixed count, the revised fit improved SSIM in 63 of 64 views
+and PSNR in 46, but P10 fell by 0.17 dB. Reflective or moving screens
+and walls with little support still show artifacts. Against the
+earlier Spirula fit it improved SSIM in 37 views and PSNR in 51.
+Spirula used the same starting cloud but split the lens images into
+faces and allowed view-dependent color. Its 15,000 steps saw different
+image samples. This is a single-capture comparison.
+
+On the M4 Pro, the revised Metal run took 247.35 s end to end including
+239.96 s of training. Peak RSS was 923.3 MiB, physical footprint
+1,470.8 MiB and temporary target storage 1,062.1 MiB. The busiest training
+image needed 4,915,923 tile references. The earlier Spirula run took
+1,033.39 s with 2,442.9 MiB RSS and 3,157.6 MiB physical footprint.
+These are individual timings.
+
+Across 121 decisions the trainer split 873,193 parents, reusing 2,794
+slots and adding 870,399. The final 2,500 steps left the count and
+membership unchanged. The 68,000,597-byte PLY contained one million
+distinct centers. Reloading it with `--cache-mib 0` took 4.44 s and
+reproduced all 64 masks and 64 final previews byte for byte.
+
+## Translated room views
+
+The measurements here and in the contiguous house holdout below were
+recorded in `2fae122`. They use the established geometry policy without
+the optional surface constraints.
+
+The [geometry check](../benchmarks/README.md#translated-view-geometry)
+scores camera translations using known walls and textures. Both Metal
+fits used the same 8,725 seeds, 42 training photos, six withheld
+photos, adaptive detail settings, 200 × 200 targets and 3,500 steps.
+Both finished at 25,544 splats under a 26,000 cap. Of 8,464 landmarks
+with reliable training parallax, the trainer collected 53,015 measured
+rays. It fitted planes at 7,647 seed locations.
+
+| Measure | Adaptive detail | With geometry |
+| --- | ---: | ---: |
+| Mean absolute center distance to a wall | 10.22 cm | 6.79 cm |
+| Translated depth cost including gaps | 26.61 cm | 13.45 cm |
+| Opacity over 15 cm in front of the wall | 7.34% | 0.36% |
+| Mean uncovered fraction | 21.12% | 7.47% |
+| Pixels under 80% opacity | 35.36% | 8.64% |
+| Translated color PSNR | 17.62 dB | 18.56 dB |
+| Withheld capture PSNR | 32.28 dB | 32.01 dB |
+
+The translated test includes all pixels in six pinhole images taken
+from two positions away from the route. It rewards correct depth and
+coverage together. Withheld photos along the original route favored
+the unconstrained model. The room has textured planar walls and no
+clutter, so this test alone cannot establish performance on furniture,
+stairs or other complex surfaces.
+
+For a separate contiguous holdout of positions 8 through 13, the two
+backends trained for 700 steps with 1,536 seeds and one split round.
+Both reached 1,600 splats. CPU scored 32.752 dB and Metal 32.751 dB.
+
+On the small Fountain control above, adding `--geometry` to the
+1,024-to-1,150 fit lowered the score on the single withheld view from
+23.50 to 23.07 dB on Metal. There is no translated depth reference
+for this capture in this check.
+
+## Contiguous house holdout
+
+The 256-position benchmark above used a local reconstruction with
+revisit matching disabled in the saved rig. At that length, passing
+`--loops` still leaves the stored setting in effect. Changing only
+the rig setting verified 45 return pairs. The median difference
+between visits across 78 features in a repeated area fell by 93.4%.
+With the same images, masks, order and 15,000-step trainer, PSNR rose
+from 22.92 to 23.87 dB. Check the saved camera alignment across visits
+before attributing a double image to the trainer.
+
+A separate test used one 513-position house revision with 182,518
+landmarks. The adaptive detail fits used 15,000 steps and a cap of
+one million. With both lenses held out every 16 positions starting
+at slot 8, adaptive detail scored 25.31 dB and the geometry
+fit scored 25.21 dB. In an earlier trial, limiting the movement of
+nonplanar seeds produced foreground haze. Restricting their size
+also left gaps in several ceilings. Allowing ordinary updates for
+nonplanar seeds restored coverage in these views.
+
+The harder split used `--holdout 513 --offset 8 --holdout-width 32`.
+Positions 8 through 39 contributed neither training photos nor range
+hints. Both splits used 962 training photographs and 64 for evaluation.
+Both house splits are photometric holdouts. All positions contributed
+to the saved SfM solution. Only the generated room tests translations
+to previously unseen camera positions.
+
+An independent check started with 115,200 corners, triangulated from
+two disjoint pairs of withheld photos and checked the projection in a
+fifth. It accepted 3,306 sightlines in 24 target views with a median
+projection error of 0.24 pixels. For triangulated radial range R,
+sum the front-to-back contributions before 0.8R for early opacity,
+and from 0.8R inclusive to 1.2R exclusive for near-surface opacity.
+Count a sightline as missing when its total opacity is below 0.8,
+regardless of depth accuracy. For depth, take the radial lens range
+where accumulated opacity first reaches 0.5. Exclude rays that never
+reach that threshold from the depth error only. This leaves 3,299
+depths for adaptive detail and 3,306 for the geometry fit.
+
+| Contiguous holdout | Adaptive detail | With geometry |
+| --- | ---: | ---: |
+| Mean early opacity | 17.32% | 4.99% |
+| Mean near-surface contribution | 77.53% | 88.82% |
+| Sightlines marked missing | 36 | 2 |
+| Median relative depth error | 1.924% | 2.045% |
+| Pooled color PSNR | 18.43 dB | 18.49 dB |
+
+Mean early opacity fell in all 24 target views. The median relative
+depth error rose slightly. These measurements favor textured features
+and share the original camera poses. They cannot establish absolute
+depths or coverage in untracked regions.
+
+## House comparison
+
+The paired timings and quality comparisons below use separate builds
+of the two training modes. We then [repeated three full fits](#compatibility-of-the-combined-executable)
+with both modes in one executable.
+
+One X5 walk provided 513 positions with two lenses each. Each split
+withheld both lenses at 32 positions, leaving 962 photographs for
+training and 64 for evaluation. The fits used Metal on an M4 Pro with
+48 GiB, 1,024 × 1,024 targets, view-independent color (SH0), seed 3571,
+182,518 initial Gaussians, a cap of 1,000,000 and 15,000 steps.
+
+**The holdout starts after reconstruction.** All 1,026 photographs
+contributed to the saved SfM solution, including poses, landmarks and
+initial colors. The optimizer did not train on the held-out photos.
+The results measure how well the splats fit that shared reconstruction.
+Stereo ranges are depth proxies and can miss textureless areas. These
+measurements do not establish absolute depth accuracy or performance on
+other captures.
+
+### Same fit, accelerated training
+
+The interleaved split held out every 16th position starting at slot 8.
+We ran each implementation twice with `--detail --geometry`. All four
+runs matched at every one of the 15,000 logged training losses. Both PLYs,
+64 masks, 64 initial images and 64 final images matched byte for byte
+across the runs, 194 files in all. Each run reached one million splats,
+used 2.14 GiB of temporary target storage and retained 144.32 MiB of
+output, including the report.
+
+| Median of two runs | Earlier geometry | Accelerated geometry |
+| --- | ---: | ---: |
+| Elapsed time through process exit | 310.210 s | 201.535 s |
+| Peak resident memory | 1,039.71 MiB | 685.09 MiB |
+| Peak physical footprint | 1,455.21 MiB | 945.07 MiB |
+
+The elapsed times were 305.36 and 315.06 seconds for the earlier build
+and 201.07 and 202.00 seconds for the accelerated build. The median fell
+by 35.0% on this workload. Timing includes input preparation, device
+setup, training, scoring and export from the solved project. External
+evaluation and the original SfM solve are separate. Two runs per build
+give limited evidence about timing variability.
+
+### What changes with surface training
+
+The following comparisons use the same renderer, evaluation cameras
+and valid pixels for both PLYs within each split. Pooled PSNR uses
+the combined squared error over valid color channels. The common
+renderer rounds to 8-bit color, so scores can differ slightly from
+the floating-point values in `run.json`.
+
+For reference range R, early opacity sums front-to-back contributions
+before 0.80R. Near-surface opacity sums contributions from 0.80R
+inclusive to 1.20R exclusive. A hole is a ray or pixel with total
+opacity below 0.80, regardless of the depth or color of the layers.
+
+| Interleaved split | Geometry | With surface training |
+| --- | ---: | ---: |
+| Pooled PSNR, 64 lens images | 25.20873 dB | 25.00063 dB |
+| Tenth percentile per-image PSNR | 23.21163 dB | 23.12688 dB |
+| Mean masked SSIM | 0.89515 | 0.89361 |
+| Mean early opacity, 46,636 supported rays | 2.3799% | 1.1376% |
+| Mean near-surface opacity, same rays | 90.9019% | 95.7709% |
+
+The 46,636 ranges come from well-supported SfM observations. They
+measure agreement with the shared reconstruction. The passage tests
+below estimate ranges separately from withheld photographs.
+
+**Surface training missed the preregistered 25.10 dB pooled PSNR floor.**
+PSNR rose in only 16 of 64 images. The tenth percentile cleared its
+23.10 dB floor. The largest individual drop was 2.50 dB at slot 328,
+lens 1. This tradeoff is why the stronger constraints are opt-in.
+The single surface trial took 202.61 seconds. It is separate from
+the paired timing comparison.
+
+### Withholding a continuous stretch
+
+The first passage withheld both lenses at slots 8 through 39. Pooled
+PSNR over all 64 held-out images rose from 18.4859 to 18.5762 dB.
+During development, the 3,306 sightlines in the
+[original holdout](#contiguous-house-holdout) met all three passage
+criteria with surface training. Mean early opacity was 2.207% (limit
+5%), no ray had a hole (limit two) and median relative depth error was
+1.849% (limit 2.05%). These measurements helped select the settings.
+
+After fixing the settings, we checked a separate set of 24 lens images
+from the same passage. The stereo check tracked 6,683 of 114,762
+candidate corners and verified 3,394 rays across all 24 views.
+The whole-image check used every valid pixel in those views, including
+pixels without stereo support.
+
+| Contiguous split | Geometry | With surface training |
+| --- | ---: | ---: |
+| Mean early opacity, 3,394 stereo rays | 4.753% | 2.049% |
+| Mean near-surface opacity, same rays | 89.052% | 93.736% |
+| Median relative depth error | 1.955% | 1.824% |
+| 90th percentile relative depth error | 10.234% | 8.030% |
+| Holes on those stereo rays | 4 | 0 |
+| Holes among 16,412,517 valid pixels | 47,940 | 11,014 |
+| Holes among 7,078,639 low-detail pixels | 1,511 | 2,225 |
+
+The low-detail pixels are a subset of the valid pixels. Their local
+9 × 9 grayscale span was at most 12 on the 8-bit scale. Across all
+valid pixels, surface training filled 41,697 existing holes and
+introduced 4,771 new ones. **Low-detail areas had 714 more holes**
+even as overall coverage improved. Zero holes on the stereo samples
+does not mean every pixel was covered. A covered pixel can still have
+incorrect depth or color.
+
+The early-opacity reduction also held when all reference distances
+were scaled by 0.95 or 1.05. The depth errors use the first crossing
+of 0.5 accumulated opacity, reached on all 3,394 rays by both fits.
+
+### A second passage in the same house
+
+We chose slots 240 through 271 before training a fresh pair of models.
+Both excluded all 64 lens images from their schedules and range hints.
+Earlier experiments may have used them for training. The stereo check
+used only withheld photographs from odd slots, disjoint from the two
+earlier evaluations. The photo check retained all 64 images, including
+four also evaluated on the interleaved split.
+
+| Second passage | Geometry | With surface training |
+| --- | ---: | ---: |
+| Pooled PSNR, 64 images | 22.9953 dB | 23.1589 dB |
+| Mean per-image PSNR | 23.2421 dB | 23.3635 dB |
+| Tenth percentile per-image PSNR | 21.7324 dB | 21.8913 dB |
+| Mean masked SSIM | 0.85446 | 0.85304 |
+| Holes among 43,647,305 valid pixels | 10,029 | 3,689 |
+| Mean early opacity, 847 stereo rays | 7.3884% | 5.0009% |
+| Mean near-surface opacity, same rays | 84.785% | 90.620% |
+| Median relative depth error | 1.923% | 1.854% |
+| 90th percentile relative depth error | 10.539% | 8.571% |
+
+Surface training filled 9,348 holes and introduced 3,008. PSNR rose
+in 37 of 64 images, while SSIM rose in only 15. Excluding both lenses
+at slots 248 and 264 left 60 images. Pooled PSNR rose from 22.9812 to
+23.1397 dB and mean SSIM fell from 0.85435 to 0.85289.
+
+**Stereo support was limited.** Of 115,200 candidates, 113,869 failed
+tracking and 484 failed the geometry checks. Only 847 passed, below
+the planned minimum of 1,200. Five of 24 target views had no support.
+Lens 0 contributed 144 rays and lens 1 contributed 703. Both models
+covered all 847 rays. Early opacity fell at 10 of 12 sampled positions,
+but the mean remained just above 5%. The sparse sample cannot establish
+coverage in the five unsupported views or transfer to another building.
+
+### Reproduce the settings
+
+Use the same accepted house revision and a fresh directory for each
+fit. Set `scene` to the project and `out` to a new directory under a
+[reserved experiment](../benchmarks/README.md#experiment-storage).
+For either passage replace `--holdout 16` with
+`--holdout 513 --holdout-width 32`. Keep `--offset 8` for the first
+passage or use `--offset 240` for the second. For surface training
+add `--surface` to the training command only.
+
+~~~sh
+BLOOD_THREADS=8 bin/bsplat train "$scene" "$out" --revision 1 \
+  --backend metal --detail --geometry --size 1024 --steps 15000 \
+  --limit 182518 --max-splats 1000000 --seed 3571 \
+  --holdout 16 --offset 8 --cache-mib 64 --memory-mib 4096 --output-mib 2048
+~~~
+
+### Compatibility of the combined executable
+
+With both modes in one build, we retrained three house models from
+the same solved revision. Each reached one million splats. For each fit
+separately, all 15,000 training records and all 194 PLY and PNG files
+matched the corresponding earlier implementation exactly.
+
+| One run per setting, all with `--detail` | Elapsed | Peak RSS | Peak physical footprint |
+| --- | ---: | ---: | ---: |
+| Interleaved, `--geometry` | 200.23 s | 555.8 MiB | 884.6 MiB |
+| Interleaved, `--geometry --surface` | 204.47 s | 613.9 MiB | 929.4 MiB |
+| Slots 8–39 withheld, `--geometry --surface` | 202.38 s | 591.5 MiB | 908.7 MiB |
+
+These single runs check reproducibility. They cannot establish a speed
+difference between modes. The second passage was evaluated only with
+the separate builds.
+
+A separate 80-pixel fixture compared each mode with its corresponding
+earlier implementation on the same backend. The 24 cases covered CPU
+and Metal, three modes (detail alone, detail with geometry and detail
+with both geometry and surface), two target cache budgets (0 and
+64 MiB), and fixed or adaptive counts. The fixed runs used 1,536 seeds
+for 87 steps. The adaptive runs used the same seeds for 700 steps
+with a cap of 1,600.
+
+All cases matched their references in training logs, growth counts and
+the bytes of both PLYs and all 36 PNGs. Twelve replays of the adaptive
+models matched the masks and final views. Four invalid flag combinations
+failed before creating output. This checks the mode switch at small
+scale. It does not measure full-size training speed.
+
+The release built from the updated workspace had a different binary
+hash from the combined build used for the house timings. Across 11
+short comparisons on the same backend, the two builds matched all
+6,848 training records and 286 PLY and PNG files. Each build replayed
+the other's models with identical final images and masks. The full
+house timings above apply to the benchmark executable.
+
+### Surface training in the generated room
+
+In the [room check](../benchmarks/README.md#translated-view-geometry),
+surface training scored 32.5244 dB on CPU and 32.5256 dB on Metal
+with both lenses withheld at six consecutive positions (12 images).
+The separate 3,500-step Metal comparison scored six translated views
+away from the capture route. PSNR was 17.62 dB with detail alone,
+18.56 dB with geometry and 19.46 dB with geometry and surface training.
+
+### CPU and Metal on Fountain
+
+**Surface training exceeded the 0.25 dB adaptive comparison tolerance**
+on the [five-image Fountain check](../benchmarks/README.md#translated-view-geometry).
+Both builds reproduced the following scores on the single held-out
+image. Both used `--detail`, 120 × 80 targets, 1,024 seeds, a cap of
+1,150, seed 3571 and 1,000 steps.
+
+| Training mode | CPU | Metal | Absolute difference |
+| --- | ---: | ---: | ---: |
+| `--geometry` | 23.0958 dB | 23.0695 dB | 0.0263 dB |
+| `--geometry --surface` | 21.7345 dB | 22.7031 dB | 0.9686 dB |
+
+The surface fits started with identical PLYs and accepted the same
+number of measured rays. The tile reference counts first differed at
+step 35, before any splits. Replaying each saved model on the opposite
+backend changed its score by less than 0.00011 dB.
+
+We repeated the comparison on the same image with `--cache-mib 0`,
+using seed 3571 and five seeds chosen in advance (24626, 26744, 4449,
+60784 and 61866). The table counts seeds with an absolute CPU–Metal
+PSNR difference below 0.25 dB.
+
+| Adaptive cap | `--geometry` | `--geometry --surface` |
+| --- | ---: | ---: |
+| 1,150 | 6/6 | 4/6 |
+| 1,025 | 6/6 | 6/6 |
+
+At 1,150, the largest geometry difference was 0.23255 dB. Surface
+training missed the tolerance at seeds 3571 (0.96860 dB) and 4449
+(0.27108 dB). At 1,025 the difference for seed 3571 fell to 0.03838 dB.
+Both caps retained the structural loss. The smaller cap allowed only
+one net addition, though splits could still recycle weak Gaussians.
+On each backend the first 500 training records matched across caps.
+Equal split counts do not identify which parents split.
+
+At a fixed count of 1,024, surface training met the tolerance for 5/6
+seeds. This also removes the structural term from the Charbonnier
+image loss, so the comparison cannot isolate the effect of growth.
+The cause of the training differences remains open. Keep the training
+backend fixed when comparing surface fits.
+
+## Remaining limits
+
+Color is view-independent. Splits refine existing support and can leave
+holes where no seed projects. A higher cap alone does not guarantee
+better detail or coverage. The renderer currently
+replays saved cameras. Studio integration and free-camera viewing are
+future work.

@@ -1,0 +1,111 @@
+namespace spatial.storage
+
+priv fn read_pose(value: std.json.Cursor, translation: str) -> spatial.geometry.Pose fails { std.json.Bad, Invalid } {
+    let r: Vec<f64> = value.field("r")?.decode()?
+    let t: Vec<f64> = value.field(translation)?.decode()?
+    archive_pose(r,t)?
+}
+
+priv fn write_coordinates(mut w: std.json.Writer, key: str, values: [f64]) {
+    w.key(key)
+    w.begin_array()
+    for value in values { w.f64(value) }
+    w.end_array()
+}
+
+priv fn write_axes(mut w: std.json.Writer, a: spatial.geometry.M3) {
+    write_coordinates(mut w,"r",[a.x.x,a.x.y,a.x.z,a.y.x,a.y.y,a.y.z,a.z.x,a.z.y,a.z.z])
+}
+
+// The saved floor pose stores axes A and an origin O in world units. X' = A (X - O).
+priv fn floor_position(floor: FloorFrame, point: spatial.geometry.V3) -> spatial.geometry.V3 fails { Invalid } {
+    let p = floor.axes.apply(point.sub(floor.origin))
+    require(p.x.is_finite() && p.y.is_finite() && p.z.is_finite(),"Floor position overflow")?
+    p
+}
+
+priv fn aligned_poses(mut w: std.json.Writer, poses: std.json.Cursor, floor: FloorFrame, sections: bool)
+    fails { std.json.Bad, Invalid } {
+    let rows = poses
+    w.begin_array()
+    while rows.next_elem()? is .Some(row) {
+        if !sections && !row.field("registered")?.as_bool()? {
+            w.raw(archive_json(row)?)?
+            continue
+        }
+        let pose = read_pose(row,"t")?
+        w.begin_object()
+        copy_fields(mut w,row,["r","t"],false)?
+        // Local-to-world sections keep their scale. World-to-rig views use the inverse change of basis.
+        let t = if sections {
+            write_axes(mut w,floor.axes.mul(pose.r))
+            floor_position(floor,pose.t)?
+        } else {
+            write_axes(mut w,pose.r.mul(floor.axes.transpose()))
+            pose.apply(floor.origin)
+        }
+        require(t.x.is_finite() && t.y.is_finite() && t.z.is_finite(),"Pose translation overflow")?
+        write_coordinates(mut w,"t",[t.x,t.y,t.z])
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn aligned_header(header: str, ground: str, floor: FloorFrame) -> str fails { std.json.Bad, Invalid } {
+    let report = std.json.Cursor.new(header)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    copy_fields(mut w,report,["views","source_to_ground","walk"],false)?
+    w.field_raw("source_to_ground",ground)?
+    w.key("views")
+    aligned_poses(mut w,report.field("views")?,floor,false)?
+    if report.opt_field("walk")? is .Some(walk) {
+        w.key("walk")
+        w.begin_object()
+        copy_fields(mut w,walk,["gauge","transforms"],false)?
+        w.field_str("gauge","ground")
+        if walk.opt_field("transforms")? is .Some(transforms) {
+            w.key("transforms")
+            aligned_poses(mut w,transforms,floor,true)?
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Stream one checked block at a time to a new file outside the project.
+pub fn export_report(root: str, a: Archive, path: str, align: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let floor: Option<FloorFrame> = .None
+    let header = if align {
+        let ground = archive_ground(root,a)?
+        require(ground != "null","No reliable floor alignment for this revision")?
+        let pose = read_pose(std.json.Cursor.new(ground),"origin")?
+        let frame = FloorFrame { axes:pose.r,origin:pose.t }
+        let aligned = aligned_header(a.header,ground,frame)?
+        floor = .Some(frame)
+        move aligned
+    } else { a.header.clone() }
+    let bytes = std.json.Cursor.new(header).raw()?
+    require(bytes.len() >= 2 && bytes[bytes.len()-1] == '}',"Invalid archive header")?
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(bytes[0..bytes.len()-1])?
+        file.write_all(",\"points\":[")?
+        let w = std.json.Writer.new()
+        for i in 0..a.chunks.len() {
+            let block = archive_block(root,a,i)?
+            w.clear()
+            w.begin_array()
+            for point in block { write_landmark(mut w,point,floor,.None)? }
+            w.end_array()
+            if i > 0 { file.write_all(",")? }
+            let encoded = w.view_of()
+            file.write_all(encoded[1..encoded.len()-1])?
+        }
+        file.write_all("]}")?
+    }
+    publish_new(move file,path)?
+}

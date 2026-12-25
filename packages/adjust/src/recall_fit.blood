@@ -1,0 +1,156 @@
+namespace spatial.adjust
+
+// Independent increments on a low-frequency clock, anchored at zero.
+// Each coordinate is the fraction of one interval crossed since the start.
+priv struct ReturnBasis { start: f64, stride: f64, count: u64 }
+
+priv fn return_basis(axis: [f64], width: f64) -> ReturnBasis {
+    let span = axis[axis.len-1]-axis[0]
+    let count = std.num.clamp((span/width).ceil(),1.0,48.0).to_u64()
+    ReturnBasis { start:axis[0],stride:span/count.to_f64(),count }
+}
+
+priv fn fraction_at(basis: ReturnBasis, x: f64, j: u64) -> f64 {
+    std.num.clamp((x-basis.start)/basis.stride-j.to_f64(),0.0,1.0)
+}
+
+priv fn interval_row(basis: ReturnBasis, axis: [f64], l: ReturnLine) -> Vec<f64> {
+    [fraction_at(basis,axis[l.b],j)-fraction_at(basis,axis[l.a],j) for j in 0..basis.count]
+}
+
+priv struct ReturnNormal { n: u64, h: Vec<f64>, rhs: Vec<f64> }
+
+priv fn return_normal(n: u64, sigma: f64) -> ReturnNormal {
+    let h = Vec.filled(n*n,0.0f64)
+    for i in 0..n { h[i*n+i] = 1.0/(sigma*sigma) }
+    ReturnNormal { n,h:move h,rhs:Vec.filled(n,0.0f64) }
+}
+
+priv fn return_row(mut normal: ReturnNormal, row: [f64], target: f64, w: f64) {
+    for i in 0..normal.n {
+        if row[i] == 0.0 { continue }
+        let weight = row[i]*w
+        normal.rhs[i] += target*weight
+        for j in 0..(i+1) { normal.h[i*normal.n+j] += weight*row[j] }
+    }
+}
+
+priv fn solve_returns(a: ReturnNormal) -> Option<Vec<f64>> {
+    let matrix = spatial.sparse.Csr { n:a.n,offsets:[0],columns:[],values:[] }
+    for i in 0..a.n {
+        for j in 0..(i+1) {
+            let v = a.h[i*a.n+j]
+            if v != 0.0 {
+                matrix.columns.push(j)
+                matrix.values.push(v)
+            }
+        }
+        matrix.offsets.push(matrix.columns.len())
+    }
+    let result = spatial.sparse.solve(matrix,a.rhs)?
+    .Some(move result.x)
+}
+
+priv fn recall_weight(error: f64, width: f64) -> f64 {
+    1.0/(width*std.num.max(width,error.abs()))
+}
+
+// Estimate yaw only from image rotations. Translation error cannot tilt
+// the measured gravity or vote for a different heading.
+priv fn return_heading(times: [f64], edges: [Crossing]) -> Option<Vec<f64>> {
+    let b = return_basis(times,30.0)
+    let x = Vec.filled(b.count,0.0f64)
+    for pass in 0..4u64 {
+        let normal = return_normal(b.count,0.005*(b.stride/30.0).sqrt())
+        for e in edges {
+            let row = interval_row(b,times,e.line)
+            let residual = -e.yaw
+            for j in 0..b.count { residual += x[j]*row[j] }
+            let w = recall_weight(if pass == 0 { 0.0 } else { residual },0.012)
+            return_row(mut normal,row,e.yaw,w)
+        }
+        x = solve_returns(normal)?
+    }
+    let yaw = Vec.with_capacity<f64>(times.len)
+    for t in times {
+        let angle = 0.0
+        for j in 0..b.count { angle += x[j]*fraction_at(b,t,j) }
+        yaw.push(angle)
+    }
+    .Some(move yaw)
+}
+
+priv fn drift_at(b: ReturnBasis, x: [f64], d: f64) -> spatial.geometry.V3 {
+    let sum = spatial.geometry.v(0.0,0.0,0.0)
+    for j in 0..b.count {
+        let k = j*3
+        let step = spatial.geometry.v(x[k],x[k+1],x[k+2])
+        sum = sum.add(step.scale(fraction_at(b,d,j)))
+    }
+    sum
+}
+
+// Each loop measures only the two components perpendicular to its seed
+// lens baseline. Unknown separation along the observed ray stays free.
+priv fn return_shift(poses: [spatial.geometry.Pose], arc: [f64], edges: [Crossing]) -> Option<Vec<spatial.geometry.V3>> {
+    let b = return_basis(arc,20.0)
+    let n = 3*b.count
+    let x = Vec.filled(n,0.0f64)
+    for pass in 0..4u64 {
+        let normal = return_normal(n,0.10*(b.stride/20.0).sqrt())
+        for e in edges {
+            let l = e.line
+            let d = poses[l.a].r.transpose().apply(l.direction)
+            let p = spatial.geometry.identity().sub(spatial.geometry.outer(d,d))
+            let measured = p.apply(return_delta(poses,l))
+            let fitted = p.apply(drift_at(b,x,arc[l.b]).sub(drift_at(b,x,arc[l.a])))
+            let w = recall_weight(if pass == 0 { 0.0 } else { measured.add(fitted).norm() },0.10)
+            let factors = interval_row(b,arc,l)
+            let row = Vec.filled(n,0.0f64)
+            for k in 0..3u64 {
+                let v = p.row(k)
+                for j in 0..b.count {
+                    row[3*j] = factors[j]*v.x
+                    row[3*j+1] = factors[j]*v.y
+                    row[3*j+2] = factors[j]*v.z
+                }
+                return_row(mut normal,row,-measured.at(k),w)
+            }
+        }
+        x = solve_returns(normal)?
+    }
+    .Some([drift_at(b,x,s) for s in arc])
+}
+
+priv fn correct_returns(poses: [spatial.geometry.Pose], times: [f64], arc: [f64], up: spatial.geometry.V3,
+                        edges: [Crossing], mut report: ReturnReport) -> Vec<spatial.geometry.Pose> {
+    if !(arc[arc.len-1] > 1.0 && arc[arc.len-1].is_finite()) { return [] }
+    let .Some(yaw) = return_heading(times,edges) else { return [] }
+    let out = Vec.with_capacity<spatial.geometry.Pose>(poses.len)
+    let center = poses[0].center()
+    out.push(poses[0])
+    for i in 1..poses.len {
+        let rate = (yaw[i]-yaw[i-1]).abs()/(times[i]-times[i-1])
+        report.max_yaw_rad = std.num.max(report.max_yaw_rad,yaw[i].abs())
+        report.peak_rate = std.num.max(report.peak_rate,rate)
+        if !(yaw[i].abs() <= 0.25 && rate < 0.002) { return [] }
+        let q = spatial.geometry.exp_rotation(up.scale(0.5*(yaw[i-1]+yaw[i])))
+        center = center.add(q.apply(poses[i].center().sub(poses[i-1].center())))
+        let r = poses[i].r.mul(spatial.geometry.exp_rotation(up.scale(-yaw[i])))
+        out.push(spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) })
+    }
+    let .Some(offsets) = return_shift(out,arc,edges) else { return [] }
+    for i in 1..out.len() {
+        let ds = arc[i]-arc[i-1]
+        let change = offsets[i].sub(offsets[i-1]).norm()
+        let ratio = change/std.num.max(ds,1e-9)
+        report.peak_step_fraction = std.num.max(report.peak_step_fraction,ratio)
+        if !(ratio <= 0.035) { return [] }
+        let c = out[i].center().add(offsets[i])
+        let drift = c.sub(poses[i].center()).norm()
+        if !(drift < 6.0) { return [] }
+        report.max_displacement_m = std.num.max(report.max_displacement_m,drift)
+        out[i].t = out[i].r.apply(c).scale(-1.0)
+    }
+    move out
+}

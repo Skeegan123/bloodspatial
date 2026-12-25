@@ -1,0 +1,97 @@
+# BloodSpatial Studio
+
+Use Studio to inspect a saved reconstruction, adjust masks and run a new solve. You can keep inspecting the previous result while a job is running.
+
+## Native Mac app
+
+Build both executables with Blood 0.0.22 from the repository root.
+
+~~~sh
+blood pkg fetch
+mkdir -p bin
+blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
+blood build --release --opt 3 --lto full studio.main -o bin/studio
+bin/studio runs/scene
+~~~
+
+Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. A mask excludes features while leaving the original image visible.
+
+### Open a reconstruction or source frames
+
+- **Versioned project.** Open the directory containing `project.json`, for example `bin/studio runs/new-walk/project`. Add `--revision 0` to revisit the initial import. A mask-only revision displays the closest prior solution on that branch. A change in the set of frames requires a new solve. You can browse while another process holds the write lock. Refresh **Log** to see new revisions.
+- **Legacy project.** Supply the ordered rig, prepared images and a new project directory for the first launch. Reuse the same command to reopen an older project. Projects created or resaved here also reopen by directory alone. Only one session may own a legacy directory. Keep the workspace, cache and external runs separate from the source files.
+
+~~~sh
+bin/studio runs/walk/rig.json runs/walk/frames runs/studio-walk \
+  --name "House walk" --run runs/walk/result
+~~~
+
+Omit `--run DIR` to start unsolved. Optional `--left DIR` and `--right DIR` provide saved sections for a repair. Use `--cache DIR` for an existing private cache. The default is `PROJECT/cache`. A legacy rig supports 2–256 positions. Use a versioned project for longer walks.
+
+To move a versioned project, close Studio and run `bsfm spatial localize PROJECT`, then `bsfm spatial verify PROJECT`. Reopen the whole [localized project](../../docs/project-storage.md) from its new directory. Studio checks each photo against the selected capture when it reads it. Legacy sessions still use their original paths.
+
+### Inspect and edit
+
+- **Move.** Left or middle drag orbits. Right drag or Shift plus drag pans. Scroll or pinch zooms around the pointer. Double-click a point to center it. Use **F** to include outliers, **0** to reset, the layers button for top view and **Z** for focus. Arrows orbit when the cloud has focus and step through frames outside it. Press **Esc** to back out.
+- **Inspect.** Select a camera or thumbnail, enter a frame number or drag the support plot. Hover over a thumbnail for its source name and saved clock when available. Click the photo to enlarge it. Use the lens button to switch sensors. The top menu also opens **Source frames**.
+- **Follow a track.** Press **P** or select the crosshair, then pick a visible landmark or marked observation. Step through supporting photos on the point card. The filter options include **3+ views**, **Strict · 3+** and tracks crossing a selected cut. Strict rig points need three views, 2–178° first-to-last parallax and angular errors no greater than 0.15° throughout. The chart retains the original counts.
+- **Review.** **Quality** lists missing registrations and known omitted source positions. **Review** ranks three interior cuts by 3+ support, separate from the minimum including endpoints. Select a cut to isolate tracks or prepare a repair. Compare saved results on the same frame set with the reference path and center-difference chart. A similarity fit removes translation, rotation and uniform scale. Differences measure agreement between runs. **Timing** distinguishes section sums, which may include reused work, from final fusion. **Pairs** pages through the saved matches.
+- **Change masks.** Choose the brush beside the photo, then **Exclude** or **Restore**. Use the radius controls and drag to paint. Right or Shift drag moves an enlarged image. Undo restores up to 16 recent strokes. Discard drops the pending edits. **Save mask** publishes one revision for the selected frame, including all changed lenses. **Run settings → Select masks** switches inputs independently of the visible solution. Reconstruct to see the effect. For compatible separate dual PNG legacy rigs, **Mask all frames** creates a new input using Apple Vision, X5 seam recovery or the optional local Spirula SAM workflow. SAM also needs the model files and FFmpeg. Automatic masks replace earlier corrections in the new input.
+- **Solve or repair.** In **Run settings**, choose the operation, threads, detector, backend and match window. **Repair gap** requires a legacy rig with refined tracks. Use one-based inclusive endpoints or Shift-click the last thumbnail. Leave 3–31 positions on each side. The range plus both overlaps must fit in 64 positions. **Reuse matching sections** checks prior inputs. A changed section is rebuilt. Disable reuse to compute both sides. **Progress** shows live counters where the solver supplies them. You can inspect the earlier result during a job. Use **Log** to load settings, inspect failures or open a completed or partial result. A failed join cannot replace your last solution. Closing the window during a job asks before cancelling it.
+- **Export.** Choose **Export** and a new filename ending in `.ply`. The binary PLY contains the current filtered points and their saved colors. World coordinates are the default. A saved or estimated floor enables a separate aligned export. Neither operation changes the project or establishes metric scale.
+
+The viewer loads a preview from up to 24 real blocks. Navigation works while the remaining data loads. Point IDs, filters, overlays and export require a verified full solution. If later data fails validation, the preview remains distinct and can be retried. Studio uses a bounded point sample during motion and restores detail when motion stops.
+
+See the [phase report](../../docs/phase-6n5.md) for a headless replay, measurements, platform scope and failure checks.
+
+## Launch settings and offline review
+
+Use `--backend auto|cpu|metal|vulkan` and `--window 1..63` to set the initial
+matching options. Loading a saved job can change them. Use `--size 1440x900`
+to set the initial window dimensions. The [headless replay](../../docs/phase-6n5.md)
+works without opening a desktop window.
+
+~~~sh
+bin/bmap runs/new-walk/project -o runs/matches.json --html runs/matches.html
+bin/bpack runs/walk/result --masks runs/walk/frames/masks
+~~~
+
+Build both optional tools from the [workspace root](../../README.md#build).
+`bmap` reads a solved project revision. Select a cut to see its crossing tracks
+and inspect pair evidence by clicking the matrix. Add `--revision N` for an
+older solve. Use new output names. An absent pair gives no evidence about
+an attempted match. See [match comparisons](../../docs/match-comparison.md).
+
+[`bpack`](../pack/README.md) expects a directory with `run.json`. Omit
+`--masks` for an unmasked run. Open the resulting `studio.html` from disk.
+It includes the working photos, point observations and a WebAssembly viewer.
+These reports are read-only snapshots. Return to Studio for edits, solves
+and repair. They have no server or project lock. Keep them private.
+
+## Python and browser reference
+
+The earlier browser app remains available for [comparison tests](../../docs/phase-6n6.md#replay-the-reference).
+Use a separate copy of your project and close the native app before testing.
+The local viewer serves photos. Keep its loopback URL private.
+
+### Open a legacy local project
+
+From the workspace root, supply the rig manifest, prepared images and a
+separate working directory. Use the same paths when reopening the project.
+
+~~~sh
+python3 apps/studio/serve.py runs/walk/rig.json runs/walk/frames runs/legacy-studio --open
+~~~
+
+Press Ctrl+C to stop the server.
+
+### Replay the safety check
+
+With the [benchmark dependencies](../../benchmarks/README.md) and a built
+`bin/bsfm`, use a fresh directory for the synthetic doorway. The check
+exercises mask edits, repair, rejection of a false join and reopening a run.
+
+~~~sh
+python3 tools/evaluate/doorway.py runs/doorway
+python3 apps/studio/check.py runs/doorway
+~~~

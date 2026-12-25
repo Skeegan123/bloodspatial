@@ -1,0 +1,110 @@
+namespace spatial.splat
+
+/// CPU reference layout for projected ellipses and tile-local derivatives.
+/// Each record holds u,v, inverse covariance (xx,xy,yy), opacity and RGB.
+pub const STRIDE: u64 = 9
+pub const TILE: u64 = 8
+
+/// Bound storage before allocating lists, using the same ceiling on Metal.
+/// Higher-resolution images spread the same ellipse over more 8x8 tiles.
+pub fn reference_limit(width: u64, height: u64) -> u64 {
+    if width*height > 512*512 { 4194304 } else { 2097152 }
+}
+
+/// Preserve the small-scene guard. Large fits reserve headroom for
+/// the tile footprint of added primitives, up to 16 million references.
+pub fn reference_budget(width: u64, height: u64, capacity: u64) -> u64 {
+    let baseline = reference_limit(width,height)
+    if capacity <= 300000 { baseline } else { std.num.max(baseline,16*std.num.min(capacity,1000000)) }
+}
+
+priv struct Visible {
+    id: u64, depth: f64, du: spatial.geometry.V3, dv: spatial.geometry.V3
+    left: u64, right: u64, top: u64, bottom: u64
+}
+
+pub struct Tiles {
+    pub width: u64, pub height: u64, pub screen: Vec<f32>
+    pub offsets: Vec<u32>, pub indices: Vec<u32>
+    priv visible: Vec<Visible>
+}
+
+priv fn tile(x: f64, limit: u64) -> u64 {
+    std.num.clamp(x,0.0,(limit-1).to_f64()).to_u64()/TILE
+}
+
+/// Center and first-order sensor covariance, in pixel-edge coordinates.
+/// Distance orders the entire lens, including the overlapping rear cap.
+pub fn project(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.camera.Sensor,
+               width: u64, height: u64) -> Tiles fails { Invalid } {
+    project_bounded(scene,pose,sensor,width,height,scene.len)?
+}
+
+pub fn project_bounded(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.camera.Sensor,
+                       width: u64, height: u64, capacity: u64) -> Tiles fails { Invalid } {
+    if !sensor.valid() || width == 0 || height == 0 || width > 1024 || height > 1024 || scene.len > capacity || capacity > 1000000 {
+        fail Invalid { message:"Invalid sensor, output dimensions or active Gaussian count" }
+    }
+    let ext = sensor.sensor_from_rig
+    let r = ext.r.mul(pose.r)
+    let rt = r.transpose()
+    let t = ext.apply(pose.t)
+    let sx = width.to_f64()/sensor.width.to_f64()
+    let sy = height.to_f64()/sensor.height.to_f64()
+    let nx = (width+TILE-1)/TILE
+    let ny = (height+TILE-1)/TILE
+    let cursor = Vec.filled(nx*ny+1,0u32)
+    let screen = Vec.with_capacity<f32>(scene.len*STRIDE)
+    let order = Vec.with_capacity<u64>(scene.len)
+    let visible = Vec.with_capacity<Visible>(scene.len)
+    let limit = reference_budget(width,height,capacity)
+    let total: u64 = 0
+    for i in 0..scene.len {
+        let g = scene[i]
+        let p = r.apply(g.center).add(t)
+        let .Some(d) = sensor.differential(p) else { continue }
+        let u = d.pixel.x*sx
+        let v = d.pixel.y*sy
+        let du = rt.apply(d.du).scale(sx)
+        let dv = rt.apply(d.dv).scale(sy)
+        let axes = lengths(g)
+        let x = axes.apply(du)
+        let y = axes.apply(dv)
+        let xx = x.dot(x)+0.3
+        let xy = x.dot(y)
+        let yy = y.dot(y)+0.3
+        let det = xx*yy-xy*xy
+        if !(det > 0.0 && det.is_finite()) { fail Invalid { message:"Singular Gaussian footprint" } }
+        let left = tile(u-3.0*xx.sqrt(),width)
+        let right = tile(u+3.0*xx.sqrt(),width)+1
+        let top = tile(v-3.0*yy.sqrt(),height)
+        let bottom = tile(v+3.0*yy.sqrt(),height)+1
+        total += (right-left)*(bottom-top)
+        if total > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
+        for row in top..bottom {
+            for col in left..right { cursor[row*nx+col+1] += 1 }
+        }
+        let opacity = 1.0/(1.0+(-g.logit).exp())
+        for value in [u,v,yy/det,-xy/det,xx/det,opacity,g.rgb.x,g.rgb.y,g.rgb.z] {
+            screen.push(value.to_f32())
+        }
+        order.push((p.dot(p).to_f32().to_bits().to_u64() << 32) | visible.len())
+        visible.push(Visible { id:i,depth:p.norm(),du,dv,left,right,top,bottom })
+    }
+    for i in 1..cursor.len() { cursor[i] += cursor[i-1] }
+    let offsets = cursor.clone()
+    let indices = Vec.filled(total,0u32)
+    order.sort()
+    for key in order {
+        let j = key & 0xffffffff
+        let a = visible[j]
+        for row in a.top..a.bottom {
+            for col in a.left..a.right {
+                let k = row*nx+col
+                indices[cursor[k].to_u64()] = j.to_u32()
+                cursor[k] += 1
+            }
+        }
+    }
+    Tiles { width,height,screen:move screen,offsets:move offsets,indices:move indices,visible:move visible }
+}

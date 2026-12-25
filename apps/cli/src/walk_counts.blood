@@ -1,0 +1,85 @@
+namespace bsfm
+
+// The section interval is bounded but a remote track can span the walk.
+// Count only requested pairs. Never use such a track across a local break.
+priv struct WalkCounts {
+    forward: Vec<Map<u64,u64>>, counts: Vec<Vec<u64>>, errors: Vec<f64> = []
+    local: Vec<i64>, crossing: Vec<i64>, points: u64 = 0, tracks3: u64 = 0
+}
+
+priv fn count_track(mut c: WalkCounts, mut pairs: [WalkPair], p: spatial.walk.Landmark)
+    fails { spatial.storage.Invalid } {
+    let n = p.obs.len()
+    x5_require(n >= 2 && p.obs[n-1].i < c.counts.len(),"Invalid fused track")?
+    c.points += 1
+    if n >= 3 {
+        c.tracks3 += 1
+        c.crossing[p.obs[0].i] += 1
+        c.crossing[p.obs[n-1].i] -= 1
+    }
+    for k in 0..n {
+        let a = p.obs[k]
+        x5_require(a.sensor < c.counts[a.i].len(),"Invalid fused lens")?
+        c.counts[a.i][a.sensor] += 1
+        c.errors.push(a.error_deg)
+        if k > 0 && n >= 3 && a.i-p.obs[k-1].i <= 12 {
+            c.local[p.obs[k-1].i] += 1
+            c.local[a.i] -= 1
+        }
+        for j in k+1..n {
+            if c.forward[a.i].lookup(p.obs[j].i) is .Some(index) { pairs[index].shared_tracks += 1 }
+        }
+    }
+}
+
+priv fn fused_header(mut r: Walk, result: str, summary: FusionSummary, poses: [FusionPose], mut pairs: [WalkPair]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let n = poses.len()
+    let c = WalkCounts { counts:[Vec.filled(r.rig.sensors.len(),0u64) for _ in 0..n],
+                         forward:[Map.new<u64,u64>() for _ in 0..n],crossing:Vec.filled(n,0i64),local:Vec.filled(n,0i64) }
+    for i in 0..pairs.len() { c.forward[pairs[i].a].insert(pairs[i].b,i) }
+    for i in 0..r.local.len() {
+        let shard = spatial.storage.fusion_shard(result,i)
+        loop {
+            let points = spatial.walk.fused_page(mut shard)?
+            if points.is_empty() { break }
+            for p in points { count_track(mut c,mut pairs,p)? }
+        }
+    }
+    x5_require(c.points > 0 && c.points == summary.points && c.tracks3 == summary.tracks3 &&
+               c.errors.len() == summary.observations,"Inconsistent fusion counts")?
+    let low = std.u64.MAX
+    let local = 0i64
+    let all = 0i64
+    let total = std.u64.MAX
+    for i in 0..n {
+        let hits = 0u64
+        for count in c.counts[i] { hits += count }
+        x5_require(hits >= 8,"Insufficient measured support at position ${i+1}")?
+        if i+1 == n { break }
+        all += c.crossing[i]
+        local += c.local[i]
+        total = std.num.min(total,all.to_u64())
+        let support = if summary.visit_tracks == 0 { all } else { local }
+        low = std.num.min(low,support.to_u64())
+        if support < 20 { r.evidence.weak_fused.push(i+1) }
+    }
+    r.evidence.min_crossing3 = total
+    if summary.visit_tracks > 0 { r.evidence.min_local3 = low }
+    x5_require(low >= 20,"Fewer than 20 locally measured three-view tracks cross a cut")?
+    std.perf.stats.sort_f64(mut c.errors)
+    r.points = c.points
+    r.tracks3 = c.tracks3
+    r.p95_deg = std.perf.stats.quantile_sorted(c.errors,0.95)
+    if r.adaptive {
+        x5_require(r.p95_deg <= 0.2 && r.tracks3 >= 120*n,"Insufficient track density or excessive residual")?
+    }
+    for o in r.history.omitted {
+        let k = lower_frame(r.indices,o.frame)
+        x5_require(k > 0 && k < n,"Omission outside measured range")?
+        if c.forward[k-1].lookup(k) is .Some(index) { if pairs[index].shared_tracks >= 20 { continue } }
+        r.evidence.weak_fused.push(k)
+        fail spatial.storage.Invalid { message:"Omission lacks a directly supported bridge" }
+    }
+    walk_header(r,poses,pairs,c.counts,std.perf.stats.median_sorted(c.errors))?
+}

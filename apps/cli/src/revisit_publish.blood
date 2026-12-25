@@ -1,0 +1,120 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct RevisitLog {
+    version: u64 = 1, source: str, binary_sha256: str, calibration_sha256: str, backend: str
+    start: u64, exposures: u64, poses: u64, track_step: u64, hz: u64 = 4
+    captured: u64, bytes: u64, max_bytes: u64 = REVISIT_BYTES, max_probes: u64 = REVISIT_PROBES
+    samples: u64 = 0, verified_bytes: u64 = 0, exhausted: bool = false
+    original: u64 = 0, supplemented: u64 = 0, proposed: u64 = 0, added: u64 = 0
+    probes: u64 = 0, sparse: u64 = 0, unverified: u64 = 0, gpu_pairs: u64 = 0, gpu_fallbacks: u64 = 0
+    witnesses: Vec<RevisitWitness> = [], verdict: spatial.adjust.ReturnReport = spatial.adjust.ReturnReport {}
+    records_sha256: str = "", max_sample_pairs: u64 = REVISIT_ROWS
+    max_capture_ns: u64 = REVISIT_CAPTURE_NS, max_match_ns: u64 = REVISIT_MATCH_NS
+    before: str = "", before_sha256: str = "", first_pose: Option<u64> = .None
+    capture_s: f64, verification_s: f64 = 0.0, matching_s: f64 = 0.0, fit_s: f64 = 0.0, seconds: f64 = 0.0
+}
+
+// Keep the uncorrected metric poses independently recoverable. The
+// original visual poses and direct image measurements stay in keyframes.
+// The first row is first_pose and all following exposures are consecutive.
+priv fn revisit_commit(dest: str, mut plan: Selection, mut log: RevisitLog, result: [spatial.geometry.Pose])
+    needs { std.sys.Fs } fails { spatial.storage.Invalid,std.sys.IoError } {
+    if !log.verdict.accepted { return }
+    x5_require(plan.continuous && plan.poses >= 2 && result.len == plan.poses && result.len <= plan.views.len() &&
+               spatial.adjust.valid_poses(result),"Incomplete revisit correction")?
+    let offset = plan.views.len()-result.len
+    log.first_pose = .Some(plan.start+offset)
+    for e in mut log.witnesses {
+        x5_require(e.a >= plan.start+offset && e.a < e.b && e.b < plan.start+plan.views.len(),
+                   "Invalid revisit observation identity")?
+        let a = e.a-plan.start-offset
+        let b = e.b-plan.start-offset
+        e.corrected_r = rows(result[b].r.mul(result[a].r.transpose()))
+    }
+    let previous = Vec.with_capacity<MetricPose>(result.len)
+    for i in offset..plan.views.len() {
+        let v = plan.views[i]
+        previous.push(MetricPose { r:v.r.clone(),t:v.t.clone() })
+    }
+    let text = std.json.encode(previous)
+    log.before = "revisits-before.json"
+    log.before_sha256 = spatial.storage.digest(text)
+    std.sys.Fs.write_atomic("$dest/${log.before}",text)?
+    for i in 0..result.len {
+        plan.views[offset+i].r = rows(result[i].r)
+        plan.views[offset+i].t = coords(result[i].t)
+    }
+}
+
+priv fn revisit_fit(cap: RevisitCapture, sensors: [spatial.camera.Sensor], plan: Selection, backend: u32,
+                    mut log: RevisitLog) -> Vec<spatial.geometry.Pose>
+    needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError,std.json.Bad } {
+    if !cap.skipped.is_empty() { log.verdict.status = cap.skipped.clone(); return [] }
+    let check = std.perf.now_ns()
+    x5_require(revisit_clock(plan,cap)?,"Invalid revisit clocks or sampling schedule")?
+    log.verdict.status = "requires one continuous metric preview"
+    if !plan.continuous || plan.spans != 1 || plan.post_bootstrap_missing != 0 || plan.submaps.len() != 1 ||
+       plan.submaps[0].scale_source != "visual-inertial" || plan.calibration_units_per_unit != .Some(1.0) ||
+       plan.poses < 2 || plan.poses > plan.views.len() { return [] }
+    let offset = plan.views.len()-plan.poses
+    let start = plan.start+offset
+    let poses = Vec.with_capacity<spatial.geometry.Pose>(plan.poses)
+    for i in 0..plan.views.len() {
+        let v = plan.views[i]
+        if i < offset {
+            if v.span.is_some() || v.submap.is_some() || !v.r.is_empty() || !v.t.is_empty() { return [] }
+            continue
+        }
+        if v.span != .Some(start) || v.submap != .Some(plan.submaps[0].anchor) ||
+           fusion_pose(v.visual_r,v.visual_t).is_none() { return [] }
+        let .Some(p) = fusion_pose(v.r,v.t) else { return [] }
+        poses.push(p)
+    }
+    // stabilize_profile uses the first supported gravity sample as its
+    // fixed axis (the median smoother replicates the first endpoint).
+    let axis: Option<spatial.geometry.V3> = .None
+    for w in plan.scale_windows {
+        if w.first >= start && w.submap == plan.submaps[0].anchor && w.gravity.len() == 3 {
+            axis = .Some(triple(w.gravity,0))
+            break
+        }
+    }
+    let .Some(g) = axis else { return [] }
+    if !((g.norm()-1.0).abs() < 1e-5) { return [] }
+    log.records_sha256 = spatial.storage.digest(std.json.encode(cap.records))
+    let samples = revisit_samples(cap.dir,cap,start,mut log)?
+    x5_require(log.verified_bytes == cap.bytes,"Changed return archive length")?
+    log.verification_s = seconds(check)
+    let begin = std.perf.now_ns()
+    let times = cap.seconds[offset..]
+    let lines = revisit_matches(samples,sensors,poses,times,start,g,backend,mut log)?
+    log.matching_s = seconds(begin)
+    if std.perf.now_ns()-begin >= REVISIT_MATCH_NS {
+        log.exhausted = true
+        log.verdict.status = "revisit search time budget exhausted"
+        return []
+    }
+    if log.exhausted { log.verdict.status = "revisit search budget exhausted"; return [] }
+    let fit = std.perf.now_ns()
+    let result = spatial.adjust.close_returns(poses,times,g.scale(1.0/g.norm()),lines,mut log.verdict)
+    log.fit_s = seconds(fit)
+    move result
+}
+
+priv fn revisit_finish(run: WalkRun, tracking: PreviewMap, mut plan: Selection)
+    needs { std.sys.Fs, std.sys.Stdio, NativeMatcher } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let start = std.perf.now_ns()
+    let cap = tracking.revisits
+    let log = RevisitLog { source:plan.source.clone(),binary_sha256:plan.binary_sha256.clone(),
+        calibration_sha256:plan.calibration_sha256.clone(),backend:plan.backend.clone(),start:plan.start,
+        exposures:plan.views.len(),poses:plan.poses,track_step:plan.track_step,captured:cap.records.len(),
+        bytes:cap.bytes,capture_s:cap.capture_ns.to_f64()/1000000000.0 }
+    let result = revisit_fit(cap,tracking.sensors,plan,tracking.backend,mut log)?
+    if log.verification_s == 0.0 && cap.skipped.is_empty() && log.matching_s == 0.0 { log.verification_s = seconds(start) }
+    x5_require(allow_fallbacks(run.report.options.backend,log.gpu_fallbacks),"Revisit matcher failed")?
+    revisit_commit(run.dest,mut plan,mut log,result)?
+    log.seconds = log.capture_s+seconds(start)
+    std.sys.Fs.write_atomic("${run.dest}/revisits.json",std.json.encode(log))?
+    std.sys.Stdio.eprintln("Revisits · ${log.witnesses.len()}/${log.probes} verified · ${log.verdict.status} · ${log.seconds} s")
+}

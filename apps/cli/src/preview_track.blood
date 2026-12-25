@@ -1,0 +1,109 @@
+namespace bsfm
+
+// Map and descriptors move together. Retain the origin and the most
+// recently lost map in addition to the current local reconstruction.
+priv struct PreviewTrack {
+    map_id: Option<u64> = .None, tracker: spatial.sfm.SlamMap, keys: Vec<SlamImage> = []
+}
+
+priv fn new_preview(i: u64) -> PreviewTrack {
+    PreviewTrack { tracker:spatial.sfm.SlamMap.preview(i) }
+}
+
+priv fn preview_step(mut map: spatial.sfm.SlamMap, keys: [SlamImage], current: SlamImage, rays: [spatial.geometry.Ray],
+                     adjacent: spatial.sfm.RigPair, backend: u32, mut stats: MatchStats, turn: Option<spatial.geometry.M3>) -> spatial.sfm.SlamStep
+    needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let i = current.key.index
+    let refs = map.references()
+    let batch = if backend == 1 { preview_search(keys,current,refs) } else { Option<PreviewSearch>.None }
+    let matches = if batch is .Some(search) {
+        search_preview(keys,current,adjacent,search,mut stats)
+    } else {
+        let pairs = Vec.new<spatial.sfm.RigPair>()
+        for id in refs {
+            if id+1 == i { pairs.push(adjacent.clone()); continue }
+            for key in keys {
+                if key.key.index == id { pairs.push(slam_match(key,current,backend,mut stats,i-id > 5)) }
+            }
+        }
+        move pairs
+    }
+    let .Some(step) = map.observe_turn(rays.to_vec(),matches,0.012,turn) else {
+        fail spatial.storage.Invalid { message:"Invalid preview correspondences" }
+    }
+    move step
+}
+
+priv fn preview_keys(mut live: PreviewTrack, step: spatial.sfm.SlamStep, current: SlamImage) {
+    let active = live.tracker.keys_in_use()
+    live.keys.retain { k => active.contains(k.key.index) }
+    if step.keyframe { live.keys.push(current.clone()) }
+}
+
+// Probe suspended maps before starting a new gauge. Commit exactly one
+// independently verified recovery. Two matches do not identify a place.
+priv fn preview_recover(mut tracking: PreviewMap, current: SlamImage, rays: [spatial.geometry.Ray],
+                        adjacent: spatial.sfm.RigPair) -> Option<spatial.sfm.SlamStep>
+    needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let i = current.key.index
+    if rays.len < 24 { return .None }
+    let found: Option<(u64,spatial.sfm.SlamMap,spatial.sfm.SlamStep)> = .None
+    for k in 0..tracking.prior.len() {
+        let probe = tracking.prior[k].tracker.clone()
+        if !probe.resume(i) { continue }
+        let back = preview_step(mut probe,tracking.prior[k].keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
+        if back.reason == "ambiguous map locations" || (back.state == "recovered" && found.is_some()) {
+            tracking.live = new_preview(i+1)
+            return .Some(spatial.sfm.SlamStep { index:i,state:"lost",reason:"ambiguous map locations" })
+        }
+        if back.state == "recovered" { found = .Some((k,move probe,move back)) }
+    }
+    let .Some((k,probe,back)) = found else { return .None }
+    tracking.live = tracking.prior.swap_remove(k) catch {
+        _ => fail spatial.storage.Invalid { message:"Missing preview map" }
+    }
+    tracking.live.tracker = move probe
+    preview_keys(mut tracking.live,back,current)
+    .Some(move back)
+}
+
+priv fn preview_advance(mut tracking: PreviewMap, mut current: SlamImage, mut rays: Vec<spatial.geometry.Ray>, mut split: u64,
+                        adjacent: spatial.sfm.RigPair) -> spatial.sfm.SlamStep
+    needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let i = current.key.index
+    let loss: Option<spatial.sfm.SlamStep> = .None
+    if tracking.live.map_id.is_some() {
+        let probe: Option<spatial.sfm.SlamMap> = if tracking.flow.ready { .Some(tracking.live.tracker.clone()) } else { .None }
+        let step = preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
+        if bridge_eligible(step) {
+            if probe is .Some(map) {
+                if bridge_update(mut tracking,mut map,mut current,mut rays,mut split,step) is .Some(fit) {
+                    tracking.live.tracker = move map
+                    step = move fit
+                }
+            }
+        }
+        if step.pose.is_some() {
+            preview_keys(mut tracking.live,step,current)
+            return move step
+        }
+        let old = std.mem.replace(mut tracking.live,new_preview(i))
+        if tracking.prior.len() == 2 {
+            let drop = if tracking.prior[0].map_id == .Some(0) { 1u64 } else { 0u64 }
+            let _ = tracking.prior.try_remove(drop)
+        }
+        tracking.prior.push(move old)
+        if step.reason == "ambiguous map locations" {
+            tracking.live = new_preview(i+1)
+            return move step
+        }
+        loss = .Some(move step)
+    }
+    if preview_recover(mut tracking,current,rays,adjacent)? is .Some(back) { return move back }
+    let step = preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
+    preview_keys(mut tracking.live,step,current)
+    // The first unmatched frame can seed a local baseline, but never
+    // receives a fabricated pose or hides the original loss.
+    if loss is .Some(lost) { return move lost }
+    move step
+}

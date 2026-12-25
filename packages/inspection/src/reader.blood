@@ -1,0 +1,170 @@
+namespace spatial.inspection
+
+/// Usage: open, preview once, then advance until complete. Every call can fail
+/// on damaged input. A failed advance keeps the preview and starts over when
+/// called again.
+///
+/// `points` holds the preview until `complete` turns true, when the full cloud
+/// replaces it in one step. Only then is an index an original point ID, and
+/// only then do track, frame and export_ply answer.
+pub struct Reader {
+    pub cameras: Vec<Camera>, pub ground: Option<Ground>
+    /// Raw JSON. `ground_report` is the saved fit with its evidence, or null.
+    pub header: str, pub ground_report: str
+    /// The revision that owns the solution, possibly older than the one requested.
+    pub revision: Option<u64>
+    pub points: Vec<Point>
+    /// One entry per cut, so one fewer than the cameras. Entry k separates
+    /// frame k from k+1. A run reports zeros until complete.
+    pub crossing: Vec<u64>, pub crossing3: Vec<u64>
+    /// Strict landmarks, and 32 px cells holding a landmark seen in 3+ frames.
+    pub strict: u64, pub cells: u64
+    /// Totals for the solution. Zero for a run until complete.
+    pub observations: u64, pub total: u64
+    pub complete: bool = false
+    priv source: spatial.storage.InspectionSource, priv lenses: u64
+    priv loading: Cloud, priv links: Links, priv failed: bool = false
+}
+
+/// Zero-based indices. Pixels are in the combined preview, rounded to f32.
+@derive(Copy)
+pub struct Hit {
+    pub point: u64, pub frame: u64, pub sensor: u64
+    pub x: f64, pub y: f64, pub u: f64, pub v: f64, pub error: f64
+}
+
+pub fn open_project(root: str, revision: Option<u64>) -> Reader
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    open_source(spatial.storage.inspection_project(root,revision)?)?
+}
+
+pub fn open_run(path: str) -> Reader
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    open_source(spatial.storage.inspection_run(path)?)?
+}
+
+priv fn open_source(move source: spatial.storage.InspectionSource) -> Reader
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let cameras: Vec<Camera> = []
+    for pose in source.poses()? {
+        let unposed = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(0.0,0.0,0.0) }
+        cameras.push(Camera { pose:pose ?? unposed, registered:pose.is_some() })
+    }
+    let n = cameras.len()
+    let (total,observations) = source.size()
+    spatial.storage.require(total < NONE.to_u64() && observations < NONE.to_u64(),"Too many observations to display")?
+    let report = source.ground()?
+    let support = source.support()? ?? spatial.storage.InspectionSupport {
+        crossing:Vec.filled(n-1,0), crossing3:Vec.filled(n-1,0), strict:0, cells:0
+    }
+    Reader {
+        cameras:move cameras, ground:parse_ground(report)?, header:source.header.clone(), ground_report:move report,
+        revision:source.revision, points:[], crossing:move support.crossing, crossing3:move support.crossing3,
+        strict:support.strict, cells:support.cells, observations, total,
+        lenses:source.lenses(), loading:Cloud.new(n), links:Links.new(n), source:move source
+    }
+}
+
+priv fn parse_ground(report: str) -> Option<Ground> fails { std.json.Bad, spatial.storage.Invalid } {
+    if report == "null" { return .None }
+    let c = std.json.Cursor.new(report)
+    let pose = spatial.storage.archive_pose(c.field("r")?.decode<Vec<f64>>()?,c.field("origin")?.decode<Vec<f64>>()?)?
+    .Some(Ground { axes:pose.r, origin:pose.t, walls:c.bool_or("walls",false)? })
+}
+
+/// Fraction read towards the full cloud, from 0 to 1.
+pub fn progress(r: Reader) -> f64 { if r.complete { 1.0 } else { r.source.progress() } }
+
+/// Show up to 24 blocks spread evenly over an archive. A small archive loads
+/// completely instead. A run has no block index, so its first landmarks appear
+/// and count towards the full load.
+pub fn preview(mut r: Reader)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if r.complete { return }
+    let n = r.source.blocks()
+    if n <= PREVIEW_BLOCKS {
+        advance(mut r,PREVIEW_BLOCKS)?
+        if !r.complete { r.points = r.loading.points.clone() }
+        return
+    }
+    let points: Vec<Point> = []
+    for i in 0..PREVIEW_BLOCKS {
+        for t in r.source.sample(i*(n-1)/(PREVIEW_BLOCKS-1))? { points.push(compact(t)?) }
+    }
+    r.points = move points
+}
+
+/// Read up to `blocks` more blocks. Completion requires every digest, landmark
+/// and saved total to agree.
+pub fn advance(mut r: Reader, blocks: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if r.complete { return }
+    if r.failed {
+        r.source.restart()?
+        r.loading = Cloud.new(r.cameras.len())
+        r.failed = false
+    }
+    errdefer { r.failed = true }
+    if r.loading.points.is_empty() {
+        // Avoid a second copy while growing. Cap what a damaged index may claim.
+        r.loading.points.reserve(std.num.min(r.total,RESERVE))
+        r.loading.links.rows.reserve(std.num.min(r.observations,RESERVE))
+    }
+    for _ in 0..blocks {
+        if r.source.done() { break }
+        let tracks = r.source.read()?
+        for t in tracks { r.loading.push(t,r.lenses)? }
+    }
+    if !r.source.done() { return }
+    let support = r.source.finish()?
+    let cloud = std.mem.replace(mut r.loading,Cloud.new(0))
+    if r.revision.is_none() {
+        r.ground_report = sample_ground(r.header,cloud.points)?
+        r.ground = parse_ground(r.ground_report)?
+    }
+    r.crossing = move support.crossing
+    r.crossing3 = move support.crossing3
+    r.strict = support.strict
+    r.cells = support.cells
+    r.total = cloud.points.len()
+    r.observations = cloud.links.rows.len()
+    r.points = move cloud.points
+    r.links = move cloud.links
+    r.complete = true
+}
+
+// A run is fully resident before its floor is needed. Bound the fit alone.
+priv fn sample_ground(header: str, points: [Point]) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let xyz: Vec<Vec<f64>> = []
+    let step = points.len/24000+1
+    let i: u64 = 0
+    while i < points.len {
+        let p = points[i]
+        if p.count >= 3 { xyz.push([p.x.to_f64(),p.y.to_f64(),p.z.to_f64()]) }
+        i += step
+    }
+    spatial.storage.estimate_ground(header,xyz)?
+}
+
+/// Observations of one landmark in frame order. Empty for an unknown ID.
+pub fn track(r: Reader, id: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if !r.complete || id >= r.points.len() { return move out }
+    let first = r.links.starts[id].to_u64()
+    for k in first..(first+r.points[id].count.to_u64()) { out.push(r.links.hit(k,id,r.lenses)) }
+    move out
+}
+
+/// Observations from every lens of a zero-based frame, ordered by point ID.
+pub fn frame(r: Reader, slot: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if !r.complete || slot >= r.cameras.len() { return move out }
+    let k = r.links.heads[slot]
+    while k != NONE {
+        let i = k.to_u64()
+        out.push(r.links.hit(i,r.links.owner(i),r.lenses))
+        k = r.links.rows[i].previous
+    }
+    out.reverse()
+    move out
+}

@@ -1,0 +1,324 @@
+namespace bsfm
+
+// Section similarities map local world coordinates to the common world.
+// The final poses instead map that common world to each physical rig.
+@derive(std.Json)
+priv struct FusionSection { start: u64, path: str, r: Vec<f64>, t: Vec<f64>, scale: f64 }
+
+@derive(std.Json)
+priv struct FusionPose { r: Vec<f64>, t: Vec<f64> }
+
+@derive(std.Json)
+priv struct FusionInput {
+    rig: str, sections: Vec<FusionSection>, poses: Vec<FusionPose>
+    visits: Vec<FusionVisit> = []
+    index_cache: str = "", index_images: str = "", index_masks: str = ""
+    detection_section: Option<u64> = .None
+    recovery_limit: u64 = 0, recovery_folder: str = ""
+    links: str = "", extensions: str = "", recheck: Option<Recheck> = .None
+    // Trailing spatial proposals lack independent correspondence votes.
+    spatial_links: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct FusionJoin {
+    start: u64, end: u64, cut: u64, support: u64 = 0, extended: u64 = 0
+}
+
+@derive(std.Json)
+priv struct FusionSummary {
+    points: u64 = 0, observations: u64 = 0, tracks3: u64 = 0, input_points: u64 = 0
+    rejected: u64 = 0, conflicts: u64 = 0, merged: u64 = 0, joins: Vec<FusionJoin> = []
+    visits: Vec<VisitSummary> = [], visit_tracks: u64 = 0, visit_observations: u64 = 0
+    graph: GraphSummary = GraphSummary {}
+    extensions: ExtensionSummary = ExtensionSummary {}
+    recheck: Option<RecheckSummary> = .None
+    guided: Option<RecheckSummary> = .None
+}
+
+priv fn fusion_pose(rows: [f64], shift: [f64]) -> Option<spatial.geometry.Pose> {
+    if rows.len() != 9 || shift.len() != 3 { return .None }
+    let r = spatial.geometry.M3 { x:triple(rows,0), y:triple(rows,3), z:triple(rows,6) }
+    let t = triple(shift,0)
+    if !(t.norm().is_finite() && (r.x.norm()-1.0).abs() < 1e-6 && (r.y.norm()-1.0).abs() < 1e-6 &&
+         r.x.dot(r.y).abs() < 1e-6 && r.x.cross(r.y).sub(r.z).norm() < 1e-6) { return .None }
+    .Some(spatial.geometry.Pose { r,t })
+}
+
+priv fn fusion_section(path: str) -> RigReport needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,512*1024*1024)?
+    std.json.decode_bytes<RigReport>(bytes)?
+}
+
+// Detector indices are frame-wide. Check the lens ranges as well as
+// ownership before using any (position, feature) pair as a track key.
+priv fn fusion_valid(report: RigReport, rig: RigInput, previous: [RigView]) -> bool {
+    if report.views.len() < 2 || report.views.len() > 256 || previous.len() >= report.views.len() ||
+       report.views.len() != rig.frames.len() || !compatible(report,rig,0) { return false }
+    for i in 0..report.views.len() {
+        let v = report.views[i]
+        if v.features_per_sensor.len() != rig.sensors.len() { return false }
+        let total: u64 = 0
+        for n in v.features_per_sensor {
+            if n > 4294967295 { return false }
+            total += n
+        }
+        if total != v.features || !std.enc.is_lower_hex(v.feature_key) { return false }
+        if i < previous.len() {
+            let old = previous[i]
+            if visit_identity(old) != visit_identity(v) { return false }
+            if !old.lens_feature_keys.is_empty() && !v.lens_feature_keys.is_empty() &&
+               std.json.encode(old.lens_feature_keys) != std.json.encode(v.lens_feature_keys) { return false }
+        }
+    }
+    for p in report.points {
+        for c in p.rgb { if c > 255 { return false } }
+        for o in p.obs {
+            let counts = report.views[o.i].features_per_sensor
+            let offset: u64 = 0
+            for s in 0..o.sensor { offset += counts[s] }
+            let x = o.x-(o.sensor*rig.width).to_f64()
+            if !(o.feature >= offset && o.feature < offset+counts[o.sensor] &&
+                 x >= 0.0 && x < rig.width.to_f64() && o.y >= 0.0 && o.y < rig.height.to_f64()) { return false }
+        }
+    }
+    true
+}
+
+// The sliding window retains only landmarks with a detection visible to
+// the next section. Deferred return candidates never affect join checks.
+priv fn fuse_landmarks(move incoming: Vec<RigPoint>, transform: spatial.sfm.RigAlignment,
+                       poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
+                       mut pending: Vec<RigPoint>, mut join: FusionJoin, mut summary: FusionSummary) -> bool {
+    let owners: Map<u64,u64> = Map.new()
+    for i in 0..pending.len() {
+        for o in pending[i].obs {
+            if o.i >= join.start { owners.insert(observation_id(o),i) }
+        }
+    }
+    let used = Vec.filled(pending.len(),false)
+    let linked = Vec.filled(pending.len(),false)
+    summary.input_points += incoming.len()
+    for point in move incoming {
+        let owner = std.u64.MAX
+        let conflict = false
+        let extra: Vec<RigSample> = []
+        for o in point.obs {
+            let sample = o
+            sample.i += join.start
+            if sample.i < join.end && owners.lookup(observation_id(sample)) is .Some(index) {
+                if owner != std.u64.MAX && owner != index { conflict = true }
+                owner = index
+            } else { extra.push(sample) }
+        }
+        if owner != std.u64.MAX {
+            // Never weld two older tracks via a split/ambiguous match. An
+            // extension must fit every new ray and all existing observations.
+            if conflict || used[owner] {
+                summary.conflicts += 1
+                summary.rejected += 1
+                continue
+            }
+            let spans = pending[owner].obs[0].i < join.cut && point.obs[point.obs.len()-1].i+join.start >= join.cut
+            if !extend_track(mut pending[owner],extra,poses,sensors,limit) {
+                summary.rejected += 1
+                continue
+            }
+            used[owner] = true
+            summary.merged += 1
+            if spans && pending[owner].obs.len() >= 3 {
+                linked[owner] = true
+                if !extra.is_empty() { join.extended += 1 }
+            }
+            continue
+        }
+        // The physical lens baseline must not be scaled along with the
+        // scene. Correct the initial guess and refit with fixed rig offsets.
+        let first = extra[0]
+        let offset = poses[first.i].r.transpose().apply(sensors[first.sensor].sensor_from_rig.center())
+        let initial = transform.point(triple(point.xyz,0)).add(offset.scale(1.0-transform.scale))
+        if refit_saved(initial,move extra,poses,sensors,limit,mut point,true) {
+            pending.push(move point)
+        } else { summary.rejected += 1 }
+    }
+    if join.start == 0 { return true }
+    let left = spatial.sfm.BearingSpread.new()
+    let right = spatial.sfm.BearingSpread.new()
+    let shared = spatial.sfm.BearingSpread.new()
+    let a = poses[join.cut-1].center()
+    let b = poses[join.cut].center()
+    let center = a.add(b).scale(0.5)
+    for i in 0..pending.len() {
+        let point = pending[i]
+        if point.obs.len() < 3 { continue }
+        let xyz = triple(point.xyz,0)
+        if i < linked.len() && linked[i] { shared.observe(center,xyz) }
+        for o in point.obs {
+            if o.i == join.cut-1 { left.observe(a,xyz) }
+            if o.i == join.cut { right.observe(b,xyz) }
+        }
+    }
+    join.support = shared.count
+    shared.count >= 20 && !spatial.sfm.isolated_support(shared,left,right)
+}
+
+// Each shard owns complete tracks. Defer just the owners of detections
+// in a return to the last shard, after every section has passed its joins.
+priv fn retire_points(path: str, next: u64, mut pending: Vec<RigPoint>, mut visits: VisitPool,
+                      poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64, mut summary: FusionSummary)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let finished: Vec<RigPoint> = []
+    let all = std.mem.take(mut pending)
+    for p in move all {
+        if p.obs[p.obs.len()-1].i >= next { pending.push(move p) }
+        else if is_visit_track(visits,p.obs) { visits.held.push(move p) }
+        else { finished.push(move p) }
+    }
+    if next == poses.len() && (!visits.groups.is_empty() || !visits.links.is_empty() || !visits.extensions.is_empty()) {
+        if !fuse_visits(mut visits,poses,sensors,limit,mut summary,mut finished) { return false }
+    }
+    for p in finished {
+        summary.observations += p.obs.len()
+        if p.obs.len() >= 3 { summary.tracks3 += 1 }
+    }
+    summary.points += finished.len()
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all("[")?
+        write_points(file,finished)?
+        file.write_all("]")?
+    }
+    file.commit()?
+    true
+}
+
+priv fn run_fusion(config: str, out: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.json.decode_bytes<FusionInput>(std.sys.Fs.read_regular_bounded_nofollow(config,64*1024*1024)?)?
+    let rig = std.json.decode_bytes<RigInput>(std.sys.Fs.read_regular_bounded_nofollow(input.rig,4*1024*1024)?)?
+    let .Some(sensors) = rig_cameras(rig) else { return 2 }
+    let n = input.poses.len()
+    // observation_id packs the global position and feature into two u32 fields.
+    if n > 4294967296 || input.sections.len() < 2 || input.sections.len() > n ||
+       input.sections[0].start != 0 || std.sys.Fs.exists(out)? { return 2 }
+    let poses: Vec<spatial.geometry.Pose> = []
+    for p in input.poses {
+        let .Some(pose) = fusion_pose(p.r,p.t) else { return 2 }
+        poses.push(pose)
+    }
+    let visits = VisitPool {}
+    let indexing = !input.index_cache.is_empty() || !input.index_images.is_empty()
+    if input.detection_section is .Some(i) {
+        if !indexing || i >= input.sections.len() || input.recovery_limit != 0 { return 2 }
+        if !input.recovery_folder.is_empty() {
+            let ok: Option<()> = try spatial.storage.check_dir(input.recovery_folder)
+            if ok.is_none() { return 2 }
+        }
+    } else if !input.recovery_folder.is_empty() || input.recovery_limit > RECOVERY_LIMIT ||
+              (!indexing && input.recovery_limit != 0) { return 2 }
+    if indexing && (!input.links.is_empty() || !input.extensions.is_empty()) { return 2 }
+    if !load_graph(input.links,n,mut visits,false)? || !load_graph(input.extensions,n,mut visits,true)? ||
+       input.spatial_links > visits.links.len() {
+        std.sys.Stdio.eprintln("Invalid track links.")
+        return 2
+    }
+    if input.recheck is .Some(options) {
+        if !load_graph(options.guided,n,mut visits,true,true)? { return 2 }
+        if options.images.is_empty() || options.start >= visits.extensions.len() || visits.extensions.len() >= 1000000 ||
+           sensors.len() != 2 || rig.width != rig.height || rig.layout != "separate" ||
+           rig.sensors[0].model != "mei" || rig.sensors[1].model != "mei" { return 2 }
+    }
+    let frames: Vec<Capture> = []
+    let keys: Vec<str> = []
+    let domain = ""
+    visits.spatial_links = input.spatial_links
+    if !load_visits(input.visits,mut rig,n,mut visits)? {
+        std.sys.Stdio.eprintln("Invalid visit model or frame selection.")
+        return 2
+    }
+    std.sys.Fs.create_dir_mode(out,0o700)?
+    let limit = spatial.sfm.landmark_limit(rig.threshold_deg)
+    let summary = FusionSummary {}
+    let pending: Vec<RigPoint> = []
+    let previous: Vec<RigView> = []
+    let media = RigMedia { images:move input.index_images, masks:move input.index_masks }
+    let dest = if input.detection_section.is_none() { "" } else { out.clone() }
+    // The only writable recovery path is the newly created index output.
+    let recovery = IndexRecovery {remaining:input.recovery_limit,
+        folder:if input.recovery_limit > 0 { out.clone() } else { input.recovery_folder.clone() }}
+    for i in 0..input.sections.len() {
+        // After bundle adjustment only one section of raw detections
+        // is needed at a time. The first pass checked all the overlaps.
+        if input.detection_section is .Some(wanted) {
+            if wanted != i { continue }
+        }
+        let section = input.sections[i]
+        let .Some(pose) = fusion_pose(section.r,section.t) else { return 2 }
+        if !(section.scale > 0.0 && section.scale.is_finite()) { return 2 }
+        let transform = spatial.sfm.RigAlignment { rotation:pose.r, shift:pose.t, scale:section.scale,
+                                                    max_angle_deg:0.0, max_center_over_span:0.0 }
+        let report = fusion_section(section.path)?
+        let start = section.start
+        if start >= n || report.views.len() > n-start { return 2 }
+        let end = start+report.views.len()
+        let next = if i+1 < input.sections.len() { input.sections[i+1].start } else { n }
+        if next <= start || next > end ||
+           (i+1 < input.sections.len() && end-next < 3) || (i+1 == input.sections.len() && end != n) { return 2 }
+        if i > 0 {
+            rig.frames = [Capture { name:v.name.clone(), images:v.images.clone(), masks:v.masks.clone() } for v in report.views]
+        }
+        if !fusion_valid(report,rig,previous) || !visit_views_match(visits,report.views,start) {
+            std.sys.Stdio.eprintln("Invalid or incompatible section $i at frame ${start+1}.")
+            return 2
+        }
+        if indexing {
+            if !dest.is_empty() { report.points.clear() }
+            let result = track_index(report,rig,sensors,input.index_cache,media,dest,start,next,mut recovery)?
+            let .Some(data) = result else {
+                std.sys.Stdio.eprintln("Missing or inconsistent cached descriptors for section $i.")
+                return 3
+            }
+            if dest.is_empty() { std.sys.Fs.write_atomic("$out/index-$i.bin",data)? }
+        } else {
+            if !visits.extensions.is_empty() {
+                for j in 0..(next-start) {
+                    visits.counts.push(report.views[j].features_per_sensor.clone())
+                }
+            }
+            if input.recheck is .Some(options) {
+                if i == 0 { domain = index_domain(rig,report) }
+                else if index_domain(rig,report) != domain { return 2 }
+                for j in 0..(next-start) {
+                    if options.masks.is_empty() && !rig.frames[j].masks.is_empty() { return 2 }
+                    keys.push(report.views[j].feature_key.clone())
+                    frames.push(rig.frames[j].clone())
+                }
+                if next == n {
+                    let source = RigInput { width:rig.width,height:rig.height,sensors:rig.sensors.clone(),frames:std.mem.take(mut frames) }
+                    let dirs = RigMedia { images:options.images.clone(),masks:options.masks.clone() }
+                    visits.source = .Some(PatchSource { input:move source,media:move dirs,keys:std.mem.take(mut keys),
+                                                        domain:domain.clone(),start:options.start })
+                }
+            }
+            let join = FusionJoin { start, end:start+previous.len(), cut:start+previous.len()/2 }
+            if !fuse_landmarks(std.mem.take(mut report.points),transform,poses,sensors,limit,mut pending,mut join,mut summary) {
+                std.sys.Stdio.eprintln("Rejected join at frames ${join.cut}–${join.cut+1}. Found ${join.support} shared three-view tracks. Require at least 20 with distributed bearings.")
+                return 3
+            }
+            if i > 0 { summary.joins.push(join) }
+            if !retire_points("$out/points-$i.json",next,mut pending,mut visits,poses,sensors,limit,mut summary)? {
+                std.sys.Stdio.eprintln("A revisit image or mask could not be verified.")
+                return 2
+            }
+        }
+        previous.clear()
+        let position = start
+        for view in move report.views {
+            if position >= next { previous.push(move view) }
+            position += 1
+        }
+    }
+    if !indexing { std.sys.Fs.write_atomic("$out/summary.json",std.json.encode(summary))? }
+    0
+}

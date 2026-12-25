@@ -1,0 +1,59 @@
+namespace bsfm
+
+// 72 MP INSP photos exceed the native JPEG reader's full-resolution pixel cap.
+// Reduce in the decoder, then split in encoded order before Lanczos scaling.
+priv fn x5_split_photo(path: str, index: u64, size: u64, dir: str) -> Vec<str>
+    needs { std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let shift = 3u64
+    while shift > 0 && (5952u64 >> shift) < size { shift -= 1 }
+    let name = "photo-"
+    std.text.push_u64_pad_start(mut name,index,4,std.text.Char('0'))
+    let names: Vec<str> = ["$name-0.png","$name-1.png"]
+    let cmd = std.sys.command("ffmpeg")
+    cmd.cwd = dir.clone()
+    let scale = "scale=$size:$size:flags=lanczos,format=rgb24"
+    let graph = "[0:v]split=2[l][r];[l]crop=ih:ih:0:0:exact=1,$scale[out0];[r]crop=ih:ih:ih:0:exact=1,$scale[out1]"
+    cmd.args = ["-nostdin","-v","error","-xerror","-n","-protocol_whitelist","file","-f","mjpeg",
+                "-lowres","$shift","-noautorotate","-i",path.clone(),"-filter_complex",move graph]
+    for i in 0..2u64 {
+        for arg in ["-map","[out$i]","-frames:v","1","-threads:v","1","-update","1",names[i].clone()] {
+            cmd.args.push(arg.clone())
+        }
+    }
+    let _ = x5_command(cmd)?
+    move names
+}
+
+priv fn x5_photos(opts: X5Options, root: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    let files = Vec.new<str>()
+    for file in std.sys.Fs.list(opts.source)? {
+        let name = file.name
+        if !name.starts_with(".") && std.text.ascii_lower_str(name).ends_with(".insp") &&
+           std.sys.Fs.lstat("${opts.source}/$name")?.kind == .File { files.push(name.clone()) }
+    }
+    files.sort()
+    let ids = requested_indices(opts,files.len(),[])?
+    let first = "${opts.source}/${files[ids[0]]}"
+    let side = spatial.x5.photo_side(first)?
+    x5_require(opts.size <= side,"Requested lens size exceeds photo resolution")?
+    let sensors = spatial.x5.calibration(first,opts.size)?
+    let split = side == 5952
+    if split && !root.is_empty() { spatial.storage.ensure_dir("$root/frames")? }
+    let frames = Vec.new<Capture>()
+    for i in ids {
+        let name = files[i]
+        let path = "${opts.source}/$name"
+        let original = std.sys.Fs.lstat(path)?
+        x5_require(original.kind == .File && spatial.x5.photo_side(path)? == side &&
+                   spatial.x5.calibration(path,opts.size)? == sensors,"Photo calibration changed at $name")?
+        let names: Vec<str> = if split && !root.is_empty() { x5_split_photo(path,frames.len(),opts.size,"$root/frames")? }
+                    else { [name.clone()] }
+        x5_require(original == std.sys.Fs.lstat(path)?,"Photo changed during preparation")?
+        frames.push(Capture { name:name.clone(), images:move names })
+    }
+    let layout = if split && !root.is_empty() { "separate" } else { "insp" }
+    let spec = x5_rig(opts,sensors,frames,layout)?
+    if !root.is_empty() { std.sys.Fs.write_atomic("$root/rig.json",spec)? }
+    move spec
+}

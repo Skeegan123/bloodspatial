@@ -1,0 +1,98 @@
+namespace bsfm
+
+priv struct LoopJoint {
+    metres_per_unit: Option<f64> = .None
+    initial: Vec<spatial.geometry.Pose>, retained: Vec<spatial.walk.Control> = []
+}
+
+priv fn loop_value<T: std.Json>(v: T) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(std.json.encode(v))?
+}
+
+// Always refit from the original trajectory. Publish the new pose vector
+// only after rechecking every retained and proposed cycle against it.
+priv fn loop_apply(r: Walk, sample: spatial.walk.InertialSample, motion: spatial.adjust.Motion,
+                   mut graph: spatial.walk.Alignment, mut joint: LoopJoint, mut log: LoopReport,
+                   extra: [spatial.walk.Control], key: str) -> Vec<u64>
+    needs { std.sys.Fs } fails { std.json.Bad } {
+    if extra.is_empty() { return [] }
+    let start = std.perf.now_ns()
+    let visits = joint.retained.clone()
+    for v in extra { visits.push(v.clone()) }
+    let fit = spatial.walk.inertial(joint.initial,sample,motion,visits)
+    let stage = std.json.decode<Map<str,std.json.Value>>(fit.evidence)?
+    stage.insert("trials",loop_value([v.trial for v in visits])?)
+    let cycles = Vec.new<spatial.walk.Cycle>()
+    let accepted = fit.accepted
+    if accepted {
+        for v in visits {
+            let result = spatial.walk.verify_visit(r.scene,v,r.local,fit.poses,false)
+            if !result.geometry.accepted { accepted = false }
+            cycles.push(move result.geometry)
+        }
+        if !accepted {
+            stage.insert("accepted",.Bool { value:false })
+            stage.insert("reason",.Str { value:"Joint solution failed a cycle check" })
+        }
+    }
+    let excluded: Vec<u64> = []
+    if accepted {
+        for i in 0..visits.len() {
+            let k = visits[i].trial
+            log.attempts[k].accepted = true
+            log.attempts[k].final_cycle = .Some(cycles[i].clone())
+            log.attempts[k].reason = "Joint bundle accepted"
+        }
+        joint.metres_per_unit = fit.metres_per_unit
+        graph.poses = move fit.poses
+        joint.retained = move visits
+    } else {
+        if stage.get_view("reason") is .Some(.Str { value }) {
+            for v in visits {
+                if !log.attempts[v.trial].accepted { log.attempts[v.trial].reason = value.clone() }
+            }
+        }
+        if key == "section_bundle" {
+            excluded = spatial.walk.conflicting(joint.retained,extra,fit.before,fit.after)
+            if !excluded.is_empty() { stage.insert("excluded",loop_value(excluded)?) }
+        }
+    }
+    stage.insert("seconds",loop_value(seconds(start))?)
+    log.stages.insert(key.clone(),move stage)
+    move excluded
+}
+
+priv fn loop_distributed(r: Walk, poses: [spatial.geometry.Pose], times: [f64], retained: [spatial.walk.Control],
+                         mut log: LoopReport) -> Vec<spatial.walk.Proposal>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, spatial.walk.Invalid } {
+    let start = std.perf.now_ns()
+    let cache = spatial.walk.empty_scout_cache()
+    let search = spatial.walk.distributed(r.scene,r.local,poses,times,mut cache)?
+    search.proposals.retain { p =>
+        for v in retained {
+            let h = v.slots.len()/2
+            if p.a >= v.slots[0] && p.a <= v.slots[h-1] && p.b >= v.slots[h] && p.b <= v.slots[2*h-1] {
+                break false
+            }
+        } else { true }
+    }
+    let elapsed_s = seconds(start)
+    let stage = std.json.decode<Map<str,std.json.Value>>(std.json.encode(search))?
+    stage.insert("seconds",loop_value(elapsed_s)?)
+    log.stages.insert("distributed",move stage)
+    move search.proposals
+}
+
+priv fn loop_sections(r: Walk, fixed: [spatial.walk.Control], mut log: LoopReport) -> Vec<spatial.walk.Control>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.walk.Invalid } {
+    let start = std.perf.now_ns()
+    let evidence = spatial.walk.section_support(r.scene,fixed,r.local)?
+    let extra = Vec.new<spatial.walk.Control>()
+    for i in 0..fixed.len() {
+        if evidence[i].sections.is_empty() { continue }
+        log.attempts[fixed[i].trial].section_support = .Some(evidence[i].clone())
+        if evidence[i].accepted { extra.push(fixed[i].clone()) }
+    }
+    log.section_check_seconds = .Some(seconds(start))
+    move extra
+}

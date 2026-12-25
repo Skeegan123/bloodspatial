@@ -1,0 +1,182 @@
+namespace bsfm
+
+priv fn child_command(binary: str, move args: Vec<str>, threads: u64) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(binary)
+    cmd.args = move args
+    let env: Vec<str> = []
+    for (k,v) in std.sys.Env.vars() {
+        if k != "BLOOD_THREADS" && !k.starts_with("BLOOD_PROFILE") { env.push("$k=$v") }
+    }
+    env.push("BLOOD_THREADS=$threads")
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn walk_child(cmd: std.sys.Command) -> u64 needs { std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let result = spatial.storage.solver_output(cmd)?
+    x5_require(!result.truncated,"Excessive native solver diagnostics")?
+    if result.status == .Code(3) { return 3 }
+    if result.status != .Code(0) {
+        let text = result.stderr.to_str() ?? "Invalid solver diagnostics"
+        fail spatial.storage.Invalid { message:"Native walk stage failed. $text" }
+    }
+    0
+}
+
+priv fn add_reuse(mut a: Reuse, b: Reuse) {
+    a.features += b.features
+    a.feature_total += b.feature_total
+    a.frames += b.frames
+    a.matches += b.matches
+    a.match_total += b.match_total
+    a.pairs += b.pairs
+    a.returns += b.returns
+    a.write_failures += b.write_failures
+}
+
+priv fn section_key(r: Walk, slots: [u64], config: str, budget: u64) -> str fails { spatial.storage.Invalid } {
+    let hash = std.crypto.Sha256.new()
+    hash.update("section/v1/${r.job.hash}/${r.options.backend}/${r.options.threads}/$budget/${r.job.budget > 0}/")
+    for i in slots {
+        for image in r.rig.frames[i].images {
+            let .Some(value) = r.hashes.get_view(image) else { fail spatial.storage.Invalid { message:"Missing image identity" } }
+            hash.update(value)
+        }
+    }
+    // Config includes lens mask content keys, calibration, sampled gyro and detector flags.
+    hash.update(config)
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn section_config(r: Walk, slots: [u64], wide: bool, optional: bool, exhaustive: bool, swapped: bool)
+    -> (str,u64,Vec<u64>,bool) {
+    let gaps = if exhaustive { [] } else { offsets(r.times,slots,r.options.window,wide) }
+    let roll = wide && (for g in gaps { if g <= 3 { break true } } else { false })
+    let budget = if exhaustive { slots.len()-1 } else if wide { gaps.len() } else { r.options.window }
+    let base = r.rig
+    let spec = RigInput { width:base.width,height:base.height,layout:base.layout.clone(),
+        sensors:base.sensors.clone(),frames:[base.frames[i].clone() for i in slots],
+        walk_gaps:gaps.clone(),walk_roll:roll,walk_swap_after:if swapped { slots.len()/2 } else { 0 },
+        revisits:base.revisits,adaptive:base.adaptive,high_detail:base.high_detail,threshold_deg:base.threshold_deg }
+    if !optional && !exhaustive {
+        if r.motion is .Some(m) {
+            spec.walk_rotations = [rows(m.rotations[i]) for i in slots]
+            spec.walk_gyro_ba = true
+        }
+    }
+    (std.json.encode(spec),budget,move gaps,roll)
+}
+
+priv fn walk_control(c: Candidate, slots: [u64], trial: u64) -> spatial.walk.Control {
+    spatial.walk.Control { slots:[i for i in slots],views:[saved_pose(v) for v in c.report.views],path:c.path.clone(),trial }
+}
+
+priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false, optional: bool = false,
+                       exhaustive: bool = false, swapped: bool = false, unguided: bool = false) -> Candidate
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let start = std.perf.now_ns()
+    x5_require(slots.len() >= 2 && slots.len() <= 256,"Unsupported section length")?
+    for i in 0..slots.len() {
+        x5_require(slots[i] < r.indices.len() && (i == 0 || slots[i] > slots[i-1]),"Invalid section slots")?
+    }
+    let (config,budget,gaps,roll) = section_config(r,slots,wide,optional,exhaustive,swapped)
+    let links = if optional || exhaustive || swapped { "" } else { slam_section(r.slam,slots,gaps,budget) }
+    let route = if r.route.is_empty() || optional || exhaustive || swapped || unguided { "" }
+                else { section_route(r.route,slots) }
+    let key = section_key(r,slots,config,budget)?
+    if !route.is_empty() { key = spatial.storage.digest("$key/route/$route") }
+    if !links.is_empty() { key = spatial.storage.digest("$key/$links") }
+    let manifest = "${r.work}/$label.json"
+    std.sys.Fs.write_atomic(manifest,config)?
+    let path = "${r.history.folder}/$key.json"
+    let code = 0u64
+    let hit = false
+    let recorded = r.row.solves.len()
+    let early = recorded < r.history.early.len()
+    if early {
+        let row = r.history.early[recorded]
+        x5_require(row.key == key && row.label == label,"Early section inputs changed during import")?
+    }
+    if r.history.requests.get_view(key) is .Some(prior) {
+        x5_require(spatial.storage.file_hash(path)? == prior.hash,"Saved section changed during reconstruction")?
+        code = prior.exit
+        hit = !early
+        if early { keep_section(r,prior,path)? }
+    } else if section_hit(r,key,path)? is .Some(record) {
+        code = record.exit
+        hit = true
+        r.history.requests.insert(key.clone(),move record)
+    } else {
+        let out = "${r.work}/$label"
+        std.sys.Stdio.eprintln("Solving $label · ${slots.len()} positions")
+        let args: Vec<str> = ["rig",manifest.clone(),r.job.images.clone(),out.clone(),"--project-masks",r.scene.masks.clone(),
+                              "--window","$budget","--backend",r.options.backend.clone()]
+        if !route.is_empty() {
+            let file = "${r.work}/$label-route.json"
+            std.sys.Fs.write_atomic(file,route)?
+            args.push("--slam-route")
+            args.push(move file)
+        }
+        if !links.is_empty() {
+            let file = "${r.work}/$label-links.json"
+            std.sys.Fs.write_atomic(file,links)?
+            args.push("--slam-links")
+            args.push(move file)
+        }
+        if r.job.budget > 0 {
+            args.push("--cache")
+            args.push("${r.job.root}/cache")
+        }
+        let cmd = child_command(r.job.binary,move args,r.options.threads)
+        code = walk_child(cmd)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$out/run.json"),std.path.OsPath.from_str(path))?
+        let entry = RequestRecord { hash:spatial.storage.file_hash(path)?,exit:code }
+        keep_section(r,entry,path)?
+        r.history.requests.insert(key.clone(),move entry)
+        r.pending += slots.len()
+        if r.job.budget > 0 && (!r.adaptive || r.pending >= 128) {
+            let _ = spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive)?
+            r.pending = 0
+        }
+        std.sys.Fs.remove_tree(out)?
+    }
+    let header = spatial.storage.section_header(path)?
+    spatial.storage.compatible_report(header,config)?
+    let h = std.json.decode<RigReport>(header)?
+    x5_require(h.views.len() == slots.len() && h.revisit_pairs <= h.pairs.len() && h.schema == 2 &&
+               h.cache_enabled == (r.job.budget > 0) && h.pair_window == budget,"Unexpected section metadata")?
+    let hits = if hit { Reuse {} } else {
+        Reuse { features:h.lens_features_reused,feature_total:h.views.len()*h.sensors.len(),
+                frames:h.features_reused,matches:h.lens_pairs_reused,match_total:(h.pairs.len()-h.revisit_pairs)*h.sensors.len(),
+                pairs:h.pairs_reused,returns:h.revisit_pairs,write_failures:h.cache_write_failures }
+    }
+    r.peak = std.num.max(r.peak,h.peak_bytes)
+    add_reuse(mut r.row.native_reuse,hits)
+    remember_pairs(mut r.history,r.indices,slots,h.pairs)?
+    let accepted = code == 0 && h.registered == slots.len() && !h.suspect_scale
+    let time = if early { r.history.early[recorded].seconds } else { seconds(start) }
+    let info = SectionLog {
+        start:slots[0],count:slots.len(),stride:if exhaustive { .None } else { .Some(slots[1]-slots[0]) },
+        gaps:move gaps,roll,wide,accepted,cached_section:hit,section_key:key.clone(),seconds:time,reused:hits,
+        verified_pairs:h.verified_pairs,attempted_pairs:h.pairs.len(),registered:h.registered,suspect_scale:h.suspect_scale,
+        rejected_quality:h.quality_rejected_tracks,rejected_projection:h.projection_rejected_tracks,
+        peak_bytes:h.peak_bytes,p95_deg:h.p95_deg
+    }
+    for i in 0..h.views.len() {
+        if !h.views[i].registered { info.missing.push(slots[i]) }
+        else { let _ = spatial.storage.archive_pose(h.views[i].r,h.views[i].t)? }
+    }
+    x5_require(info.missing.len()+h.registered == slots.len(),"Incorrect registration count")?
+    r.row.solves.push(SolveLog { label:label.clone(),key:move key,reused:hit,exit:code,seconds:time,
+        registered:h.registered,positions:slots.len(),gyro_pairs:h.gyro_pairs,gyro_factors:h.gyro_factors })
+    if !accepted && !route.is_empty() && std.json.decode<RouteHeader>(header)?.slam_route is .Some(use) {
+        if !use.seeded.is_empty() {
+            info.reason = "Guided section rejected"
+            r.evidence.retries.push(move info)
+            return walk_candidate(mut r,slots,"$label-unguided",wide,optional,exhaustive,swapped,true)?
+        }
+    }
+    Candidate { info:move info,report:move h,path:move path }
+}

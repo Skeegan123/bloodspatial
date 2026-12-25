@@ -1,0 +1,132 @@
+namespace spatial.storage
+
+priv const INDEX_LIMIT: u64 = 4194304
+
+@derive(std.Json)
+priv struct Index {
+    format: str, version: u64, cache_mib: u64, history: Vec<str>
+}
+
+priv struct Project {
+    root: str, index: Index, original: str
+}
+
+@derive(std.Json)
+priv struct Revision {
+    id: u64, kind: str, previous: Option<str>, parent: Option<u64>
+    capture: str, constraints: str, solution: Option<str>
+}
+
+priv struct Snapshot {
+    text: str, rev: Revision, capture: str, constraints: str
+}
+
+priv fn utf8(data: [u8]) -> str fails { Invalid } {
+    std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => fail Invalid { message:"Invalid UTF-8 in project" }
+    }
+}
+
+priv fn record(root: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    utf8(get_object("$root/records",key,".json",META_LIMIT)?)?
+}
+
+priv fn store_record(root: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    put_object("$root/records",text,".json",META_LIMIT)?
+}
+
+priv fn open_project(root: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let original = utf8(read_file("$root/project.json",INDEX_LIMIT)?)?
+    let index = std.json.decode<Index>(original)?
+    require(index.format == "bloodspatial" && index.version == 1, "Unsupported project format")?
+    require(index.cache_mib <= 1048576 && !index.history.is_empty(),"Invalid project budget or history")?
+    for key in index.history { require(valid_key(key),"Invalid revision index")? }
+    Project { root:root.clone(), index:move index, original:move original }
+}
+
+priv fn revision(p: Project, number: u64) -> (str,Revision)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    require(number < p.index.history.len(),"Unknown revision $number")?
+    let text = record(p.root,p.index.history[number])?
+    let rev = std.json.decode<Revision>(text)?
+    require(rev.id == number && valid_key(rev.capture) && valid_key(rev.constraints),"Invalid revision record")?
+    if rev.solution is .Some(key) { require(valid_key(key),"Invalid solution digest")? }
+    if number == 0 {
+        require(rev.previous.is_none() && rev.parent.is_none(),"Invalid first revision")?
+    } else {
+        require(rev.previous == .Some(p.index.history[number-1].clone()) && (rev.parent ?? number) < number,
+                "Invalid revision chain")?
+    }
+    (move text,move rev)
+}
+
+priv fn snapshot(p: Project, number: u64) -> Snapshot
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let (text,rev) = revision(p,number)?
+    let cap = record(p.root,rev.capture)?
+    let masks = record(p.root,rev.constraints)?
+    Snapshot { text:move text, rev:move rev, capture:move cap, constraints:move masks }
+}
+
+priv fn write_lineage(mut w: std.json.Writer, lineage: str) fails { std.json.Bad, Invalid } {
+    let fields = std.json.Cursor.new(lineage)
+    while fields.next_field()? is .Some(field) {
+        w.field_raw(field.key_str()?,utf8(field.value.raw()?)?)?
+    }
+}
+
+// Parent names the state we edited. Previous authenticates the append order
+// even if we branch from a much older revision.
+priv fn append(p: Project, rev: Revision, lineage: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let root = p.root
+    let count = p.index.history.len()
+    if rev.parent is .Some(number) { let _ = revision(p,number)? }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_lineage(mut w,std.json.encode(rev))?
+    w.field("created_ns",std.sys.Clock.wall().ns)
+    write_lineage(mut w,lineage)?
+    w.end_object()
+    let text = w.finish()
+    let history = p.index.history.clone()
+    history.push(store_record(root,text)?)
+    let updated = std.json.Writer.new()
+    updated.begin_object()
+    let fields = std.json.Cursor.new(p.original)
+    while fields.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name != "history" { updated.field_raw(name,utf8(field.value.raw()?)?)? }
+    }
+    updated.field("history",history)
+    updated.end_object()
+    let data = updated.finish()
+    require(data.len() <= INDEX_LIMIT,"Project history is full")?
+    // A durable manifest must never name an unflushed object. Batch the
+    // directory barriers, including any files reused after a failed write.
+    for name in ["records","masks","objects"] {
+        let dir = "$root/$name"
+        if name == "objects" && rev.solution.is_none() { continue }
+        check_dir(dir)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    let path = "$root/project.json"
+    let out = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer out.abort()
+        out.write_all(data)?
+        if count > 0 {
+            require(utf8(read_file(path,INDEX_LIMIT)?)? == p.original, "Project changed during update")?
+        }
+    }
+    if count == 0 { publish_new(move out,path)? }
+    else { out.commit_durable(.Ordered)? }
+    move text
+}
+
+priv fn next_revision(p: Project, kind: str, parent: Option<u64>, capture: str, constraints: str) -> Revision {
+    let n = p.index.history.len()
+    let previous: Option<str> = if n == 0 { .None } else { .Some(p.index.history[n-1].clone()) }
+    Revision { id:n, kind:kind.clone(), parent:parent, previous:move previous,
+               capture:capture.clone(), constraints:constraints.clone(), solution:.None }
+}

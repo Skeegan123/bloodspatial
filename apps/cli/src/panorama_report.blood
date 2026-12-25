@@ -1,0 +1,208 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct RigView {
+    name: str, images: Vec<str>, masks: Vec<str>, features: u64, features_per_sensor: Vec<u64>, observations_per_sensor: Vec<u64>
+    feature_key: str = "", lens_feature_keys: Vec<str> = []
+    registered: bool = false, reason: str = "", r: Vec<f64> = [], t: Vec<f64> = []
+}
+
+@derive(Copy, std.Json)
+priv struct RigPairRow {
+    a: u64, b: u64, candidates: u64, shared_tracks: u64 = 0, revisit_links: u64 = 0
+    verified_inliers: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct RigSample { i: u64, feature: u64 = std.u64.MAX, sensor: u64, x: f64, y: f64, u: f64, v: f64, error_deg: f64 }
+
+@derive(std.Json)
+priv struct RigPoint { xyz: Vec<f64>, rgb: Vec<u32>, obs: Vec<RigSample> }
+
+@derive(std.Json)
+priv struct RigReport {
+    repair: Option<RepairReport> = .None
+    schema: u64 = 2, model: str = "rig", suspect_scale: bool = false, layout: str, width: u64, height: u64, sensors: Vec<SensorSpec>, threshold_deg: f64
+    high_detail: bool, adaptive: bool, pair_window: u64, seed: u64 = 3571, registered: u64 = 0, tracks3: u64 = 0, peak_bytes: u64 = 0
+    cache_enabled: bool = false, features_reused: u64 = 0, pairs_reused: u64 = 0, cache_write_failures: u64 = 0
+    lens_features_reused: u64 = 0, lens_pairs_reused: u64 = 0
+    threads: u64, aligned: u64 = 0, pose_tracks: u64 = 0, raw_tracks: bool = false, quality_rejected_tracks: u64 = 0, quality_rejected_obs: u64 = 0
+    patch_rejected_tracks: u64 = 0
+    revisit_pairs: u64 = 0, revisit_verified: u64 = 0, revisit_inliers: u64 = 0
+    backend_requested: str = "cpu", backend: str = "cpu", gpu_pairs: u64 = 0
+    gpu_revisit_pairs: u64 = 0, gpu_expanded: u64 = 0, gpu_fallbacks: u64 = 0
+    backend_ms: f64 = 0.0, verify_ms: f64 = 0.0, verified_pairs: u64 = 0
+    gyro_pairs: u64 = 0, gyro_factors: u64 = 0
+    // Counts after solving. A track needs two observable sensor projections.
+    projection_rejected_tracks: u64 = 0, projection_rejected_obs: u64 = 0
+    median_deg: Option<f64> = .None, p95_deg: Option<f64> = .None
+    decode_ms: f64 = 0.0, features_ms: f64 = 0.0, match_ms: f64 = 0.0, map_ms: f64 = 0.0, refine_ms: f64 = 0.0
+    views: Vec<RigView> = [], pairs: Vec<RigPairRow> = [], points: Vec<RigPoint> = []
+}
+
+priv fn measure_rig(move solution: spatial.sfm.RigSolution, sensors: [spatial.camera.Sensor],
+                  rays: [Vec<spatial.geometry.Ray>], samples: [Vec<Detection>], mut report: RigReport) {
+    let n = report.views.len()
+    for i in 0..n {
+        let frame = solution.frames[i]
+        if frame.registered {
+            report.views[i].registered = true
+            report.views[i].r = rows(frame.pose.r)
+            report.views[i].t = coords(frame.pose.t)
+            report.registered += 1
+        } else {
+            report.views[i].reason = if report.views[i].features == 0 { "No usable features" } else { "Insufficient verified rig overlap or parallax" }
+        }
+    }
+    // A failed scale estimate can collapse a dual-fisheye scene onto the
+    // lens centers while keeping very small angular residuals. Surface that
+    // degeneracy as a warning, retaining the partial cloud for inspection.
+    let diameter = 0.0
+    for i in 0..sensors.len() {
+        let c = sensors[i].sensor_from_rig.center()
+        for j in 0..i {
+            diameter = std.num.max(diameter, c.sub(sensors[j].sensor_from_rig.center()).norm())
+        }
+    }
+    let near: u64 = 0
+    let visible: u64 = 0
+    let origins: Vec<spatial.geometry.V3> = []
+    report.points.reserve(solution.tracks.len())
+    for track in move solution.tracks {
+        let obs = Vec.with_capacity<RigSample>(track.obs.len())
+        origins.clear()
+        let aligned: u64 = 0
+        let worst = 0.0
+        let projected: u64 = 0
+        let rgb: Vec<u32> = [0,0,0]
+        for link in track.obs {
+            let i = link.a
+            let m = samples[i][link.b]
+            let sensor = sensors[m.sensor]
+            let xyz = solution.frames[i].pose.apply(track.xyz)
+            let .Some(q) = sensor.project(xyz) else { continue }
+            let ray = rays[i][link.b]
+            let delta = xyz.sub(ray.origin)
+            let depth = delta.dot(ray.direction)
+            if depth <= 0.0 { continue }
+            // Keep the scale diagnostic independent of landmark selection.
+            if diameter > 0.0 && delta.norm() < diameter { near += 1 }
+            visible += 1
+            projected += 1
+            let angle = delta.cross(ray.direction).norm().atan2(depth)*180.0/std.f64.PI
+            if !report.raw_tracks {
+                if angle > spatial.sfm.landmark_limit(report.threshold_deg) { continue }
+                let pose = solution.frames[i].pose
+                origins.push(pose.r.transpose().apply(ray.origin.sub(pose.t)))
+                worst = std.num.max(worst, angle)
+            }
+            if m.precision != 0 { aligned += 1 }
+            let offset = (m.sensor*sensor.width).to_f64()
+            obs.push(RigSample { i, feature: m.feature.to_u64(), sensor: m.sensor, x: offset+m.pixel.x, y: m.pixel.y,
+                u: offset+q.x, v: q.y, error_deg: angle })
+            for c in 0..3u64 { rgb[c] += m.rgb[c].to_u32() }
+        }
+        report.projection_rejected_obs += track.obs.len()-projected
+        if projected < 2 {
+            report.projection_rejected_tracks += 1
+            report.projection_rejected_obs += projected
+            continue
+        }
+        if !report.raw_tracks {
+            // Count the extra loss due to patch support separately. A small
+            // residual alone does not validate depth from raw detector peaks.
+            let stable = spatial.sfm.supported_landmark(track.xyz, origins, worst)
+            if stable && aligned < 2 { report.patch_rejected_tracks += 1 }
+            if !stable || aligned < 2 {
+                report.quality_rejected_tracks += 1
+                report.quality_rejected_obs += projected
+                continue
+            }
+        }
+        report.quality_rejected_obs += projected-obs.len()
+        for c in 0..3u64 { rgb[c] = rgb[c]/obs.len().to_u32() }
+        report.points.push(RigPoint { xyz: coords(track.xyz), rgb: move rgb, obs: move obs })
+    }
+    report.suspect_scale = near*2 > visible
+}
+
+// Recount from the final associations, including any replaced boundary tracks.
+priv fn publish_rig(out: str, mut report: RigReport, route: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = report.views.len()
+    let overlap = Vec.filled(n*n, 0u64)
+    let errors: Vec<f64> = []
+    let ply = "ply\nformat ascii 1.0\nelement vertex ${report.points.len()}\nproperty double x\nproperty double y\nproperty double z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+    for view in mut report.views { view.observations_per_sensor = Vec.filled(report.sensors.len(),0) }
+    for point in report.points {
+        for a in point.obs {
+            errors.push(a.error_deg)
+            report.views[a.i].observations_per_sensor[a.sensor] += 1
+            for b in point.obs {
+                if a.i < b.i { overlap[a.i*n+b.i] += 1 }
+            }
+        }
+        if point.obs.len() >= 3 { report.tracks3 += 1 }
+        let v = triple(point.xyz,0)
+        let rgb = point.rgb
+        ply.push("${v.x} ${v.y} ${v.z} ${rgb[0]} ${rgb[1]} ${rgb[2]}\n")
+    }
+    for pair in mut report.pairs { pair.shared_tracks = overlap[pair.a*n+pair.b] }
+    if !errors.is_empty() {
+        std.perf.stats.sort_f64(mut errors)
+        report.median_deg = .Some(std.perf.stats.median_sorted(errors))
+        report.p95_deg = .Some(std.perf.stats.quantile_sorted(errors, 0.95))
+    }
+    std.sys.write_text("$out/cloud.ply", ply)?
+    report.peak_bytes = std.perf.peak_rss_bytes() ?? 0
+    write_rig_report("$out/run.json",mut report,route)?
+}
+
+// The last field is the variable-sized point array. Stream its elements
+// through Blood's generated serializer, without allocating a second copy
+// of the cloud. Fall back to derived encoding if the schema changes.
+priv fn write_rig_report(path: str, mut report: RigReport, route: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let points = std.mem.take(mut report.points)
+    let header = std.json.encode(report)
+    if !route.is_empty() { header = "{\"slam_route\":$route,${header[1..header.len()]}" }
+    report.points = move points
+    if !header.ends_with("\"points\":[]}") {
+        std.sys.Fs.write_atomic(path,std.json.encode(report))?
+        return
+    }
+    let file = std.sys.AtomicFile.create(path,0o644)?
+    {
+        errdefer file.abort()
+        let bytes: [u8] = header
+        file.write_all(bytes[0..bytes.len-2])?
+        write_points(file,report.points)?
+        file.write_all("]}")?
+    }
+    file.commit()?
+}
+
+priv fn write_points(file: std.sys.AtomicFile, points: [RigPoint]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = Vec.filled(262144,0u8)
+    let at: u64 = 0
+    for i in 0..points.len() {
+        if i > 0 {
+            if at == buffer.len() {
+                file.write_all(buffer)?
+                at = 0
+            }
+            buffer[at] = 44
+            at += 1
+        }
+        let start = at
+        std.Json.to_json(points[i],mut buffer,mut at)
+        if at > buffer.len() {
+            file.write_all(buffer[0..start])?
+            at = 0
+            std.Json.to_json(points[i],mut buffer,mut at)
+            if at > buffer.len() {
+                file.write_all(std.json.encode(points[i]))?
+                at = 0
+            }
+        }
+    }
+    if at > 0 { file.write_all(buffer[0..at])? }
+}

@@ -1,0 +1,127 @@
+namespace spatial.walk
+
+@derive(Copy)
+priv struct TrackPixel { slot: u64, x: f64, y: f64 }
+@derive(Copy)
+priv struct TrackRange { start: u64, cut: u64, end: u64 }
+
+priv struct TrackCandidates {
+    xy: Vec<TrackPixel> = [], ranges: Vec<TrackRange> = []
+    local: Vec<TrackRank> = [], remote: Vec<TrackRank> = []
+}
+
+priv fn track_direction(p: spatial.geometry.V3, pose: spatial.geometry.Pose, epsilon: f64) -> spatial.geometry.V3 {
+    let v = p.sub(pose.center())
+    v.scale(1.0/v.norm().max(epsilon))
+}
+
+priv fn track_sector(scene: Scene, o: Observation) -> u64 {
+    let half = 0.5*scene.width.to_f64()
+    let column = (o.x/half).floor().to_u64()
+    2*column + if o.y >= 0.5*scene.height.to_f64() { 1u64 } else { 0u64 }
+}
+
+// A long continuous observation is weaker evidence of a return than
+// a real time gap with two independent sightings on each side of it.
+priv fn track_nominate(g: TrackGraph, point: Landmark, times: [f64], mut rows: TrackCandidates) fails {Invalid} {
+    let count = point.obs.len()
+    require(point.obs[count-1].i < g.poses.len(),"Preview frame outside graph")?
+    if count < 3 { return }
+    let cut = 0u64
+    let largest = 0.0
+    for i in 1..count {
+        let gap = times[point.obs[i].i]-times[point.obs[i-1].i]
+        if gap > largest { largest = gap; cut = i }
+    }
+    let remote = largest >= 4.0 && cut >= 2 && count-cut >= 2
+    if !remote && times[point.obs[count-1].i]-times[point.obs[0].i] > 4.0 { return }
+    let p = track_vector(point.xyz,0)
+    let a = track_direction(p,g.poses[point.obs[0].i],1e-8)
+    let b = track_direction(p,g.poses[point.obs[count/2].i],1e-8)
+    let c = track_direction(p,g.poses[point.obs[count-1].i],1e-8)
+    let spread = a.sub(b).norm().max(b.sub(c).norm()).max(a.sub(c).norm())
+    let priority = std.num.min(count,16u64).to_f64().sqrt()*spread.min(0.3)
+    let id = rows.ranges.len()
+    if remote {
+        let left = point.obs[(cut-1)/2]
+        let right = point.obs[(cut+count-1)/2]
+        let sector = ((left.i/8)*times.len()+right.i/8)*8+track_sector(g.scene,left)
+        rows.remote.push(TrackRank {id,sector,priority})
+    } else {
+        let mid = point.obs[count/2]
+        let sector = mid.i*8+track_sector(g.scene,mid)
+        rows.local.push(TrackRank {id,sector,priority})
+    }
+    let start = rows.xy.len()
+    rows.ranges.push(TrackRange {start,cut:start+cut,end:start+count})
+    for o in point.obs { rows.xy.push(TrackPixel {slot:o.i,x:o.x,y:o.y}) }
+}
+
+priv fn track_measure(scene: Scene, xy: [TrackPixel], start: u64, end: u64, limit: u64, mut sample: TrackSample)
+    fails {Invalid} {
+    let count = std.num.min(limit,end-start)
+    for i in 0..count {
+        let o = xy[start+i*(end-start-1)/(count-1)]
+        let lens = if o.x >= scene.width.to_f64() { 1u64 } else { 0u64 }
+        let ray = measured(scene,lens,o.x,o.y)?
+        sample.ids.push(sample.remote.len())
+        sample.rows.slots.push(o.slot)
+        sample.rows.rays.push(ray.direction)
+        sample.rows.origins.push(ray.origin)
+    }
+}
+
+priv fn track_preview_sample(g: TrackGraph, folder: str, times: [f64]) -> (TrackSample,u64,u64)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let rows = TrackCandidates {}
+    for j in 0..g.sections {
+        let shard = spatial.storage.fusion_shard(folder,j)
+        loop {
+            let points = fused_page(mut shard)?
+            if points.is_empty() { break }
+            for p in points { track_nominate(g,p,times,mut rows)? }
+        }
+    }
+    let count = rows.local.len()
+    let remote = rows.remote.len()
+    let sample = TrackSample {}
+    let local = track_rank(mut rows.local,5)
+    let far = track_rank(mut rows.remote,0)
+    let n = std.num.min(std.num.min(65000u64,24*times.len()),far.len())
+    if local.len() >= times.len() && n >= 20 {
+        for i in local {
+            let r = rows.ranges[i]
+            track_measure(g.scene,rows.xy,r.start,r.end,5,mut sample)?
+            sample.remote.push(false)
+        }
+        for i in far[..n] {
+            let r = rows.ranges[i]
+            track_measure(g.scene,rows.xy,r.start,r.cut,4,mut sample)?
+            track_measure(g.scene,rows.xy,r.cut,r.end,4,mut sample)?
+            sample.remote.push(true)
+        }
+    }
+    (move sample,count,remote)
+}
+
+/// Refine world-to-rig poses from actual observations on fused landmarks.
+/// Preview XYZ ranks baselines only. The prior stays in the original gauge.
+/// The candidate needs independent visit and native preview checks before use.
+pub fn track_refit(mut g: TrackGraph, folder: str, times: [f64]) -> Vec<spatial.geometry.Pose>
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    require(g.accepted && g.finish && !g.refit && !g.revisited,"No completed graph to refine")?
+    track_times(times,g.poses.len())?
+    let started = std.perf.now_ns()
+    let (sample,local,remote) = track_preview_sample(g,folder,times)?
+    g.eligible_local = local
+    g.eligible_remote = remote
+    if !sample.remote.is_empty() {
+        let (updated,report) = spatial.adjust.graph(g.poses,sample.rows,sample.ids,sample.remote,g.prior)
+        g.refined = report.accepted
+        g.refinement = move report
+        if g.refined { g.candidate = move updated }
+    } else { g.refinement.reason = "Insufficient fused track support" }
+    g.refit = true
+    g.refit_seconds = track_seconds(started)
+    if g.refined { g.candidate.clone() } else { g.poses.clone() }
+}

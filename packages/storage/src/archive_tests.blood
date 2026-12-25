@@ -1,0 +1,133 @@
+namespace spatial.storage
+
+priv fn archive_ids() -> Vec<Vec<str>> {
+    [["left-a","right-a"],["left-b","right-b"],["left-c","right-c"]]
+}
+
+priv fn archive_report(points: str) -> str {
+    let s = """
+        {"model":"rig","schema":2,"registered":3,"pairs":[],"width":256,"height":128,
+         "sensors":[{},{}],"diagnostic":{"points":[]},"views":[
+           {"name":"a","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+           {"name":"b","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+           {"name":"c","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-2,0,0]}],"points":[
+        """
+    s.push(points)
+    s.push("]}")
+    move s
+}
+
+priv fn archive_record(feature: u64) -> str {
+    """
+    {"xyz":[0.123456789123,-0.5,10],"rgb":[255,125,0],"obs":[
+      {"i":0,"sensor":1,"x":130.5,"y":40.5,"u":130.55,"v":41,"error_deg":0.051},
+      {"i":1,"sensor":1,"x":130.5,"y":40.5,"u":130.55,"v":41,"error_deg":0.051,"feature":18446744073709551615},
+      {"i":2,"sensor":1,"x":130.5,"y":40.5,"u":130.55,"v":41.000000000001,"error_deg":0.051,"feature":$feature}]}
+    """
+}
+
+test "archive preserves absent and unknown features, double precision and cut support" {
+    provide { std.sys.MemFs } {
+        let ids = archive_ids()
+        let report = archive_report(archive_record(2147483647))
+        std.sys.write_text("/run.json",report)?
+        let key = save_archive("","/run.json",ids)?
+        let a = open_archive("",key,ids)?
+        verify_archive("",a)?
+        let p = archive_point("",a,0)?
+        assert a.version == 1 && a.count == 1 && p.xyz[0] == 0.123456789123
+        assert p.obs[0].feature == MISSING_FEATURE && p.obs[1].feature == std.u64.MAX
+        assert p.obs[2].v == 41.000000000001 && p.obs[2].feature == 2147483647
+        assert a.crossing == "010000000100000000000000"
+        let s = std.json.decode<ArchiveSummary>(a.summary)?
+        assert s.tracks3 == 1 && s.strict == 1 && s.grid3 == 3 && s.crossing3 == [1,1]
+        let missing: Option<Landmark> = try archive_point("",a,1)
+        assert missing.is_none()
+        let wrong = archive_ids()
+        wrong[1][1] = "other"
+        let unbound: Option<Archive> = try open_archive("",key,wrong)
+        assert unbound.is_none()
+    }
+}
+
+test "archive verification recomputes metrics even when all digests match" {
+    provide { std.sys.MemFs } {
+        let ids = archive_ids()
+        std.sys.write_text("/run.json",archive_report(archive_record(7)))?
+        let key = save_archive("","/run.json",ids)?
+        let original = open_archive("",key,ids)?
+        let summary = std.json.decode<ArchiveSummary>(original.summary)?
+        summary.grid3 = 0
+        original.summary = std.json.encode(summary)
+        let forged = put_object("/objects",archive_index(original,ids,"null")?,"",META_LIMIT)?
+        let altered = open_archive("",forged,ids)?
+        let verified: Option<()> = try verify_archive("",altered)
+        assert verified.is_none()
+        verify_archive("",open_archive("",key,ids)?)?
+    }
+}
+
+test "archive checks complete framing and ownership across independent blocks" {
+    provide { std.sys.MemFs } {
+        let ids = archive_ids()
+        let records = archive_record(0)
+        for i in 1..=BLOCK_POINTS { records.push(","); records.push(archive_record(i)) }
+        let report = archive_report(records)
+        assert report.len() > 262144
+        std.sys.write_text("/run.json",report)?
+        let key = save_archive("","/run.json",ids)?
+        let a = open_archive("",key,ids)?
+        assert a.chunks.len() == 2 && a.count == BLOCK_POINTS+1
+        verify_archive("",a)?
+        assert archive_point("",a,BLOCK_POINTS)?.obs[2].feature == BLOCK_POINTS
+        std.sys.write_text("/run.json",report[0..report.len()-1])?
+        let truncated: Option<str> = try save_archive("","/run.json",ids)
+        assert truncated.is_none()
+        records.push(",")
+        records.push(archive_record(0))
+        std.sys.write_text("/run.json",archive_report(records))?
+        let duplicate: Option<str> = try save_archive("","/run.json",ids)
+        assert duplicate.is_none()
+        std.sys.write_text("/objects/${a.chunks[1].geometry}","damaged")?
+        let recovered = open_archive("",key,ids)?
+        assert archive_point("",recovered,0)?.obs[2].feature == 0
+        let damaged: Option<Landmark> = try archive_point("",recovered,BLOCK_POINTS)
+        let verified: Option<()> = try verify_archive("",recovered)
+        assert damaged.is_none() && verified.is_none()
+    }
+}
+
+test "archive rejects oversized or trailing zlib payloads even with matching digests" {
+    provide { std.sys.MemFs } {
+        let data = std.compress.deflate.deflate_zlib_level("abc",1)
+        let key = put_object("/objects",data,"",4096)?
+        let oversized: Option<Vec<u8>> = try read_compressed("/objects",key,2)
+        assert oversized.is_none()
+        data.push(0)
+        let extra = put_object("/objects",data,"",4096)?
+        let trailing: Option<Vec<u8>> = try read_compressed("/objects",extra,3)
+        assert trailing.is_none()
+    }
+}
+
+test "archive v2 widens only a singleton exceeding the observation budget" {
+    provide { std.sys.MemFs } {
+        let n = BLOCK_LINKS+1
+        let tracks = BlockWriter {}
+        let p = Landmark { xyz:[1.0,2.0,3.0], rgb:[0,1,2], obs:[] }
+        for i in 0..n {
+            p.obs.push(Observation { i, sensor:0, feature:i, x:0.0, y:0.0, u:0.0, v:0.0, error_deg:0.0 })
+        }
+        write_record(mut tracks,"/objects",1,p)?
+        p.obs = p.obs.slice(0,2)
+        write_record(mut tracks,"/objects",1,p)?
+        flush_block(mut tracks,"/objects")?
+        assert tracks.chunks.len() == 2
+        assert (try check_chunk(tracks.chunks[0],1,n)).is_err()
+        let a = Archive { key:"", version:2, positions:n, lenses:1, header:"", summary:"", ground:"null",
+                          crossing:"", chunks:move tracks.chunks, count:2 }
+        let wide = archive_point("",a,0)?
+        assert wide.obs.len() == n && wide.obs[n-1].feature == n-1
+        assert archive_point("",a,1)?.obs.len() == 2
+    }
+}

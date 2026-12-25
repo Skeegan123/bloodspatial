@@ -1,0 +1,98 @@
+namespace bmap
+
+priv fn measured(header: str, tracks: Vec<Vec<u64>>, positions: u64, gap: u64) -> str
+    fails { std.json.Bad, spatial.storage.Invalid, std.Malformed } {
+    let s = support(positions,gap)?
+    for track in tracks { add_track(mut s,track) }
+    let rows = [Exposure { frame:.None, seconds:.None } for _ in 0..positions]
+    report(header,s,Timeline { exposures:move rows, single_clock:false },0)?.data.to_str()?
+}
+
+priv fn column(table: std.json.Cursor, key: str) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let rows = table
+    let out: Vec<str> = []
+    while rows.next_elem()? is .Some(row) { out.push(recorded(.Some(row),key)?) }
+    std.text.join(out," ")
+}
+
+test "distant ties and large candidate counts cannot hide an interior gap" {
+    let header = "{\"pairs\":[{\"a\":0,\"b\":1,\"candidates\":5},{\"a\":0,\"b\":2,\"candidates\":0},{\"a\":1,\"b\":6,\"candidates\":2,\"revisit_links\":1},{\"a\":3,\"b\":4,\"candidates\":3000,\"first_candidates\":90},{\"a\":2,\"b\":5,\"candidates\":1000,\"shared_tracks\":999}],\"walk\":{\"joins\":[{\"cut\":2}]}}"
+    let tracks: Vec<Vec<u64>> = [[0,1,2,3],[4,5,6,7],[0,1,6,7],[3,4]]
+    let text = measured(header,tracks,8,2)?
+    let map = std.json.Cursor.new(text)
+    let cuts = map.field("cuts")?
+    assert column(cuts,"local3")? == "2 1 1 0 1 1 2"
+    assert column(cuts,"crossing3")? == "2 2 2 1 2 2 2"
+    assert column(cuts,"crossing")? == "2 2 2 2 2 2 2"
+    assert column(cuts,"nearby_median")? == "1.0 1.0 1.0 1.0 1.0 1.0 1.0"
+    assert column(cuts,"join")? == "false true false false false false false"
+    assert column(cuts,"adjacent_attempted")? == "true false false true false false false"
+    assert map.field("summary")?.field("relative_weakest")?.decode<Vec<u64>>()? == [4]
+    let pairs = map.field("pairs")?
+    assert column(pairs,"shared_tracks")? == "2 1 1 1 0" && column(pairs,"shared3")? == "2 1 1 0 0"
+    assert column(pairs,"revisit_links")? == "null null 1 null null"
+    let wide = measured(header,tracks,8,5)?
+    assert std.json.Cursor.new(wide).field("cuts")?.index(3)?.field("local3")?.as_u64()? == 1
+}
+
+test "a verified loop is independent of fused tracks" {
+    let header = "{\"pairs\":[{\"a\":0,\"b\":1},{\"a\":0,\"b\":8},{\"a\":4,\"b\":7},{\"a\":3,\"b\":10},{\"a\":1,\"b\":11}],\"walk\":{\"loops\":{\"attempts\":[{\"slots\":[0,1,8,9],\"accepted\":true,\"geometry\":{\"accepted\":true,\"crossing\":70,\"strict_crossing\":35,\"reason\":\"inner\"},\"confirmations\":[{\"slots\":[4,5,6,7]},{\"slots\":[2,3,10,11],\"reason\":null,\"geometry\":{\"accepted\":true,\"reason\":\"hidden\",\"strict_crossing\":21}}]}]}}}"
+    let text = measured(header,[[0,1,2],[8,9,10]],12,5)?
+    let map = std.json.Cursor.new(text)
+    assert column(map.field("pairs")?,"loop_trials")? == "null [\"1A\"] [\"1B1\"] [\"1B2\"] null"
+    let trials = map.field("loop_trials")?
+    assert column(trials,"strict_crossing")? == "35 null 21" && column(trials,"graph_accepted")? == "true null null"
+    assert column(trials,"reason")? == "\"inner\" null null" && column(trials,"pairs")? == "1 1 1"
+    assert column(map.field("pairs")?,"shared_tracks")? == "1 0 0 0 0"
+    assert map.field("cuts")?.index(5)?.field("crossing3")?.as_u64()? == 0
+    for slots in ["[0,1,1,9]","[0,1,2]","[]","[0,12]"] {
+        let bad = "{\"walk\":{\"loops\":{\"attempts\":[{\"slots\":$slots}]}}}"
+        let result: Option<str> = try measured(bad,[[0,1]],12,5)
+        assert result.is_none()
+    }
+}
+
+test "unlisted pairs come only from saved measurements" {
+    // Positions 0 and 2 share a direct two-view track and a longer one through
+    // 1. The graph also tested an unsuccessful return to another exposure.
+    let header = "{\"pairs\":[{\"a\":0,\"b\":1,\"verified_inliers\":25}],\"walk\":{\"loops\":null,\"track_graph\":{\"accepted\":false,\"blocks\":[[0,4,30,8,0]],\"reason\":\"Conflicting returns\"}}}"
+    let text = measured(header,[[1,3],[0,2],[0,1,2]],7,5)?
+    let map = std.json.Cursor.new(text)
+    assert json_text(map.field("other_shared")?)? == "[[0,2,2,1],[1,2,1,1],[1,3,1,0]]"
+    assert json_text(map.field("track_blocks")?)? == "[[0,4,30,8,0]]"
+    assert json_text(map.field("summary")?.field("track_graph")?)? ==
+           "{\"accepted\":false,\"reason\":\"Conflicting returns\",\"merged\":null,\"added\":null}"
+    let bad: Option<str> = try measured("{\"walk\":{\"track_graph\":{\"blocks\":[[0,3,1,1,1]]}}}",[[0,1]],7,5)
+    assert bad.is_none()
+}
+
+test "exposures keep source time distinct from position" {
+    let clock = "\"source\":\"s\",\"stream\":0,\"time_base\":[1,30]"
+    let row = "[{\"frame\":11,\"pts\":21,$clock},{\"frame\":11,\"pts\":99,$clock}],[{\"frame\":29,\"pts\":39,$clock}]"
+    let time = timeline("{\"lenses\":[$row]}")?
+    assert time.single_clock && time.exposures[0].frame == .Some(11)
+    assert time.exposures[0].seconds == .Some(21.0/30.0) && time.exposures[1].seconds == .Some(39.0/30.0)
+    assert !timeline("{\"lenses\":[$row,[{\"frame\":31,\"pts\":39,$clock}]]}")?.single_clock
+    let photo = "[{\"frame\":null,\"pts\":null,\"time_base\":null,\"source\":\"p\"}]"
+    let photos = timeline("{\"lenses\":[$photo,$photo]}")?
+    assert !photos.single_clock && photos.exposures[1].seconds.is_none()
+    // Python's integer division, where converting each operand first rounds twice.
+    assert seconds(-9007199254740993,1,3)? == -3002399751580331.0
+    assert seconds(9223372036854775806,18446744073709551615,18446744073709551614)? == 9223372036854775807.0
+    assert seconds(1,1,18446744073709551615)? == 5.421010862427522e-20
+}
+
+test "an offline page escapes saved text and never replaces a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let data = "{\"reason\":\"</script><!--\"}"
+        save("/out/map.html",std.bytes.of_str(data),true)?
+        let page = std.sys.Fs.read_text("/out/map.html")?
+        assert page == PAGE.replace(DATA_SLOT,"{\"reason\":\"\\u003c/script>\\u003c!--\"}")
+        assert page.len() > PAGE.len() && !page.contains(DATA_SLOT)
+        let again: Option<()> = try save("/out/map.html",std.bytes.of_str("{}"),true)
+        assert again.is_none() && std.sys.Fs.read_text("/out/map.html")? == page
+        let taken: Option<str> = try destination("/out/map.html")
+        assert taken.is_none() && destination("/out/new.json")? == "/out/new.json"
+    }
+}

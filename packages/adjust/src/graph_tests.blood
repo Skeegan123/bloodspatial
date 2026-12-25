@@ -1,0 +1,113 @@
+namespace spatial.adjust
+
+test "Graph warm start recovers local scale through a pause after a ninety degree turn" {
+    let ref: Vec<RigFrame> = []
+    let warm: Vec<RigFrame> = []
+    let turn = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,std.f64.HALF_PI))
+    let positions: [f64; 6] = [0.0,0.25,0.5,0.5,0.75,1.0]
+    for x in positions {
+        ref.push(RigFrame { c: spatial.geometry.v(x,0.0,0.0), q: spatial.geometry.identity() })
+        warm.push(RigFrame { c: spatial.geometry.v(0.0,1.05*x,0.0), q: turn })
+    }
+    assert graph_restore(mut warm,ref)
+    for frame in warm { assert (frame.gain-1.05).abs() < 0.001 }
+}
+
+test "Graph body frame derivative rotates the rig center vector with a nonzero lens offset" {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let r = RigFrame { c: spatial.geometry.v(0.2,0.1,0.0), q: spatial.geometry.identity() }
+    let p = GraphLandmark {
+        anchor: zero, frame: spatial.geometry.identity(), point: spatial.geometry.v(0.1,-0.3,1.5)
+        track: GraphTrack { begin: 0, end: 1, remote: true }
+    }
+    let rows = Measurements {
+        slots: [0], rays: [spatial.geometry.v(0.0,0.0,1.0)], origins: [spatial.geometry.v(0.0,0.05,-0.02)]
+    }
+    let d = GraphDelta { center: spatial.geometry.v(0.3,0.05,0.12), turn: spatial.geometry.v(-0.4,0.3,0.7) }
+    let dp = spatial.geometry.v(0.1,-0.2,0.03)
+    let width = graph_width(p,0.12)
+    let s = graph_project(p,r,rows,0)
+    let jac = graph_linearize(p,s,width)
+    let predicted = graph_camera(jac,d).add(jac.point.apply(dp))
+    let h = 1e-6
+    let a = graph_step(r,d,h)
+    let b = graph_step(r,d,-h)
+    let plus = a.q.transpose().apply(graph_project(graph_shift(p,zero,dp,h),a,rows,0).error)
+    let minus = b.q.transpose().apply(graph_project(graph_shift(p,zero,dp,-h),b,rows,0).error)
+    let weight = 1.0/(GRAPH_SIGMA*(1.0+graph_ratio(s,width)).sqrt())
+    assert plus.sub(minus).scale(weight/(2.0*h)).sub(predicted).norm() < 1e-8
+}
+
+test "Graph rejects a stationary trajectory without rewriting the input translations" {
+    let pose = spatial.geometry.Pose {
+        t: spatial.geometry.v(2.0,-3.0,1.1)
+        r: spatial.geometry.exp_rotation(spatial.geometry.v(0.3,0.1,0.2))
+    }
+    let rows = Measurements { slots: [], rays: [], origins: [] }
+    let (result, report) = graph([pose,pose],rows,[],[],[])
+    assert !report.accepted && report.reason == "Unobservable translation"
+    assert result.len() == 2
+    for p in result { assert p.t.sub(pose.t).norm() == 0.0 }
+}
+
+test "Graph holds out complete tracks and corrects heading drift between visits" {
+    let poses: Vec<spatial.geometry.Pose> = []
+    let centers: Vec<spatial.geometry.V3> = []
+    for i in 0..36u64 {
+        let c = spatial.geometry.v(0.2*std.num.min(i,36-i).to_f64(),0.0,0.0)
+        let r = spatial.geometry.exp_rotation(spatial.geometry.v(-0.0004*i.to_f64(),0.0,0.0))
+        poses.push(spatial.geometry.Pose { r, t: r.apply(c).scale(-1.0) })
+        centers.push(c)
+    }
+    let rows = Measurements { slots: [], rays: [], origins: [] }
+    let ids: Vec<u64> = []
+    let remote: Vec<bool> = []
+    for j in 0..66u64 {
+        let distant = j >= 36
+        remote.push(distant)
+        let start = if distant { j%10+1 } else { j%32 }
+        let end = if distant { 35-start } else { start+3 }
+        let depth = if j%3 == 0 { -3.0 } else { 4.0 }
+        let point = centers[start].add(spatial.geometry.v((j.to_f64()*3.0).sin(),j.to_f64().cos(),depth))
+        let slots: [u64; 4] = [start,start+1,end-1,end]
+        for i in slots {
+            let origin = spatial.geometry.v(0.0,0.0,if i < 18 { -0.02 } else { 0.02 })
+            let ray = point.sub(centers[i]).sub(origin)
+            rows.origins.push(origin)
+            rows.rays.push(ray.scale(1.0/ray.norm()))
+            rows.slots.push(i)
+            ids.push(j)
+        }
+    }
+    let (result,report) = graph(poses,rows,ids,remote,[])
+    assert report.accepted
+    assert report.held_out == 11 && report.observations == 220
+    assert report.after_deg.remote.median < 0.1*report.before_deg.remote.median
+    assert spatial.geometry.log_rotation(result[35].r).norm() < 0.003
+
+    // Make only the reserved returns agree with the input drift. No
+    // fitting step should change, but acceptance must reverse.
+    for i in 0..ids.len() {
+        if ids[i] >= 36 && (ids[i]-36)%7 == 0 {
+            rows.rays[i] = poses[rows.slots[i]].r.apply(rows.rays[i])
+        }
+    }
+    let (original,failed) = graph(poses,rows,ids,remote,[])
+    assert !failed.accepted && failed.reason == "Graph holdout did not improve consistently"
+    assert failed.steps.len() == report.steps.len()
+    for i in 0..failed.steps.len() { assert failed.steps[i].after == report.steps[i].after }
+    for i in 0..original.len() {
+        assert original[i].t.sub(poses[i].t).norm() == 0.0
+        assert original[i].r.y.sub(poses[i].r.y).norm() == 0.0
+    }
+}
+
+test "Graph conditions both bearing components when a point crosses infinity" {
+    let inverse = spatial.geometry.M3 {
+        x: spatial.geometry.v(1.0,0.0,0.5)
+        y: spatial.geometry.v(0.0,1.0,-0.25)
+        z: spatial.geometry.v(0.5,-0.25,2.0)
+    }
+    let bounded = graph_bound(spatial.geometry.v(0.5,0.25,-2.5),inverse,0.5)
+    assert bounded.x == 1.0 && bounded.y == 0.0 && bounded.z == -0.5
+}

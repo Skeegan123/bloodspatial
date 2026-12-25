@@ -1,0 +1,118 @@
+namespace bsfm
+
+// The online map contributes feature correspondences, never trusted
+// geometry. Each section solves the relative motion again from its own
+// calibrated rays, with the same cycle filter as the ordinary local graph.
+priv fn local_gap(gap: u64, gaps: [u64], window: u64) -> bool {
+    if gaps.is_empty() { return gap <= window }
+    for d in gaps { if gap == d { return true } }
+    false
+}
+
+priv fn slam_section(edges: [SlamEdge], slots: [u64], gaps: [u64], window: u64) -> str {
+    let rows: Vec<SlamEdge> = []
+    for edge in edges {
+        let a = lower_frame(slots,edge.a)
+        let b = lower_frame(slots,edge.b)
+        if a >= b || b >= slots.len() || slots[a] != edge.a || slots[b] != edge.b { continue }
+        if local_gap(b-a,gaps,window) { continue }
+        let local = edge.clone()
+        local.a = a
+        local.b = b
+        rows.push(move local)
+    }
+    if rows.is_empty() { "" } else { std.json.encode(rows) }
+}
+
+priv fn slam_pending(edges: [SlamEdge], n: u64, gaps: [u64]) -> Option<Vec<spatial.sfm.RigPair>> {
+    let seen = Set.new<u64>()
+    let pairs: Vec<spatial.sfm.RigPair> = []
+    if edges.len() > n*spatial.sfm.SLAM_KEYS { return .None }
+    for e in edges {
+        if e.a >= e.b || e.b >= n || local_gap(e.b-e.a,gaps,0) || !seen.insert(e.a*n+e.b) ||
+           e.links.len() < 16 || e.links.len() > 192 { return .None }
+        let left = Set.new<u64>()
+        let right = Set.new<u64>()
+        let links: Vec<spatial.vision.Link> = []
+        for l in e.links {
+            if !left.insert(l.a) || !right.insert(l.b) { return .None }
+            links.push(spatial.vision.Link { a:l.a,b:l.b })
+        }
+        pairs.push(spatial.sfm.RigPair { a:e.a,b:e.b,links:move links })
+    }
+    .Some(move pairs)
+}
+
+priv fn slam_checked(edges: [SlamEdge], view: RigView, i: u64) -> bool {
+    for e in edges {
+        if e.a == i {
+            if e.left != view.feature_key { return false }
+            for l in e.links { if l.a >= view.features { return false } }
+        }
+        if e.b == i {
+            if e.right != view.feature_key { return false }
+            for l in e.links { if l.b >= view.features { return false } }
+        }
+    }
+    true
+}
+
+priv fn slam_verify(pairs: [spatial.sfm.RigPair], rays: [Vec<spatial.geometry.Ray>], threshold: f64,
+                    mut report: RigReport, mut edges: Vec<spatial.sfm.Edge>) needs { std.tasks.Tasks } {
+    let first = edges.len()
+    let verified = spatial.sfm.verify_rig_parallel(rays,pairs,threshold,report.seed)
+    edges.append_move(move verified)
+    let keep = spatial.sfm.consistent_edges(edges,rays.len())
+    let j = first
+    for p in pairs {
+        let count = 0u64
+        if j < edges.len() && edges[j].a == p.a && edges[j].b == p.b {
+            if keep[j] { count = edges[j].links.len() }
+            j += 1
+        }
+        report.pairs.push(RigPairRow { a:p.a,b:p.b,candidates:p.links.len(),verified_inliers:.Some(count) })
+    }
+    for i in 0..(edges.len()-first) {
+        let index = keep.len()-1-i
+        if !keep[index] { let _ = edges.try_remove(index) }
+    }
+}
+
+// Match only the additional rows of the selected local solves. Wide
+// retries may already cover a requested gap. A measurement appearing
+// in two overlapping sections is counted once, with its best support.
+priv fn slam_usage(mut trace: SlamTrace, pairs: [RigPairRow], start: u64, gaps: [u64], window: u64) {
+    let n = trace.views.len()
+    let ids = Map.new<u64,u64>()
+    for i in 0..trace.constraints.len() {
+        let c = trace.constraints[i]
+        ids.insert(c.a*n+c.b,i)
+    }
+    for row in pairs {
+        if local_gap(row.b-row.a,gaps,window) { continue }
+        let .Some(i) = ids.lookup((start+row.a)*n+start+row.b) else { continue }
+        let .Some(count) = row.verified_inliers else { continue }
+        let before = trace.constraints[i].verified ?? 0
+        if row.candidates != trace.constraints[i].submitted || count < before { continue }
+        trace.constraints[i].verified = .Some(count)
+        trace.constraints[i].shared_tracks = .Some(row.shared_tracks)
+        if before == 0 && count > 0 { trace.verified_edges += 1 }
+        trace.verified_links += count-before
+    }
+}
+
+priv fn slam_finish(mut trace: SlamTrace, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    trace.status = if trace.verified_edges == 0 { "local solve only" } else { "map constraints verified" }
+    std.sys.Fs.write_atomic("$out/slam.json",std.json.encode(trace))?
+}
+
+priv fn slam_rejected(out: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let path = "$out/slam.json"
+    if !std.sys.Fs.exists(path)? { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,128*1024*1024)?
+    let trace = std.json.decode_bytes<SlamTrace>(bytes)?
+    if trace.status == "awaiting reconstruction" {
+        trace.status = "reconstruction rejected"
+        std.sys.Fs.write_atomic(path,std.json.encode(trace))?
+    }
+}

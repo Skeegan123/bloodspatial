@@ -1,0 +1,99 @@
+namespace spatial.x5
+
+priv fn mov_words(values: [u32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for value in values { bytes.push_u32_be(value) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "display order uses signed composition offsets, variable durations and exact movie edits" {
+    // Decode order 0,10,20,30,45. The signed offsets reorder the middle
+    // pictures, and the edit retains [9,44) with a 3 s delay at 90 kHz.
+    let timed = mov_words([0,2,3,10,2,15])
+    let composition = mov_words([0x01000000,4,1,0,1,10,1,0xfffffff6,2,0])
+    let list = mov_words([0,2,3000,0xffffffff,65536,1,9,65536])
+    let edit = video_edit(list,1000,90000)?
+    assert edit.delay == 270000 && edit.duration == 90 && edit.start == 9
+    let trim = Edit { delay:edit.delay,start:edit.start,duration:35 }
+    assert presentation_ticks(5,timed,composition,.Some(trim))? == [270000,270010,270020]
+    assert presentation_ticks(5,timed,composition,.None)? == [0,10,20,30,45]
+    assert track_ticks(9007199254740993,90000,90000)? == 9007199254740993
+    let duplicate = mov_words([0,2,1,10,4,0])
+    let ambiguous: Option<Vec<i64>> = try presentation_ticks(5,timed,duplicate,.None)
+    assert ambiguous.is_none()
+    let truncated: Option<Vec<i64>> = try presentation_ticks(6,timed,composition,.None)
+    assert truncated.is_none()
+}
+
+priv fn put_atom(mut data: std.bytes.Bytes, tag: [u8;4], body: [u8]) {
+    data.push_u32_be((body.len()+8).to_u32())
+    data.push_bytes(tag)
+    data.push_bytes(body)
+}
+
+// Minimal non-fragmented MOV index. An audio track comes first, followed by
+// one side-by-side video track. Only the sample table is interpreted.
+priv fn movie_fixture(offset: u64) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    put_atom(mut data,b"mdat",b"abc")
+    let movie = std.bytes.Bytes.new()
+    put_atom(mut movie,b"mvhd",mov_words([0,0,0,90000,3003,0]))
+    let audio = std.bytes.Bytes.new()
+    put_atom(mut audio,b"hdlr",b"\0\0\0\0\0\0\0\0soun")
+    let sound = std.bytes.Bytes.new()
+    put_atom(mut sound,b"mdia",audio)
+    put_atom(mut movie,b"trak",sound)
+    let description = std.bytes.Bytes.zeroed(94)
+    description.put_u32_be(4,1)
+    description.put_u32_be(8,86)
+    description.put_u16_be(22,1)
+    description.put_u16_be(40,128)
+    description.put_u16_be(42,64)
+    let locations = std.bytes.Bytes.new()
+    locations.push_u32_be(0)
+    locations.push_u32_be(1)
+    locations.push_u64_be(offset)
+    let table = std.bytes.Bytes.new()
+    put_atom(mut table,b"stsd",description)
+    put_atom(mut table,b"stts",mov_words([0,1,3,1001]))
+    put_atom(mut table,b"stsz",mov_words([0,1,3]))
+    put_atom(mut table,b"stsc",mov_words([0,1,1,3,1]))
+    put_atom(mut table,b"co64",locations)
+    let info = std.bytes.Bytes.new()
+    put_atom(mut info,b"stbl",table)
+    let video = std.bytes.Bytes.new()
+    put_atom(mut video,b"hdlr",b"\0\0\0\0\0\0\0\0vide")
+    put_atom(mut video,b"mdhd",mov_words([0,0,0,30000,3003,0]))
+    put_atom(mut video,b"minf",info)
+    let track = std.bytes.Bytes.new()
+    put_atom(mut track,b"mdia",video)
+    put_atom(mut movie,b"trak",track)
+    put_atom(mut data,b"moov",movie)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+test "MOV stream IDs count audio tracks and every video packet must fit in local mdat" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip",movie_fixture(8))?
+        let lenses = streams("/clip")?
+        assert lenses.len() == 1 && lenses[0].index == 1 && lenses[0].width == 128 && lenses[0].height == 64
+        assert lenses[0].num == 1 && lenses[0].den == 30000 && lenses[0].ticks == [0,1001,2002]
+        let trailer = std.bytes.Bytes.new()
+        trailer.push_bytes(b"\x08\x2a\x01\x01")
+        trailer.push_u32_le(2)
+        finish_trailer(mut trailer,0)
+        for wrapped in [false,true] {
+            let file = std.bytes.Bytes.new()
+            file.push_bytes(movie_fixture(8))
+            if wrapped { put_atom(mut file,b"inst",trailer) } else { file.push_bytes(trailer) }
+            std.sys.Fs.write("/clip",std.bytes.Bytes.into_vec(move file))?
+            assert streams("/clip")?[0].ticks == lenses[0].ticks
+            assert metadata("/clip")?.integers.lookup(1) == .Some(42)
+        }
+        for bad in [7u64,9,4294967304,std.u64.MAX] {
+            std.sys.Fs.write("/clip",movie_fixture(bad))?
+            let rejected: Option<Vec<Stream>> = try streams("/clip")
+            assert rejected.is_none()
+        }
+    }
+}

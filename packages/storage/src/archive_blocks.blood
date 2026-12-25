@@ -1,0 +1,173 @@
+namespace spatial.storage
+
+priv const BLOCK_POINTS: u64 = 1024
+priv const BLOCK_LINKS: u64 = 16384
+priv const MEASUREMENT_BYTES: u64 = 28
+priv const PROJECTION_BYTES: u64 = 24
+
+priv struct BlockWriter {
+    geometry: Vec<u8> = [], measured: Vec<u8> = [], count: u64 = 0, chunks: Vec<Chunk> = []
+}
+
+priv fn compressed_limit(size: u64) -> u64 { size + std.num.max(4096,size/1000) }
+
+priv fn save_compressed(folder: str, data: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let encoded = std.compress.deflate.deflate_zlib_level(data,1)
+    put_object(folder,encoded,"",compressed_limit(data.len))?
+}
+
+priv fn flush_block(mut w: BlockWriter, folder: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if w.count == 0 { return }
+    let geometry = save_compressed(folder,w.geometry)?
+    let measurements = save_compressed(folder,w.measured)?
+    w.chunks.push(Chunk { count:w.count, observations:w.measured.len()/MEASUREMENT_BYTES,
+                          geometry:move geometry, measurements:move measurements })
+    w.geometry.clear()
+    w.measured.clear()
+    w.count = 0
+}
+
+// Little-endian doubles preserve solver coordinates. Combined preview x,y
+// and frame-wide feature IDs remain separate from the fitted projection.
+priv fn write_record(mut w: BlockWriter, folder: str, lenses: u64, p: Landmark)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let n = p.obs.len()
+    if w.count == BLOCK_POINTS || w.measured.len()/MEASUREMENT_BYTES + n > BLOCK_LINKS {
+        flush_block(mut w,folder)?
+    }
+    for val in p.xyz { w.geometry.push_u64_le(val.to_bits()) }
+    for channel in p.rgb { w.geometry.push(channel) }
+    if n > BLOCK_LINKS { w.geometry.push_u32_le(n.to_u32()) }
+    else { w.geometry.push_u16_le(n.to_u16()) }
+    for o in p.obs {
+        w.measured.push_u32_le((o.i*lenses+o.sensor).to_u32())
+        w.measured.push_u64_le(o.feature)
+        w.measured.push_u64_le(o.x.to_bits())
+        w.measured.push_u64_le(o.y.to_bits())
+        w.geometry.push_u64_le(o.u.to_bits())
+        w.geometry.push_u64_le(o.v.to_bits())
+        w.geometry.push_u64_le(o.error_deg.to_bits())
+    }
+    w.count += 1
+}
+
+priv fn check_chunk(c: Chunk, version: u64, positions: u64) fails { Invalid } {
+    require(valid_key(c.geometry) && valid_key(c.measurements), "Invalid block digest")?
+    let limit = if version == 2 && c.count == 1 { positions } else { BLOCK_LINKS }
+    require(positions < MISSING_FEATURE && c.count > 0 && c.count <= BLOCK_POINTS &&
+            c.observations <= limit && c.observations >= 2*c.count && c.observations <= positions*c.count,
+            "Invalid archive block counts")?
+}
+
+priv fn read_compressed(folder: str, key: str, size: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let raw = get_object(folder,key,"",compressed_limit(size))?
+    let options = std.compress.deflate.Options { max_out:size, size_hint:size }
+    let data = std.compress.deflate.inflate_zlib(raw,options) catch {
+        _ => { fail Invalid { message:"Invalid zlib block $key" } }
+    }
+    require(data.len() == size, "Incorrect archive block length")?
+    move data
+}
+
+priv fn read_geometry(folder: str, c: Chunk, version: u64, positions: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    check_chunk(c,version,positions)?
+    let size = if c.observations > BLOCK_LINKS { 31u64 } else { 29u64 }
+    read_compressed(folder,c.geometry,c.count*size + PROJECTION_BYTES*c.observations)?
+}
+
+priv fn read_double(data: [u8], at: u64) -> f64 fails { Invalid } {
+    let value = std.f64.from_bits(std.bytes.load_u64_le(data,at))
+    require(value.is_finite(), "Nonfinite archive coordinate or residual")?
+    value
+}
+
+// A v2 singleton wider than a standard block carries a u32 count. All
+// ordinary blocks retain the v1 u16 layout even in a mixed archive.
+priv fn geometry_record(data: [u8], mut at: u64, wide: bool, positions: u64, remaining: u64)
+    -> (Vec<f64>,u64) fails { Invalid } {
+    let size = if wide { 31u64 } else { 29u64 }
+    require(at+size <= data.len, "Truncated point record")?
+    let n = if wide { std.bytes.load_u32_le(data,at+27).to_u64() } else { std.bytes.load_u16_le(data,at+27).to_u64() }
+    require(n >= 2 && n <= positions && n <= remaining && at+size+n*PROJECTION_BYTES <= data.len,
+            "Invalid track links")?
+    let xyz: Vec<f64> = [read_double(data,at)?,read_double(data,at+8)?,read_double(data,at+16)?]
+    at += size
+    (move xyz,n)
+}
+
+/// Read one independently compressed block pair, checking both digests and
+/// every record boundary. Global feature ownership is checked by verify_archive.
+pub fn archive_block(root: str, a: Archive, index: u64) -> Vec<Landmark>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(index < a.chunks.len() && a.lenses > 0, "Unknown archive block")?
+    let c = a.chunks[index]
+    let folder = "$root/objects"
+    let data = read_geometry(folder,c,a.version,a.positions)?
+    let measured = read_compressed(folder,c.measurements,c.observations*MEASUREMENT_BYTES)?
+    let points = Vec.with_capacity<Landmark>(c.count)
+    let pos: u64 = 0
+    let offset: u64 = 0
+    for _ in 0..c.count {
+        let start = pos
+        let (xyz,n) = geometry_record(data,mut pos,c.observations > BLOCK_LINKS,a.positions,c.observations-offset)?
+        let rgb = data.slice(start+24,start+27)
+        let obs = Vec.with_capacity<Observation>(n)
+        let next: u64 = 0
+        for j in offset..(offset+n) {
+            let k = j*MEASUREMENT_BYTES
+            let slot = std.bytes.load_u32_le(measured,k).to_u64()
+            let i = slot/a.lenses
+            require(i < a.positions && i >= next, "Invalid or unordered observation slot")?
+            next = i+1
+            obs.push(Observation { i, sensor:slot%a.lenses, feature:std.bytes.load_u64_le(measured,k+4),
+                x:read_double(measured,k+12)?, y:read_double(measured,k+20)?,
+                u:read_double(data,pos)?, v:read_double(data,pos+8)?, error_deg:read_double(data,pos+16)? })
+            pos += PROJECTION_BYTES
+        }
+        offset += n
+        points.push(Landmark { xyz:move xyz, rgb:move rgb, obs:move obs })
+    }
+    require(offset == c.observations, "Unclaimed measurements in archive")?
+    move points
+}
+
+/// Recover a landmark by its stable ordinal without inflating neighboring chunks.
+pub fn archive_point(root: str, a: Archive, index: u64) -> Landmark
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let first: u64 = 0
+    for k in 0..a.chunks.len() {
+        let n = a.chunks[k].count
+        if index-first < n {
+            let block = archive_block(root,a,k)?
+            return block.swap_remove(index-first) catch { _ => { fail Invalid { message:"Unknown point" } } }
+        }
+        first += n
+    }
+    fail Invalid { message:"Unknown point" }
+}
+
+/// Older archives can be levelled on demand without rewriting the index.
+/// Ground estimation uses at most 24 evenly spaced geometry blocks.
+pub fn archive_ground(root: str, a: Archive) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if a.ground != "null" || a.positions < 3 || a.count < 96 { return a.ground.clone() }
+    let sample: Vec<Vec<f64>> = []
+    let size = std.num.min(24,a.chunks.len())
+    for i in 0..size {
+        let c = a.chunks[i*(a.chunks.len()-1)/std.num.max(1,size-1)]
+        let data = read_geometry("$root/objects",c,a.version,a.positions)?
+        let pos: u64 = 0
+        let remaining = c.observations
+        for _ in 0..c.count {
+            let (xyz,n) = geometry_record(data,mut pos,c.observations > BLOCK_LINKS,a.positions,remaining)?
+            if n >= 3 { sample.push(move xyz) }
+            pos += n*PROJECTION_BYTES
+            remaining -= n
+        }
+        require(remaining == 0, "Incorrect geometry block length")?
+    }
+    estimate_ground(a.header,sample)?
+}

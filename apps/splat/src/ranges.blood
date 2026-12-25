@@ -1,0 +1,240 @@
+namespace bsplat
+
+priv const RAYS_PER_SEED: u64 = 16
+priv const RANGE_RADIUS: u64 = 5
+
+// Geometry keeps only the measured pixel and its radial distance. Its
+// square neighbourhood can cross a colour edge or another ray's centre.
+@derive(Copy)
+priv struct Measurement { pixel: u32, range: f32 }
+
+priv fn measurement(sensor: spatial.camera.Sensor, p: spatial.geometry.Pixel, depth: f64,
+                    w: u64, h: u64) -> Option<Measurement> {
+    if !(depth > 0.0 && depth.to_f32().is_finite() && p.x >= 0.0 && p.y >= 0.0 &&
+         p.x < sensor.width.to_f64() && p.y < sensor.height.to_f64()) { return .None }
+    // Associate integer bins in the original order of operations.
+    let x = (p.x*w.to_f64()/sensor.width.to_f64()).to_u64()
+    let y = (p.y*h.to_f64()/sensor.height.to_f64()).to_u64()
+    if x >= w || y >= h { return .None }
+    .Some(Measurement { pixel:(y*w+x).to_u32(),range:depth.to_f32() })
+}
+
+priv fn nearest_radius(w: u64, h: u64) -> u64 { std.num.max(w,h)/384 }
+
+priv fn square(i: u64, w: u64, h: u64, r: u64) -> (u64,u64,u64,u64) {
+    let x = i%w
+    let y = i/w
+    (x-std.num.min(x,r),std.num.min(w,x+r+1),y-std.num.min(y,r),std.num.min(h,y+r+1))
+}
+
+// Check each centre before a target can spill. Neighbours never veto
+// this hint, even if a neighbour is masked or a different colour.
+priv fn prepare_nearest(mut p: Photo, t: Target, w: u64, h: u64, scheduled: bool) {
+    p.range_counts.measured = p.nearest.len()
+    if !scheduled { p.nearest = []; return }
+    p.nearest.retain { m =>
+        let i = m.pixel.to_u64()
+        if t.bits == 0 { t.fractional[4*i+3] != 0.0 }
+        else { t.words[2*(i/32)+1] & (1u32 << (i%32).to_u32()) != 0 }
+    }
+    p.range_counts.accepted = p.nearest.len()
+    let radius = nearest_radius(w,h)
+    let samples = 0u64
+    for m in p.nearest {
+        let (x0,x1,y0,y1) = square(m.pixel.to_u64(),w,h,radius)
+        samples += (x1-x0)*(y1-y0)
+    }
+    p.range_counts.samples = samples
+}
+
+// One measurement and its connected support. Coordinates are relative to
+// the measured pixel at (5,5). Each row stores the number of neighbours
+// left and right in two nibbles. A row of 255 is empty.
+@derive(Copy)
+priv struct Ray {
+    pixel: u32, range: f32
+    projected_x: u8 = 5, projected_y: u8 = 5
+    step_x: u8 = 0, step_y: u8 = 0
+    rows: [u8;11] = [255;11]
+}
+
+priv fn reach(w: u64, h: u64) -> u64 { std.num.min(RANGE_RADIUS,std.num.max(w,h)/192) }
+
+// Point is in the individual sensor frame, depth is its radial length
+// in scene units. Sensor coordinates are local pixel-edge coordinates.
+priv fn range_ray(sensor: spatial.camera.Sensor, point: spatial.geometry.V3, depth: f64,
+                  measured: spatial.geometry.Pixel, w: u64, h: u64) -> Option<Ray> {
+    let sx = w.to_f64()/sensor.width.to_f64()
+    let sy = h.to_f64()/sensor.height.to_f64()
+    let u = measured.x*sx
+    let v = measured.y*sy
+    if !(u >= 0.0 && u < w.to_f64() && v >= 0.0 && v < h.to_f64()) { return .None }
+    let x = u.to_u64()
+    let y = v.to_u64()
+    if !(depth > 0.0 && depth.to_f32().is_finite()) { return .None }
+    let ray = Ray { pixel:(y*w+x).to_u32(),range:depth.to_f32() }
+    if reach(w,h) == 0 { return .Some(ray) }
+    let .Some(q) = sensor.differential(point) else { return .None }
+    let px = q.pixel.x*sx
+    let py = q.pixel.y*sy
+    // Even an in-bounds native projection can round to the outside
+    // edge during rescaling. Check before converting either coordinate.
+    if !(px >= 0.0 && px < w.to_f64() && py >= 0.0 && py < h.to_f64()) { return .None }
+    if (px-u).abs() > 1.5 || (py-v).abs() > 1.5 { return .None }
+    ray.projected_x = (px.to_u64()+5-x).to_u8()
+    ray.projected_y = (py.to_u64()+5-y).to_u8()
+    // Invert the 2D differential on the unit sphere. Column lengths
+    // of the inverse give radians per pixel along X and Y. Allow two
+    // units of fractional range change per radian of angular offset,
+    // rounded up in 1/4096 units. The factor two is a slope prior.
+    let a = q.du.scale(depth*sx)
+    let b = q.dv.scale(depth*sy)
+    let det = a.cross(b).norm()
+    if !(det > 0.0 && det.is_finite()) { return .None }
+    let dx = (8192.0*b.norm()/det).ceil()
+    let dy = (8192.0*a.norm()/det).ceil()
+    if !(dx <= 255.0 && dy <= 255.0) { return .None }
+    ray.step_x = dx.to_u8()
+    ray.step_y = dy.to_u8()
+    .Some(ray)
+}
+
+// Random access to a single valid box average. Only the measured
+// neighbourhoods of scheduled training images need to be unpacked.
+priv fn hint_color(t: Target, n: u64, i: u64) -> Option<[f32;3]> {
+    if t.bits == 0 {
+        let j = 4*i
+        if t.fractional[j+3] == 0.0 { return .None }
+        return .Some([t.fractional[j],t.fractional[j+1],t.fractional[j+2]])
+    }
+    let base = 2*(i/32)
+    let bit = 1u32 << (i%32).to_u32()
+    let valid = t.words[base+1]
+    if valid & bit == 0 { return .None }
+    let rank = t.words[base]+(valid & (bit-1)).popcount()
+    let offset = rank.to_u64()*3*t.bits
+    let at = 2*((n+31)/32)+offset/32
+    let triple = (t.words[at].to_u64() | (t.words[at+1].to_u64()<<32)) >> (offset%32)
+    let mask = (1u64 << t.bits)-1
+    let rgb: [f32;3] = [0.0;3]
+    for c in 0..3u64 {
+        rgb[c] = (((triple >> (c*t.bits))&mask).to_f64()/t.denominator.to_f64()).to_f32()
+    }
+    .Some(rgb)
+}
+
+priv fn agrees(t: Target, nearest: [f32], i: u64, center: [f32;3], distance: f32) -> bool {
+    let other = nearest[i]
+    if other > 0.0 && (other < 0.9f32*distance || distance < 0.9f32*other) { return false }
+    let .Some(rgb) = hint_color(t,nearest.len,i) else { return false }
+    for c in 0..3u64 {
+        if (rgb[c]-center[c]).abs() > 0.08 { return false }
+    }
+    true
+}
+
+// Widths can only shrink away from the centre row. Therefore every bin
+// in the rectangle between a measurement and each accepted pixel agrees
+// in colour, validity and any local depth evidence. Equal endpoints
+// cannot bridge an intervening rejected pixel.
+priv fn support_ranges(mut rays: [Ray], target: Target, w: u64, h: u64) {
+    let nearest = Vec.filled(w*h,0.0f32)
+    for ray in rays {
+        let i = ray.pixel.to_u64()
+        if nearest[i] == 0.0 || nearest[i] > ray.range { nearest[i] = ray.range }
+    }
+    let radius = reach(w,h)
+    for ray in mut rays {
+        ray.rows = [255;11]
+        let i = ray.pixel.to_u64()
+        if nearest[i] != ray.range { continue }
+        let .Some(center) = hint_color(target,w*h,i) else { continue }
+        let x = i%w
+        let y = i/w
+        for side in 0..2u64 {
+            let left = if side == 0 { std.num.min(radius,x) } else { ray.rows[5].to_u64()/16 }
+            let right = if side == 0 { std.num.min(radius,w-1-x) } else { ray.rows[5].to_u64()%16 }
+            let limit = std.num.min(radius,if side == 0 { y } else { h-1-y })
+            for dy in side..(limit+1) {
+                let j = if side == 0 { i-dy*w } else { i+dy*w }
+                if dy != 0 && !agrees(target,nearest,j,center,ray.range) { break }
+                for dx in 1..(left+1) {
+                    if !agrees(target,nearest,j-dx,center,ray.range) { left = dx-1; break }
+                }
+                for dx in 1..(right+1) {
+                    if !agrees(target,nearest,j+dx,center,ray.range) { right = dx-1; break }
+                }
+                let row = if side == 0 { 5-dy } else { 5+dy }
+                ray.rows[row] = (left*16+right).to_u8()
+            }
+        }
+        // A fitted point and its observation can straddle a silhouette.
+        // In that case neither pixel supplies trustworthy clearance.
+        let span = ray.rows[ray.projected_y.to_u64()].to_u64()
+        let column = ray.projected_x.to_u64()
+        if span == 255 || column+span/16 < 5 || column > 5+span%16 { ray.rows = [255;11] }
+    }
+}
+
+@derive(Copy)
+priv struct RangeCounts { measured: u64 = 0, accepted: u64 = 0, samples: u64 = 0 }
+
+// The report needs counts before overlap. Held-out evaluation never
+// consults training rays, so release their storage before exporting.
+priv fn finish_ranges(mut photo: Photo) {
+    let counts = photo.range_counts
+    counts.measured += photo.rays.len()
+    for ray in photo.rays {
+        if ray.rows[5] == 255 { continue }
+        counts.accepted += 1
+        for row in ray.rows {
+            if row != 255 { counts.samples += 1+row.to_u64()/16+row.to_u64()%16 }
+        }
+    }
+    photo.range_counts = counts
+    photo.nearest = []
+    photo.rays = []
+}
+
+// Both backends see the same nonnegative radial bounds. At most ten
+// pixel steps of at most 255/4096 each leave a strictly positive range.
+priv fn ranges(p: Photo, w: u64, h: u64) -> Vec<f32> {
+    let grid = Vec.filled(w*h,0.0f32)
+    if !p.nearest.is_empty() {
+        let radius = nearest_radius(w,h)
+        for m in p.nearest {
+            let (x0,x1,y0,y1) = square(m.pixel.to_u64(),w,h,radius)
+            for row in y0..y1 {
+                for col in x0..x1 {
+                    let j = row*w+col
+                    if grid[j] == 0.0 || grid[j] > m.range { grid[j] = m.range }
+                }
+            }
+        }
+        return move grid
+    }
+    for ray in p.rays {
+        if ray.rows[5] == 255 { continue }
+        let scale = ray.range/4096.0
+        for k in 0..11u64 {
+            let span = ray.rows[k].to_u64()
+            if span == 255 { continue }
+            let dy = if k < 5 { 5-k } else { k-5 }
+            let height = 4096-dy*ray.step_y.to_u64()
+            let left = span/16
+            let start = ray.pixel.to_u64()+k*w-5*w-left
+            for j in 0..(left+1+span%16) {
+                let dx = if j < left { left-j } else { j-left }
+                let bound = scale*(height-dx*ray.step_x.to_u64()).to_f32()
+                let i = start+j
+                if grid[i] == 0.0 || grid[i] > bound { grid[i] = bound }
+            }
+        }
+    }
+    // A neighbouring extrapolation can shorten an otherwise exact
+    // measurement. Only the closest accepted centre survives preparation.
+    for ray in p.rays {
+        if ray.rows[5] != 255 { grid[ray.pixel.to_u64()] = ray.range }
+    }
+    move grid
+}

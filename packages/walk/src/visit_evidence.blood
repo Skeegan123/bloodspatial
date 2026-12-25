@@ -1,0 +1,152 @@
+namespace spatial.walk
+
+@derive(std.Json)
+priv struct VisitView {
+    name: str, feature_key: str, registered: bool, features: u64
+    features_per_sensor: Vec<u64>, observations_per_sensor: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct VisitReport {
+    registered: u64, suspect_scale: bool, raw_tracks: bool = false
+    width: u64, height: u64, views: Vec<VisitView>, tracks3: u64
+}
+
+priv fn visit_vector(x: [f64], i: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(x[i],x[i+1],x[i+2])
+}
+
+priv fn visit_span(centers: [spatial.geometry.V3]) -> f64 fails { Invalid } {
+    let .Some(span) = spatial.adjust.span(centers) else { fail Invalid { message:"No translation to constrain scale" } }
+    span
+}
+
+// The least-squares plane through the median viewpoint has normal given
+// by the smallest eigenvector of the unit-ray scatter matrix.
+priv fn visit_spread(xyz: [spatial.geometry.V3], centers: [spatial.geometry.V3]) -> f64 fails { Invalid } {
+    let center = spatial.adjust.median_center(centers)
+    let rays = Vec.with_capacity<spatial.geometry.V3>(xyz.len())
+    let s = spatial.geometry.identity().scale(0.0)
+    for x in xyz {
+        let v = x.sub(center)
+        let len = v.norm()
+        require(len > 0.0 && len.is_finite(),"Undefined loop bearing")?
+        let ray = v.scale(1.0/len)
+        s = s.add(spatial.geometry.outer(ray,ray))
+        rays.push(ray)
+    }
+    let a: [f64;9] = [s.x.x,s.x.y,s.x.z,s.y.x,s.y.y,s.y.z,s.z.x,s.z.y,s.z.z]
+    let v: [f64;9] = [0.0;9]
+    spatial.geometry.symmetric_eigen(mut a,mut v,3)
+    let k = 0u64
+    for i in 1..3u64 { if a[4*i] < a[4*k] { k = i } }
+    let axis = spatial.geometry.v(v[k],v[k+3],v[k+6])
+    let errors = [r.dot(axis).abs() for r in rays]
+    spatial.adjust.percentile(errors,0.75)
+}
+
+priv fn visit_ranges(report: VisitReport, scene: Scene) -> Vec<Vec<u64>> fails { Invalid } {
+    let n = scene.sensors.len()
+    require(n > 0 && report.width == scene.width*n && report.height == scene.height,"Invalid loop dimensions")?
+    let ranges = Vec.new<Vec<u64>>()
+    for view in report.views {
+        require(view.registered && !view.name.is_empty() && !view.feature_key.is_empty() &&
+                view.features_per_sensor.len() == n && view.observations_per_sensor.len() == n &&
+                view.features <= 4294967295,"Invalid loop exposure")?
+        let bounds: Vec<u64> = [0]
+        let total = 0u64
+        for count in view.features_per_sensor {
+            require(count <= view.features-total,"Invalid loop feature count")?
+            total += count
+            bounds.push(total)
+        }
+        require(total == view.features,"Invalid loop feature total")?
+        ranges.push(move bounds)
+    }
+    move ranges
+}
+
+priv fn visit_lens(scene: Scene, visit: Control, o: Observation) -> spatial.geometry.V3 {
+    let x = scene.sensors[o.sensor].sensor_from_rig.center()
+    let p = visit.views[o.i]
+    p.r.transpose().apply(x.sub(p.t))
+}
+
+// Validate every observation, not just the ones that would pass parallax.
+// Frame-wide detector IDs must have exactly one owner within a local solve.
+priv fn visit_tracks(scene: Scene, visit: Control, report: VisitReport, points: [Landmark],
+                     mut output: Verification) -> Vec<spatial.geometry.V3> fails { Invalid } {
+    let ranges = visit_ranges(report,scene)?
+    let n = visit.views.len()
+    let m = scene.sensors.len()
+    let counts = Vec.filled(n*m,0u64)
+    let seen = Set.new<u64>()
+    let xyz = Vec.new<spatial.geometry.V3>()
+    let support = Vec.filled(n,0u64)
+    let cos = (std.f64.PI/90.0).cos()
+    let tracks3 = 0u64
+    let split = n/2
+    for p in points {
+        let x = visit_vector(p.xyz,0)
+        require(x.finite() && p.obs.len() <= n,"Invalid loop point")?
+        let strict = true
+        let mask = 0u64
+        for o in p.obs {
+            require(o.i < n && o.sensor < m && ranges[o.i][o.sensor] <= o.feature &&
+                    o.feature < ranges[o.i][o.sensor+1],"Observation outside registered features")?
+            let lo = (scene.width*o.sensor).to_f64()
+            let hi = lo+scene.width.to_f64()
+            require(o.x >= lo && o.x < hi && o.u >= lo && o.u <= hi && o.y >= 0.0 && o.y < scene.height.to_f64() &&
+                    o.v >= 0.0 && o.v <= scene.height.to_f64() && o.error_deg <= 180.0,"Invalid loop observation")?
+            require(seen.insert((o.i<<32)+o.feature),"Feature claimed by multiple loop tracks")?
+            counts[m*o.i+o.sensor] += 1
+            if o.error_deg > 0.15 { strict = false }
+            if n == 16 { mask |= 1u64<<o.i }
+        }
+        let k = p.obs.len()-1
+        if k >= 2 { tracks3 += 1 }
+        if p.obs[0].i >= split || p.obs[k].i < split { continue }
+        output.geometry.crossing += 1
+        if !strict || p.obs[1].i >= split || p.obs[k-1].i < split { continue }
+        let a = x.sub(visit_lens(scene,visit,p.obs[0]))
+        let b = x.sub(visit_lens(scene,visit,p.obs[k]))
+        let product = a.dot(a)*b.dot(b)
+        let dot = a.dot(b)
+        if !(product > 0.0 && product.is_finite() && dot*dot <= cos*cos*product) { continue }
+        xyz.push(x)
+        if n == 16 { output.tracks.push(mask) }
+        for o in p.obs { support[o.i] += 1 }
+    }
+    require(tracks3 == report.tracks3,"Inconsistent loop track count")?
+    for i in 0..n {
+        for s in 0..m {
+            require(counts[i*m+s] == report.views[i].observations_per_sensor[s],"Inconsistent loop observation count")?
+        }
+    }
+    output.geometry.support = move support
+    output.geometry.strict_crossing = xyz.len()
+    move xyz
+}
+
+priv fn visit_distribution(xyz: [spatial.geometry.V3], centers: [spatial.geometry.V3], confirmation: bool,
+                           mut info: Cycle) fails { Invalid } {
+    let half = centers.len()/2
+    let sides = Vec.new<Vec<spatial.geometry.V3>>()
+    for j in 0..2u64 {
+        let rows = Vec.new<spatial.geometry.V3>()
+        for k in j*half..(j*half+half) {
+            if info.support[k] >= 5 { rows.push(centers[k]) }
+        }
+        info.supported_views.push(rows.len())
+        sides.push(move rows)
+    }
+    let min_views = if confirmation { 2u64 } else { 3u64 }
+    require(xyz.len() >= 20 && sides[0].len() >= min_views && sides[1].len() >= min_views,
+            "Insufficient independent cross-visit tracks")?
+    for j in 0..2u64 {
+        let arm = centers[j*half..(j*half+half)]
+        require(visit_span(sides[j])? >= 0.2*visit_span(arm)?,"Cross-visit tracks cover too little motion")?
+        info.bearing_spread.push(visit_spread(xyz,arm)?)
+    }
+    require(info.bearing_spread[0] >= 0.10 && info.bearing_spread[1] >= 0.10,"Concentrated cross-visit bearings")?
+}

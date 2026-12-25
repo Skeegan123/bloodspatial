@@ -1,0 +1,88 @@
+namespace spatial.storage
+
+pub struct Prepared {
+    pub rig: str, pub images: str, pub video: str = ""
+}
+
+pub fn scratch_dir(parent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    check_dir(parent)?
+    let (pid,nonce) = std.sys.Fs.temp_seed("spatial")
+    let path = std.path.join(parent,".spatial-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(path,0o700)?
+    move path
+}
+
+pub fn make_parents(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let path = dir.clone()
+    let missing = Vec.new<str>()
+    while !std.sys.Fs.exists(path)? {
+        missing.push(path.clone())
+        let parent = std.path.parent(path) ?? ""
+        require(!parent.is_empty() && parent != path,"Expected a parent directory")?
+        path = move parent
+    }
+    check_dir(path)?
+    for i in 0..missing.len() { std.sys.Fs.create_dir_mode(missing[missing.len()-i-1],0o700)? }
+}
+
+priv fn import_rig(p: Project, src: Prepared, parent: Option<u64>, run: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let input = CaptureInput { rig:absolute(src.rig)?, images:absolute(src.images)?,
+        video:if src.video.is_empty() { "" } else { absolute(src.video)? }, old:"", previous:"" }
+    if parent is .Some(id) {
+        let base = snapshot(p,id)?
+        input.old = move base.capture
+        input.previous = move base.constraints
+    }
+    let imported = import_capture(p.root,input)?
+    let kind = if parent.is_some() { "insert" } else { "import" }
+    let rev = next_revision(p,kind,parent,store_record(p.root,imported.capture)?,store_record(p.root,imported.constraints)?)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if parent.is_some() { w.field("added",imported.added) }
+    w.key("origin")
+    w.begin_object()
+    w.field("rig_sha256",imported.rig_sha256)
+    if !run.is_empty() {
+        let dir = absolute(run)?
+        check_dir(dir)?
+        let path = "$dir/run.json"
+        let hash = file_hash(path)?
+        let ids = capture_ids(imported.capture)?
+        let key = save_archive(p.root,path,ids)?
+        let archive = open_archive(p.root,key,ids)?
+        compatible_report(archive.header,imported.spec)?
+        require(file_hash(path)? == hash,"Input report changed while importing")?
+        w.field("report_sha256",hash)
+        w.field("schema",std.json.Cursor.new(archive.header).field("schema")?.as_u64()?)
+        w.field_raw("binary_sha256","null")?
+        w.field("pixel_provenance","unverified legacy inputs, matched calibration and filenames only")
+        rev.solution = .Some(move key)
+    }
+    w.end_object()
+    w.end_object()
+    append(p,rev,w.finish())?
+}
+
+/// Build beside the requested destination. A failed import can be retried at
+/// the same name without removing a project or any original inputs.
+pub fn initialize(path: str, src: Prepared, run: str, budget: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let dest = absolute(path)?
+    require(!std.sys.Fs.exists(dest)?,"Choose a new project path")?
+    require(budget <= 1048576,"Invalid cache budget in MiB")?
+    disjoint_images(dest,absolute(src.images)?)?
+    let parent = std.path.parent(dest) ?? ""
+    make_parents(parent)?
+    let root = scratch_dir(parent)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(root) }
+    ensure_dir("$root/records")?
+    ensure_dir("$root/masks")?
+    let index = Index { format:"bloodspatial", version:1, cache_mib:budget, history:[] }
+    let p = Project { root:root.clone(), original:std.json.encode(index), index:move index }
+    let result = import_rig(p,src,.None,run)?
+    require(!std.sys.Fs.exists(dest)?,"Project already exists")?
+    std.sys.Fs.rename(root,dest)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    move result
+}

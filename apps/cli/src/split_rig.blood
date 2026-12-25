@@ -1,0 +1,92 @@
+namespace bsfm
+
+priv const SPLIT_USAGE: str = "Usage: bsfm split-rig MANIFEST NEW_DIR --gap FIRST LAST [--range FIRST LAST] [--stride N]"
+
+priv struct Split {
+    first: u64 = 1, last: u64, lo: u64 = 0, hi: u64 = 0, stride: u64 = 1
+}
+
+priv struct Sections {
+    left: Vec<u64> = [], right: Vec<u64> = [], full: Vec<u64> = [], broken: Vec<u64> = []
+}
+
+// All endpoints refer to the original, one-based sequence. Keep the sampling
+// grid anchored to the range start even after a densely sampled gap.
+priv fn split_sections(o: Split, count: u64) -> Sections fails { spatial.storage.Invalid } {
+    x5_require(o.first > 0 && o.first < o.lo && o.lo <= o.hi && o.hi < o.last && o.last <= count &&
+               o.stride > 0 && o.hi-o.lo < 58,"Expected an interior gap of 1–58 positions and a positive stride")?
+    let parts = Sections {}
+    for i in o.first..=o.last {
+        if i >= o.lo && i <= o.hi {
+            parts.full.push(i-1)
+        } else if (i-o.first)%o.stride == 0 {
+            parts.full.push(i-1)
+            parts.broken.push(i-1)
+            if i < o.lo { parts.left.push(i-1) } else { parts.right.push(i-1) }
+        }
+        x5_require(parts.full.len() <= 256,"Select at most 256 positions for local repair")?
+    }
+    x5_require(parts.left.len() >= 3 && parts.right.len() >= 3,"Repair needs at least three sampled frames on each side")?
+    move parts
+}
+
+priv fn split_spec(text: str, rows: [str], indices: [u64], adaptive: bool) -> str
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    walk_fields(mut w,std.json.Cursor.new(text),["frames","adaptive"])?
+    w.field("adaptive",adaptive)
+    let frames = "["
+    for i in indices {
+        if frames.len() > 1 { frames.push(",") }
+        frames.push(rows[i])
+    }
+    frames.push("]")
+    w.field_raw("frames",frames)?
+    w.end_object()
+    w.finish()
+}
+
+priv fn split_rig(args: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    x5_require(args.len() >= 5,SPLIT_USAGE)?
+    let text = x5_read(spatial.storage.absolute(args[0])?)?
+    let spec = std.json.decode<RigInput>(text)?
+    x5_require(!spec.raw_tracks,"Repair requires refined tracks")?
+    let o = Split { last:spec.frames.len() }
+    let seen = Set.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let k = args[i]
+        x5_require(i+1 < args.len() && seen.insert(k.clone()),SPLIT_USAGE)?
+        let a = spatial_number(args[i+1])?
+        i += 2
+        if k == "--stride" { o.stride = a; continue }
+        x5_require((k == "--range" || k == "--gap") && i < args.len(),SPLIT_USAGE)?
+        let b = spatial_number(args[i])?
+        if k == "--range" { o.first = a; o.last = b } else { o.lo = a; o.hi = b }
+        i += 1
+    }
+    let parts = split_sections(o,spec.frames.len())?
+    let adaptive = spec.adaptive ?? (parts.full.len() > 64 && !spec.high_detail)
+    let iter = std.json.Cursor.new(text).field("frames")?
+    let rows = Vec.new<str>()
+    while iter.next_elem()? is .Some(row) {
+        let raw = std.text.from_utf8_slice(row.raw()?) catch {
+            _ => fail spatial.storage.Invalid { message:"Invalid frame metadata" }
+        }
+        rows.push(move raw)
+    }
+    x5_require(rows.len() == spec.frames.len(),"Conflicting rig frames")?
+    let dst = spatial.storage.absolute(args[1])?
+    spatial.storage.make_parents(std.path.parent(dst) ?? "")?
+    std.sys.Fs.create_dir_mode(dst,0o700)?
+    std.sys.Fs.write_atomic("$dst/left.json",split_spec(text,rows,parts.left,adaptive)?)?
+    std.sys.Fs.write_atomic("$dst/right.json",split_spec(text,rows,parts.right,adaptive)?)?
+    std.sys.Fs.write_atomic("$dst/broken.json",split_spec(text,rows,parts.broken,adaptive)?)?
+    std.sys.Fs.write_atomic("$dst/full.json",split_spec(text,rows,parts.full,adaptive)?)?
+    let n = o.hi-o.lo+1
+    let overlap = std.num.min(std.num.min(parts.left.len(),parts.right.len()),std.num.min(5u64,(64-n)/2))
+    std.sys.Stdio.eprintln("${parts.left.len()} left + $n inserted + ${parts.right.len()} right. Use --overlap $overlap.")
+    if o.stride != 1 { std.sys.Stdio.eprintln("Gap in the sampled manifest: ${parts.left.len()+1}–${parts.left.len()+n}.") }
+}

@@ -1,0 +1,99 @@
+namespace bmap
+
+/// Inspect saved landmarks, direct pair attempts and cross-visit matching.
+@derive(cli.Command)
+@cli.Command(name: "bmap", after_help: "Pair endpoints are zero-based. Cut k separates positions k-1 and k (Studio frames k and k+1).\nShared counts describe the final cloud, irrespective of which attempt produced a match.\nAbsent rows give no pair-level evidence.")
+priv struct Options {
+    @cli.Command(positional: true, help: "Versioned project directory")
+    project: str
+    @cli.Command(help: "Solved revision (default latest)", last_wins: true)
+    revision: Option<u64>
+    @cli.Command(help: "Maximum local observation gap in positions", default: "5", last_wins: true)
+    max_gap: u64
+    @cli.Command(short: "o", help: "New JSON file (default stdout)", last_wins: true)
+    output: Option<str>
+    @cli.Command(help: "Also write an offline interactive report", last_wins: true)
+    html: Option<str>
+}
+
+/// Resolve the folder but never the final name, which must not exist yet.
+priv fn destination(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    spatial.storage.require(!path.is_empty() && !path.ends_with("/"),"Expected an output file")?
+    let parent = std.path.parent(path) ?? ""
+    let folder = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent })?
+    spatial.storage.check_dir(folder)?
+    let full = std.path.join(folder,std.path.file_name(path) ?? path)
+    spatial.storage.require(!std.sys.Fs.exists(full)?,"Output already exists: $path")?
+    move full
+}
+
+// JSON confines "<" to strings, where the escape is equivalent. A saved
+// diagnostic therefore cannot close the script element or open a comment.
+priv fn script_safe(data: [u8], mut out: std.bytes.Bytes) {
+    for byte in data {
+        if byte == '<' { out.push_str("\\u003c") } else { out.push_byte(byte) }
+    }
+}
+
+priv fn write_page(file: std.sys.AtomicFile, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = PAGE.find(DATA_SLOT) ?? 0
+    std.sys.AtomicFile.write_all(file,PAGE[..slot])?
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let at = 0u64
+    while at < data.len {
+        let end = std.num.min(data.len,at+32768)
+        script_safe(data[at..end],mut buf)
+        std.sys.AtomicFile.write_all(file,buf)?
+        buf.clear()
+        at = end
+    }
+    std.sys.AtomicFile.write_all(file,PAGE[slot+DATA_SLOT.len()..])?
+}
+
+/// Link a complete file into place without replacing a competing one.
+priv fn save(path: str, data: [u8], page: bool) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        if page { write_page(file,data)? } else {
+            file.write_all(data)?
+            file.write_all("\n")?
+        }
+    }
+    spatial.storage.inspection_publish(move file,path)?
+}
+
+priv fn run(o: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    spatial.storage.require(o.max_gap >= 1,"Expected a positive maximum gap")?
+    // Refuse a bad destination before measuring a long walk.
+    let output: Option<str> = if o.output is .Some(path) { .Some(destination(path)?) } else { .None }
+    let html: Option<str> = if o.html is .Some(path) { .Some(destination(path)?) } else { .None }
+    spatial.storage.require(output.is_none() || output != html,"Expected separate JSON and HTML files")?
+    let result = match_map(o.project,o.revision,o.max_gap)?
+    if output is .Some(path) {
+        save(path,result.data,false)?
+        std.sys.Stdio.eprintln(result.summary)
+    } else {
+        std.sys.Stdio.write_out(result.data)?
+        std.sys.Stdio.write_out("\n")?
+    }
+    if html is .Some(path) { save(path,result.data,true)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(cli.parse<Options>(std.os.args())?)?
+            0u8
+        } catch {
+            spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln("bmap: $message"); 2 },
+            std.json.Bad { field,at,expected,.. } => {
+                std.sys.Stdio.eprintln("bmap: Invalid project at $at, ${field ?? "value"} expected $expected")
+                2
+            },
+            std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("bmap: Could not access $path ($kind)"); 2 },
+            u => cli.report(u),
+        }
+    }
+}

@@ -1,0 +1,120 @@
+namespace spatial.splat
+
+test "splat plane support follows measured landmarks through a split and rejects line fits" {
+    let scene = Vec.new<Gaussian>()
+    let line = Vec.new<Gaussian>()
+    let black = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..9u64 {
+        let x = (i%3).to_f64()-1.0
+        let y = (i/3).to_f64()-1.0
+        scene.push(seed(spatial.geometry.v(x,y,4.0+x),black,0.8))
+        line.push(seed(spatial.geometry.v(x,0.0,3.0),black,0.8))
+    }
+    let missing: Option<Vec<Surface>> = try surfaces(mut line,[false;9])
+    assert missing.is_none()
+    let fallback = surfaces(mut line,[true;9])?
+    assert fallback[4].band == 0.0
+    // A line gives no normal. Its update must retain the regular step size
+    // and be free to move away from the original landmark.
+    let g = line[4]
+    g.center.x += 3.0
+    let first = optimizer(g)
+    let second = optimizer(g)
+    let grad: [f64;13] = [1.0;13]
+    let plain = update(g,mut first,grad,1.0,[],4)?
+    let limited = update(g,mut second,grad,1.0,fallback,4)?
+    assert limited.center.sub(plain.center).norm() == 0.0
+    assert limited.log_scale.sub(plain.log_scale).norm() == 0.0
+    line[4] = g
+    let (left,right) = split(line[4])
+    let moments = [optimizer(item) for item in line]
+    let reuse = Plan { parents:[4],destinations:[2],eligible:1,weak:1,recycled:1,active:9 }
+    refine_bounded(mut line,mut moments,reuse,fallback)?
+    assert line[4].center.sub(left.center).norm() == 0.0
+    assert line[2].center.sub(right.center).norm() == 0.0
+    let patches = surfaces(mut scene,[true;9])?
+    let s = patches[4]
+    assert s.band > 0.0 && s.normal.dot(spatial.geometry.v(1.0,0.0,1.0)).abs() < 1e-9
+    assert s.normal.dot(scene[4].rotation.axes().row(2)) > 0.99999
+    scene[4].center = scene[4].center.add(s.normal.scale(3.0))
+    let states = [optimizer(g) for g in scene]
+    let changes = Plan { parents:[4],destinations:[9],eligible:1,weak:0,recycled:0,active:10 }
+    refine_bounded(mut scene,mut states,changes,patches)?
+    inherit(mut patches,changes)
+    for i in [4u64,9u64] {
+        assert patches[i].anchor.sub(s.anchor).norm() == 0.0
+        assert scene[i].center.sub(s.anchor).dot(s.normal).abs() <= s.band+1e-9
+    }
+}
+
+test "splat measured range gradient clears foreground while filling a measured surface" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let a = spot(2.0,0.0)
+    let b = spot(3.0,0.0)
+    a.rgb = spatial.geometry.v(0.0,0.0,0.0)
+    b.rgb = a.rgb
+    let t = project([a,b],origin(),camera,8,8)?
+    let target = Vec.filled(256,0.0f32)
+    let depth = Vec.filled(64,0.0f32)
+    depth[36] = 3.0
+    let evidence = Vec.new<f32>()
+    let masked = composite_ranges(t,target,true,.Squared,depth,mut evidence,true)?
+    assert masked.gradient[5] == 0.0 && masked.gradient[14] == 0.0
+    target[4*36+3] = 1.0
+    let hit = composite_ranges(t,target,true,.Squared,depth,mut evidence,true)?
+    // Both alphas are 1/2. Cost = 2a + 0.36(1-a)(1-b) in this view.
+    // Differentiate both logits including attenuation by the first layer.
+    assert (hit.gradient[5]-0.455).abs() < 1e-6 && (hit.gradient[14]+0.045).abs() < 1e-6
+    depth[36] = 2.05
+    let close = composite_ranges(t,target,true,.Squared,depth,mut evidence,true)?
+    assert (close.gradient[5]+0.06).abs() < 1e-6 && (close.gradient[14]+0.03).abs() < 1e-6
+    // A valid pixel without a depth target still prefers coverage.
+    depth[36] = 0.0
+    let free = composite_ranges(t,target,true,.Squared,depth,mut evidence,true)?
+    assert (free.gradient[5]+0.03).abs() < 1e-6 && (free.gradient[14]+0.03).abs() < 1e-6
+}
+
+test "splat visible distance prices have separate near and far limits" {
+    assert occlusion(200.0,0.0) == 0.0
+    assert occlusion(7.0,10.0) == 2.0
+    assert occlusion(10.0,10.0) == 0.0
+    assert (occlusion(12.0,10.0)-0.06).abs() < 1e-9
+    assert occlusion(20.0,10.0) == 0.12
+}
+
+test "splat geometry preserves RGB evidence and the original uncovered and clearance gradients" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let a = spot(2.0,0.0)
+    let b = spot(3.0,0.0)
+    a.rgb = spatial.geometry.v(0.0,0.0,0.0)
+    b.rgb = a.rgb
+    let t = project([a,b],origin(),camera,8,8)?
+    let target = Vec.filled(256,0.0f32)
+    target[4*36+3] = 1.0
+    let depth = Vec.filled(64,0.0f32)
+    let empty = Vec.new<f32>()
+    depth[36] = 3.0
+    let hit = composite_ranges(t,target,true,.Squared,depth,mut empty)?
+    // Both alphas are 1/2. Cost is 2a + 0.12(1-a)(1-b).
+    assert (hit.gradient[5]-0.485).abs() < 1e-6 && (hit.gradient[14]+0.015).abs() < 1e-6
+    for distance in [2.05f32,0.0] {
+        depth[36] = distance
+        let miss = composite_ranges(t,target,true,.Squared,depth,mut empty,false)?
+        assert (miss.gradient[5]+0.015).abs() < 1e-6 && (miss.gradient[14]+0.015).abs() < 1e-6
+    }
+    let one = project([spot(2.0,0.4)],origin(),pinhole(),8,8)?
+    for j in 144..148u64 { target[j] = 1.0 }
+    depth[36] = 3.0
+    let rgb = Vec.filled(4,0.0f32)
+    let nearest = Vec.filled(4,0.0f32)
+    let surface = Vec.filled(4,0.0f32)
+    let _ = composite(one,target,true,.Structural,mut rgb)?
+    let _ = composite_ranges(one,target,true,.Structural,depth,mut nearest,false)?
+    let _ = composite_ranges(one,target,true,.Structural,depth,mut surface,true)?
+    assert nearest == rgb && nearest[0] > 0.0 && nearest[2] == 1.0
+    assert surface[0] < 0.0 && surface[2] == 1.0f32/512.0
+}

@@ -1,0 +1,176 @@
+namespace spatial.adjust
+
+@derive(Copy)
+priv struct MetricFit {
+    scale: f64
+    gravity: spatial.geometry.V3
+    excitation: f64
+    median_error: f64
+    weight: f64
+    activity: f64
+}
+
+// Force is a scale times visual acceleration plus constant gravity.
+// Only variation around the weighted mean constrains that scale.
+priv fn metric_fit(a: [spatial.geometry.V3], measured: [spatial.geometry.V3],
+                   iterations: u64, excitation_floor: f64) -> Option<MetricFit> {
+    let n = a.len()
+    if n == 0 || measured.len() != n { return .None }
+    let w = Vec.filled(n,1.0f64)
+    let errors = Vec.filled(n,0.0f64)
+    for iter in 0..iterations {
+        let center = weighted_mean(a,w)
+        let force = weighted_mean(measured,w)
+        let energy: f64 = 0.0
+        let numerator: f64 = 0.0
+        let weight: f64 = 0.0
+        for i in 0..n {
+            let x = a[i].sub(center)
+            energy += w[i]*x.dot(x)
+            numerator += w[i]*x.dot(measured[i].sub(force))
+            weight += w[i]
+        }
+        let excitation = energy/weight
+        if !(energy >= 1e-8 && excitation.is_finite()) ||
+           excitation <= excitation_floor { return .None }
+        let scale = numerator/energy
+        let gravity = force.sub(center.scale(scale))
+        if !gravity.finite() || !scale.is_finite() { return .None }
+        let power: f64 = 0.0
+        weight = 0.0
+        for i in 0..n {
+            errors[i] = a[i].scale(scale).add(gravity).sub(measured[i]).norm()
+            let z = errors[i]/0.22
+            w[i] = 1.0/(1.0+z*z)
+            let b = measured[i].sub(force)
+            power += w[i]*b.dot(b)
+            weight += w[i]
+        }
+        if !(weight > 0.0 && power.is_finite()) { return .None }
+        if iter+1 == iterations {
+            return .Some(MetricFit {
+                scale, gravity, excitation, weight, median_error:percentile(errors,0.5),
+                activity:(power/weight).sqrt()
+            })
+        }
+    }
+    .None
+}
+
+/// One independent local measurement, before aligning a section.
+/// Scale is metres per scene unit. Gravity is a unit vector in local axes.
+pub struct SectionObservation {
+    pub scale: f64
+    pub gravity: spatial.geometry.V3
+    pub sigma: f64
+    pub samples: u64
+    pub excitation: f64
+    pub median_error: f64
+    pub gyro_p95_deg: f64
+}
+
+priv fn second(x: spatial.geometry.V3, y: spatial.geometry.V3, z: spatial.geometry.V3,
+               u: f64, v: f64) -> spatial.geometry.V3 {
+    z.sub(y).scale(1.0/v).sub(y.sub(x).scale(1.0/u)).scale(2.0/(u+v))
+}
+
+/// The motion indexes the full capture. Only complete keyframe triplets
+/// inside [start,start+views.len()) contribute forces and lever corrections.
+pub fn observe_section(start: u64, views: [spatial.geometry.Pose], motion: Motion) -> Option<SectionObservation> {
+    measured_section(start,views,motion,100.0)
+}
+
+/// Video map units are arbitrary. Bound physical excitation, error and
+/// gravity exactly as for a section, without a ceiling in raw map units.
+pub fn observe_temporal(start: u64, views: [spatial.geometry.Pose], motion: Motion) -> Option<SectionObservation> {
+    measured_section(start,views,motion,std.f64.INFINITY)
+}
+
+priv fn measured_section(start: u64, views: [spatial.geometry.Pose], motion: Motion, upper: f64)
+    -> Option<SectionObservation> {
+    let n = motion.times.len()
+    let count = motion.keyframes.len()
+    if start > n || views.len() > n-start || count < 24 || motion.key_forces.len() != count-2 ||
+       motion.rotations.len() != n || !valid_poses(views) || !motion.lever.finite() { return .None }
+    let c: Vec<spatial.geometry.V3> = []
+    let levers: Vec<spatial.geometry.V3> = []
+    let q: Vec<spatial.geometry.M3> = []
+    let t: Vec<f64> = []
+    let angle: Vec<f64> = []
+    let previous = spatial.geometry.identity()
+    let first: u64 = 0
+    for i in 0..count {
+        let k = motion.keyframes[i]
+        if k >= n || (i > 0 && k <= motion.keyframes[i-1]) { return .None }
+        if k < start || k >= start+views.len() { continue }
+        if !motion.times[k].is_finite() || !spatial.geometry.valid_rotation(motion.rotations[k]) { return .None }
+        let pose = views[k-start]
+        let basis = pose.r.transpose()
+        let difference = basis.mul(motion.rotations[k])
+        if t.is_empty() {
+            first = i
+        } else {
+            if motion.times[k] <= t[t.len()-1] { return .None }
+            angle.push(angle_difference(difference,previous))
+        }
+        previous = difference
+        c.push(pose.center())
+        q.push(basis)
+        levers.push(basis.apply(motion.lever))
+        t.push(motion.times[k])
+    }
+    if t.len() < 24 { return .None }
+    let gyro_p95_deg = percentile(angle,0.95)
+    if !(gyro_p95_deg <= 1.5) { return .None }
+    let a: Vec<spatial.geometry.V3> = []
+    let b: Vec<spatial.geometry.V3> = []
+    for i in 1..(t.len()-1) {
+        let u = t[i]-t[i-1]
+        let v = t[i+1]-t[i]
+        a.push(second(c[i-1],c[i],c[i+1],u,v))
+        let offset = second(levers[i-1],levers[i],levers[i+1],u,v)
+        b.push(q[i].apply(motion.key_forces[first+i-1]).sub(offset))
+    }
+    let .Some(fit) = metric_fit(a,b,6,0.0) else { return .None }
+    let g = fit.gravity.norm()
+    if !(fit.scale > 0.0 && fit.scale < upper && g > 9.4 && g < 10.2 &&
+         fit.activity >= 0.17 && fit.median_error <= std.num.min(0.35,0.38*fit.activity) &&
+         fit.weight >= 0.45*a.len().to_f64()) { return .None }
+    let sigma = fit.median_error/(fit.activity*(fit.weight/2.0).sqrt())
+    .Some(SectionObservation {
+        scale:fit.scale, gravity:fit.gravity.scale(1.0/g), sigma:std.num.clamp(sigma,0.012,0.085),
+        samples:a.len(), excitation:fit.activity, median_error:fit.median_error, gyro_p95_deg
+    })
+}
+
+/// Align local observations to a common visual gauge. The caller selects
+/// the matching section transforms in the same order as the observations.
+@derive(Copy)
+pub struct MetricGauge {
+    pub log_scale: f64
+    pub vertical: spatial.geometry.V3
+}
+
+pub fn metric_gauge(observations: [SectionObservation], initial: [Similarity]) -> Option<MetricGauge> {
+    if observations.len() < 2 || observations.len() != initial.len() { return .None }
+    let logs: Vec<f64> = []
+    let verticals: Vec<spatial.geometry.V3> = []
+    for i in 0..initial.len() {
+        let o = observations[i]
+        let a = initial[i]
+        if !(o.scale > 0.0 && o.scale.is_finite() && a.scale > 0.0 && a.scale.is_finite() &&
+             o.gravity.finite() && spatial.geometry.valid_rotation(a.q)) { return .None }
+        logs.push(o.scale.ln()-a.scale.ln())
+        verticals.push(a.q.apply(o.gravity))
+    }
+    .Some(MetricGauge { log_scale:percentile(logs,0.5), vertical:median_center(verticals) })
+}
+
+/// Four whitened residuals for log scale and the three components of
+/// gravity. The free correction to the common gauge is applied by the caller.
+pub fn MetricGauge.residual(g: MetricGauge, o: SectionObservation, a: Similarity)
+        -> (f64, spatial.geometry.V3) requires o.sigma > 0.0 && o.scale > 0.0 && a.scale > 0.0 {
+    let scale = (a.scale.ln()+g.log_scale-o.scale.ln())/o.sigma
+    let vertical = a.q.apply(o.gravity).sub(g.vertical).scale(180.0/(std.f64.PI*0.22))
+    (scale,vertical)
+}

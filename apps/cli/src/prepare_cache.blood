@@ -1,0 +1,166 @@
+namespace bsfm
+
+// Bump the relevant recipe when changing the orientation, scale, seam geometry,
+// inference or mask postprocessing. v1 is the frozen, verified 6B.13 format.
+@derive(std.Json, std.Eq)
+priv struct DecodeRecipe {
+    decoder: str, side: u64, scale: str, pixels: str, orientation: str, build_sha256: str
+    platform: str = "", extractor_sha256: str = "", revision: str = ""
+}
+
+@derive(std.Json, std.Eq)
+priv struct MaskRecipe {
+    mode: str, padding: Option<u64>, platform: str, revision: str = ""
+    sources: Map<str,str> = Map.new<str,str>()
+}
+
+@derive(std.Json)
+priv struct X5Recipe {
+    decode: DecodeRecipe, masks: Option<MaskRecipe>, media: str = ""
+    selector_sha256: str = "", seek_sha256: str = ""
+}
+
+@derive(std.Json)
+priv struct PngTable {
+    version: u64, recipe: X5Recipe, sha256: Map<str,str>, legacy_frames: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct PreviousPrep {
+    preparation_version: u64, decoder: str, lens_size: u64, png_manifest_sha256: str
+    frames: u64, start: u64, every: Option<u64>, mask_mode: Option<str>
+}
+
+priv fn x5_platform() -> str needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    if !std.os.macos() { return "${std.os.target()}" }
+    let cmd = std.sys.command("/usr/bin/sw_vers")
+    cmd.args = ["-productVersion"]
+    let version = x5_command(cmd)?.replace("\n","")
+    let machine = if std.os.host_arch() == .Some(.Aarch64) { "arm64-arm" } else { "x86_64-i386" }
+    "macOS-$version-$machine-64bit-Mach-O"
+}
+
+priv fn x5_recipe(opts: X5Options, original: std.sys.Stat) -> (X5Recipe,str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    let version = x5_command(cmd)?
+    x5_require(version.starts_with("ffmpeg version "),"Expected FFmpeg on PATH")?
+    let platform = if opts.decoder == "videotoolbox" || !opts.mode.is_empty() { x5_platform()? } else { "" }
+    let decode = DecodeRecipe { decoder:opts.decoder.clone(), side:opts.size, scale:"lanczos", pixels:"rgb24",
+        orientation:"encoded", revision:"x5/png/1", build_sha256:spatial.storage.digest(version),
+        platform:if opts.decoder == "videotoolbox" { platform.clone() } else { "" } }
+    let masks: Option<MaskRecipe> = .None
+    if !opts.mode.is_empty() {
+        let recipe = MaskRecipe { mode:opts.mode.clone(), padding:opts.padding, platform:move platform, revision:"x5/masks/1" }
+        if opts.mode == "sam" {
+            let paths = sam_paths()?
+            for i in 0..paths.len() { recipe.sources.insert("$i",spatial.storage.file_hash(paths[i])?) }
+        }
+        masks = .Some(move recipe)
+    }
+    // Sample IDs remain relocation stable. Native cache reuse also requires
+    // the original file identity and change times, including edits between sampled blocks.
+    let media = spatial.storage.digest("${original.dev}/${original.inode}/${original.inode_hi}/${original.len}/${original.modified.ns}/${original.changed.ns}")
+    // FFmpeg 6 predates the -/option syntax for loading a filter graph from a file.
+    let flag = if version.starts_with("ffmpeg version 6.") || version.starts_with("ffmpeg version n6.") {
+        "-filter_complex_script"
+    } else { "-/filter_complex" }
+    (X5Recipe { decode:move decode, masks:move masks, media:move media },move flag)
+}
+
+priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spatial.storage.Invalid } {
+    let old = table.recipe
+    let expected = current.decode.clone()
+    if table.version == 1 {
+        expected.revision = ""
+        expected.extractor_sha256 = "9216a421749c998d19b7353ef8fbe4334f070da128c253cc33b0645f96e0d6bf"
+        x5_require(old.selector_sha256 == "ac1a422bf42c16e4128fedb222f7e3eb2f1c045b82ee0393459e998110b76c4f" &&
+                   (expected.decoder != "videotoolbox" ||
+                    old.seek_sha256 == "dd898cf79fcb4de8aaa6d9399bd9549c9950b68b95b63be86cd64fdbe4329968"),
+                   "Unknown v1 extraction recipe")?
+    } else {
+        x5_require(table.version == 2,"Unsupported preparation version")?
+        x5_require(old.media == current.media,
+                   "Original file identity or timestamps changed. Prepare again without --reuse.")?
+    }
+    x5_require(old.decode == expected,"Reuse requires identical decoding settings and FFmpeg build")?
+    let .Some(mask) = current.masks else { return false }
+    if table.version == 2 { return old.masks == current.masks }
+    if mask.mode == "sam" { return false }
+    let legacy = mask.clone()
+    legacy.revision = ""
+    legacy.sources.insert("masking/X5.swift","e8ad242732d14995f0a759d18ec365ac6c98bb301580dc3eeae9f9164db81595")
+    legacy.sources.insert("masking/prepare.py","6e27b5fb22f25d4a2a43e891cf8f2d3ea64cd3901baf4a2f717fc2003e242c78")
+    legacy.sources.insert("person_masks.swift","d9c6fd8639ad36b324539fe4d2b17c7925bcd1065f159522f9c1b5c3338f9a22")
+    old.masks == .Some(move legacy)
+}
+
+priv struct SharedPng { path: str, hash: str }
+priv struct X5Cache {
+    files: Map<str,SharedPng> = Map.new<str,SharedPng>()
+    images: Set<u64> = Set.new<u64>(), masks: Set<u64> = Set.new<u64>()
+}
+
+priv fn x5_share(mut cache: X5Cache, table: PngTable, root: str, leaf: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let path = "$root/frames/$leaf"
+    let hash = table.sha256.get(leaf) ?? ""
+    x5_require(spatial.storage.valid_key(hash),"Missing digest for $leaf")?
+    if cache.files.get_view(leaf) is .Some(prior) {
+        x5_require(hash == prior.hash && spatial.storage.file_hash(path)? == hash,"Conflicting prepared PNGs for $leaf")?
+    } else {
+        cache.files.insert(leaf.clone(),SharedPng { path:move path, hash:move hash })
+    }
+}
+
+priv fn x5_previous(opts: X5Options, plan: X5Plan, recipe: X5Recipe, dir: str) -> X5Cache
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let cache = X5Cache {}
+    if opts.reuse.is_empty() { return move cache }
+    let wanted = Set.new<u64>()
+    for id in plan.indices { let _ = wanted.insert(id) }
+    for root in opts.reuse {
+        let info = std.json.decode<PreviousPrep>(x5_read("$root/preparation.json")?)?
+        let data = x5_bytes("$root/png-manifest.json")?
+        x5_require(spatial.storage.digest(data) == info.png_manifest_sha256,"Damaged PNG manifest")?
+        let table = std.json.decode_bytes<PngTable>(data)?
+        x5_require(info.preparation_version == table.version && info.decoder == opts.decoder && info.lens_size == opts.size &&
+                   table.legacy_frames.is_empty(),"Incompatible or unverified preparation")?
+        let masks = compatible_masks(table,recipe)?
+        if masks {
+            let report = x5_bytes("$root/masking.json")?
+            let fields = std.json.Cursor.new(report)
+            let padding = std.json.decode_bytes<Option<u64>>(fields.field("padding_px")?.raw()?)?
+            x5_require(info.mask_mode == .Some(opts.mode.clone()) && fields.field("mode")?.as_str()? == opts.mode &&
+                       padding == opts.padding,"Mask settings disagree with the manifest")?
+        }
+        let ids = spatial.storage.check_exposures(plan.rec,x5_read("$root/rig.json")?,x5_bytes("$root/source-frames.json")?,
+                                                  plan.sensors,opts.size,masks)?
+        x5_require(ids.len() == info.frames && ids[0] == info.start,"Inconsistent prepared frame count or start")?
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if info.every is .Some(step) {
+                x5_require(step > 0 && (i == 0 || id-ids[i-1] == step),"Inconsistent prepared frame stride")?
+            }
+            if !wanted.contains(id) { continue }
+            let _ = cache.images.insert(id)
+            if masks { let _ = cache.masks.insert(id) }
+            for lens in 0..2u64 {
+                let name = "${spatial.storage.video_name(id)}-$lens.png"
+                x5_share(mut cache,table,root,name)?
+                if masks { x5_share(mut cache,table,root,"masks/$name")? }
+            }
+        }
+    }
+    // Pin the requested files to private paths. x5_finish verifies these
+    // links before the first consumer, then checks their stamps at publication.
+    for leaf in cache.files.keys_view() {
+        let .Some(src) = cache.files.get_view(leaf) else { fail spatial.storage.Invalid { message:"Missing shared PNG" } }
+        let path = spatial.storage.absolute(src.path)?
+        x5_require(std.sys.Fs.lstat(path)?.kind == .File,"Invalid PNG input")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str("$dir/$leaf"))?
+    }
+    move cache
+}

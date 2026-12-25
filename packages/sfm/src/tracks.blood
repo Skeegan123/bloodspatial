@@ -1,0 +1,126 @@
+namespace spatial.sfm
+
+/// Verified links only. The relative pose maps camera a to camera b.
+pub struct Edge {
+    pub a: u64
+    pub b: u64
+    pub pose: spatial.geometry.Pose
+    pub links: Vec<spatial.vision.Link>
+    pub parallax: f64
+}
+
+priv fn root(parents: [u64], id: u64) -> u64 {
+    let p = id
+    while parents[p] != p { p = parents[p] }
+    p
+}
+
+/// Never merge two tracks that already contain detections from the same
+/// frame. Each root owns a contiguous bitset of ceil(frame_count / 64) words.
+priv fn join_track_words(mut parents: Vec<u64>, mut masks: Vec<u64>, words: u64, a: u64, b: u64) {
+    let left = root(parents, a)
+    let right = root(parents, b)
+    if left == right { return }
+    let l: u64 = 0
+    let r: u64 = 0
+    for j in 0..words {
+        let x = masks[left*words+j]
+        let y = masks[right*words+j]
+        if (x & y) != 0 { return }
+        l += x.popcount()
+        r += y.popcount()
+    }
+    let big = if l >= r { left } else { right }
+    let small = if l >= r { right } else { left }
+    parents[small] = big
+    for j in 0..words {
+        let value = masks[small*words+j]
+        masks[big*words+j] |= value
+    }
+}
+
+priv fn join_track(mut parents: Vec<u64>, mut masks: Vec<u64>, a: u64, b: u64) {
+    join_track_words(mut parents, mut masks, 1, a, b)
+}
+
+priv fn components(features: [spatial.vision.Features], edges: [Edge]) -> Vec<Vec<Observation>> {
+    let offsets: Vec<u64> = []
+    let parents: Vec<u64> = []
+    let masks: Vec<u64> = []
+    for i in 0..features.len() {
+        offsets.push(parents.len())
+        for _ in 0..features[i].pixels.len() {
+            let id = parents.len()
+            parents.push(id)
+            masks.push(1u64 << i)
+        }
+    }
+    for e in edges {
+        for link in e.links {
+            join_track(mut parents, mut masks, offsets[e.a]+link.a, offsets[e.b]+link.b)
+        }
+    }
+    let groups: Vec<Vec<Observation>> = []
+    let ids: Vec<u64> = Vec.filled(parents.len(), std.u64.MAX)
+    for i in 0..features.len() {
+        for j in 0..features[i].pixels.len() {
+            let p = root(parents, offsets[i]+j)
+            if masks[p].popcount() < 2 { continue }
+            if ids[p] == std.u64.MAX {
+                ids[p] = groups.len()
+                groups.push([])
+            }
+            groups[ids[p]].push(Observation { view_id: i, feature: j, pixel: features[i].pixels[j] })
+        }
+    }
+    move groups
+}
+
+priv fn squared_error(k: spatial.camera.Pinhole, q: spatial.geometry.V3, pixel: spatial.geometry.Pixel) -> f64 {
+    let .Some(p) = k.project(q) else { return std.f64.INFINITY }
+    let x = p.x-pixel.x
+    let y = p.y-pixel.y
+    x*x + y*y
+}
+
+/// For the small CPU baseline, test each triangulation against every supporting
+/// view and use the widest baseline among those with maximal consensus.
+priv fn locate(group: [Observation], frames: [Frame], k: spatial.camera.Pinhole, limit: f64) -> Option<Track> {
+    let best: u64 = 1
+    let spread: f64 = 0.0
+    let xyz = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..group.len() {
+        let a = frames[group[i].view_id]
+        if !a.registered { continue }
+        let ra = k.ray(a.pose, group[i].pixel)
+        for j in (i+1)..group.len() {
+            let b = frames[group[j].view_id]
+            if !b.registered { continue }
+            let rb = k.ray(b.pose, group[j].pixel)
+            let angle = ra.direction.cross(rb.direction).norm()
+            if angle < 0.01 { continue }
+            let .Some(point) = spatial.geometry.triangulate(ra, rb) else { continue }
+            let count: u64 = 0
+            for o in group {
+                let f = frames[o.view_id]
+                if f.registered && squared_error(k, f.pose.apply(point), o.pixel) <= limit*limit {
+                    count += 1
+                }
+            }
+            if count >= 2 && (count > best || (count == best && angle > spread)) {
+                best = count
+                spread = angle
+                xyz = point
+            }
+        }
+    }
+    if best < 2 { return .None }
+    let obs: Vec<Observation> = []
+    for o in group {
+        let f = frames[o.view_id]
+        if f.registered && squared_error(k, f.pose.apply(xyz), o.pixel) <= limit*limit {
+            obs.push(o)
+        }
+    }
+    .Some(Track { xyz, obs: move obs })
+}

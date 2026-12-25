@@ -1,0 +1,210 @@
+namespace spatial.inspection
+
+// Three rig positions one unit apart, two 128 px lenses. Lens 1 sees every
+// landmark. Landmark 1 also uses lens 0 and skips the middle position.
+priv fn header() -> str {
+    """
+    {"model":"rig","schema":2,"registered":3,"pairs":[],"width":256,"height":128,"sensors":[{},{}],"views":[
+      {"name":"a","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+      {"name":"b","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+      {"name":"c","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-2,0,0]}]
+    """
+}
+
+// Quote keys with ' to keep interpolation, which a raw string lacks.
+priv fn json(text: str) -> str { text.replace("'","\"") }
+
+priv fn link(i: u64, sensor: u64, x: f64, error: f64) -> str {
+    json("{'i':$i,'sensor':$sensor,'x':$x,'y':40.5,'u':$x,'v':41,'error_deg':$error}")
+}
+
+priv fn landmark(x: f64, links: str) -> str { json("{'xyz':[$x,-0.5,10],'rgb':[255,125,3],'obs':[$links]}") }
+
+priv fn wide(x: f64) -> str {
+    landmark(x,"${link(0,1,130.5,0.05)},${link(1,1,131.5,0.05)},${link(2,1,132.5,0.05)}")
+}
+
+priv fn report(size: u64) -> str {
+    let s = header()
+    s.push(",\"points\":[")
+    s.push(wide(0.5))
+    s.push(",")
+    s.push(landmark(1.5,"${link(0,0,12.5,0.3)},${link(2,1,140.5,0.4)}"))
+    for i in 2..size { s.push(","); s.push(wide(i.to_f64()+0.5)) }
+    s.push("]}")
+    move s
+}
+
+// A minimal project: solved import 0, brush 1, omission 2 with a new frame set.
+priv fn write_record(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = spatial.storage.digest(text)
+    std.sys.write_text("/scene/records/$key.json",text)?
+    move key
+}
+
+// Exposure IDs derive from the pixels, so take them from a real import.
+priv fn capture_record(tag: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    std.sys.Fs.make_dir_all("/$tag")?
+    let frames: Vec<str> = []
+    for name in ["a","b","c"] {
+        for lens in ["left","right"] { std.sys.write_text("/$tag/$name-$lens","$tag $name $lens")? }
+        frames.push(json("{'name':'$name','images':['$name-left','$name-right']}"))
+    }
+    let list = std.text.join(frames,",")
+    let rig = json("{'width':128,'height':128,'sensors':[{'model':'mei'},{'model':'mei'}],'frames':[$list]}")
+    std.sys.write_text("/$tag.json",rig)?
+    let root = "/$tag-project"
+    let info = spatial.storage.initialize(root,spatial.storage.Prepared { rig:"/$tag.json", images:"/$tag" },"",0)?
+    let key = std.json.Cursor.new(info).field("capture")?.as_str()?
+    std.sys.Fs.read_text("$root/records/$key.json") catch { _ => fail spatial.storage.Invalid { message:"Unreadable capture" } }
+}
+
+priv fn scene(size: u64) -> spatial.storage.Archive
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    for name in ["records","masks","objects"] { std.sys.Fs.make_dir_all("/scene/$name")? }
+    std.sys.write_text("/run.json",report(size))?
+    let text = capture_record("first")?
+    let ids = spatial.storage.capture_ids(text)?
+    let solution = spatial.storage.save_archive("/scene","/run.json",ids)?
+    let capture = write_record(text)?
+    let masks = write_record("{}")?
+    let first = write_record(json("{'id':0,'kind':'import','previous':null,'parent':null,'capture':'$capture','constraints':'$masks','solution':'$solution'}"))?
+    let second = write_record(json("{'id':1,'kind':'brush','previous':'$first','parent':0,'capture':'$capture','constraints':'$masks','solution':null}"))?
+    let other = write_record(capture_record("second")?)?
+    let third = write_record(json("{'id':2,'kind':'omit','previous':'$second','parent':1,'capture':'$other','constraints':'$masks','solution':null}"))?
+    std.sys.write_text("/scene/project.json",json("{'format':'bloodspatial','version':1,'cache_mib':0,'history':['$first','$second','$third']}"))?
+    spatial.storage.open_archive("/scene",solution,ids)?
+}
+
+test "a mask revision opens its parent's solution but a new frame set does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let _ = scene(3)?
+        let r = open_project("/scene",.Some(1))?
+        assert r.revision == .Some(0) && r.total == 3 && r.observations == 8 && !r.complete
+        assert r.crossing == [3,3] && r.crossing3 == [2,2] && r.strict == 2
+        assert track(r,0).is_empty()
+        let changed: Option<Reader> = try open_project("/scene",.None)
+        let unknown: Option<Reader> = try open_project("/scene",.Some(3))
+        assert changed.is_none() && unknown.is_none()
+    }
+}
+
+test "both lookups return the source pixels of every lens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let _ = scene(3)?
+        let r = open_project("/scene",.Some(0))?
+        preview(mut r)?
+        assert r.complete && r.points.len() == 3 && progress(r) == 1.0
+        let p = r.points[1]
+        assert p.count == 2 && p.first == 0 && p.last == 2 && !p.strict && p.rgba == 4278418943
+        assert (p.rms.to_f64()-0.125f64.sqrt()).abs() < 1e-7
+        assert count(r.points,Filter {}) == 3 && count(r.points,Filter { minimum:3 }) == 2
+        assert count(r.points,Filter { cut:.Some(1) }) == 2 && count(r.points,Filter { cut:.Some(2) }) == 0
+        let hits = track(r,1)
+        assert hits.len() == 2 && hits[0].sensor == 0 && hits[0].x == 12.5 && hits[1].frame == 2 && hits[1].sensor == 1
+        let first = frame(r,0)
+        assert first.len() == 3 && first[0].point == 0 && first[1].point == 1 && first[1].sensor == 0 && first[2].point == 2
+        assert frame(r,1).len() == 2 && frame(r,3).is_empty() && track(r,3).is_empty()
+    }
+}
+
+test "damage outside the preview keeps it, and a repaired object loads from the start" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let size: u64 = 25*1024+1
+        let a = scene(size)?
+        assert a.chunks.len() == 26
+        // With 26 blocks the preview takes i*25/23 and skips block 12.
+        let path = "/scene/objects/${a.chunks[12].geometry}"
+        let original = std.sys.Fs.read(path)?
+        std.sys.write_text(path,"damaged")?
+        let r = open_project("/scene",.Some(0))?
+        preview(mut r)?
+        let shown = r.points.len()
+        assert shown == 23*1024+1 && !r.complete
+        advance(mut r,5)?
+        assert progress(r) > 0.19 && progress(r) < 0.2 && r.points.len() == shown
+        let failed: Option<()> = try advance(mut r,100)
+        assert failed.is_none() && !r.complete && r.points.len() == shown && frame(r,0).is_empty()
+        std.sys.Fs.write(path,original)?
+        advance(mut r,100)?
+        assert r.complete && r.points.len() == size && r.points[size-1].x == 25600.5f32
+        assert r.observations == 3*size-1 && track(r,size-1)[2].point == size-1
+    }
+}
+
+test "a report resumes between batches and matches its archive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let size: u64 = 2500
+        let _ = scene(size)?
+        let r = open_run("/run.json")?
+        assert r.total == 0 && r.crossing == [0,0]
+        advance(mut r,1)?
+        assert !r.complete && progress(r) > 0.3 && progress(r) < 0.5
+        advance(mut r,10)?
+        let saved = open_project("/scene",.Some(0))?
+        preview(mut saved)?
+        assert r.complete && r.total == size && r.crossing == saved.crossing && r.crossing3 == saved.crossing3
+        assert r.strict == saved.strict && r.cells == saved.cells && r.observations == saved.observations
+        assert r.points[2047].x == saved.points[2047].x && frame(r,2).len() == frame(saved,2).len()
+    }
+}
+
+test "a report changed or truncated during loading never completes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let text = report(2500)
+        std.sys.write_text("/run.json",text)?
+        let r = open_run("/run.json")?
+        advance(mut r,1)?
+        std.sys.write_text("/run.json",text[0..text.len()-1])?
+        let changed: Option<()> = try advance(mut r,10)
+        assert changed.is_none() && !r.complete
+        let short = open_run("/run.json")?
+        let truncated: Option<()> = try advance(mut short,10)
+        assert truncated.is_none() && !short.complete
+        std.sys.write_text("/old.json",text)?
+        let misnamed: Option<Reader> = try open_run("/old.json")
+        assert misnamed.is_none()
+    }
+}
+
+test "a partial report without counts opens and an older schema is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let empty = header().replace(r#""name":"a","#,r#""name":"a","features":0,"features_per_sensor":[],"observations_per_sensor":[],"#)
+        empty.push(",\"points\":[]}")
+        std.sys.write_text("/run.json",empty)?
+        let r = open_run("/run.json")?
+        preview(mut r)?
+        assert r.complete && r.points.is_empty() && r.cameras.len() == 3 && r.ground.is_none()
+        std.sys.write_text("/run.json",empty.replace(r#""schema":2,"#,""))?
+        let old: Option<Reader> = try open_run("/run.json")
+        assert old.is_none()
+    }
+}
+
+test "PLY export keeps source coordinates, applies the filter and never replaces a file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let _ = scene(3)?
+        let r = open_project("/scene",.Some(0))?
+        let early: Option<u64> = try export_ply(r,"/cloud.ply",Filter {})
+        assert early.is_none()
+        preview(mut r)?
+        assert export_ply(r,"/cloud.ply",Filter { strict:true })? == 2
+        let data = std.sys.Fs.read("/cloud.ply")?
+        let body = data.len()-30
+        assert std.f32.from_bits(std.bytes.load_u32_le(data,body+15)) == 2.5f32
+        assert data[body+12] == 255 && data[body+13] == 125 && data[body+14] == 3
+        let again: Option<u64> = try export_ply(r,"/cloud.ply",Filter {})
+        let inside: Option<u64> = try export_ply(r,"/scene/cloud.ply",Filter {})
+        let floorless: Option<u64> = try export_ply(r,"/floor.ply",Filter {},true)
+        assert again.is_none() && inside.is_none() && floorless.is_none() && !std.sys.Fs.exists("/floor.ply")?
+        let axes = spatial.geometry.M3 { x:spatial.geometry.v(1.0,0.0,0.0), y:spatial.geometry.v(0.0,0.0,1.0),
+                                         z:spatial.geometry.v(0.0,-1.0,0.0) }
+        r.ground = .Some(Ground { axes, origin:spatial.geometry.v(0.5,-0.5,2.0), walls:false })
+        assert export_ply(r,"/floor.ply",Filter {},true)? == 3
+        let level = std.sys.Fs.read("/floor.ply")?
+        let at = level.len()-45
+        let xyz = [std.f32.from_bits(std.bytes.load_u32_le(level,at+4*k)) for k in 0..3u64]
+        assert xyz[0] == 0.0f32 && xyz[1] == 8.0f32 && xyz[2] == 0.0f32
+    }
+}

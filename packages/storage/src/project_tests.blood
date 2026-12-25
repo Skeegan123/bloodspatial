@@ -1,0 +1,75 @@
+namespace spatial.storage
+
+test "branch from an older mask state without losing a newer edit or committing a stale write" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        for name in ["a","b","c","d"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":32,"height":32,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+            {"name":"first","images":["a","b"]},{"name":"second","images":["c","d"]}]}
+            """)?
+        let src = Prepared { rig:"/rig.json", images:"/images" }
+        let init: Option<str> = try initialize("/scene",src,"",0)
+        assert init.is_some()
+        let start = open_project("/scene")?
+        let first = snapshot(start,0)?
+        let rectangle = Brush.Exclude { x:1,y:0,width:2,height:2 }
+        let commit: Option<str> = try edit_mask(start,first,2,1,rectangle)
+        assert commit.is_some()
+        let stale: Option<str> = try edit_mask(start,first,1,0,rectangle)
+        assert stale.is_none()
+        let current = open_project("/scene")?
+        let edit = snapshot(current,1)?
+        let noop: Option<str> = try edit_mask(current,edit,2,1,rectangle)
+        assert noop.is_none()
+        let last: Option<str> = try edit_mask(current,first,1,0,rectangle)
+        assert last.is_some()
+        let branch = open_project("/scene")?
+        let later = snapshot(branch,2)?
+        assert later.rev.parent == .Some(0) && later.rev.previous == .Some(current.index.history[1].clone())
+        assert snapshot(branch,0)?.constraints == "{}" && snapshot(branch,1)?.text == edit.text
+        let ids = capture_ids(later.capture)?
+        let masks = std.json.decode<Map<str,str>>(later.constraints)?
+        assert masks.len() == 2 && masks.contains(ids[0][0]) && !masks.contains(ids[1][1])
+        let .Some(key) = masks.get_view(ids[0][0]) else { assert false; return }
+        let pixels = mask_pixels(get_object("/scene/masks",key,".png",IMAGE_LIMIT)?,32,32)?
+        assert pixels[0] == 255 && pixels[1] == 0 && pixels[34] == 0 && pixels[35] == 255
+    }
+}
+
+test "cache eviction cannot remove a user file or an immutable object with the same digest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/scene/cache")?
+        let key = store_record("/scene","{}")?
+        std.sys.write_text("/scene/cache/$key.bin","cache")?
+        std.sys.write_text("/scene/cache/notes.bin","notes")?
+        assert trim_cache("/scene",5)? == 5
+        assert trim_cache("/scene",4)? == 0
+        assert !std.sys.Fs.exists("/scene/cache/$key.bin")? && std.sys.Fs.exists("/scene/cache/notes.bin")?
+        assert record("/scene",key)? == "{}"
+        std.sys.write_text("/scene/records/$key.json","broken")?
+        let damaged: Option<str> = try store_record("/scene","{}")
+        assert damaged.is_none()
+    }
+}
+
+test "explicit loop search overrides a saved short rig for just this solve and its retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        for name in ["a","b","c","d"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":32,"height":32,"revisits":false,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+            {"name":"first","images":["a","b"]},{"name":"second","images":["c","d"]}]}
+            """)?
+        let src = Prepared { rig:"/rig.json",images:"/images" }
+        let _ = initialize("/scene",src,"",0)?
+        let original = snapshot(open_project("/scene")?,0)?
+        let ids = capture_ids(original.capture)?
+        for retry in [false,true] {
+            let requested = solver_input(original,ids,"standard",retry,true)?
+            assert std.json.Cursor.new(requested).field("revisits")?.decode<bool>()?
+            let saved = solver_input(original,ids,"standard",retry)?
+            assert !std.json.Cursor.new(saved).field("revisits")?.decode<bool>()?
+        }
+    }
+}

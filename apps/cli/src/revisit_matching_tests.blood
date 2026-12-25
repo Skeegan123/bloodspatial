@@ -1,0 +1,145 @@
+namespace bsfm
+
+// Different descriptors are at least 80000 apart in squared distance, and
+// equally far when every number is under 64. Adding 1000*n moves one byte
+// by n, so the distance to the unmoved copy is exactly n*n.
+priv fn return_lens(marks: [u64], first: u64) -> Channel fails { spatial.storage.Invalid } {
+    let bytes = Vec.with_capacity<u8>(16+144*marks.len())
+    bytes.push_u64_le(PREVIEW_SIDE)
+    bytes.push_u64_le(PREVIEW_SIDE)
+    for i in 0..marks.len() {
+        bytes.push_u64_le((i%PREVIEW_SIDE).to_f64().to_bits())
+        bytes.push_u64_le((i/PREVIEW_SIDE).to_f64().to_bits())
+    }
+    for mark in marks {
+        let id = mark%1000
+        for k in 0..128u64 {
+            let value = if k == id%64 || k == 64+id/64 { 200u64 } else if k == 127 { mark/1000 } else { 0u64 }
+            bytes.push(value.to_u8())
+        }
+    }
+    let .Some(features) = spatial.vision.decode_features(bytes.view_of(),PREVIEW_SIDE,PREVIEW_SIDE) else {
+        fail spatial.storage.Invalid { message:"Invalid return fixture" }
+    }
+    Channel { features:move features,indices:[first+i for i in 0..marks.len()] }
+}
+
+priv fn return_image(i: u64, front: [u64], rear: [u64]) -> SlamImage fails { spatial.storage.Invalid } {
+    let key = Keyframe { index:i,channels:[return_lens(front,0)?,return_lens(rear,front.len())?] }
+    SlamImage { key:move key,features:[],hash:"" }
+}
+
+// The native contract computed independently from the packed bytes and
+// jobs: forward then reverse rows, with the lowest index winning a tie.
+priv fn return_rows(search: PreviewSearch) -> Vec<u32> {
+    let rows = Vec.with_capacity<u32>(search.words)
+    for j in 0..(search.jobs.len()/4) {
+        let job = [search.jobs[4*j+k].to_u64() for k in 0..4u64]
+        for side in 0..2u64 {
+            let start = job[2*side]
+            let count = job[2*side+1]
+            let other = job[2-2*side]
+            let limit = job[3-2*side]
+            for x in start..start+count {
+                let index = 0u64
+                let best = std.u32.MAX.to_u64()
+                let second = std.u32.MAX.to_u64()
+                for y in 0..limit {
+                    let d = 0u64
+                    for k in 0..128u64 {
+                        let p = search.data[128*x+k].to_u64()
+                        let q = search.data[128*(other+y)+k].to_u64()
+                        let r = if p > q { p-q } else { q-p }
+                        d += r*r
+                    }
+                    if d < best {
+                        second = best
+                        best = d
+                        index = y
+                    } else if d < second { second = d }
+                }
+                rows.push(index.to_u32())
+                rows.push(best.to_u32())
+                rows.push(second.to_u32())
+            }
+        }
+    }
+    move rows
+}
+
+priv fn same_links(a: [spatial.vision.Link], b: [spatial.vision.Link]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].a != b[i].a || a[i].b != b[i].b { return false }
+    }
+    true
+}
+
+test "one return batch keeps the ranking, lens exchange, ties and retries of four searches" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        // Same heading, half turn, equal counts in both orders, and a
+        // descriptor that appears twice in the later exposure.
+        let old: Vec<SlamImage> = [return_image(2,[1,2,3],[11,12,13])?,return_image(2,[1,2,3],[11,12,13])?,
+                   return_image(2,[1,2,3],[1,2,3])?,return_image(2,[1,2,3],[11,12])?]
+        let current: Vec<SlamImage> = [return_image(2000,[16001,2,8003],[13,12,11])?,return_image(2000,[11,12,13],[1,8002,16003])?,
+                       return_image(2000,[1,2,3],[1,2,3])?,return_image(2000,[1,1,2],[11,12])?]
+        let counts = [6u64,6,6,3]
+        let adjacent = spatial.sfm.RigPair { a:0,b:0,links:[] }
+        let ranked = Vec.new<Vec<spatial.vision.Link>>()
+        for i in 0..4u64 {
+            let keys = old[i..i+1]
+            let cpu = MatchStats {}
+            let expected = slam_match(keys[0],current[i],0,mut cpu,true)
+            assert expected.links.len() == counts[i]
+            let .Some(search) = preview_search(keys,current[i],[2]) else { assert false; return }
+            assert search.order.len() == 2 && search.jobs.len() == 16
+            let rows = return_rows(search)
+            let stats = MatchStats {}
+            let found = preview_pairs(keys,current[i],adjacent,search,rows,mut stats)
+            assert found.len() == 1 && found[0].a == expected.a && found[0].b == expected.b
+            assert same_links(found[0].links,expected.links)
+            assert stats.gpu == 4 && stats.fallbacks == 0 && stats.expanded == 0
+            // One impossible index retries only its own lens on the CPU.
+            rows[0] = 640
+            let retry = MatchStats {}
+            let repaired = preview_pairs(keys,current[i],adjacent,search,rows,mut retry)
+            assert same_links(repaired[0].links,expected.links) && retry.gpu == 3 && retry.fallbacks == 1
+            ranked.push(move expected.links)
+        }
+        // Closest first, not detector order, alternating between lenses.
+        assert ranked[0][0].a == 1 && ranked[0][2].a == 2 && ranked[0][4].a == 0
+        assert ranked[1][0].a == 0 && ranked[1][0].b == 3
+        for l in ranked[2] { assert l.a == l.b }
+        for l in ranked[3] { assert l.a != 0 }
+    }
+}
+
+test "refused, oversized, sparse and nearby returns keep the links and counts of separate searches" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        // No test probes Metal, so the driver refuses the batch and the
+        // separate searches alike. Both must report the same CPU retries.
+        let many = [i for i in 0..641u64]
+        let old: Vec<SlamImage> = [return_image(2,[1,2,3],[11,12,13])?,return_image(2,many,[701,702,703])?,
+                   return_image(2,[1],[11,12,13])?,return_image(2,[1,2,3],[11,12,13])?]
+        let current: Vec<SlamImage> = [return_image(2000,[11,12,13],[1,8002,16003])?,return_image(2000,[1,2,3],[701,702,703])?,
+                       return_image(2000,[11,12],[1,2])?,return_image(6,[11,12,13],[1,2,3])?]
+        let counts = [6u64,6,2,6]
+        // A lens with one detection has no runner-up and is never searched.
+        let searched = [4u64,4,2,4]
+        for i in 0..4u64 {
+            let keys = old[i..i+1]
+            let before = MatchStats {}
+            let expected = slam_match(keys[0],current[i],1,mut before,true)
+            let stats = MatchStats {}
+            let found = revisit_links(keys,current[i],1,mut stats)
+            assert found.a == expected.a && found.b == expected.b && found.links.len() == counts[i]
+            assert same_links(found.links,expected.links)
+            assert stats.gpu == before.gpu && stats.fallbacks == before.fallbacks && stats.expanded == before.expanded
+            assert stats.gpu+stats.fallbacks == searched[i]
+        }
+        assert preview_search(old[1..2],current[1],[2]).is_none() && preview_search(old[2..3],current[2],[2]).is_none()
+        // The preview would skip the exchange this close. A return must not.
+        let .Some(near) = preview_search(old[3..4],current[3],[2]) else { assert false; return }
+        assert near.order.len() == 1
+    }
+}

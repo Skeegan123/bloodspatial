@@ -1,0 +1,248 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct RevisitClock { frame: u64, sensor: u64, pts: i64, time_base: Vec<u64>, source: str }
+
+@derive(std.Json)
+priv struct RevisitWitness {
+    // All rotations take rig A to rig B. r is measured from image matches.
+    seconds_a: f64, seconds_b: f64, hashes_a: Vec<str>, hashes_b: Vec<str>
+    original_r: Vec<f64>, corrected_r: Vec<f64> = []
+    a: u64, b: u64, reserved: bool, links: u64, fitted: u64, held: u64, confirmed: u64
+    parallax: f64, r: Vec<f64>, direction: Vec<f64>, origin_a: Vec<f64>, origin_b: Vec<f64>
+}
+
+priv struct RevisitSample { index: u64, paths: Vec<str>, hashes: Vec<str> }
+
+priv fn revisit_clock(plan: Selection, index: RevisitCapture) -> bool fails { std.json.Bad } {
+    if plan.version != 2 || plan.side != PREVIEW_SIDE || plan.track_step != 4 ||
+       plan.views.len() != index.seconds.len() || plan.views.is_empty() ||
+       index.records.len() > REVISIT_ROWS || plan.start > std.u64.MAX-plan.views.len() { return false }
+    let zero = 0.0
+    let next = 0.0
+    let n = 0u64
+    for i in 0..plan.views.len() {
+        let v = plan.views[i]
+        let t = index.seconds[i]
+        if v.frame != plan.start+i || v.lenses.len() != 2 || !(t >= 0.0 && t < 2048.0) ||
+           (i > 0 && t <= index.seconds[i-1]) { return false }
+        for j in 0..2u64 {
+            let c = std.json.decode<RevisitClock>(std.json.encode(v.lenses[j]))?
+            if c.frame != v.frame || c.sensor != j || c.time_base.len() != 2 || c.time_base[1] == 0 ||
+               c.time_base[0] == 0 || c.source != plan.source { return false }
+            let stamp = c.pts.to_f64()*c.time_base[0].to_f64()/c.time_base[1].to_f64()
+            if i == 0 && j == 0 { zero = stamp }
+            if !((stamp-zero-t).abs() < 1e-6) { return false }
+        }
+        if i%plan.track_step == 0 && t >= next {
+            if n >= index.records.len() || index.records[n].frame != v.frame ||
+               index.records[n].hashes.len() != 2 || !v.mapping { return false }
+            next = revisit_next(t)
+            n += 1
+        }
+    }
+    n == index.records.len()
+}
+
+// The manifest stays in memory. Recheck every payload on cache fill.
+// Validate all payloads, including those that will not receive a proposal.
+priv fn revisit_samples(dir: str, cap: RevisitCapture, start: u64, mut log: RevisitLog) -> Vec<RevisitSample>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let samples = Vec.new<RevisitSample>()
+    for row in cap.records {
+        let paths = Vec.new<str>()
+        for lens in 0..2u64 {
+            let bytes = spatial.storage.read_file("$dir/${row.frame}-$lens.bin",REVISIT_LENS)?
+            x5_require(spatial.storage.digest(bytes.view_of()) == row.hashes[lens] &&
+                       spatial.vision.decode_features(bytes.view_of(),PREVIEW_SIDE,PREVIEW_SIDE).is_some(),
+                       "Changed or invalid return descriptors")?
+            log.verified_bytes += bytes.len()
+            paths.push("$dir/${row.frame}-$lens.bin")
+        }
+        if row.frame >= start { samples.push(RevisitSample { index:row.frame-start,paths:move paths,hashes:row.hashes.clone() }) }
+    }
+    log.samples = samples.len()
+    move samples
+}
+
+priv fn revisit_image(s: RevisitSample, sensors: [spatial.camera.Sensor]) -> PreviewPair
+    needs { std.sys.Fs } fails { spatial.storage.Invalid,std.sys.IoError } {
+    let lenses = Vec.new<PreviewLens>()
+    for i in 0..2u64 {
+        let data = spatial.storage.read_file(s.paths[i],REVISIT_LENS)?
+        x5_require(spatial.storage.digest(data.view_of()) == s.hashes[i],"Changed descriptor during revisit matching")?
+        let .Some(features) = spatial.vision.decode_features(data.view_of(),PREVIEW_SIDE,PREVIEW_SIDE) else {
+            fail spatial.storage.Invalid { message:"Malformed return descriptors" }
+        }
+        lenses.push(preview_detected(sensors[i],move features))
+    }
+    let .Some(rear) = lenses.try_pop() else { fail spatial.storage.Invalid { message:"Missing rear lens" } }
+    let .Some(front) = lenses.try_pop() else { fail spatial.storage.Invalid { message:"Missing front lens" } }
+    preview_pair(s.index,move front,move rear)
+}
+
+@derive(Copy)
+priv struct RevisitNear { slot: u64, distance: f64 }
+
+// Use the measured detour only for retrieval. Never feed a guessed
+// return pose or zero baseline into image verification.
+priv fn revisit_near(samples: [RevisitSample], j: u64, poses: [spatial.geometry.Pose], times: [f64],
+                    arc: [f64], used: [bool]) -> Vec<RevisitNear> {
+    let b = samples[j].index
+    let near = Vec.new<RevisitNear>()
+    let center = poses[b].center()
+    for i in 0..j {
+        let a = samples[i].index
+        if used[i] || times[b]-times[a] < 60.0 || times[a].floor().to_u64()%2 != times[b].floor().to_u64()%2 { continue }
+        let d = poses[a].center().sub(center).norm()
+        if d <= 5.0 && arc[b]-arc[a] >= 5.0*std.num.max(d,1.0) {
+            near.push(RevisitNear { slot:i,distance:d })
+        }
+    }
+    near.sort_by { a,b => if a.distance == b.distance { a.slot.cmp(b.slot) } else { a.distance.cmp(b.distance) } }
+    move near
+}
+
+// Hold the image as a list of one so the preview batch can borrow it.
+priv struct RevisitReady {
+    slot: u64, keys: Vec<SlamImage>, rays: Vec<spatial.geometry.Ray>, split: u64
+    bearings: spatial.vision.BearingIndex
+}
+
+// The image-space direction of gravity varies across a fisheye. Compute
+// its derivative at the actual bearing, not just at the optical axis.
+priv fn revisit_ready(slot: u64, samples: [RevisitSample], sensors: [spatial.camera.Sensor],
+                     poses: [spatial.geometry.Pose], up: spatial.geometry.V3) -> RevisitReady
+    needs { std.sys.Fs } fails { spatial.storage.Invalid,std.sys.IoError } {
+    let sample = samples[slot]
+    let pair = revisit_image(sample,sensors)?
+    let bearings = spatial.vision.BearingIndex.new()
+    let rig = poses[sample.index].r
+    let n = 0u64
+    for lens in 0..2u64 {
+        let channel = pair.image.key.channels[lens]
+        let sensor = sensors[lens]
+        let camera = sensor.sensor_from_rig.r
+        let axis = camera.apply(rig.apply(up))
+        for k in 0..channel.indices.len() {
+            let index = channel.indices[k]
+            if index == std.u64.MAX { continue }
+            x5_require(index == n && n < pair.rays.len(),"Invalid return feature order")?
+            let d = pair.rays[index].direction
+            let local = camera.apply(d)
+            let angle = 0.0
+            if sensor.differential(local) is .Some(j) {
+                let x = j.du.dot(axis)
+                let y = j.dv.dot(axis)
+                if x*x+y*y > 1e-10 { angle = x.atan2(y) }
+            }
+            x5_require(bearings.insert(channel.features,k,rig.transpose().apply(d),angle),
+                       "Invalid calibrated return detection")?
+            n += 1
+        }
+    }
+    x5_require(n == pair.rays.len(),"Missing calibrated return detection")?
+    RevisitReady { slot,split:pair.split,rays:move pair.rays,keys:[move pair.image],bearings:move bearings }
+}
+
+// Submit both lens orders of one pair together on Metal. A refused batch
+// retries every lens on the CPU and counts each one. Shapes outside the
+// preview budget, and the other backends, keep their separate searches.
+priv fn revisit_links(keys: [SlamImage], current: SlamImage, backend: u32, mut stats: MatchStats) -> spatial.sfm.RigPair
+    needs { std.sys.Fs, NativeMatcher } {
+    let batch = if backend == 1 { preview_search(keys,current,[keys[0].key.index]) } else { Option<PreviewSearch>.None }
+    if batch is .Some(search) {
+        // The preview only exchanges lenses beyond five exposures.
+        if search.order.len() == 2 {
+            let adjacent = spatial.sfm.RigPair { a:0,b:0,links:[] }
+            let found = search_preview(keys,current,adjacent,search,mut stats)
+            if found.try_pop() is .Some(pair) { return move pair }
+        }
+    }
+    slam_match(keys[0],current,backend,mut stats,true)
+}
+
+// Keep the original evidence if it passes. Otherwise retain its unique
+// observations and supplement with ranked, gravity-normalized candidates.
+// Every resulting list has an independent fit/held split inside the verifier.
+priv fn revisit_measure(a: RevisitReady, b: RevisitReady, backend: u32,
+                       mut stats: MatchStats, mut log: RevisitLog) -> Option<(spatial.sfm.PreviewBaseline,u64)>
+    needs { std.sys.Fs, NativeMatcher } {
+    let pair = revisit_links(a.keys,b.keys[0],backend,mut stats)
+    log.probes += 1
+    if pair.links.len() >= 64 {
+        if spatial.sfm.preview_baseline(a.rays,b.rays,b.split,pair,0.012) is .Some(line) {
+            log.original += 1
+            return .Some((move line,pair.links.len()))
+        }
+    }
+    let extra = spatial.vision.bearing_links(a.bearings,b.bearings)
+    let taken_a = Vec.filled(a.rays.len(),false)
+    let taken_b = Vec.filled(b.rays.len(),false)
+    for l in pair.links { taken_a[l.a] = true; taken_b[l.b] = true }
+    let first = pair.links.len()
+    for l in extra {
+        if !taken_a[l.a] && !taken_b[l.b] { pair.links.push(l) }
+    }
+    log.proposed += extra.len()
+    log.added += pair.links.len()-first
+    if pair.links.len() < 64 { log.sparse += 1; return .None }
+    if pair.links.len() > first {
+        if spatial.sfm.preview_baseline(a.rays,b.rays,b.split,pair,0.012) is .Some(line) {
+            log.supplemented += 1
+            return .Some((move line,pair.links.len()))
+        }
+    }
+    log.unverified += 1
+    .None
+}
+
+priv fn revisit_matches(samples: [RevisitSample], sensors: [spatial.camera.Sensor], poses: [spatial.geometry.Pose],
+                       times: [f64], start: u64, up: spatial.geometry.V3, backend: u32, mut log: RevisitLog) -> Vec<spatial.adjust.ReturnLine>
+    needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let arc: Vec<f64> = [0.0]
+    for i in 1..poses.len { arc.push(arc[i-1]+poses[i].center().sub(poses[i-1].center()).norm()) }
+    let used = Vec.filled(samples.len,false)
+    let lines = Vec.new<spatial.adjust.ReturnLine>()
+    let stats = MatchStats {}
+    let cache = Vec.new<RevisitReady>()
+    let oldest = 0u64
+    for j in 0..samples.len {
+        if std.perf.now_ns()-started >= REVISIT_MATCH_NS { log.exhausted = true; break }
+        if log.exhausted { break }
+        let near = revisit_near(samples,j,poses,times,arc,used)
+        if near.is_empty() { continue }
+        let right = revisit_ready(j,samples,sensors,poses,up)?
+        for k in 0..std.num.min(4u64,near.len()) {
+            if log.probes >= REVISIT_PROBES || lines.len() >= 1024 { log.exhausted = true; break }
+            let i = near[k].slot
+            let slot = for p in 0..cache.len() { if cache[p].slot == i { break p } } else { cache.len() }
+            if slot == cache.len() {
+                let ready = revisit_ready(i,samples,sensors,poses,up)?
+                if cache.len() < 32 { cache.push(move ready) } else {
+                    slot = oldest
+                    cache[slot] = move ready
+                    oldest = (oldest+1)%32
+                }
+            }
+            let .Some((measurement,count)) = revisit_measure(cache[slot],right,backend,mut stats,mut log) else { continue }
+            let a = samples[i].index
+            let b = samples[j].index
+            let t = measurement.turn
+            lines.push(spatial.adjust.ReturnLine { a,b,r:t.r,direction:measurement.direction,
+                origin_a:measurement.origin_a,origin_b:measurement.origin_b })
+            log.witnesses.push(RevisitWitness { a:a+start,b:b+start,reserved:times[a].floor().to_u64()%2 == 1,
+                seconds_a:times[a],seconds_b:times[b],hashes_a:samples[i].hashes.clone(),hashes_b:samples[j].hashes.clone(),
+                original_r:rows(poses[b].r.mul(poses[a].r.transpose())),
+                links:count,fitted:t.fitted,held:t.held,confirmed:t.confirmed,parallax:t.parallax,
+                r:rows(t.r),direction:coords(measurement.direction),origin_a:coords(measurement.origin_a),origin_b:coords(measurement.origin_b) })
+            used[i] = true
+            used[j] = true
+            break
+        }
+    }
+    log.gpu_pairs = stats.gpu
+    log.gpu_fallbacks = stats.fallbacks
+    move lines
+}

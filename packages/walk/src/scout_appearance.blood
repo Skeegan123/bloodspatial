@@ -1,0 +1,108 @@
+namespace spatial.walk
+
+// Summarize each 80-pixel cell by its non-uniform gradient directions.
+// Subtract the mean over occupied cells only, so masked regions stay zero.
+priv fn scout_pool(p: Patches, mut row: [f32]) {
+    for i in 0..p.x.len() {
+        let cell = 8*(4*(p.y[i]/80)+p.x[i]/80)
+        let d: [f32;8] = [0.0;8]
+        for k in 0..16u64 {
+            for j in 0..8u64 { d[j] += p.desc[128*i+8*k+j] }
+        }
+        let mean = ((d[0]+d[1]+(d[2]+d[3]))+(d[4]+d[5]+(d[6]+d[7])))/8.0
+        for j in 0..8u64 { row[cell+j] += d[j]-mean }
+    }
+}
+
+priv fn occupied(row: [f32]) -> bool {
+    for k in 0..8u64 { if row[k] != 0.0 { return true } }
+    false
+}
+
+priv fn scout_signatures(slots: [u64], index: [u64], cache: ScoutCache) -> Vec<f32> {
+    let sums: [f64;256] = [0.0;256]
+    let counts: [u64;32] = [0;32]
+    let data = Vec.filled(slots.len()*256,0.0f32)
+    for i in 0..slots.len() {
+        for j in 0..2u64 {
+            scout_pool(cache.data[index[2*slots[i]+j]],mut data[256*i+128*j..])
+        }
+        for k in 0..32u64 {
+            if occupied(data[i*256+8*k..]) {
+                counts[k] += 1
+                for d in 8*k..(8*k+8) { sums[d] += data[256*i+d].to_f64() }
+            }
+        }
+    }
+    for i in 0..slots.len() {
+        for k in 0..32u64 {
+            if occupied(data[i*256+8*k..]) {
+                for d in 8*k..(8*k+8) {
+                    let p = 256*i+d
+                    data[p] = (data[p].to_f64()-sums[d]/counts[k].to_f64()).to_f32()
+                }
+            }
+        }
+        for j in 0..2u64 {
+            let start = 256*i+128*j
+            let norm = track_dot(data[start..],data[start..]).sqrt().max(1e-6)
+            for k in start..(start+128) { data[k] /= norm }
+        }
+    }
+    move data
+}
+
+priv fn scout_hash(row: [f32], planes: [f32], table: u64, swapped: bool) -> u64 {
+    let code = 0u64
+    let a = if swapped { 128u64 } else { 0u64 }
+    for k in table*16..(table*16+16) {
+        let first = track_dot(row[a..],planes[k*256..])
+        let second = track_dot(row[128-a..],planes[k*256+128..])
+        code <<= 1
+        if first+second > 0.0 { code += 1 }
+    }
+    code
+}
+
+priv fn scout_similarity(data: [f32], n: u64, i: u64, j: u64) -> f32 {
+    let x = i%n*256
+    let y = j%n*256
+    let d = if (i<n) == (j<n) { 0u64 } else { 128u64 }
+    (track_dot(data[x..],data[y+d..])+track_dot(data[x+128..],data[y+128-d..]))*0.5
+}
+
+// Probe a bounded neighborhood in each of eight sorted tables. A collision
+// nominates a comparison. It cannot supply a pose or a measured link.
+priv fn scout_appearance(slots: [u64], index: [u64], cache: ScoutCache, times: [f64]) -> Vec<Proposal> {
+    let data = scout_signatures(slots,index,cache)
+    let planes = scout_planes()
+    let n = slots.len()
+    let best = Vec.filled(2*n,0.0f32)
+    let other = Vec.filled(2*n,0u64)
+    for table in 0..8u64 {
+        let keys = [scout_hash(data[i%n*256..],planes,table,i>=n) for i in 0..(2*n)]
+        let order = [i for i in 0..(2*n)]
+        order.sort_by { i,j => if keys[i] == keys[j] { i.cmp(j) } else { keys[i].cmp(keys[j]) } }
+        for d in 1..std.num.min(9u64,2*n) {
+            for k in 0..(2*n-d) {
+                let i = order[k]
+                let j = order[k+d]
+                let a = slots[i%n]
+                let b = slots[j%n]
+                if scout_gap(a,b) < 20 || (times[a]-times[b]).abs() < 10.0 { continue }
+                let score = scout_similarity(data,n,i,j)
+                if score > best[i] { best[i] = score; other[i] = j }
+                if score > best[j] { best[j] = score; other[j] = i }
+            }
+        }
+    }
+    let hits = Vec.new<Proposal>()
+    for i in 0..(2*n) {
+        if best[i] > 0.0 {
+            let a = slots[i%n]
+            let b = slots[other[i]%n]
+            hits.push(Proposal { a:std.num.min(a,b),b:std.num.max(a,b),score:best[i].to_f64(),origin:"appearance" })
+        }
+    }
+    move hits
+}

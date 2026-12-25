@@ -1,0 +1,87 @@
+namespace spatial.splat
+
+priv fn origin() -> spatial.geometry.Pose {
+    spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+}
+
+priv fn pinhole() -> spatial.camera.Sensor {
+    spatial.camera.Sensor { width:8,height:8,sensor_from_rig:origin(),
+        lens:.Mei { calibration:spatial.camera.Mei {
+            fx:6.0,fy:6.0,cx:4.0,cy:4.0,xi:0.0,max_angle:1.2,d:[0.0;13] } } }
+}
+
+priv fn spot(z: f64, red: f64) -> Gaussian {
+    let g = seed(spatial.geometry.v(0.0,0.0,z),spatial.geometry.v(red,0.2,1.0-red),0.32)
+    g.logit = 0.0
+    g.log_scale = spatial.geometry.v(-0.8,-1.2,-1.9)
+    g.rotation = adjust(g.rotation,spatial.geometry.v(0.45,-0.35,0.1))
+    g
+}
+
+test "splat radial occlusion is independent of seed order and masks stop both passes" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let t = project([spot(3.0,0.0),spot(2.0,1.0)],origin(),camera,8,8)?
+    let black = Vec.filled(256,0.0f32)
+    let masked = raster(t,black,true)?
+    for value in masked.gradient { assert value == 0.0 }
+    black[36*4+3] = 1.0
+    let visible = raster(t,black,true)?
+    assert visible.rgb[36*3] == 0.5 && visible.rgb[36*3+2] == 0.25
+    assert visible.rgb[35*3] == 0.0 && t.indices[0] == 1
+}
+
+test "splat projection composes both poses and rejects singular depth" {
+    let pose = spatial.geometry.Pose {
+        r:spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,0.5*std.f64.PI)),
+        t:spatial.geometry.v(0.0,0.25,0.0) }
+    let cam = pinhole()
+    cam.sensor_from_rig.t = spatial.geometry.v(0.25,0.0,0.0)
+    let a = spot(2.0,0.5)
+    a.center.x = 0.25
+    let t = project([a],pose,cam,4,4)?
+    assert t.screen[0] == 2.375 && t.screen[1] == 2.75
+    let bad = project([spot(1e-14,0.5),spot(-2.0,0.5)],origin(),pinhole(),8,8)?
+    assert bad.indices.is_empty()
+}
+
+// Perturb the local affine model. The center Jacobian is frozen here,
+// while rotations, opacity, covariance and the occluded suffix vary.
+priv fn trial(a: Gaussian, target: [f32], k: u64, h: f64, loss: Loss) -> f64 fails { Invalid } {
+    let g = a
+    let d = spatial.geometry.identity().row(k%3).scale(h)
+    if k >= 3 && k < 6 { g.log_scale = g.log_scale.add(d) }
+    if k >= 6 && k < 9 { g.rotation = adjust(g.rotation,d) }
+    if k == 9 { g.logit += h }
+    if k >= 10 { g.rgb = g.rgb.add(spatial.geometry.identity().row(k-10).scale(h)) }
+    let t = project([g,spot(3.0,0.1)],origin(),pinhole(),8,8)?
+    if k < 3 {
+        t.screen[0] += t.visible[0].du.dot(d).to_f32()
+        t.screen[1] += t.visible[0].dv.dot(d).to_f32()
+    }
+    let r = raster(t,target,false)?
+    let error = triple(r.rgb,36*3).sub(triple(target,36*4))
+    if loss is .Charbonnier {
+        return (error.x*error.x+0.0016).sqrt()+(error.y*error.y+0.0016).sqrt()+(error.z*error.z+0.0016).sqrt()
+    }
+    0.5*error.dot(error)
+}
+
+test "splat color opacity center log scale and tangent gradients match central differences" {
+    let g = spot(2.0,0.9)
+    let target = Vec.filled(256,0.0f32)
+    target[36*4+3] = 1.0
+    target[36*4+1] = 0.7
+    let t = project([g.clone(),spot(3.0,0.1)],origin(),pinhole(),8,8)?
+    for loss in [Loss.Squared,Loss.Charbonnier] {
+        let r = raster_with_loss(t,target,loss)?
+        let grad: [f64;9] = [0.0;9]
+        for i in 0..9u64 { grad[i] = r.gradient[i].to_f64() }
+        let analytic = pullback(g,t.visible[0],grad)
+        for k in 0..13u64 {
+            let diff = (trial(g,target,k,0.002,loss)?-trial(g,target,k,-0.002,loss)?)/0.004
+            assert (analytic[k]-diff).abs() < 0.00004
+        }
+    }
+}

@@ -1,0 +1,123 @@
+namespace spatial.walk
+
+priv struct VisitArm {
+    fit: spatial.adjust.Similarity
+    centers: Vec<spatial.geometry.V3>
+}
+
+priv fn visit_arm(visit: Control, part: Section, offset: u64) -> VisitArm fails { Invalid } {
+    let end = offset+visit.slots.len()/2
+    let local = [part.views[k-part.start] for k in visit.slots[offset..end]]
+    let .Some(fit) = spatial.adjust.fit_similarity(local,visit.views[offset..end]) else {
+        fail Invalid { message:"Inconsistent visit section fit" }
+    }
+    VisitArm { fit:move fit, centers:[p.center() for p in local] }
+}
+
+@derive(Copy)
+priv struct VisitEvidence { extra: bool = false, outside: bool = false, consistent: bool = true }
+
+// The two section clouds are independent. Evaluate each transformed
+// landmark in the other section's rig, preserving physical lens offsets.
+priv fn visit_predict(scene: Scene, visit: Control, part: Section, point: Landmark, keys: Vec<u64>,
+                      expected: spatial.geometry.V3, mut evidence: VisitEvidence) fails { Invalid } {
+    for o in point.obs {
+        let frame = part.start+o.i
+        if !keys.contains(visit_key(frame,o)?) { evidence.extra = true }
+        if !visit.slots.contains(frame) { evidence.outside = true }
+        let ray = measured(scene,o.sensor,o.x,o.y)?
+        let delta = part.views[o.i].apply(expected).sub(ray.origin)
+        let depth = delta.dot(ray.direction)
+        if !(depth > 0.0 && delta.cross(ray.direction).norm().atan2(depth) <= std.f64.PI/360.0) {
+            evidence.consistent = false
+        }
+    }
+}
+
+priv fn visit_measure(scene: Scene, visit: Control, pending: PendingVisit, owners: [VisitOwners],
+                      sections: [Section], mut evidence: SectionSupport) fails { Invalid } {
+    let pairs = visit_pairs(pending,owners,sections)
+    evidence.sections = [pending.a,pending.b]
+    evidence.pairs = pairs.len()
+    if pairs.len() < 20 { return }
+    let a = visit_arm(visit,sections[pending.a],0)?
+    let b = visit_arm(visit,sections[pending.b],visit.slots.len()/2)?
+    let to_a = a.fit.compose(b.fit.inverse())
+    let to_b = b.fit.compose(a.fit.inverse())
+    let x = Vec.new<spatial.geometry.V3>()
+    let y = Vec.new<spatial.geometry.V3>()
+    for pair in pairs {
+        let left = owners[pending.a].points[pair.a]
+        let right = owners[pending.b].points[pair.b]
+        let pa = visit_vector(left.xyz,0)
+        let pb = visit_vector(right.xyz,0)
+        let link = pending.links[pair.link]
+        let check = VisitEvidence {}
+        visit_predict(scene,visit,sections[pending.a],left,link.left,to_a.apply(pb),mut check)?
+        visit_predict(scene,visit,sections[pending.b],right,link.right,to_b.apply(pa),mut check)?
+        if check.consistent && check.extra {
+            x.push(pa)
+            y.push(pb)
+            evidence.support += 1
+            if check.outside { evidence.outside += 1 }
+        }
+    }
+    if evidence.support >= 20 && evidence.outside >= 10 {
+        let l = visit_spread(x,a.centers)?
+        let r = visit_spread(y,b.centers)?
+        evidence.bearing_spread = [l,r]
+        evidence.accepted = l >= 0.10 && r >= 0.10
+    }
+}
+
+/// Only forward inconclusive camera splits with no contradictory evidence.
+/// Read each involved local section once and retain only requested owners.
+pub fn section_support(scene: Scene, visits: [Control], sections: [Section]) -> Vec<SectionSupport>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let owners = Vec.filled(sections.len(),VisitOwners {})
+    let pending = Vec.new<PendingVisit>()
+    let results = Vec.filled(visits.len(),SectionSupport {})
+    for i in 0..visits.len() {
+        let v = visits[i]
+        let half = v.slots.len()/2
+        require(half >= 2 && v.slots.len() == 2*half && v.views.len() == v.slots.len(),"Invalid visit arms")?
+        let a = visit_section(v.slots[0..half],sections)?
+        let b = visit_section(v.slots[half..],sections)?
+        if a == b { continue }
+        let links = visit_links(v,a,b,mut owners)?
+        pending.push(PendingVisit { index:i,a,b,links:move links })
+    }
+    for i in 0..sections.len() { visit_collect(sections[i],mut owners[i])? }
+    for p in pending {
+        try { visit_measure(scene,visits[p.index],p,owners,sections,mut results[p.index])? } catch {
+            Invalid { message } => { results[p.index].reason = message.clone() },
+        }
+    }
+    move results
+}
+
+/// Exclude regressed new visits or the shortest new constraint enclosing
+/// a regressed old visit. Accepted constraints are never candidates.
+pub fn conflicting(retained: [Control], extra: [Control], before: [spatial.adjust.SensorReturn],
+                   after: [spatial.adjust.SensorReturn]) -> Vec<u64> {
+    if before.len() != after.len() || before.len() != retained.len()+extra.len() { return [] }
+    let rejected = Set.new<u64>()
+    for i in 0..before.len() {
+        if after[i].loss < before[i].loss { continue }
+        if i >= retained.len() { let _ = rejected.insert(extra[i-retained.len()].trial); continue }
+        let old = retained[i].slots
+        if old.is_empty() { continue }
+        let width = std.u64.MAX
+        let index = std.u64.MAX
+        for v in extra {
+            let s = v.slots
+            if s.is_empty() || s[0] > s[s.len()-1] || s[0] > old[0] || s[s.len()-1] < old[old.len()-1] { continue }
+            let n = s[s.len()-1]-s[0]
+            if n < width || (n == width && v.trial < index) { width = n; index = v.trial }
+        }
+        if index < std.u64.MAX { let _ = rejected.insert(index) }
+    }
+    let rows = [i for i in rejected.items_view()]
+    rows.sort()
+    move rows
+}

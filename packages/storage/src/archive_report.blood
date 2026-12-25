@@ -1,0 +1,162 @@
+namespace spatial.storage
+
+// Identify the top-level points array even when a nested diagnostic or an
+// escaped string also contains "points". Both offsets are in the source file.
+priv fn points_offset(data: [u8]) -> Option<(u64,u64)> fails { std.json.Bad } {
+    let p = std.json.Pull.new(data)
+    let scratch = std.bytes.Bytes.new()
+    p.enter_object()?
+    loop {
+        let end = p.offset()
+        let .Some(key) = p.next_field_key_bytes(mut scratch)? else { return .None }
+        if std.bytes.eq(key,"points") {
+            p.enter_array()?
+            return .Some((end,p.offset()))
+        }
+        p.skip_value()?
+    }
+}
+
+priv fn report_prefix(fd: std.os.Fd) -> (str,u64) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let buf = std.bytes.Bytes.new()
+    let size: u64 = 131072
+    while buf.len() < META_LIMIT {
+        let n = std.sys.Fs.read_at(fd,buf.len(),size,mut buf)?
+        let offsets = points_offset(buf) ?? .None
+        if offsets is .Some((end,start)) {
+            buf.resize(end,0)
+            buf.push_byte('}')
+            let header = buf.into_str() catch { _ => fail Invalid { message:"Invalid rig header encoding" } }
+            return (move header,start)
+        }
+        if n < size { break }
+        size = std.num.min(buf.len(),META_LIMIT-buf.len())
+    }
+    fail Invalid { message:"Missing final points array or invalid or oversized rig header" }
+}
+
+priv fn mark_field(mut seen: u64, bit: u64) fails { Invalid } {
+    require((seen & bit) == 0,"Duplicate landmark field")?
+    seen |= bit
+}
+
+// Reading the observation explicitly rejects unknown fields that a derived
+// record would silently discard, and preserves absent vs explicit u64.MAX.
+priv fn report_observation(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Observation
+    fails { std.json.Bad, Invalid } {
+    let o = Observation { i:0,sensor:0,x:0.0,y:0.0,u:0.0,v:0.0,error_deg:0.0 }
+    let seen: u64 = 0
+    p.enter_object()?
+    while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+        if std.bytes.eq(key,"i") { mark_field(mut seen,1)?; o.i = p.read_u64()? }
+        else if std.bytes.eq(key,"sensor") { mark_field(mut seen,2)?; o.sensor = p.read_u64()? }
+        else if std.bytes.eq(key,"x") { mark_field(mut seen,4)?; o.x = p.read_f64()? }
+        else if std.bytes.eq(key,"y") { mark_field(mut seen,8)?; o.y = p.read_f64()? }
+        else if std.bytes.eq(key,"u") { mark_field(mut seen,16)?; o.u = p.read_f64()? }
+        else if std.bytes.eq(key,"v") { mark_field(mut seen,32)?; o.v = p.read_f64()? }
+        else if std.bytes.eq(key,"error_deg") { mark_field(mut seen,64)?; o.error_deg = p.read_f64()? }
+        else if std.bytes.eq(key,"feature") {
+            mark_field(mut seen,128)?
+            o.feature = p.read_u64()?
+            require(o.feature != MISSING_FEATURE, "Out-of-range feature")?
+        } else { fail Invalid { message:"Unknown observation field" } }
+    }
+    require(seen == 127 || seen == 255, "Missing observation field")?
+    move o
+}
+
+priv fn report_point(data: [u8], positions: u64) -> Landmark fails { std.json.Bad, Invalid } {
+    let p = std.json.Pull.new(data)
+    let scratch = std.bytes.Bytes.new()
+    let point = Landmark { xyz:[],rgb:[],obs:[] }
+    let seen: u64 = 0
+    p.enter_object()?
+    while p.next_field_key_bytes(mut scratch)? is .Some(key) {
+        if std.bytes.eq(key,"xyz") {
+            mark_field(mut seen,1)?
+            point.xyz = p.decode<Vec<f64>>()?
+        } else if std.bytes.eq(key,"rgb") {
+            mark_field(mut seen,2)?
+            point.rgb = p.decode<Vec<u8>>()?
+        } else if std.bytes.eq(key,"obs") {
+            mark_field(mut seen,4)?
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                require(point.obs.len() < positions, "Too many track observations")?
+                point.obs.push(report_observation(mut p,mut scratch)?)
+            }
+        } else { fail Invalid { message:"Unknown landmark field" } }
+    }
+    require(seen == 7, "Missing landmark field")?
+    move point
+}
+
+@derive(Copy)
+priv enum ReportState { First, Point, Separator, Close, Done }
+
+// The importer and the resumable Studio reader use the same grammar,
+// including delimiters and the end of the enclosing report.
+priv fn next_landmark(bytes: [u8], mut at: u64, mut frame: std.json.Framer,
+                      mut state: ReportState, positions: u64) -> Option<Landmark>
+    fails { std.json.Bad, Invalid } {
+    while at < bytes.len {
+        if state is .Point {
+            let rest = bytes[at..]
+            match frame.feed(rest) {
+                .Value { span, consumed } => {
+                    let point = report_point(frame.value(rest,span),positions)?
+                    at += consumed
+                    state = .Separator
+                    return .Some(move point)
+                },
+                .NeedMore => break,
+                _ => fail Invalid { message:"Invalid or oversized landmark" }
+            }
+        }
+        at = std.json.skip_ws(bytes,at)
+        if at == bytes.len { break }
+        let token = bytes[at]
+        if state is .First && token != ']' {
+            state = .Point
+            continue
+        }
+        if (state is .First || state is .Separator) && token == ']' { state = .Close }
+        else if state is .Separator && token == ',' { state = .Point }
+        else if state is .Close && token == '}' { state = .Done }
+        else { fail Invalid { message:"Unexpected content in or after points" } }
+        at += 1
+    }
+    .None
+}
+
+// Only an unfinished record is carried to the next read. The framer enforces
+// the per-landmark limit even for a singleton spanning many input buffers.
+priv fn stream_report(fd: std.os.Fd, start: u64, folder: str, h: ArchiveRig, mut totals: TrackTotals)
+    -> Vec<Chunk> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let w = BlockWriter {}
+    let frame = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes:.Some(META_LIMIT) })
+    let block = std.bytes.Bytes.with_capacity(262144)
+    let offset = start
+    let state = ReportState.First
+    while std.sys.Fs.read_at(fd,offset,262144,mut block)? > 0 {
+        let bytes = block.view_of()
+        let at: u64 = 0
+        while next_landmark(bytes,mut at,mut frame,mut state,h.views.len())? is .Some(point) {
+            check_landmark(h,mut totals,point)?
+            write_record(mut w,folder,h.sensors.len(),point)?
+        }
+        offset += block.len()
+        block.clear()
+    }
+    require(state is .Done, "Incomplete rig report")?
+    flush_block(mut w,folder)?
+    move w.chunks
+}
+
+/// Read a native section header without materializing its landmark stream.
+pub fn section_header(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let (header,_) = report_prefix(fd)?
+    move header
+}

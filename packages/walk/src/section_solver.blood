@@ -1,0 +1,213 @@
+namespace spatial.walk
+
+priv fn section_dot(a: [f64], b: [f64]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..a.len() { sum += a[i]*b[i] }
+    sum
+}
+
+priv fn section_norm(a: [f64]) -> f64 { section_dot(a,a).sqrt() }
+
+priv fn section_normalize(mut a: [f64]) -> f64 {
+    let n = section_norm(a)
+    if n > 0.0 {
+        let gain = 1.0/n
+        for v in mut a { v *= gain }
+    }
+    n
+}
+
+priv fn section_product(a: SectionLinear, v: [f64], mut u: [f64], beta: f64) {
+    for i in 0..u.len() {
+        let sum = 0.0f64
+        for j in a.offsets[i]..a.offsets[i+1] { sum += a.values[j]*v[a.indices[j]] }
+        u[i] = sum-beta*u[i]
+    }
+}
+
+priv fn section_transpose(a: SectionLinear, u: [f64], mut v: [f64], beta: f64) {
+    for x in mut v { x *= -beta }
+    for i in 0..u.len() {
+        for j in a.offsets[i]..a.offsets[i+1] { v[a.indices[j]] += a.values[j]*u[i] }
+    }
+}
+
+// Damped least-squares direction by LSMR. Keeping the rectangular
+// Jacobian avoids squaring the condition number of a long unanchored
+// chain. This direction only supplies the second trust-region axis.
+priv fn section_direction(a: SectionLinear, n: u64, lambda: f64, backbone: bool) -> Vec<f64> {
+    let u = a.residual.clone()
+    let rhs = section_normalize(mut u)
+    let v = Vec.filled(n,0.0f64)
+    section_transpose(a,u,mut v,0.0)
+    let alpha = section_normalize(mut v)
+    let h = v.clone()
+    let d = Vec.filled(n,0.0f64)
+    let x = Vec.filled(n,0.0f64)
+    let theta = alpha
+    let normal = alpha*rhs
+    let rho = 1.0f64
+    let eta = 1.0f64
+    let cosine = 1.0f64
+    let sine = 0.0f64
+    let power = alpha*alpha
+    let residual = Vec.filled(u.len(),0.0f64)
+    let tol = if backbone { 1e-6f64 } else { 1e-9f64 }
+    let limit = if backbone { std.num.min(n,u.len()) } else { 4*(n/7*7) }
+    for step in 0..limit {
+        section_product(a,v,mut u,alpha)
+        let beta = section_normalize(mut u)
+        if beta > 0.0 {
+            section_transpose(a,u,mut v,beta)
+            alpha = section_normalize(mut v)
+        }
+        // Eliminate the regularizer and the next subdiagonal, then
+        // eliminate the off-diagonal of the transposed triangular factor.
+        let previous = rho*eta
+        let z = (theta*theta+lambda).sqrt()
+        rho = z.hypot(beta)
+        if !(rho > 0.0) { break }
+        let tail = beta/rho*alpha
+        theta = z/rho*alpha
+        let head = cosine*rho
+        let coupling = sine*rho*rho/previous
+        eta = head.hypot(tail)
+        if !(eta > 0.0) { break }
+        cosine = head/eta
+        sine = tail/eta
+        let fraction = cosine*normal/(rho*eta)
+        normal *= -sine
+        for k in 0..n {
+            d[k] = h[k]-coupling*d[k]
+            x[k] += fraction*d[k]
+            h[k] = v[k]-tail/rho*h[k]
+        }
+        power += beta*beta
+        let norm_a = power.sqrt()
+        power += alpha*alpha
+        // The all-zero step bounds the regularized residual. Compute
+        // the actual one only when a convergence test may succeed.
+        if normal.abs() <= tol*norm_a*rhs || beta == 0.0 || alpha == 0.0 {
+            section_product(a,x,mut residual,0.0)
+            let r2 = 0.0f64
+            for i in 0..u.len() {
+                let diff = residual[i]-a.residual[i]
+                r2 += diff*diff
+            }
+            let nx = section_norm(x)
+            let nr = (r2+lambda*nx*nx).sqrt()
+            if normal.abs() <= tol*norm_a*nr || nr <= tol*(rhs+norm_a*nx) || beta == 0.0 || alpha == 0.0 { break }
+        }
+    }
+    move x
+}
+
+priv struct SectionPlane {
+    u: Vec<f64>, v: Vec<f64>
+    a: f64, b: f64, c: f64, slope: f64
+}
+
+priv fn section_plane(linear: SectionLinear, move gradient: Vec<f64>, radius: f64,
+                      backbone: bool) -> SectionPlane {
+    let slope = section_normalize(mut gradient)
+    let left = Vec.filled(linear.residual.len(),0.0f64)
+    let right = Vec.filled(left.len(),0.0f64)
+    section_product(linear,gradient,mut left,0.0)
+    let a = section_dot(left,left)
+    let step = if a > 0.0 { radius.min(slope/a) } else { radius }
+    let lambda = step*(slope-0.5*a*step)/(radius*radius)
+    let v = section_direction(linear,gradient.len(),lambda,backbone)
+    let parallel = section_dot(v,gradient)
+    for i in 0..v.len() { v[i] -= parallel*gradient[i] }
+    if section_normalize(mut v) <= 1e-12*parallel.abs() {
+        for x in mut v { x = 0.0 }
+    }
+    section_product(linear,v,mut right,0.0)
+    SectionPlane {
+        u:move gradient,v:move v,a,b:section_dot(left,right),c:section_dot(right,right),slope
+    }
+}
+
+// In this orthonormal basis the gradient is (slope,0). The norm of the
+// solution of (H + lambda I) p = -g decreases monotonically in lambda.
+priv fn section_step(p: SectionPlane, radius: f64) -> (f64,f64) {
+    if p.c == 0.0 {
+        let t = if p.a > 0.0 { radius.min(p.slope/p.a) } else { radius }
+        return (-t,0.0)
+    }
+    let lo = 0.0f64
+    let hi = p.slope/radius
+    let reg = 0.0f64
+    let u = 0.0f64
+    let v = 0.0f64
+    for iter in 0..60u64 {
+        let a = p.a+reg
+        let c = p.c+reg
+        let det = a*c-p.b*p.b
+        if det > 0.0 {
+            u = -p.slope*c/det
+            v = p.slope*p.b/det
+            let norm = u.hypot(v)
+            if (reg == 0.0 && norm <= radius) || (norm-radius).abs() < 1e-12*radius { break }
+            if norm > radius { lo = reg } else { hi = reg }
+        } else { lo = reg }
+        reg = (lo+hi)*0.5
+    }
+    (u,v)
+}
+
+priv fn section_solve(initial: [spatial.adjust.Similarity], edges: [SectionEdge], fixed: u64,
+                      priors: [SectionPrior]) -> (Vec<spatial.adjust.Similarity>,bool) fails { Invalid } {
+    if initial.len() == 1 { return ([initial[0].clone()],true) }
+    let problem = section_problem(initial,edges,fixed,priors)?
+    let n = problem.size
+    let x = Vec.filled(n,0.0f64)
+    let scale = Vec.filled(n,0.0f64)
+    let radius = 1.0f64
+    let evaluations = 1u64
+    let converged = false
+    while evaluations < 80 && !converged {
+        let linear = section_objective(problem,edges,priors,x,true)
+        require(linear.cost.is_finite(),"Non-finite section residual")?
+        let gradient = Vec.filled(n,0.0f64)
+        section_transpose(linear,linear.residual,mut gradient,0.0)
+        let max_gradient = 0.0f64
+        let power = Vec.filled(n,0.0f64)
+        for j in 0..linear.values.len() {
+            let v = linear.values[j]
+            power[linear.indices[j]] += v*v
+        }
+        for i in 0..n {
+            max_gradient = max_gradient.max(gradient[i].abs())
+            scale[i] = scale[i].max(power[i].sqrt())
+            if scale[i] == 0.0 { scale[i] = 1.0 }
+            gradient[i] /= scale[i]
+        }
+        if max_gradient < 1e-8 { converged = true; break }
+        for j in 0..linear.values.len() { linear.values[j] /= scale[linear.indices[j]] }
+        let plane = section_plane(linear,move gradient,radius,problem.backbone)
+        while evaluations < 80 {
+            let (u,v) = section_step(plane,radius)
+            let predicted = -(u*plane.slope+0.5*(u*u*plane.a+2.0*u*v*plane.b+v*v*plane.c))
+            let trial = Vec.with_capacity<f64>(n)
+            let length = 0.0f64
+            for k in 0..n {
+                let step = (u*plane.u[k]+v*plane.v[k])/scale[k]
+                length += step*step
+                trial.push(x[k]+step)
+            }
+            let result = section_objective(problem,edges,priors,trial,false)
+            evaluations += 1
+            let reduction = linear.cost-result.cost
+            let ratio = if predicted > 0.0 { reduction/predicted } else { 0.0 }
+            let norm = u.hypot(v)
+            if !result.cost.is_finite() || ratio < 0.25 { radius = 0.25*norm }
+            else if ratio > 0.75 && norm > 0.95*radius { radius *= 2.0 }
+            converged = (reduction < 1e-8*linear.cost && ratio > 0.25) ||
+                        length.sqrt() < 1e-8*(1e-8+section_norm(x))
+            if reduction > 0.0 { x = move trial; break }
+            if converged { break }
+        }
+    }
+    (section_nodes(problem,x,!priors.is_empty())?,converged)
+}

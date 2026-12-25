@@ -1,0 +1,135 @@
+namespace bsfm
+
+priv fn loop_slots(p: spatial.walk.Proposal, n: u64, width: u64) -> Vec<u64>
+    fails { spatial.walk.Invalid } {
+    spatial.walk.require(n >= 2*width && p.a < p.b && p.b < n,"Invalid loop endpoints")?
+    let slots = Vec.with_capacity<u64>(2*width)
+    for k in [p.a,p.b] {
+        let first = std.num.min(std.num.max(k,width/2)-width/2,n-width)
+        for i in first..(first+width) { slots.push(i) }
+    }
+    move slots
+}
+
+// An inconclusive check can still use fixed poses. A contradictory
+// independent fit vetoes the entire visit, even if the other half failed.
+priv fn loop_confirm(mut r: Walk, poses: [spatial.geometry.Pose], groups: [Vec<u64>], label: str,
+                     both: bool, mut trial: LoopTrial) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let complete = true
+    for j in 0..groups.len() {
+        let slots = groups[j]
+        let c = walk_candidate(mut r,slots,"$label-check-$j",false,false,true,trial.proposal.swapped)?
+        let result = LoopCheck { slots:slots.clone(),solve:c.info.clone() }
+        if !c.info.accepted {
+            trial.confirmations.push(move result)
+            if !both { return false }
+            complete = false
+            continue
+        }
+        let control = walk_control(c,slots,0)
+        let check = spatial.walk.verify_visit(r.scene,control,r.local,poses,true)
+        let g = check.geometry
+        result.geometry = .Some(g.clone())
+        trial.confirmations.push(move result)
+        if !g.support.is_empty() && g.strict_crossing < 20 {
+            if !both { return false }
+            complete = false
+            continue
+        }
+        spatial.walk.require(g.accepted,"Independent check failed: ${g.reason}")?
+    }
+    complete
+}
+
+priv fn loop_independent(mut r: Walk, poses: [spatial.geometry.Pose], visit: spatial.walk.Control,
+                         check: spatial.walk.Verification, mut trial: LoopTrial) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let short = visit.slots.len() == 16
+    let groups = spatial.walk.confirmation_groups(visit.slots,check.geometry.support,if short { 4 } else { 2 })?
+    let label = "loop-${visit.trial}"
+    let ok = loop_confirm(mut r,poses,groups,label,short,mut trial)?
+    if !ok && short && !check.tracks.is_empty() {
+        let other = spatial.walk.balanced_groups(visit.slots,check.tracks)
+        if !other.is_empty() && other != groups {
+            groups = move other
+            trial.incomplete_checks = std.mem.take(mut trial.confirmations)
+            ok = loop_confirm(mut r,poses,groups,"$label-balanced",true,mut trial)?
+        }
+    }
+    if !ok { return false }
+    let .Some(a) = trial.confirmations[0].geometry else { fail spatial.walk.Invalid { message:"Missing first check" } }
+    let .Some(b) = trial.confirmations[1].geometry else { fail spatial.walk.Invalid { message:"Missing second check" } }
+    trial.agreement = .Some(spatial.walk.corroborate(check.geometry,a,b,groups,poses)?)
+    true
+}
+
+priv fn loop_visual(r: Walk, graph: spatial.walk.Alignment, visit: spatial.walk.Control, mut trial: LoopTrial)
+    -> spatial.walk.Alignment needs { std.sys.Fs } fails { std.json.Bad, spatial.walk.Invalid } {
+    let updated = spatial.walk.align(r.local,r.anchors,r.bridges,.Some(visit.clone()),.None)?
+    let index = graph.controls.len()
+    spatial.walk.require(updated.controls.len() == index+1,"Missing loop constraint")?
+    trial.constraint = .Some(std.json.Cursor.new(updated.evidence).field("constraints")?.index(index)?.decode<std.json.Value>()?)
+    // Two links in overlapping windows can constrain just one arm.
+    let half = visit.slots.len()/2
+    for start in [visit.slots[0],visit.slots[half]] {
+        let seen = for i in updated.controls[index] {
+            let s = r.local[i]
+            if s.start <= start && start+half <= s.start+s.views.len() { break true }
+        } else { false }
+        spatial.walk.require(seen,"Global fit lost a loop visit")?
+    }
+    for i in 0..index {
+        for j in graph.controls[i] {
+            spatial.walk.require(updated.controls[i].contains(j),"Loop displaced an existing graph constraint")?
+        }
+    }
+    let check = spatial.walk.verify_visit(r.scene,visit,r.local,updated.poses,false)
+    spatial.walk.require(check.geometry.accepted,"Adjusted graph disagrees with the independent model")?
+    trial.final_cycle = .Some(move check.geometry)
+    trial.accepted = true
+    trial.reason = "Both visits retained by the section graph"
+    move updated
+}
+
+priv struct LoopBatch {
+    confirmed: Vec<spatial.walk.Control> = [], fixed: Vec<spatial.walk.Control> = []
+}
+
+priv fn loop_collect(mut r: Walk, mut graph: spatial.walk.Alignment, proposals: [spatial.walk.Proposal],
+                     width: u64, mut trials: Vec<LoopTrial>) -> LoopBatch
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let batch = LoopBatch {}
+    for p in proposals {
+        let i = trials.len()
+        let slots = loop_slots(p,graph.poses.len(),width)?
+        let c = walk_candidate(mut r,slots,"loop-$i",false,false,true,p.swapped)?
+        trials.push(LoopTrial { proposal:p.clone(),slots:slots.clone(),solve:c.info.clone() })
+        if !c.info.accepted { continue }
+        let visit = walk_control(c,slots,i)
+        let check = spatial.walk.verify_visit(r.scene,visit,r.local,graph.poses,false)
+        trials[i].geometry = .Some(check.geometry.clone())
+        trials[i].reason = check.geometry.reason.clone()
+        if !check.geometry.accepted { continue }
+        try {
+            if !loop_independent(mut r,graph.poses,visit,check,mut trials[i])? {
+                trials[i].reason = "Insufficient independent confirmation"
+                if width == 8 { batch.fixed.push(move visit) }
+            } else if r.motion.is_some() {
+                trials[i].reason = "Corroborated, awaiting joint fit"
+                batch.confirmed.push(move visit)
+            } else {
+                graph = loop_visual(r,graph,visit,mut trials[i])?
+                r.evidence.graph = graph.evidence.clone()
+                break
+            }
+        } catch {
+            spatial.walk.Invalid { message } => { trials[i].reason = message.clone() },
+            _ => ?,
+        }
+    }
+    move batch
+}

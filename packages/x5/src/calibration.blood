@@ -1,0 +1,149 @@
+namespace spatial.x5
+
+@derive(std.Json)
+priv struct LensProfile {
+    model: str, xi: f64, fx: f64, fy: f64, cx: f64, cy: f64
+    d: Vec<f64>, max_angle_deg: f64, r: Vec<f64>, t: Vec<f64>
+}
+
+priv fn lens_block(values: Vec<str>, start: u64) -> [f64;27] fails { Invalid }
+requires start <= values.len() && values.len()-start >= 27 {
+    let b: [f64;27] = [0.0;27]
+    for i in 0..27u64 {
+        let value = std.num.parse_f64(values[start+i]) catch {
+            std.Malformed { .. } => fail Invalid { message:"Invalid X5 lens parameter" }
+        }
+        require(value.is_finite(), "Nonfinite X5 lens parameter")?
+        b[i] = value
+    }
+    require(b[0] == 2.0 && b[1] > 0.0 && b[2] > 0.0 && b[24] == 10752.0 &&
+            b[25] == 5376.0 && b[26] == 113.0, "Unsupported X5 lens calibration")?
+    b
+}
+
+// Tiny alignment offsets must round consistently with saved rig profiles.
+// The first omitted term on |x| <= 0.1 is bounded by 0.1^13/13! < 2e-23.
+priv fn alignment_sine(x: f64) -> f64 {
+    if x.abs() > 0.1 { return x.sin() }
+    let q = x*x
+    x+x*q*(-1.0/6.0+q*(1.0/120.0+q*(-1.0/5040.0+q*(1.0/362880.0-q/39916800.0))))
+}
+
+// Factory Rz(roll) Rx(yaw) Ry(pitch) transposed, followed by the rear mount.
+// Sensor from rig uses +right, +down, +forward. The rig origin bisects the
+// measured axial pupil spacing in metres. Ignore unverified transverse offsets.
+priv fn lens_pose(b: [f64;27], rear: bool, video: bool, spacing: f64) -> spatial.geometry.Pose {
+    let radians = std.f64.PI/180.0
+    let sign = if video { -1.0f64 } else { 1.0 }
+    let yaw = sign*b[5]*radians
+    let pitch = sign*b[6]*radians
+    let roll = (b[7]-90.0)*radians
+    let x = yaw.cos()
+    let y = pitch.cos()
+    let z = roll.cos()
+    let a = alignment_sine(yaw)
+    let p = alignment_sine(pitch)
+    let c = alignment_sine(roll)
+    let mount = if rear { -1.0f64 } else { 1.0 }
+    let r = spatial.geometry.M3 {
+        x:spatial.geometry.v(mount*(y*z-a*p*c), y*c+a*p*z, -mount*x*p),
+        y:spatial.geometry.v(-mount*x*c, x*z, mount*a),
+        z:spatial.geometry.v(mount*(p*z+a*y*c), p*c-a*y*z, mount*x*y)
+    }
+    let t = spatial.geometry.v(r.x.z,r.y.z,r.z.z).scale(-mount*spacing/2.0)
+    spatial.geometry.Pose { r,t }
+}
+
+priv fn lens_profile(b: [f64;27], rear: bool, video: bool, spacing: f64, size: u64, crop: u64)
+-> LensProfile fails { Invalid } {
+    let side = b[25]
+    let cx = if rear != video { b[3]-side } else { b[3] }
+    require(cx > 0.0 && cx < side && b[4] > 0.0 && b[4] < side, "Invalid X5 principal point")?
+    let pose = lens_pose(b,rear,video,spacing)
+    let r = pose.r
+    let t = pose.t
+    // Pixel centers start at (0.5,0.5). Only focal lengths scale with the sensor crop.
+    let w = size.to_f64()
+    let d: [f64;13] = [0.0;13]
+    for i in 0..13u64 { d[i] = b[i+11] }
+    let mei = spatial.camera.Mei {
+        xi:b[0], fx:b[1]*w/crop.to_f64(), fy:b[2]*w/crop.to_f64(),
+        cx:cx*w/side, cy:b[4]*w/side, d, max_angle:96.0*std.f64.PI/180.0
+    }
+    let sensor = spatial.camera.Sensor {
+        width:size, height:size, lens:.Mei { calibration:mei.clone() }, sensor_from_rig:pose
+    }
+    require(sensor.valid(), "Invalid X5 sensor geometry")?
+    let distortion = Vec.new<f64>()
+    for value in d { distortion.push(value) }
+    LensProfile {
+        model:"mei", xi:mei.xi, fx:mei.fx, fy:mei.fy, cx:mei.cx, cy:mei.cy,
+        d:move distortion, max_angle_deg:96.0,
+        r:[r.x.x,r.x.y,r.x.z,r.y.x,r.y.y,r.y.z,r.z.x,r.z.y,r.z.z], t:[t.x,t.y,t.z]
+    }
+}
+
+priv fn factory_profiles(m: Metadata, video: bool, size: u64) -> Vec<LensProfile> fails { Invalid } {
+    let model = m.blobs.get(2) ?? []
+    require(std.bytes.cmp(model,"Insta360 X5") == .Equal, "Expected camera model Insta360 X5")?
+    require(!m.blobs.contains(68) && (m.integers.get(68) ?? 0) == 0,
+            "Lens guards and dive cases require a separate calibrated profile")?
+    let order = m.integers.get(80) ?? 0
+    require(!m.blobs.contains(80) && (video && order == 1 || !video && order == 0), "Unsupported X5 lens order")?
+    let crop_data = m.blobs.get(27) ?? []
+    let window = fields(crop_data)?
+    let crop = window.integers.get(3) ?? 0
+    require(window.integers.lookup(1) == .Some(5376) && window.integers.lookup(2) == .Some(5376) &&
+            (crop == 5312 || crop == 5376) && window.integers.lookup(4) == .Some(crop) &&
+            (window.integers.get(5) ?? 0) == 0 && (window.integers.get(6) ?? 0) == 0 &&
+            !window.blobs.contains(5) && !window.blobs.contains(6), "Unsupported X5 sensor crop")?
+    require((m.integers.get(111) ?? 0) == 0, "Invalid X5 calibration encoding")?
+    let bytes = m.blobs.get(111) ?? []
+    if bytes.is_empty() { bytes = m.blobs.get(112) ?? [] }
+    require(!bytes.is_empty() && bytes.len() <= 8192, "Missing or invalid X5 calibration")?
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    let values = text.split("_")
+    require(values.len() == 56 && values[0] == "2" && values[55] == "394240", "Expected X5 dual-lens V6 calibration")?
+    let left = lens_block(values,1)?
+    let right = lens_block(values,28)?
+    let spacing = (right[10]-left[10]).abs()
+    require(spacing > 0.0 && spacing < 0.1, "Invalid X5 lens spacing")?
+    // Video streams are reversed relative to the still and the calibration string.
+    [lens_profile(if video { right } else { left },false,video,spacing,size,crop)?,
+     lens_profile(if video { left } else { right },true,video,spacing,size,crop)?]
+}
+
+/// The two calibrated MEI sensors in encoded order, ready for a rig JSON manifest.
+pub fn calibration(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let video = std.text.ascii_lower_str(path).ends_with(".insv")
+    std.json.encode(factory_profiles(metadata(path)?,video,size)?)
+}
+
+/// Inspect the encoded JPEG frame, ignoring Exif orientation and thumbnails.
+pub fn photo_side(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    require(info.kind == .File && info.len >= 2 &&
+            std.bytes.load_u16_be(std.sys.Fs.read_exact_at(fd,0,2)?,0) == 0xffd8, "Expected an INSP JPEG")?
+    let at: u64 = 2
+    for _ in 0..512 {
+        if at >= info.len || at >= 16777216 { break }
+        let h = std.sys.Fs.read_exact_at(fd,at,std.num.min(info.len-at,1024u64))?
+        let i: u64 = 0
+        while i < h.len() && h[i] == 255 { i += 1 }
+        if i == 0 || i+3 > h.len() { break }
+        let marker = h[i]
+        let n = std.bytes.load_u16_be(h,i+1).to_u64()
+        at += i+1+n
+        if n < 2 || at > info.len || marker == 0xda || marker == 0xd9 { break }
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+            if n < 8 || i+8 > h.len() || h[i+3] != 8 { break }
+            let side = std.bytes.load_u16_be(h,i+4).to_u64()
+            let width = std.bytes.load_u16_be(h,i+6).to_u64()
+            if (side == 2976 || side == 5952) && width == side*2 { return side }
+            break
+        }
+    }
+    fail Invalid { message:"Expected a dual-lens 18 or 72 MP X5 JPEG" }
+}

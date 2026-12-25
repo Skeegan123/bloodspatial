@@ -1,0 +1,74 @@
+namespace bsfm
+
+// Retain only the strongest features at the midpoint of each four-frame
+// block. Local matching still sees the full detector output.
+priv struct Keyframe { index: u64, channels: Vec<Channel> }
+
+priv fn keyframe(i: u64, channels: [Channel]) -> Keyframe {
+    let saved: Vec<Channel> = []
+    for c in channels {
+        let n = std.num.min(c.indices.len(),1600u64)
+        saved.push(Channel { features: spatial.vision.feature_prefix(c.features,n), indices: c.indices.slice(0,n) })
+    }
+    Keyframe { index: i, channels: move saved }
+}
+
+// A turn can swap the front and rear lenses between visits. Check every
+// sensor combination, keeping only mutually distinctive descriptor links.
+priv fn revisit_pair(a: Keyframe, b: Keyframe, backend: u32) -> CachedLinks needs { NativeMatcher } {
+    let stats = MatchStats {}
+    let links: Vec<spatial.vision.Link> = []
+    for left in a.channels {
+        for right in b.channels {
+            for l in match_descriptors(left.features,right.features,backend,mut stats) {
+                let x = left.indices[l.a]
+                let y = right.indices[l.b]
+                if x != std.u64.MAX && y != std.u64.MAX { links.push(spatial.vision.Link { a: x, b: y }) }
+            }
+        }
+    }
+    CachedLinks { pair: spatial.sfm.RigPair { a: a.index, b: b.index, links: move links }, stats: move stats }
+}
+
+priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], mut report: RigReport,
+                       backend: u32, mut extra: MatchStats)
+    -> Vec<spatial.sfm.RigPair> needs { std.tasks.Tasks, NativeMatcher } {
+    if keys.is_empty() { return [] }
+    let path: Vec<f64> = [0.0]
+    for i in 0..frames.len() {
+        if !frames[i].registered { return [] }
+        if i != 0 { path.push(path[i-1]+frames[i].pose.center().sub(frames[i-1].pose.center()).norm()) }
+    }
+    let proposals: Vec<spatial.vision.Link> = []
+    // Prefer spatial neighbors after a detour. A straight walk should
+    // generate no searches. Use path distance so scale is irrelevant.
+    for j in 0..keys.len() {
+        let b = keys[j].index
+        let closest = j
+        for _ in 0..2u64 {
+            let best = std.f64.INFINITY
+            let candidate = j
+            for i in 0..j {
+                let a = keys[i].index
+                if b-a < 16 || b-a <= report.pair_window { continue }
+                if i == closest { continue }
+                let distance = frames[b].pose.center().sub(frames[a].pose.center()).norm()
+                if distance*2.0 >= path[b]-path[a] || distance >= best { continue }
+                best = distance
+                candidate = i
+            }
+            if candidate == j { break }
+            proposals.push(spatial.vision.Link { a: candidate, b: j })
+            closest = candidate
+        }
+    }
+    let found = std.tasks.par_map_dynamic(proposals,1) { p => revisit_pair(keys[p.a],keys[p.b],backend) }
+    let pairs: Vec<spatial.sfm.RigPair> = []
+    for result in move found {
+        add_stats(mut extra,result.stats)
+        let p = move result.pair
+        report.pairs.push(RigPairRow { a: p.a, b: p.b, candidates: p.links.len() })
+        pairs.push(move p)
+    }
+    move pairs
+}

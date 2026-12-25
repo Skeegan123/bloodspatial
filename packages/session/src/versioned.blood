@@ -1,0 +1,173 @@
+namespace spatial.session
+
+@derive(std.Json)
+priv struct ProjectIndex { format: str, version: u64, history: Vec<str> }
+
+@derive(std.Json)
+priv struct SolveRow { backend: str = "auto", window: u64 = 5, threads: u64 = 1, detector: str = "default" }
+
+@derive(std.Json)
+priv struct RevisionRow {
+    id: u64, kind: str, previous: Option<str>, parent: Option<u64>, capture: str, constraints: str
+    solution: Option<str> = .None, created_ns: i64 = 0, frame: u64 = 0, settings: Option<SolveRow> = .None
+    registered: Option<u64> = .None, backend: Option<str> = .None, reused: Option<Reuse> = .None
+}
+
+@derive(std.Json)
+priv struct LensRow { id: str, frame: Option<u64>, pts: Option<i64>, time_base: Option<Vec<u64>>, image: str }
+
+@derive(std.Json)
+priv struct CaptureRow { spec: Rig, images: str, hashes: Map<str,str>, lenses: Vec<Vec<LensRow>> }
+
+// The index is replaced atomically and names only immutable records. Reading
+// it needs no lock, so browsing works while a solver owns the project.
+priv fn project_history(root: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let data = spatial.storage.read_file("$root/project.json",4194304)?
+    let index = std.json.decode<ProjectIndex>(text_of(data)?)?
+    need(index.format == "bloodspatial" && index.version == 1,"Unsupported project format")?
+    need(!index.history.is_empty(),"Project has no revisions")?
+    for key in index.history { need(spatial.storage.valid_key(key),"Invalid revision index")? }
+    move index.history
+}
+
+priv fn revision_input(s: Session, id: u64) -> u64 fails { spatial.storage.Invalid } {
+    if find_input(s,id) is .Some(_) { return id }
+    if find_solution(s,id) is .Some(i) { return s.solutions[i].input }
+    fail spatial.storage.Invalid { message:"Unknown revision $id" }
+}
+
+priv fn revision_solution(s: Session, id: u64) -> Option<u64> {
+    if find_solution(s,id).is_some() { return .Some(id) }
+    if find_input(s,id) is .Some(i) { return s.inputs[i].solution }
+    .None
+}
+
+priv fn revision_job(s: Session, row: RevisionRow, input: u64) -> Job {
+    let made = row.created_ns.to_f64()/1000000000.0
+    let job = Job { id:s.jobs.len()+1, status:.Done, stage:"Saved revision ${row.id}", started:made,
+        revision:.Some(row.id), settings:Settings { kind:.Brush, input, frame:row.frame } }
+    if row.kind == "brush" {
+        job.input = .Some(row.id)
+        return move job
+    }
+    let o = row.settings.clone() ?? SolveRow {}
+    job.settings = Settings { kind:.Reconstruct, input, backend:o.backend.clone(), window:o.window,
+                              threads:o.threads, detector:o.detector.clone() }
+    job.solution = .Some(row.id)
+    job.registered = row.registered
+    job.backend = row.backend.clone() ?? ""
+    job.reused = row.reused
+    move job
+}
+
+// A running solve owns its new revision. Attach that row to its job and keep
+// external commits as separate history entries.
+priv fn add_revision(mut s: Session, row: RevisionRow, waiting: Option<u64>) -> bool fails { spatial.storage.Invalid } {
+    let label = ""
+    if row.kind == "import" || row.kind == "insert" || row.kind == "omit" {
+        label = if row.kind == "import" { "Original" } else if row.kind == "insert" { "Added frames #${row.id}" }
+                else { "Omitted frames #${row.id}" }
+        let solution: Option<u64> = if row.solution.is_some() { .Some(row.id) } else { .None }
+        s.inputs.push(Input { id:row.id, label, frame_set:row.id, solution,
+                              capture:row.capture.clone(), constraints:row.constraints.clone() })
+        if row.solution is .Some(key) {
+            s.solutions.push(Solution { id:row.id, label:"Imported run", input:row.id, frame_set:row.id,
+                location:.Archive { root:s.root.clone(), key:key.clone() } })
+        }
+        return false
+    }
+    need(row.kind == "brush" || row.kind == "rig","Unsupported revision ${row.id}")?
+    let .Some(parent) = row.parent else { fail spatial.storage.Invalid { message:"Missing revision parent" } }
+    let input = revision_input(s,parent)?
+    let .Some(at) = find_input(s,input) else { fail spatial.storage.Invalid { message:"Missing revision input" } }
+    let frame_set = s.inputs[at].frame_set
+    need(row.capture == s.inputs[at].capture,"Unexpected frame selection change")?
+    let job = revision_job(s,row,input)
+    if row.kind == "brush" {
+        need(row.solution.is_none(),"Unexpected solution on a mask revision")?
+        let solution = revision_solution(s,parent)
+        s.inputs.push(Input { id:row.id, label:"#${row.id} · Edit mask · Frame ${row.frame}", frame_set, solution,
+                              capture:row.capture.clone(), constraints:row.constraints.clone() })
+    } else {
+        let .Some(key) = row.solution else { fail spatial.storage.Invalid { message:"Reconstruction has no solution" } }
+        need(spatial.storage.valid_key(key) && row.constraints == s.inputs[at].constraints,"Invalid reconstruction revision")?
+        s.solutions.push(Solution { id:row.id, label:"#${row.id} · Full reconstruction", input, frame_set,
+                                    location:.Archive { root:s.root.clone(), key:key.clone() } })
+        if waiting == .Some(parent) && running(s) is .Some(i) {
+            job.id = s.jobs[i].id
+            job.settings = s.jobs[i].settings.clone()
+            job.started = s.jobs[i].started
+            job.elapsed = s.jobs[i].elapsed
+            job.log = s.jobs[i].log.clone()
+            job.progress = s.jobs[i].progress.clone()
+            s.jobs[i] = move job
+            return true
+        }
+    }
+    s.jobs.push(move job)
+    false
+}
+
+priv fn read_history(mut s: Session, waiting: Option<u64>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let history = project_history(s.root)?
+    let known = s.history.len()
+    need(history.len() >= known,"Project history changed outside Studio. Reopen the project.")?
+    for i in 0..known { need(history[i] == s.history[i],"Project history changed outside Studio. Reopen the project.")? }
+    let attached = false
+    for i in known..history.len() {
+        let data = spatial.storage.get_object("${s.root}/records",history[i],".json",spatial.storage.META_LIMIT)?
+        let row = std.json.decode<RevisionRow>(text_of(data)?)?
+        let previous: Option<str> = if i == 0 { .None } else { .Some(history[i-1].clone()) }
+        need(row.id == i && row.previous == previous && row.parent.is_none() == (i == 0) &&
+             (row.parent ?? 0) <= i,"Invalid revision chain")?
+        need(spatial.storage.valid_key(row.capture) && spatial.storage.valid_key(row.constraints),"Invalid revision record")?
+        if add_revision(mut s,row,if attached { .None } else { waiting })? { attached = true }
+        s.history.push(history[i].clone())
+    }
+    attached
+}
+
+priv fn versioned_frames(mut s: Session, input: Input)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let folder = "${s.root}/records"
+    let text = text_of(spatial.storage.get_object(folder,input.capture,".json",spatial.storage.META_LIMIT)?)?
+    let ids = spatial.storage.capture_ids(text)?
+    let cap = std.json.decode<CaptureRow>(text)?
+    let images = spatial.storage.capture_images(s.root,input.capture,cap.images)?
+    let limits = spatial.storage.get_object(folder,input.constraints,".json",spatial.storage.META_LIMIT)?
+    let masks = std.json.decode<Map<str,str>>(text_of(limits)?)?
+    let frames = Vec.with_capacity<Frame>(ids.len())
+    for i in 0..ids.len() {
+        let row = cap.lenses[i]
+        let frame = Frame { name:cap.spec.frames[i].name.clone(), images:[] }
+        for lens in row {
+            need(leaf(lens.image),"Invalid image filename")?
+            let .Some(hash) = cap.hashes.get_view(lens.image) else {
+                fail spatial.storage.Invalid { message:"Missing source image hash" }
+            }
+            need(spatial.storage.valid_key(hash),"Invalid source image hash")?
+            frame.images.push("$images/${lens.image}")
+            frame.hashes.push(hash.to_owned())
+            let clock = Clock { frame:lens.frame, pts:lens.pts }
+            if lens.time_base is .Some(base) {
+                need(base.len() == 2,"Invalid source time base")?
+                clock.num = base[0]
+                clock.den = base[1]
+            }
+            frame.clocks.push(clock)
+            if masks.get_view(lens.id) is .Some(key) {
+                need(spatial.storage.valid_key(key),"Invalid mask digest")?
+                frame.masks.push("${s.root}/masks/$key.png")
+            }
+        }
+        need(frame.masks.is_empty() || frame.masks.len() == row.len(),"Incomplete frame masks")?
+        frames.push(move frame)
+    }
+    s.frames = move frames
+    s.ids = move ids
+    s.width = cap.spec.width
+    s.height = cap.spec.height
+    s.lenses = cap.spec.sensors.len()
+}

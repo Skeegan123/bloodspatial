@@ -1,0 +1,184 @@
+namespace studio
+
+priv fn field_value(a:App,key:str) -> u64 {
+    match key {
+        "frame"=>a.selection+1, "window"=>a.settings.window, "threads"=>a.settings.threads,
+        "first"=>a.settings.first,"last"=>a.settings.last,"overlap"=>a.settings.overlap,
+        _=>a.settings.padding ?? 0,
+    }
+}
+
+priv fn set_value(mut a:App,key:str,n:u64) fails {spatial.storage.Invalid} {
+    need(n<1000000000,"Invalid value")?
+    match key {
+        "frame"=>{need(n>0,"Frame numbers start at one")?;select_frame(mut a,n-1)?},
+        "window"=>{a.settings.window=n},"threads"=>{a.settings.threads=n},
+        "first"=>{a.settings.first=n},"last"=>{a.settings.last=n},
+        "overlap"=>{a.settings.overlap=n},"padding"=>{a.settings.padding=.Some(n)},_=>{},
+    }
+    a.dirty=true
+}
+
+priv fn finish_entry(mut a:App) fails {spatial.storage.Invalid} {
+    let key=std.mem.replace(mut a.screen.entry,"")
+    if key=="" {return}
+    set_value(mut a,key,std.num.parse_u64(a.screen.hover) ?? std.u64.MAX)?
+}
+
+priv fn save_ply(a:App,aligned:bool) -> str needs {Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(complete(a),"Load the full solution before export")?
+    let buf=Vec.filled(4096,0u8)
+    let n=Desktop.save(mut buf)
+    if n==0 {return ""}
+    need(n<=buf.len(),"Path too long")?
+    let path=std.text.from_utf8_slice(buf[0..n]) ?? ""
+    need(std.text.ascii_lower_str(path).ends_with(".ply"),"Choose a new .ply file")?
+    let count=spatial.inspection.export_ply(a.scene[0],path,a.filter,aligned)?
+    "Exported ${number(count)} points"
+}
+
+priv fn activate(mut a:App,mut c:spatial.session.Control,z:Area,shift:bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    a.screen.pop="";a.screen.menu_offset=0
+    a.screen.message=""
+    a.dirty=true
+    let key=z.value
+    match z.op {
+        "" | "block" | "dismiss" => {},
+        "quit-now" => return true,
+        "pop" => {a.screen.pop=key.clone();a.screen.anchor=z.rect},
+        "entry" => {a.screen.entry=key.clone();a.screen.hover="${field_value(a,key)}";a.screen.typing=false},
+        "plus" | "minus" => {set_value(mut a,key,step(field_value(a,key),1000000000,z.op=="plus"))?},
+        "backend" => {a.settings.backend=key.clone()},
+        "detector" => {a.settings.detector=key.clone()},
+        "mode" => {a.settings.mode=key.clone()},
+        "default-padding" => {a.settings.padding=.None},
+        "smaller" | "bigger" => {a.brush=clamp(a.brush*(if z.op=="bigger" {1.25} else {0.8}),1.0,512.0)},
+        "actual" => {
+            a.scale=if a.scale>1.0 {1.0} else {std.num.max(1.1,a.session.width.to_f64()/a.screen.photo.w)}
+            a.photo_dx=0.0;a.photo_dy=0.0
+        },
+        "sources" => {clean(a)?;a.source=true;a.screen.wide=false;a.scale=1.0;a.photo_dx=0.0;a.photo_dy=0.0},
+        "close-photo" => {
+            clean(a)?
+            if a.editing {a.editing=false;a.screen.wide=false}
+            else if a.source {a.source=a.scene.is_empty();a.screen.wide=false}
+            else {a.screen.wide = !a.screen.wide}
+            a.scale=1.0;a.photo_dx=0.0;a.photo_dy=0.0
+        },
+        "save-as" => {let note=save_ply(a,z.id==1)?;banner(mut a,note)},
+        "job-log" => {a.selected_job=if a.selected_job==.Some(z.id) {.None} else {.Some(z.id)}},
+        "refresh" => {let _=spatial.session.refresh(mut a.session)?},
+        "path" | "timeline" => {
+            let n=if z.op=="path" {a.session.frames.len()} else {a.session.frames.len()-1}
+            let i=clamp((a.screen.cursor_x-z.rect.x)/z.rect.w*n.to_f64(),0.0,(n-1).to_f64()).floor().to_u64()
+            change(mut a,mut c,Command {op:if z.op=="path" {"select"} else {"cut"},id:i})?
+        },
+        "select" => {
+            let prior=a.selection
+            select_frame(mut a,z.id)?
+            if shift && a.session.can_repair {
+                a.settings.first=std.num.min(prior,z.id)+1
+                a.settings.last=std.num.max(prior,z.id)+1
+                a.settings.kind=.Repair
+                switch_panel(mut a,"settings")
+            }
+        },
+        _ => change(mut a,mut c,Command {op:z.op.clone(),value:key.clone(),id:z.id})?,
+    }
+    false
+}
+
+priv fn click_scene(mut a:App,x:f64,y:f64,double:bool) fails {spatial.storage.Invalid} {
+    let b=a.screen.view
+    if a.scene.is_empty() || a.source { return }
+    let r=a.scene[0]
+    if double || a.pick {
+        if !complete(a) {return}
+        if a.raster.pick(x,y,10.0) is .Some(i) {
+            if double {a.orbit=spatial.viewport.focus(a.orbit,spatial.viewport.position(r.points[i]));invalidate(mut a)}
+            else {inspect_point(mut a,i)?}
+        }
+    } else if a.cameras {
+        if spatial.viewport.pick_camera(a.orbit,r.cameras,b.w,b.h,x,y,16.0) is .Some(i) {select_frame(mut a,i)?}
+    }
+}
+
+priv fn click_image(mut a:App,x:f64,y:f64) fails {spatial.storage.Invalid} {
+    let b=a.screen.photo
+    if a.pick && complete(a) {
+        let best=100.0
+        let point:Option<u64> = .None
+        for o in a.hits {
+            if o.sensor!=a.lens || !spatial.inspection.visible(a.scene[0].points[o.point],a.filter) {continue}
+            let dx=b.x+b.w*(o.x/a.session.width.to_f64()-a.lens.to_f64())-x
+            let dy=b.y+b.h*o.y/a.session.height.to_f64()-y
+            let d=dx*dx+dy*dy
+            if d<best {best=d;point=.Some(o.point)}
+        }
+        if point is .Some(i) && a.point!=point {inspect_point(mut a,i)?;return}
+    }
+    if !a.source && !a.screen.wide {a.screen.wide=true;a.scale=1.0}
+    else {a.scale=if a.scale>1.0 {1.0} else {std.num.max(1.1,a.session.width.to_f64()/b.w)}}
+    a.photo_dx=0.0;a.photo_dy=0.0
+    a.dirty=true
+}
+
+priv fn paint_drag(mut a:App,x:f64,y:f64,begin:bool) needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let p=a.screen.photo
+    let k=a.session.width.to_f64()/p.w
+    stroke(mut a,(a.screen.last_x-p.x)*k,(a.screen.last_y-p.y)*k,(x-p.x)*k,(y-p.y)*k,a.brush,a.restore,begin)?
+}
+
+priv fn request_close(mut a:App) -> bool {
+    if !busy(a) && !pending(a) {return true}
+    a.screen.pop="quit";a.dirty=true
+    false
+}
+
+priv fn key_event(mut a:App,mut c:spatial.session.Control,code:u64,ch:u64,mods:u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let cmd=mods%8>=2
+    if cmd && ch==113 {return request_close(mut a)}
+    if code==53 {
+        a.dirty=true
+        if a.screen.pop!="" {a.screen.pop=""}
+        else if a.screen.entry!="" {a.screen.entry=""}
+        else if a.editing || a.screen.wide {
+            clean(a)?;a.editing=false;a.screen.wide=false;a.scale=1.0
+        } else if a.screen.focus {change(mut a,mut c,Command {op:"focus"})?}
+        else if a.pick {change(mut a,mut c,Command {op:"pick-mode"})?}
+        else {a.screen.message=""}
+        return false
+    }
+    if !a.screen.pop.is_empty() {return false}
+    if !a.screen.entry.is_empty() {
+        a.dirty=true
+        if code==36 || code==76 || code==48 {finish_entry(mut a)?}
+        else if code==51 {
+            let n=a.screen.hover.len()
+            if n>0 {a.screen.hover=a.screen.hover[0..n-1].clone()}
+            a.screen.typing=true
+        } else if ch>=48 && ch<=57 {
+            if !a.screen.typing {a.screen.hover="";a.screen.typing=true}
+            if a.screen.hover.len()<9 {a.screen.hover.push("${ch-48}")}
+        }
+        return false
+    }
+    if cmd && ch==122 {undo(mut a)?;return false}
+    let photo=a.screen.wide || a.source
+    if code>=123 && code<=126 {
+        if photo || !a.screen.cloud_focus {
+            if code<=124 {select_frame(mut a,step(a.selection,a.session.frames.len(),code==124))?}
+        } else {
+            let dx=if code==123 {-8.0} else if code==124 {8.0} else {0.0}
+            let dy=if code==125 {8.0} else if code==126 {-8.0} else {0.0}
+            move_view(mut a,Command {op:"orbit",dx,dy})
+        }
+    } else if !photo {
+        let op=match ch { 102=>"fit",48=>"reset",122=>"focus",112=>"pick-mode",_=>"" }
+        if op!="" {change(mut a,mut c,Command {op:move op})?}
+        if ch==61 || ch==43 || ch==45 {
+            move_view(mut a,Command {op:"pinch",dy:if ch==45 {-0.1625189295} else {0.1625189295}})
+        }
+    }
+    false
+}

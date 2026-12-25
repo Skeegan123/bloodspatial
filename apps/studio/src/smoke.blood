@@ -1,0 +1,123 @@
+namespace studio
+
+@derive(std.Json)
+priv struct Probe {
+    id:u64, rgb:Vec<u64>, count:u64, strict:bool, first:u64, last:u64, first_sensor:u64, last_sensor:u64
+    x:f64,y:f64,last_x:f64,last_y:f64,lookup_ms:f64
+}
+
+@derive(std.Json)
+priv struct Record {
+    op:str, ms:f64, yaw:f64,pitch:f64,zoom:f64,pan_x:f64,pan_y:f64,visible:u64,selected:u64,lens:u64
+    point:Option<u64>, input:u64,solution:Option<u64>,status:str,mask:bool,strokes:u64,cut:u64
+}
+@derive(std.Json)
+priv struct Report {
+    metadata_ms:f64=0.0,preview_ms:f64=0.0,interactive_ms:f64=0.0,full_ms:f64=0.0,peak_bytes:u64=0
+    poses:u64=0,registered:u64=0,points:u64=0,tracks3:u64=0,strict:u64=0,cells:u64=0,observations:u64=0
+    min_crossing3:Option<u64> = .None,omitted:u64=0,job_counters:Vec<str> = []
+    weakest:Option<u64> = .None,support:Vec<u64> = [],selected:u64=0,input:u64=0,solution:Option<u64> = .None
+    probes:Vec<Probe> = [],events:Vec<Record> = [],visible:u64=0,solutions:u64=0,inputs:u64=0
+}
+
+priv fn measure(a:App,mut out:Report) {
+    out.poses=a.session.frames.len()
+    out.selected=a.selection
+    out.input=a.session.input
+    out.solution=a.session.solution
+    out.solutions=a.session.solutions.len()
+    out.inputs=a.session.inputs.len()
+    out.visible=a.visible
+    if !a.session.jobs.is_empty() {
+        for ctr in a.session.jobs[a.session.jobs.len()-1].progress {
+            out.job_counters.push("${ctr.name} ${ctr.done}/${ctr.total}")
+        }
+    }
+    if !complete(a) {return}
+    let r=a.scene[0]
+    out.registered=a.stats.registered
+    out.tracks3=a.stats.tracks3
+    out.observations=r.observations
+    out.points=r.points.len()
+    out.strict=r.strict
+    out.cells=r.cells
+    out.support=r.crossing3.clone()
+    if a.stats.walk is .Some(walk) {out.omitted=walk.omitted.len()}
+    if !r.crossing3.is_empty() {
+        let minimum=r.crossing3[0]
+        for k in r.crossing3 {minimum=std.num.min(k,minimum)}
+        out.min_crossing3=.Some(minimum)
+    }
+    let weak=lowest(r.crossing3,a.settings.overlap)
+    if !weak.is_empty() {out.weakest=.Some(weak[0])}
+    if r.points.is_empty() {return}
+    for i in [0u64,4095u64,r.points.len()/2,r.points.len()-1] {
+        if i>=r.points.len() {continue}
+        let t=stamp()
+        let hits=spatial.inspection.track(r,i)
+        let ms=elapsed(t)
+        if hits.is_empty() {continue}
+        let p=r.points[i]
+        let c=p.rgba.to_u64()
+        let f=hits[0]; let l=hits[hits.len()-1]
+        out.probes.push(Probe {id:i,rgb:[c%256,(c/256)%256,(c/65536)%256],count:hits.len(),strict:p.strict,
+            first:f.frame,last:l.frame,first_sensor:f.sensor,last_sensor:l.sensor,
+            x:f.x,y:f.y,last_x:l.x,last_y:l.y,lookup_ms:ms})
+    }
+}
+
+priv fn screenshot(a:App,name:str) needs {Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(!name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains("\0"),"Invalid snapshot name")?
+    let path="${a.output}/$name.png"
+    need(!std.sys.Fs.exists(path)?,"Use a unique snapshot name")?
+    capture(path,a.screen.w.to_u32(),a.screen.h.to_u32())?
+}
+
+priv fn smoke(mut a:App,mut c:spatial.session.Control,p:Launch,start:u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let report=Report {}
+    a.output=spatial.storage.absolute(p.smoke)?
+    spatial.storage.check_dir(std.path.parent(a.output) ?? "")?
+    std.sys.Fs.create_dir_mode(a.output,0o700)?
+    report.metadata_ms=elapsed(start)
+    first_cloud(mut a)?
+    report.preview_ms=elapsed(start)
+    load_photo(mut a)?
+    render(mut a)?
+    report.interactive_ms=elapsed(start)
+    let t=stamp()
+    screenshot(a,"preview")?
+    let encode=elapsed(t)
+    load_all(mut a)?
+    report.full_ms=elapsed(start)-encode
+    while fill_strip(mut a) {}
+    render(mut a)?
+    screenshot(a,"studio")?
+    if !p.script.is_empty() {
+        let data=spatial.storage.read_file(spatial.storage.absolute(p.script)?,4194304)?
+        let steps=std.json.decode<Vec<Command>>(data.to_str() ?? "")?
+        for e in steps {
+            let begin=stamp()
+            if e.op!="snapshot" { change(mut a,mut c,e)? }
+            load_all(mut a)?
+            load_photo(mut a)?
+            if e.op=="snapshot" {
+                while fill_strip(mut a) {}
+                a.moving=false; invalidate(mut a)
+            }
+            render(mut a)?
+            let ms=elapsed(begin)
+            if e.op=="snapshot" { screenshot(a,e.name)? }
+            let n=a.session.jobs.len()
+            let o=a.orbit
+            report.events.push(Record {op:e.op.clone(),ms,yaw:o.yaw,pitch:o.pitch,zoom:o.zoom,pan_x:o.pan_x,pan_y:o.pan_y,
+                visible:a.visible,selected:a.selection,lens:a.lens,point:a.point,input:a.session.input,solution:a.session.solution,
+                status:if n==0 {""} else {job_status(a.session.jobs[n-1].status)},mask:a.show_mask,
+                strokes:a.photos.undo.len(),cut:a.cut})
+        }
+    }
+    need(!busy(a),"Script ended with an active job. Add wait or cancel.")?
+    measure(a,mut report)
+    report.peak_bytes=Desktop.peak()
+    std.sys.Fs.write_atomic("${a.output}/report.json",std.json.encode(report))?
+    std.sys.Stdio.eprintln("${report.poses} positions, ${report.points} points  ·  ${a.output}/report.json")
+}

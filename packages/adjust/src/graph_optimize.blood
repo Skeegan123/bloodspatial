@@ -1,0 +1,62 @@
+namespace spatial.adjust
+
+priv fn graph_trial(rig: [RigFrame], reference: [RigFrame], rows: Measurements,
+                    fit: [GraphLandmark], cutoff: f64, change: [GraphDelta],
+                    delta: [spatial.geometry.V3], alpha: f64) -> f64 {
+    let value = 0.0
+    for i in 0..fit.len() {
+        let t = fit[i].track
+        let p = graph_shift(fit[i],change[rows.slots[t.begin]].center,delta[i],alpha)
+        let width = graph_width(p,cutoff)
+        for j in t.begin..t.end { value += graph_loss(graph_project(p,rig[rows.slots[j]],rows,j),width) }
+    }
+    for i in 0..(rig.len()-1) {
+        let r = graph_motion(rig,reference,i)
+        value += graph_motion_dot(r,r)
+    }
+    value
+}
+
+priv fn graph_optimize(mut rig: Vec<RigFrame>, reference: [RigFrame], rows: Measurements,
+                       mut fit: [GraphLandmark], warm: bool, mut report: GraphReport) fails { GraphFailure } {
+    let widths: [f64; 10] = [0.45,0.35,0.25,0.18,0.15,0.13,0.12,0.12,0.12,0.12]
+    let alphas: [f64; 4] = [1.0,0.5,0.25,0.125]
+    let n = rig.len()
+    let count = if warm { 3u64 } else { widths.len() }
+    let final_fit = false
+    for iteration in 0..count {
+        let cutoff = if warm { 0.12 } else { widths[iteration] }
+        let minimum = if iteration < 3 { 8u64 } else { 2u64 }
+        let spacing = if warm { (n+3071)/3072 } else { std.num.max((n+1023)/1024,minimum) }
+        let curve = graph_curve(rig,spacing)
+        let size = curve[n-1].start+curve[n-1].columns.len()
+        let normal = rig_normal(size)
+        let (loss, blocks) = graph_visual(rig,rows,fit,cutoff,curve,mut normal)?
+        let before = loss+graph_prior(rig,reference,curve,mut normal)
+        if !before.is_finite() { fail GraphFailure { reason: "Invalid graph cost" } }
+        for j in 0..size { add_entry(mut normal,j,j,1e-6) }
+        let .Some(solution) = normal_step(move normal) else { fail GraphFailure { reason: "Inaccurate graph linear solve" } }
+        if solution.retried { report.pivot_fallbacks += 1 }
+        report.peak_fill = std.num.max(report.peak_fill,solution.fill)
+        report.max_residual = std.num.max(report.max_residual,solution.residual)
+        let change = [graph_apply(b,solution.x) for b in curve]
+        let delta = [graph_backsub(rig,rows,fit[j],cutoff,blocks[j],change) for j in 0..fit.len()]
+        let keep_going = false
+        for alpha in alphas {
+            let trial = [graph_step(rig[j],change[j],alpha) for j in 0..n]
+            let after = graph_trial(trial,reference,rows,fit,cutoff,change,delta,alpha)
+            if !(after < before) { continue }
+            rig = move trial
+            for j in 0..fit.len() {
+                let shift = change[rows.slots[fit[j].track.begin]].center
+                fit[j] = graph_shift(fit[j],shift,delta[j],alpha)
+            }
+            report.steps.push(GraphStep { cutoff_deg: cutoff, before, after })
+            final_fit = cutoff == 0.12
+            keep_going = !final_fit || before-after >= 1e-5*before
+            break
+        }
+        if !keep_going { break }
+    }
+    if !final_fit { fail GraphFailure { reason: "Graph stalled before final robust fit" } }
+}

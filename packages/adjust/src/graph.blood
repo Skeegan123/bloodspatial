@@ -1,0 +1,204 @@
+namespace spatial.adjust
+
+@derive(std.Json, Copy)
+pub struct GraphStats {
+    pub median: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub loss: f64 = 0.0
+    pub infinite: u64 = 0
+}
+
+@derive(std.Json, Copy)
+pub struct GraphCheck {
+    pub local: GraphStats = GraphStats {}
+    pub remote: GraphStats = GraphStats {}
+}
+
+@derive(std.Json, Copy)
+pub struct GraphStep {
+    pub cutoff_deg: f64
+    pub before: f64
+    pub after: f64
+}
+
+/// Counts precede the holdout split, except observations which counts
+/// fitted rays. A rejection retains evidence through the last finished stage.
+@derive(std.Json)
+pub struct GraphReport {
+    pub accepted: bool = false
+    pub reason: str = ""
+    pub tracks: u64 = 0
+    pub rejected: u64 = 0
+    pub remote: u64 = 0
+    pub local: u64 = 0
+    pub held_out: u64 = 0
+    pub observations: u64 = 0
+    pub before_deg: GraphCheck = GraphCheck {}
+    pub after_deg: GraphCheck = GraphCheck {}
+    pub steps: Vec<GraphStep> = []
+    pub pivot_fallbacks: u64 = 0
+    pub peak_fill: u64 = 0
+    pub max_residual: f64 = 0.0
+    pub max_shift: f64 = 0.0
+    pub max_turn_deg: f64 = 0.0
+    pub max_change: f64 = 0.0
+    pub rotation_deg: f64 = 0.0
+    pub scale_range: Vec<f64> = []
+    pub update_deg: f64 = 0.0
+    pub update_fraction: f64 = 0.0
+}
+
+priv struct GraphFailure { reason: str }
+
+priv fn graph_split(rig: [RigFrame], rows: Measurements, ids: [u64], remote: [bool],
+                    mut report: GraphReport)
+    -> (Vec<GraphLandmark>, Vec<GraphTrack>) fails { GraphFailure } {
+    if ids.is_empty() || ids.len() != rows.slots.len() || remote.is_empty() {
+        fail GraphFailure { reason: "Invalid graph indexing" }
+    }
+    if !rows.valid(rig.len()) { fail GraphFailure { reason: "Invalid calibrated rays" } }
+    let fit: Vec<GraphLandmark> = []
+    let hold: Vec<GraphTrack> = []
+    let end = 0u64
+    for id in 0..remote.len() {
+        let begin = end
+        while end < ids.len() && ids[end] == id { end += 1 }
+        let count = end-begin
+        if count == 0 { fail GraphFailure { reason: "Invalid graph indexing" } }
+        if count < 2 || count > 32 { fail GraphFailure { reason: "Invalid graph track size" } }
+        let track = GraphTrack { begin, end, remote: remote[id] }
+        let p = graph_landmark(rig,rows,track)?
+        let worst = 0.0
+        for j in begin..end { worst = std.num.max(worst,graph_angle(p,rig,rows,j)?) }
+        if worst > 8.0 || (!track.remote && (worst > 1.0 || p.point.z <= 0.0)) {
+            report.rejected += 1
+            continue
+        }
+        // Reserve every seventh good landmark independently per population,
+        // keeping all of its lenses out of the fit.
+        let index = if track.remote { report.remote } else { report.local }
+        if track.remote { report.remote += 1 } else { report.local += 1 }
+        if index%7 == 0 {
+            hold.push(track)
+        } else {
+            fit.push(p)
+            report.observations += count
+        }
+    }
+    if end != ids.len() { fail GraphFailure { reason: "Invalid graph indexing" } }
+    report.tracks = remote.len()
+    if report.remote < 20 || report.local < rig.len() {
+        fail GraphFailure { reason: "Insufficient graph support" }
+    }
+    report.held_out = hold.len()
+    (move fit, move hold)
+}
+
+priv fn graph_stats(rig: [RigFrame], rows: Measurements, tracks: [GraphTrack], remote: bool)
+    -> GraphStats fails { GraphFailure } {
+    let angles: Vec<f64> = []
+    let loss = 0.0
+    let infinite = 0u64
+    for t in tracks {
+        if t.remote != remote { continue }
+        let p = graph_landmark(rig,rows,t)?
+        if p.point.z == 0.0 { infinite += 1 }
+        for j in t.begin..t.end {
+            let a = graph_angle(p,rig,rows,j)?
+            angles.push(a)
+            let scaled = a/0.18
+            loss += (scaled*scaled).log1p()
+        }
+    }
+    GraphStats {
+        median: percentile(angles,0.5), p95: percentile(angles,0.95)
+        infinite, loss: loss/angles.len().to_f64()
+    }
+}
+
+priv fn graph_check(rig: [RigFrame], rows: Measurements, hold: [GraphTrack]) -> GraphCheck fails { GraphFailure } {
+    GraphCheck { local: graph_stats(rig,rows,hold,false)?, remote: graph_stats(rig,rows,hold,true)? }
+}
+
+priv fn graph_accept(rig: [RigFrame], reference: [RigFrame], initial: [RigFrame], span: f64,
+                     warm: bool, mut report: GraphReport) fails { GraphFailure } {
+    let low = rig[0].gain
+    let high = low
+    let degrees = 180.0/std.f64.PI
+    for i in 0..rig.len() {
+        let r = rig[i]
+        if i+1 < rig.len() {
+            let edge = graph_motion(rig,reference,i)
+            report.max_shift = std.num.max(report.max_shift,edge.shift.norm())
+            report.max_turn_deg = std.num.max(report.max_turn_deg,edge.turn.norm()*degrees)
+        }
+        low = std.num.min(low,r.gain)
+        high = std.num.max(high,r.gain)
+        let rotation = spatial.geometry.log_rotation(r.q.mul(reference[i].q.transpose()))
+        report.rotation_deg = std.num.max(report.rotation_deg,rotation.norm()*degrees)
+        report.max_change = std.num.max(report.max_change,r.c.sub(reference[i].c).norm()/span)
+    }
+    report.scale_range = [low, high]
+    let before = report.before_deg
+    let after = report.after_deg
+    if !(after.remote.loss < before.remote.loss && after.remote.median <= 0.25 &&
+         after.local.p95 <= 1.06*before.local.p95+0.003) {
+        fail GraphFailure { reason: "Graph holdout did not improve consistently" }
+    }
+    if !(report.max_change < 0.2 && report.rotation_deg < 10.0 && report.max_shift < 0.025 &&
+         report.max_turn_deg < 0.35 && low > 0.6 && high < 1.6) {
+        fail GraphFailure { reason: "Excessive graph correction" }
+    }
+    if warm {
+        for i in 0..rig.len() {
+            let update = spatial.geometry.log_rotation(rig[i].q.mul(initial[i].q.transpose()))
+            report.update_deg = std.num.max(report.update_deg,update.norm()*degrees)
+            report.update_fraction = std.num.max(report.update_fraction,rig[i].c.sub(initial[i].c).norm()/span)
+        }
+        if !(after.local.loss <= before.local.loss && report.update_deg < 1.0 && report.update_fraction < 0.02) {
+            fail GraphFailure { reason: "Inconsistent refinement of fused tracks" }
+        }
+    }
+}
+
+priv fn graph_fit(poses: [spatial.geometry.Pose], rows: Measurements, ids: [u64], remote: [bool],
+                  measured: [spatial.geometry.Pose], mut report: GraphReport)
+    -> Vec<spatial.geometry.Pose> fails { GraphFailure } {
+    let warm = !measured.is_empty()
+    if warm && measured.len() != poses.len() { fail GraphFailure { reason: "Mismatched motion reference" } }
+    if !valid_poses(poses) || (warm && !valid_poses(measured)) {
+        fail GraphFailure { reason: "Invalid camera poses" }
+    }
+    let initial = rig_frames(poses)
+    let reference = if warm { rig_frames(measured) } else { initial.clone() }
+    let centers = [r.c for r in reference]
+    let median = median_center(centers)
+    let span = 0.0
+    for c in centers { span = std.num.max(span,c.sub(median).norm()) }
+    if !(span > 1e-6 && span.is_finite()) { fail GraphFailure { reason: "Unobservable translation" } }
+    let (fit, hold) = graph_split(initial,rows,ids,remote,mut report)?
+    report.before_deg = graph_check(initial,rows,hold)?
+    let rig = initial.clone()
+    if warm && !graph_restore(mut rig,reference) { fail GraphFailure { reason: "Invalid initial motion scale" } }
+    graph_optimize(mut rig,reference,rows,mut fit,warm,mut report)?
+    report.after_deg = graph_check(rig,rows,hold)?
+    graph_accept(rig,reference,initial,span,warm,mut report)?
+    [if i == 0 { poses[0] } else { rig_pose(rig[i]) } for i in 0..rig.len()]
+}
+
+/// Adjust a world-to-rig trajectory using grouped, zero-based landmark IDs
+/// and one return flag per landmark. Supply the original measured trajectory
+/// to refine fused tracks, or an empty slice on the first fit. Rejection
+/// returns the exact input transforms, including their original translations.
+pub fn graph(poses: [spatial.geometry.Pose], rows: Measurements, ids: [u64], remote: [bool],
+             measured: [spatial.geometry.Pose]) -> (Vec<spatial.geometry.Pose>, GraphReport) {
+    let report = GraphReport {}
+    let result = graph_fit(poses,rows,ids,remote,measured,mut report) catch {
+        GraphFailure { reason } => {
+            report.reason = move reason
+            return ([p for p in poses],move report)
+        }
+    }
+    report.accepted = true
+    (move result,move report)
+}

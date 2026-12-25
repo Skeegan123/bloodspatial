@@ -1,0 +1,97 @@
+namespace bsfm
+
+// Keep the measured flow center, not a nearby detector response. Add
+// other detections outside this footprint so fresh pairs can triangulate.
+priv fn bridge_image(tracking: PreviewMap, current: SlamImage, images: [spatial.vision.FlowImage])
+    -> Option<(SlamImage,Vec<spatial.geometry.Ray>,spatial.sfm.RigPair,u64)> {
+    let out = SlamImage { key:Keyframe { index:current.key.index,channels:[] },features:[],hash:"" }
+    let rays = Vec.new<spatial.geometry.Ray>()
+    let pair = spatial.sfm.RigPair { a:tracking.flow.anchor,b:current.key.index,links:[] }
+    let split = 0u64
+    let w = PREVIEW_SIDE
+    for lens in 0..2u64 {
+        if lens == 1 { split = rays.len() }
+        let pixels = Vec.new<spatial.geometry.Pixel>()
+        let blocked = Vec.filled(w*w,false)
+        let indices = Vec.new<u64>()
+        for p in tracking.flow.points {
+            if p.lens != lens { continue }
+            let q = p.pixel
+            if q.x < 14.0 || q.y < 14.0 || q.x >= w.to_f64()-14.0 || q.y >= w.to_f64()-14.0 { continue }
+            let k = q.y.to_u64()*w+q.x.to_u64()
+            if blocked[k] { continue }
+            for y in 0..5u64 { for x in 0..5u64 { blocked[k-2*w-2+y*w+x] = true } }
+            pair.links.push(spatial.vision.Link { a:p.feature,b:rays.len() })
+            pixels.push(q)
+            indices.push(rays.len())
+            rays.push(p.ray)
+        }
+        for q in current.key.channels[lens].features.pixels {
+            if q.x < 14.0 || q.y < 14.0 || q.x >= w.to_f64()-14.0 || q.y >= w.to_f64()-14.0 { continue }
+            if blocked[q.y.to_u64()*w+q.x.to_u64()] { continue }
+            let .Some(ray) = tracking.sensors[lens].ray(q) else { continue }
+            pixels.push(q)
+            indices.push(rays.len())
+            rays.push(ray)
+        }
+        let features = spatial.vision.describe_flow(images[lens],pixels)?
+        out.key.channels.push(Channel { features:move features,indices:move indices })
+    }
+    if pair.links.len() < 24 { return .None }
+    .Some((move out,move rays,move pair,split))
+}
+
+// Flow uses the measured turn as a search seed. It cannot independently
+// settle a conflict with that turn or replace a verified alternative pose.
+priv fn bridge_eligible(step: spatial.sfm.SlamStep) -> bool {
+    if step.reason == "ambiguous map locations" || step.reason == "turn disagrees with visual pose" ||
+        step.second.is_some() { return false }
+    step.state == "lost" || step.state == "recovered" || (step.state == "tracked" && step.inliers < 72)
+}
+
+priv fn bridge_fit(original: spatial.sfm.SlamStep, fit: spatial.sfm.SlamStep) -> bool {
+    fit.second.is_none() && fit.state == "tracked" && fit.updated >= 24 &&
+        fit.inliers >= 24 && fit.inliers >= original.inliers
+}
+
+// Only a held-out, measured localization in a retained key can be proposed.
+// The augmented map update still has to pass the normal 3D support gates.
+priv fn bridge_update(mut tracking: PreviewMap, mut probe: spatial.sfm.SlamMap,
+                      mut current: SlamImage, mut rays: Vec<spatial.geometry.Ray>, mut split: u64, original: spatial.sfm.SlamStep)
+    -> Option<spatial.sfm.SlamStep> needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } {
+    let (image,measured,flow,boundary) = bridge_image(tracking,current,tracking.flow.images)?
+    let matches = Vec.new<spatial.sfm.RigPair>()
+    for id in probe.references() {
+        for key in tracking.live.keys {
+            if key.key.index != id { continue }
+            let pair = slam_match(key,image,tracking.backend,mut tracking.stats,false)
+            if id == flow.a {
+                // For this reference use only measured optical tracks to
+                // localize. Retain new pairs to triangulate after fitting.
+                let mapped = probe.supported(id)
+                let right = Set.new<u64>()
+                for l in flow.links { let _ = right.insert(l.b) }
+                pair.links.retain { l => !mapped[l.a] && !right.contains(l.b) }
+                for l in flow.links { pair.links.push(l) }
+            }
+            matches.push(move pair)
+        }
+    }
+    let prior = probe.clone()
+    let fit = probe.observe_turn(measured.clone(),matches,0.012,tracking.turn)?
+    if !bridge_fit(original,fit) { return .None }
+    let pose = fit.pose?
+    let tracked = tracking.flow.pose?
+    if spatial.geometry.log_rotation(pose.r.mul(tracked.r.transpose())).norm() > 0.012 { return .None }
+    let points = [spatial.sfm.FlowObservation { feature:p.feature,ray:p.ray } for p in tracking.flow.points]
+    let support = prior.flow_support(flow.a,points,pose,0.012)
+    if support < 24 || 4*support < 3*points.len() { return .None }
+    tracking.flow.evidence = .Some(FlowBridge { source_reason:original.reason.clone(),source_inliers:original.visual_support,
+        source_gyro_error_deg:original.gyro_error_deg,key:flow.a,measured:tracking.flow.measured,held:tracking.flow.held,
+        confirmed:tracking.flow.confirmed,support:points.len(),final_support:support })
+    current = move image
+    rays = move measured
+    split = boundary
+    fit.reason = "verified flow update"
+    .Some(move fit)
+}

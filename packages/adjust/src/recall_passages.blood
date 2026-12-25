@@ -1,0 +1,94 @@
+namespace spatial.adjust
+
+/// Indices address the caller's original measurement list. Withheld
+/// scores use a new fit that saw no training line from this passage.
+@derive(std.Json)
+pub struct ReturnPassage {
+    pub indices: Vec<u64>, pub removed: u64
+    pub original: ReturnScore, pub withheld: ReturnScore
+}
+
+// Single linkage in the two visit times, across both exposure folds.
+// A chain of nearby observations cannot count as separate passages.
+priv fn return_groups(edges: [Crossing], times: [f64]) -> (Vec<u64>,u64) {
+    let labels = Vec.filled(edges.len,edges.len)
+    let count = 0u64
+    for i in 0..edges.len {
+        if labels[i] != edges.len { continue }
+        labels[i] = count
+        let queue: Vec<u64> = [i]
+        let k = 0u64
+        while k < queue.len() {
+            let a = edges[queue[k]].line
+            k += 1
+            for j in 0..edges.len {
+                if labels[j] != edges.len { continue }
+                let b = edges[j].line
+                if (times[a.a]-times[b.a]).abs() <= 12.0 && (times[a.b]-times[b.b]).abs() <= 12.0 {
+                    labels[j] = count
+                    queue.push(j)
+                }
+            }
+        }
+        count += 1
+    }
+    (move labels,count)
+}
+
+priv fn passage_budget(started: u64, mut report: ReturnReport) -> bool {
+    if std.perf.now_ns()-started < report.max_fit_ns { return true }
+    report.status = "revisit fit time budget exhausted"
+    false
+}
+
+priv fn passage_check(poses: [spatial.geometry.Pose], times: [f64], arc: [f64], up: spatial.geometry.V3,
+                      training: [Crossing], checks: [Crossing], started: u64, mut report: ReturnReport) -> bool {
+    let all = [e for e in training]
+    for e in checks { all.push(e) }
+    let (labels,count) = return_groups(all,times)
+    report.passage_count = count
+    if count < 3 { report.status = "insufficient separate passages"; return false }
+    if count > report.max_refits { report.status = "revisit passage budget exhausted"; return false }
+    let pooled = ReturnErrors {}
+    for group in 0..count {
+        if !passage_budget(started,mut report) { return false }
+        let fit = Vec.new<Crossing>()
+        let held = Vec.new<Crossing>()
+        for i in 0..all.len() {
+            if labels[i] == group { held.push(all[i]) }
+            else if i < training.len { fit.push(all[i]) }
+        }
+        if fit.len() < 6 || !separated(poses,fit) {
+            report.status = "insufficient training outside passage"
+            return false
+        }
+        let trial = ReturnReport {}
+        let result = correct_returns(poses,times,arc,up,fit,mut trial)
+        report.refits += 1
+        if !passage_budget(started,mut report) { return false }
+        if result.len() != poses.len || !valid_poses(result) {
+            report.status = "invalid passage refit or inconsistent local motion"
+            return false
+        }
+        let errors = return_errors(result,held)
+        report.passages.push(ReturnPassage { indices:[e.index for e in held],removed:training.len-fit.len(),
+            original:return_score(poses,held),withheld:return_summary(errors) })
+        pooled.miss.append_move(move errors.miss)
+        pooled.angles.append_move(move errors.angles)
+        pooled.cycles.append_move(move errors.cycles)
+        pooled.reversed += errors.reversed
+    }
+    let before = return_score(poses,all)
+    let after = return_summary(pooled)
+    report.pooled_original = .Some(before)
+    report.pooled_withheld = .Some(after)
+    if !passage_budget(started,mut report) { return false }
+    // Pool individual errors, never medians of unequal groups. One bad
+    // passage can still hide in the aggregate, so retain every score.
+    if !(after.line_m < 0.95*before.line_m && after.line_p90_m <= before.line_p90_m &&
+         after.angle_deg < before.angle_deg && after.angle_p90_deg <= before.angle_p90_deg) {
+        report.status = "withheld passage geometry did not improve"
+        return false
+    }
+    true
+}

@@ -1,0 +1,266 @@
+namespace spatial.session
+
+/// Ask the executable which compute devices pass its own checks.
+pub fn probe_devices(binary: str) -> Option<Devices> needs { std.sys.Process } {
+    let cmd = std.sys.command(binary)
+    cmd.args = ["--devices"]
+    std.sys.timeout(mut cmd,10000000000)
+    try {
+        let result = std.sys.run_bytes(cmd,65536)?
+        if result.status != .Code(0) || result.truncated { return .None }
+        let d = std.json.decode_bytes<Devices>(result.stdout)?
+        let ready = d.preferred == "cpu" || (d.preferred == "metal" && d.metal) || (d.preferred == "vulkan" && d.vulkan)
+        if d.cpu && ready { .Some(move d) } else { .None }
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => .None }
+}
+
+priv fn last_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len()-1].clone()
+}
+
+priv fn solver_path(path: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let binary = if path.is_empty() { "${std.path.parent(std.sys.Process.self_path()?) ?? ""}/bsfm" } else { path.clone() }
+    binary = spatial.storage.absolute(binary)?
+    let info = std.sys.Fs.stat(binary)?
+    need(info.kind == .File && info.mode%2+(info.mode/8)%2+(info.mode/64)%2 > 0,"Select an executable bsfm binary")?
+    move binary
+}
+
+/// Open or create a project. Versioned projects are locked only while a mask
+/// or solve is being written. A legacy project stays locked until close.
+pub fn open(o: Options) -> (Session,Control)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let root = spatial.storage.absolute(o.root)?
+    let binary = solver_path(o.binary)?
+    let versioned = std.sys.Fs.exists("$root/project.json")?
+    need(!versioned || (o.rig.is_empty() && o.frames.is_empty() && o.run.is_empty() && o.left.is_empty() &&
+         o.right.is_empty() && o.cache.is_empty()),"A versioned project already contains its rig, runs and cache")?
+    let threads = std.num.min(64u64,std.os.cpu_count())
+    let devices = probe_devices(binary)
+    let name = if o.name.is_empty() { last_name(root) } else { o.name.clone() }
+    let s = Session { format:if versioned { .Versioned } else { .Legacy }, root:move root, name:move name, binary:move binary,
+        width:0, height:0, lenses:0, frames:[], devices:move devices, max_threads:threads,
+        gap:Gap { first:0,last:0,overlap:3 } }
+    if versioned {
+        spatial.storage.check_dir(s.root)?
+        let c = open_versioned(mut s,o)?
+        return (move s,move c)
+    }
+    need(o.revision.is_none(),"Use --revision with a versioned project")?
+    let c = open_legacy(mut s,o)?
+    (move s,move c)
+}
+
+priv fn open_versioned(mut s: Session, o: Options) -> Control
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let _ = read_history(mut s,.None)?
+    select_revision(mut s,o.revision ?? (s.history.len()-1))?
+    s.gap = legacy_gap(s.frames.len(),"","","")?
+    Control { lock:.None, child:.None, work:Work { line:std.bytes.Bytes.new() }, scratch:"" }
+}
+
+priv fn saved_paths(root: str) -> Option<SavedPaths>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if !std.sys.Fs.exists("$root/studio.json")? { return .None }
+    let data = spatial.storage.read_file("$root/studio.json",33554432)?
+    if std.json.Cursor.new(data).opt_field("paths")? is .Some(paths) { return .Some(paths.decode<SavedPaths>()?) }
+    .None
+}
+
+priv fn legacy_paths(mut s: Session, o: Options)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    need(o.rig.is_empty() == o.frames.is_empty(),"Give the rig and frames together")?
+    let paths = SavedPaths { rig:o.rig.clone(), images:o.frames.clone(), run:o.run.clone(), left:o.left.clone(),
+                             right:o.right.clone(), cache:o.cache.clone() }
+    if o.rig.is_empty() {
+        let .Some(saved) = saved_paths(s.root)? else {
+            fail spatial.storage.Invalid { message:"Open a versioned project, or give the rig and frames of a legacy project" }
+        }
+        paths.rig = move saved.rig
+        paths.images = move saved.images
+        if paths.run.is_empty() { paths.run = move saved.run }
+        if paths.left.is_empty() { paths.left = move saved.left }
+        if paths.right.is_empty() { paths.right = move saved.right }
+        if paths.cache.is_empty() { paths.cache = move saved.cache }
+    }
+    s.rig_path = full_path(paths.rig)?
+    s.images = full_path(paths.images)?
+    s.initial = full_path(paths.run)?
+    s.left = full_path(paths.left)?
+    s.right = full_path(paths.right)?
+    s.cache = if paths.cache.is_empty() { "${s.root}/cache" } else { full_path(paths.cache)? }
+    for input in [s.images.clone(),s.initial.clone(),s.left.clone(),s.right.clone()] {
+        if input.is_empty() { continue }
+        need(!overlaps(s.root,input) && !overlaps(s.cache,input),
+             "Keep project, cache, input images and saved runs separate")?
+    }
+    need(s.cache == "${s.root}/cache" || !overlaps(s.cache,s.root),"Use the default cache or a separate directory")?
+}
+
+priv fn open_legacy(mut s: Session, o: Options) -> Control
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    legacy_paths(mut s,o)?
+    s.rig = text_of(spatial.storage.read_file(s.rig_path,4194304)?)?
+    let source = fingerprint(s.rig,s.images)?
+    let rig = std.json.decode<Rig>(s.rig)?
+    if !s.initial.is_empty() {
+        let h = read_header(s.initial)?
+        need(same_shots(view_shots(h),rig.frames,true) && same_cameras(h,rig),
+             "Initial run must match calibration, frames and masks in order")?
+    }
+    s.width = rig.width
+    s.height = rig.height
+    s.lenses = rig.sensors.len()
+    s.gap = legacy_gap(rig.frames.len(),s.initial,s.left,s.right)?
+    s.can_repair = rig.frames.len() >= 7 && !rig.raw_tracks
+    let png = true
+    for f in rig.frames { for name in f.images { png = png && std.text.ascii_lower_str(name).ends_with(".png") } }
+    let x5 = true
+    for lens in rig.sensors { x5 = x5 && lens.model == "mei" && lens.r.len() == 9 }
+    if png && rig.layout == "separate" && s.lenses == 2 && s.width == s.height && s.height >= 256 && s.height <= 3840 {
+        for mode in o.mask_modes { if mode != "x5" || x5 { s.mask_modes.push(mode.clone()) } }
+    }
+    s.inputs.push(Input { id:0, label:"Original", fingerprint:move source })
+    if !s.initial.is_empty() {
+        s.inputs[0].solution = .Some(0)
+        s.solutions.push(Solution { id:0, label:s.name.clone(), input:0, location:.Run { path:s.initial.clone() } })
+    }
+    spatial.storage.make_parents(s.root)?
+    let lock = spatial.storage.walk_lock(s.root)?
+    {
+        errdefer std.sys.close_quiet(move lock)
+        load_index(mut s,o)?
+    }
+    Control { lock:.Some(move lock), child:.None, work:Work { line:std.bytes.Bytes.new() }, scratch:"" }
+}
+
+priv fn load_index(mut s: Session, o: Options)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let path = "${s.root}/studio.json"
+    if std.sys.Fs.exists(path)? {
+        let data = spatial.storage.read_file(path,33554432)?
+        let index = std.json.Cursor.new(data)
+        need(index.field("version")?.as_u64()? == 1 && index.field("source")?.as_str()? == s.inputs[0].fingerprint,
+             "Source changed or incompatible project. Use a new project directory.")?
+        if o.name.is_empty() { s.name = index.str_or("name",s.name)? }
+        read_jobs(mut s,index)?
+    } else {
+        need(std.sys.Fs.list(s.root)?.is_empty(),"Select an empty directory or a Studio project")?
+    }
+    let characters: u64 = 0
+    for _ in s.name.chars() { characters += 1 }
+    need(characters > 0 && characters <= 160,"Project name is too long")?
+    if !s.solutions.is_empty() {
+        let id = s.solutions[s.solutions.len()-1].id
+        open_solution(mut s,id)?
+    } else {
+        let id = s.inputs[s.inputs.len()-1].id
+        use_input(mut s,id)?
+    }
+    save_index(s)?
+}
+
+/// Switch frames and masks. Keep the shown result unless it belongs to a
+/// different frame selection.
+pub fn use_input(mut s: Session, id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(i) = find_input(s,id) else { fail spatial.storage.Invalid { message:"No such input" } }
+    if s.format is .Versioned {
+        let input = s.inputs[i].clone()
+        versioned_frames(mut s,input)?
+    } else { legacy_frames(mut s,id)? }
+    let keep = if s.solution is .Some(current) {
+        find_solution(s,current) is .Some(j) && s.solutions[j].frame_set == s.inputs[i].frame_set
+    } else { false }
+    if !keep { s.solution = s.inputs[i].solution }
+    s.input = id
+}
+
+/// Show a saved result together with the masks it used.
+pub fn open_solution(mut s: Session, id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(i) = find_solution(s,id) else { fail spatial.storage.Invalid { message:"No such result" } }
+    let input = s.solutions[i].input
+    use_input(mut s,input)?
+    s.solution = .Some(id)
+}
+
+/// Open a durable revision. A mask edit shows the nearest earlier solution on
+/// its own branch, never a later or unrelated result.
+pub fn select_revision(mut s: Session, id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    need(s.format is .Versioned,"Open a versioned project to select a revision")?
+    let input = revision_input(s,id)?
+    let solution = revision_solution(s,id)
+    use_input(mut s,input)?
+    s.solution = solution
+}
+
+/// Notice revisions saved by another process. Returns whether any appeared.
+pub fn refresh(mut s: Session) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if s.format is .Legacy || running(s).is_some() { return false }
+    let before = s.history.len()
+    let _ = read_history(mut s,.None)?
+    s.history.len() != before
+}
+
+priv fn media(s: Session, path: str, key: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let data = spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?
+    need(s.format is .Legacy || spatial.storage.digest(data) == key,"Image or mask changed on disk")?
+    move data
+}
+
+/// Encoded bytes for s.frames[frame].images[image], checked in versioned projects.
+pub fn read_photo(s: Session, frame: u64, image: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    need(frame < s.frames.len() && image < s.frames[frame].images.len(),"Unknown frame or lens")?
+    let f = s.frames[frame]
+    media(s,f.images[image],if f.hashes.is_empty() { "" } else { f.hashes[image].clone() })?
+}
+
+/// One grayscale byte per lens pixel. White retains a pixel.
+pub fn read_mask(s: Session, frame: u64, lens: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    need(frame < s.frames.len() && lens < s.lenses,"Unknown frame or lens")?
+    let f = s.frames[frame]
+    if f.masks.is_empty() { return Vec.filled(s.width*s.height,255u8) }
+    let path = f.masks[lens]
+    let key = if s.format is .Versioned { path[path.len()-68..path.len()-4].clone() } else { "" }
+    spatial.storage.mask_pixels(media(s,path,key)?,s.width,s.height)?
+}
+
+/// Form values that continue the shown result, or the latest repair of this input.
+pub fn suggested(s: Session, kind: Kind) -> Settings {
+    let o = defaults(s,kind)
+    if kind != .Reconstruct && kind != .Repair { return move o }
+    if s.solution is .Some(id) {
+        for job in s.jobs {
+            if job.solution != .Some(id) { continue }
+            let old = job.settings
+            o.window = old.window
+            o.threads = std.num.min(std.num.max(old.threads,1u64),s.max_threads)
+            o.backend = old.backend.clone()
+            o.detector = old.detector.clone()
+            o.reuse = old.reuse
+        }
+    }
+    let source: Option<u64> = .None
+    for i in 0..s.jobs.len() {
+        let job = s.jobs[i]
+        if job.settings.kind != .Repair || job.solution.is_none() { continue }
+        if job.solution == s.solution { source = .Some(i); break }
+        if s.left.is_empty() && s.right.is_empty() && job.settings.input == s.input { source = .Some(i) }
+    }
+    if source is .Some(i) {
+        let old = s.jobs[i].settings
+        o.first = old.first
+        o.last = old.last
+        o.overlap = old.overlap
+    }
+    move o
+}

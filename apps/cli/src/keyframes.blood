@@ -1,0 +1,252 @@
+namespace bsfm
+
+// One low-resolution paired observation. Source numbers, including
+// references, are display indices, never indices into a filtered array.
+@derive(std.Json)
+priv struct Preview {
+    bridge: Option<FlowBridge> = .None, second: Option<spatial.sfm.SecondTrial> = .None
+    gyro_error_deg: Option<f64> = .None, gyro_used: bool = false, reconditioned: bool = false, map_units: Option<f64> = .None
+    visual_r: Vec<f64> = [], visual_t: Vec<f64> = []
+    candidate: bool = true, mapping: bool = true, held: u64 = 0, confirmed: u64 = 0
+    frame: u64, lenses: Vec<std.json.Value> = [], state: str = "waiting", reason: str = ""
+    submap: Option<u64> = .None, added: u64 = 0, updated: u64 = 0, active: u64 = 0
+    span: Option<u64> = .None, direct: Option<DirectTurn> = .None
+    checks: Vec<SlamCheck> = []
+    r: Vec<f64> = [], t: Vec<f64> = [], reference: Option<u64> = .None
+    features: u64 = 0, inliers: u64 = 0, common: u64 = 0, parallax: f64 = 0.0
+    bridge_front: u64 = 0, bridge_rear: u64 = 0, bridge_parallax: f64 = 0.0
+    turn_deg: Option<f64> = .None, key: bool = false, revisit: bool = false
+    keep: bool = true, decision: str = "", reliable: bool = false
+}
+
+@derive(std.Json)
+priv struct DirectTurn {
+    from: u64, r: Vec<f64>, candidates: u64, fitted: u64, held: u64, confirmed: u64
+    front: u64, rear: u64, parallax: f64
+}
+
+@derive(std.Json)
+priv struct RoutePose {
+    frame: u64, r: Vec<f64>, span: Option<u64> = .None, direct: Option<DirectTurn> = .None
+}
+
+@derive(std.Json)
+priv struct FlowBridge {
+    source_reason: str, source_inliers: u64, source_gyro_error_deg: Option<f64>
+    key: u64, measured: u64, held: u64, confirmed: u64, support: u64, final_support: u64
+}
+
+@derive(std.Json)
+priv struct MetricPose { r: Vec<f64>, t: Vec<f64> }
+
+@derive(std.Json)
+priv struct MetricSpan {
+    first: u64, last: u64, poses: Vec<MetricPose>, ramps: Vec<spatial.adjust.ScaleRamp>
+}
+
+@derive(std.Json)
+priv struct PreviewSubmap {
+    metric_spans: Vec<MetricSpan> = []
+    min_scale: Option<f64> = .None, max_scale: Option<f64> = .None, largest_scale_change: Option<f64> = .None
+    ramps: Vec<spatial.adjust.ScaleRamp> = []
+    scale_source: str = "local"
+    anchor: u64, bootstrap: u64, poses: u64 = 0, calibration_units_per_unit: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct Selection {
+    post_bootstrap_missing: u64 = 0, longest_flow_update_run: u64 = 0, peak_gyro_error_deg: Option<f64> = .None
+    solver_input: str = "relative rotation only"
+    scale_checks: u64 = 0, scale_windows: Vec<MotionScale> = []
+    track_step: u64 = 1, start: u64 = 0, spool: bool = false, gyro_prediction: bool = false
+    candidates: u64 = 0, mapping_views: u64 = 0, tracking_keys: u64 = 0, longest_span: u64 = 0
+    flow_poses: u64 = 0, losses: u64 = 0, recoveries: u64 = 0, flow_updates: u64 = 0
+    spans: u64 = 0, continuous: bool = false
+    direct_pairs: u64 = 0, poses: u64 = 0, reliable_poses: u64 = 0, submaps: Vec<PreviewSubmap> = []
+    tracking: str = "insufficient visual support", guidance: str = "not solved"
+    version: u64 = 2, status: str = "preview", source: str = "", binary_sha256: str = ""
+    step: u64 = 0, side: u64 = 0, backend: str = "", decoder: str = "", calibration_sha256: str = ""
+    anchor: Option<u64> = .None, calibration_units_per_unit: Option<f64> = .None
+    single_decode: bool = false, decode_fallback: str = "", encode_s: f64 = 0.0, peak_raw_bytes: u64 = 0
+    tracking_s: f64 = 0.0, mask_s: f64 = 0.0, mask_workers: u64 = 0, mask_batches: u64 = 0
+    early_pairs: u64 = 0, decode_s: f64 = 0.0, preview_s: f64 = 0.0, gpu_pairs: u64 = 0, gpu_fallbacks: u64 = 0
+    views: Vec<Preview> = [], selected: Vec<u64> = [], fallback: str = ""
+    attempts: Vec<RouteAttempt> = []
+}
+
+@derive(std.Json)
+priv struct RouteAttempt {
+    frames: Vec<u64>, status: str = "incomplete", unguided_sections: u64 = 0, sections: Vec<RouteUse> = []
+}
+
+@derive(std.Json)
+priv struct RouteUse {
+    sha256: str, frames: Vec<u64>, attempted: u64 = 0, seeded: Vec<u64> = []
+    pairs: u64 = 0, direct: Vec<u64> = []
+}
+
+priv fn preview_angle(a: [f64], b: [f64]) -> f64 {
+    let trace = 0.0
+    for i in 0..9u64 { trace += a[i]*b[i] }
+    std.num.clamp((trace-1.0)*0.5,-1.0,1.0).acos()*180.0/std.f64.PI
+}
+
+// Omit only with direct, two-hemisphere 3D support between the views
+// either side of the candidate. Modest rotation costs little on a sphere.
+// Protect the shoulders of uncertain intervals. Never skip two consecutive
+// candidates, even if an entire interval looks stationary.
+priv fn choose_frames(mut plan: Selection, first: u64) {
+    let n = plan.views.len()
+    plan.candidates = n
+    let confident = 0u64
+    for i in first..n {
+        let v = plan.views[i]
+        let ok = v.state == "tracked" && v.span.is_some() && v.submap.is_some() && v.r.len() == 9 && v.inliers >= 40 &&
+                 v.common >= 28 && v.inliers*8 >= v.features
+        let angle: Option<f64> = if i > 0 && v.span.is_some() && v.span == plan.views[i-1].span && plan.views[i-1].r.len() == 9 && v.r.len() == 9 {
+            .Some(preview_angle(plan.views[i-1].r,v.r))
+        } else { Option<f64>.None }
+        plan.views[i].reliable = ok
+        if ok { confident += 1 }
+        plan.views[i].turn_deg = angle
+    }
+    let weak = confident < 5 || confident*2 < n-first
+    if weak {
+        if first == 0 { plan.fallback = "insufficient visual support" }
+        for j in first..n { plan.views[j].reliable = false }
+    } else { plan.fallback = "" }
+    // Reset accumulated motion at each retained adjacent pair. Keep a short
+    // baseline before accumulated rotation exceeds 24 degrees or after four
+    // nominal steps, even in a straight, highly textured corridor.
+    let last_dense = plan.views[first].frame
+    let turn = 0.0
+    for i in first..n {
+        let v = plan.views[i]
+        turn += v.turn_deg ?? 0.0
+        let bridge = v.bridge_front+v.bridge_rear
+        let decision = if i == 0 || i+1 == n { "endpoint" }
+            else if weak { "full grid" }
+            else if i < first+3 || i+3 >= n { "boundary" }
+            else if v.span != plan.views[i-1].span || v.span != plan.views[i+1].span { "transition" }
+            else if !v.reliable || !plan.views[i-1].reliable || !plan.views[i+1].reliable { "uncertain" }
+            else if v.revisit || plan.views[i-1].revisit || plan.views[i+1].revisit { "return" }
+            else if (v.turn_deg ?? 180.0)+(plan.views[i+1].turn_deg ?? 180.0) > 20.0 { "turn" }
+            else if bridge < 90 || bridge*10 < v.features || v.bridge_front < 20 || v.bridge_rear < 20 { "overlap" }
+            else if v.bridge_parallax > 0.085 { "baseline" }
+            else if plan.views[i+1].frame-plan.views[i-1].frame > 2*plan.step { "spacing" }
+            else if !plan.views[i-1].keep { "coverage" }
+            else if turn+(plan.views[i+1].turn_deg ?? 180.0) > 24.0 || v.frame-last_dense >= 4*plan.step { "short baseline" }
+            else { "redundant" }
+        if decision == "redundant" {
+            plan.views[i].keep = false
+        } else {
+            if i == first || plan.views[i-1].keep { last_dense = v.frame; turn = 0.0 }
+            plan.selected.push(v.frame)
+        }
+        plan.views[i].decision = decision
+    }
+}
+
+// Retries may contain new exposures. Associate only exact frame numbers.
+// The unguided solver handles inserted positions and uncertain poses.
+priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
+    if !plan.fallback.is_empty() && plan.direct_pairs == 0 { return [] }
+    let rows: Vec<RoutePose> = []
+    let i = 0u64
+    for id in ids {
+        while i < plan.views.len() && plan.views[i].frame < id { i += 1 }
+        let row = RoutePose { frame:id,r:[] }
+        if i < plan.views.len() && plan.views[i].frame == id {
+            let v = plan.views[i]
+            row.span = v.span
+            if v.reliable { row.r = v.r.clone() }
+            if v.direct is .Some(d) {
+                if !rows.is_empty() && rows[rows.len()-1].frame == d.from { row.direct = .Some(d.clone()) }
+            }
+        }
+        rows.push(move row)
+    }
+    move rows
+}
+
+// A section can start in the middle of a preview span. Drop the incoming
+// edge and any edge spanning an inserted, omitted or nonconsecutive row.
+priv fn section_route(route: [RoutePose], slots: [u64]) -> str {
+    let rows = Vec.new<RoutePose>()
+    let evidence = false
+    let seen = Set.new<u64>()
+    for i in slots {
+        let row = route[i].clone()
+        if row.direct is .Some(d) {
+            if rows.is_empty() || rows[rows.len()-1].frame != d.from { row.direct = .None }
+            else { evidence = true }
+        }
+        if !row.r.is_empty() && row.span is .Some(span) {
+            if !seen.insert(span) { evidence = true }
+        }
+        rows.push(move row)
+    }
+    if evidence { std.json.encode(rows) } else { "" }
+}
+
+priv fn route_status(mut run: WalkRun, status: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !run.report.keyframes || run.selection.views.is_empty() { return }
+    run.selection.status = status.clone()
+    if status == "accepted" {
+        let attempt = run.selection.attempts[run.selection.attempts.len()-1]
+        for section in attempt.sections {
+            run.report.seeded_pairs += section.seeded.len()
+            run.report.direct_pairs += section.direct.len()
+        }
+        run.selection.guidance = if run.report.seeded_pairs > 0 { "verified rotations" }
+            else if run.selection.selected.len() == run.selection.candidates { "dense fallback" }
+            else { "selection only" }
+        run.report.guidance = run.selection.guidance.clone()
+    }
+    let n = run.selection.attempts.len()
+    if n > 0 && run.selection.attempts[n-1].status == "incomplete" {
+        run.selection.attempts[n-1].status = status.clone()
+    }
+    std.sys.Fs.write_atomic("${run.dest}/keyframes.json",std.json.encode(run.selection))?
+}
+
+@derive(std.Json)
+priv struct RouteHeader { slam_route: Option<RouteUse> = .None }
+
+priv fn route_usage(mut plan: Selection, i: u64, header: str) fails { std.json.Bad } {
+    let h = std.json.decode<RouteHeader>(header)?
+    if h.slam_route is .Some(use) { plan.attempts[i].sections.push(move use) }
+    else { plan.attempts[i].unguided_sections += 1 }
+}
+
+priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
+                     mut priors: Vec<spatial.sfm.RoutePrior>, mut log: RouteUse) -> bool {
+    if rows.len() != frames.len || rows.len() > 256 { return false }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if (i > 0 && row.frame <= rows[i-1].frame) || row.frame >= 100000000 ||
+           frames[i].name != spatial.storage.video_name(row.frame) { return false }
+        if row.span is .Some(id) { if id > row.frame { return false } }
+        let prior = spatial.sfm.RoutePrior { span:row.span }
+        if row.direct is .Some(d) {
+            if i == 0 || rows[i-1].frame != d.from || row.span.is_none() ||
+               (rows[i-1].span != row.span && (rows[i-1].span.is_some() || row.span != .Some(row.frame))) ||
+               d.candidates < 64 || d.candidates > spatial.sfm.SLAM_RAYS ||
+               d.held > d.candidates || d.confirmed > d.held || d.fitted > d.candidates-d.held ||
+               d.front < 12 || d.rear < 12 || d.front > d.candidates || d.rear > d.candidates ||
+               d.front+d.rear != d.fitted+d.confirmed || d.fitted < 32 || d.confirmed < 12 ||
+               2*d.fitted < d.candidates-d.held || 2*d.confirmed < d.held || !(d.parallax >= 0.024) { return false }
+            let .Some(p) = fusion_pose(d.r,[0.0,0.0,0.0]) else { return false }
+            prior.previous = .Some(p.r)
+        }
+        if !row.r.is_empty() {
+            if row.span.is_none() { return false }
+            let .Some(pose) = fusion_pose(row.r,[0.0,0.0,0.0]) else { return false }
+            prior.r = .Some(pose.r)
+        }
+        priors.push(move prior)
+        log.frames.push(row.frame)
+    }
+    log.sha256 = spatial.storage.digest(std.json.encode(rows))
+    true
+}

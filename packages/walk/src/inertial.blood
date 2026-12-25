@@ -1,0 +1,119 @@
+namespace spatial.walk
+
+/// Owned for one solve only. Reuse rays across loop trials while recomputing
+/// triangulations and holdouts independently at every new camera estimate.
+pub struct InertialSample {
+    rows: spatial.adjust.Measurements
+    points: u64
+    duplicates: u64
+}
+
+pub struct Adjustment {
+    pub accepted: bool
+    pub metres_per_unit: Option<f64> = .None
+    pub poses: Vec<spatial.geometry.Pose>
+    pub evidence: str
+    pub before: Vec<spatial.adjust.SensorReturn>
+    pub after: Vec<spatial.adjust.SensorReturn>
+}
+
+@derive(Copy)
+priv struct SampleRay {
+    slot: u64, sensor: u64, id: u64, x: f64, y: f64
+}
+
+priv struct SampleBucket {
+    count: u64, rays: [SampleRay;3]
+}
+
+priv fn sample_ray(part: Section, p: Observation) -> SampleRay fails { Invalid } {
+    require(p.i < part.views.len() && p.sensor < 2 && p.feature < 4294967296 &&
+            p.error_deg.is_finite() && p.error_deg >= 0.0,"Invalid section measurement")?
+    SampleRay { slot:part.start+p.i,sensor:p.sensor,id:p.feature,x:p.x,y:p.y }
+}
+
+// First, middle and last preserve a short bounded track while retaining
+// the measured parallax. Replacing a bucket must preserve encounter order
+// because every seventh sample is reserved for the visual validation gate.
+priv fn sample_track(part: Section, obs: [Observation], w: f64, h: f64,
+                     mut buckets: Map<u64,SampleBucket>) fails { Invalid } {
+    if obs.len() < 3 { return }
+    let mid = obs.len()/2
+    let last = obs.len()-1
+    if obs[0].error_deg > 0.2 || obs[mid].error_deg > 0.2 || obs[last].error_deg > 0.2 { return }
+    let a = sample_ray(part,obs[0])?
+    let b = sample_ray(part,obs[mid])?
+    let c = sample_ray(part,obs[last])?
+    require(a.slot < b.slot && b.slot < c.slot,"Unordered sampled exposures")?
+    let key = 8*a.slot+4*a.sensor
+    if a.x >= w*(a.sensor.to_f64()+0.5) { key += 2 }
+    if a.y >= h*0.5 { key += 1 }
+    if buckets.get_view(key) is .Some(prev) && prev.count >= obs.len() { return }
+    buckets.insert(key,SampleBucket { count:obs.len(), rays:[a,b,c] })
+}
+
+pub fn inertial_sample(local: [Section], scene: Scene) -> InertialSample
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,Invalid } {
+    require(scene.sensors.len() == 2 && scene.frames.len() < 4294967296,"Expected dual-lens scene")?
+    let buckets = Map.new<u64,SampleBucket>()
+    let points = 0u64
+    for part in local {
+        require(part.start <= scene.frames.len() && part.views.len() <= scene.frames.len()-part.start,
+                "Invalid sampled section")?
+        require(part.names.is_empty() || part.names.len() == part.views.len(),"Incomplete section identities")?
+        for i in 0..part.names.len() {
+            require(part.names[i] == scene.frames[part.start+i].name,"Section exposures differ")?
+        }
+        let rows = section_points(part.path)?
+        points += rows.len()
+        for p in rows {
+            sample_track(part,p.obs,scene.width.to_f64(),scene.height.to_f64(),mut buckets)?
+        }
+    }
+    let tracks = spatial.adjust.Measurements { slots:[],rays:[],origins:[] }
+    let used = Set.new<u64>()
+    for k in buckets.keys_view() {
+        let .Some(b) = buckets.get_view(k) else { fail Invalid { message:"Missing measurement bucket" } }
+        // A feature that occurs in two overlapping sections must not be
+        // used for both fitting and validation.
+        let duplicate = for r in b.rays {
+            if used.contains((r.slot << 32) | r.id) { break true }
+        } else { false }
+        if duplicate { continue }
+        for r in b.rays {
+            let ray = measured(scene,r.sensor,r.x,r.y)?
+            let _ = used.insert((r.slot << 32) | r.id)
+            tracks.slots.push(r.slot)
+            tracks.rays.push(ray.direction)
+            tracks.origins.push(ray.origin)
+        }
+    }
+    let duplicates = buckets.len()-tracks.slots.len()/3
+    InertialSample { rows:move tracks, points, duplicates }
+}
+
+pub fn inertial(poses: [spatial.geometry.Pose], sample: InertialSample,
+                motion: spatial.adjust.Motion, visits: [Control]) -> Adjustment {
+    let m = spatial.adjust.Motion {
+        times:motion.times.clone(),keyframes:motion.keyframes.clone(),
+        rotations:motion.rotations.clone(),lever:motion.lever,key_forces:motion.key_forces.clone(),
+        returns:[spatial.adjust.Visit { slots:v.slots.clone(),views:v.views.clone() } for v in visits]
+    }
+    let (result,report) = spatial.adjust.sensor(poses,sample.rows,m)
+    // Add sample provenance to the serialized numerical report. Emit one
+    // object to keep the existing walk.inertial.bundle fields stable.
+    let raw = std.json.encode(report)
+    let evidence = raw[0..raw.len()-1].clone()
+    evidence.push(",\"section_points\":${sample.points},\"duplicate_tracks\":${sample.duplicates},\"reused_rays\":${!visits.is_empty()}}")
+    let metres_per_unit: Option<f64> = if report.accepted { .Some(report.scale) } else { .None }
+    Adjustment {
+        metres_per_unit,accepted:report.accepted,poses:move result,evidence:move evidence,
+        before:move report.returns_before,after:move report.returns_after
+    }
+}
+
+/// Validate the units of the final scene using the original sampled rays.
+pub fn scene_units(sample: InertialSample, before: [spatial.geometry.V3], final: [spatial.geometry.Pose],
+                   scale: Option<f64>, motion: spatial.adjust.Motion) -> spatial.adjust.SceneUnits {
+    spatial.adjust.scene_units(before,final,scale,sample.rows,motion)
+}

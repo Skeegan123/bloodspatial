@@ -1,0 +1,335 @@
+namespace bsfm
+
+@derive(Copy)
+priv struct Input {
+    width: u32, height: u32, k: spatial.camera.Pinhole
+}
+
+priv fn calibration(bytes: [u8]) -> Input fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes).field("calibration")?
+    let k = spatial.camera.Pinhole {
+        fx: c.field("fx")?.as_f64()?, fy: c.field("fy")?.as_f64()?,
+        cx: c.field("cx")?.as_f64()?, cy: c.field("cy")?.as_f64()?
+    }
+    let width = c.field("width")?.as_u64()?
+    let height = c.field("height")?.as_u64()?
+    Input {
+        width: std.num.min(width, std.u32.MAX.to_u64()).to_u32(),
+        height: std.num.min(height, std.u32.MAX.to_u64()).to_u32(),
+        k: k.cropped_scaled(spatial.geometry.Pixel { x: 0.0, y: 0.0 }, 0.5, 0.5)
+    }
+}
+
+// The weighted sum including rounding is at most 65408. Each complete
+// RGBA quadruplet has a unique output byte, enabling vectorization.
+@overflow(wrap)
+priv fn luminance(im: image.Image) -> Vec<u8> {
+    let bytes = Vec.filled(im.pixels.len()/4,0u8)
+    for i in 0..bytes.len() {
+        let y = 77*im.pixels[4*i].to_u32() + 150*im.pixels[4*i+1].to_u32() + 29*im.pixels[4*i+2].to_u32()
+        bytes[i] = ((y+128)/256).to_u8()
+    }
+    move bytes
+}
+
+priv fn elapsed(start: u64) -> f64 { (std.perf.now_ns()-start).to_f64()/1000000.0 }
+
+priv fn images(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let files = std.sys.Fs.list(dir)?
+    for file in files {
+        let name = file.name
+        if !name.starts_with(".") && (name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")) {
+            names.push(name.clone())
+        }
+    }
+    names.sort()
+    move names
+}
+
+priv fn triple(values: [f64], i: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(values[i], values[i+1], values[i+2])
+}
+
+priv fn run(config: str, dir: str, out: str, window: u64, cache: str, device: Matcher) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, image.Error, std.json.Bad } {
+    let input = calibration(std.sys.Fs.read(config)?)?
+    let k = input.k
+    let w = input.width/2
+    let h = input.height/2
+    if !k.valid() || w < 32 || h < 32 || w*2 != input.width || h*2 != input.height {
+        std.sys.Stdio.eprintln("Expected positive focal lengths and even dimensions of at least 64 pixels.")
+        return 2
+    }
+    let names = images(dir)?
+    if names.len() < 2 || names.len() > 64 {
+        std.sys.Stdio.eprintln("Expected 2–64 calibrated photos (.png, .jpg or .jpeg) in $dir.")
+        return 2
+    }
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Output already exists. Choose a new directory to preserve previous results.")
+        return 2
+    }
+    if std.path.parent_view(out) is .Some(parent) {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    }
+    std.sys.Fs.create_dir_mode(out, 0o700)?
+    if !cache.is_empty() && !std.sys.Fs.exists(cache)? {
+        if std.path.parent_view(cache) is .Some(parent) {
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        }
+        std.sys.Fs.create_dir_mode(cache, 0o700)?
+    }
+    let keys: Vec<SourceKey> = []
+    let features: Vec<spatial.vision.Features> = []
+    let photos: Vec<image.Image> = []
+    let patches: Vec<spatial.sfm.TrackImage> = []
+    let report = Report { backend_requested: device.requested.clone(), backend: backend_name(device.id), backend_ms: device.ms,
+        threads: std.tasks.Tasks.width(), pair_window: window, cache_enabled: !cache.is_empty(), width: w, height: h,
+        fx: k.fx, fy: k.fy, cx: k.cx, cy: k.cy }
+    // At most 24 Mi pixels in full-resolution decodes, or one larger image.
+    let batch = std.num.min(report.threads, std.num.max(1u64, 25165824/(input.width.to_u64()*input.height.to_u64())))
+    let first: u64 = 0
+    while first < names.len() {
+        let end = std.num.min(first+batch,names.len())
+        let start = std.perf.now_ns()
+        let loaded = std.tasks.par_map(names[first..end]) { name => load_photo(dir,name,w,h) }
+        let batch_photos: Vec<Photo> = []
+        for result in move loaded {
+            match move result {
+                .Ok(photo) => batch_photos.push(move photo),
+                .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
+            }
+        }
+        report.decode_ms += elapsed(start)
+        let detect = std.perf.now_ns()
+        let found = std.tasks.par_map(batch_photos) { photo => photo_features(cache,photo) }
+        report.features_ms += elapsed(detect)
+        for f in move found {
+            let name = names[features.len()]
+            if f.reused { report.features_reused += 1 }
+            if f.failed { report.cache_write_failures += 1 }
+            std.sys.Stdio.eprintln("$name  ${f.value.pixels.len()} features")
+            features.push(move f.value)
+        }
+        for photo in move batch_photos {
+            keys.push(SourceKey { name: names[keys.len()].clone(), digest: move photo.key })
+            patches.push(move photo.patch)
+            photos.push(move photo.image)
+        }
+        first = end
+    }
+    let edges: Vec<spatial.sfm.Edge> = []
+    let edge_rows: Vec<u64> = []
+    let pair_ids: Vec<[u64; 2]> = []
+    for a in 0..features.len() {
+        for b in (a+1)..features.len() {
+            if window > 0 && b-a > window { break }
+            pair_ids.push([a,b])
+        }
+    }
+    let matching = std.perf.now_ns()
+    let jobs = std.tasks.par_map_dynamic(pair_ids,1) { row =>
+        search_photo_pair(cache,features,keys,row[0],row[1],k,report.seed,device.id)
+    }
+    report.match_ms = elapsed(matching)
+    let verify = std.perf.now_ns()
+    std.tasks.par_for_chunks_mut(mut jobs,1) { _, mut chunk => verify_photo_job(mut chunk[0],features,k,cache) }
+    report.verify_ms = elapsed(verify)
+    for job in move jobs {
+        if job.cached { report.pairs_reused += 1 }
+        if job.failed { report.cache_write_failures += 1 }
+        report.gpu_pairs += job.stats.gpu
+        report.gpu_expanded += job.stats.expanded
+        report.gpu_fallbacks += job.stats.fallbacks
+        let a = job.a
+        let b = job.b
+        let .Some(result) = move job.fit else { return 1 }
+        let pair = move result.pair
+        pair.pair_key = move job.key
+        if pair.valid {
+            let r = spatial.geometry.M3 { x: triple(pair.r, 0), y: triple(pair.r, 3), z: triple(pair.r, 6) }
+            let pose = spatial.geometry.Pose { r, t: triple(pair.t, 0) }
+            edge_rows.push(report.pairs.len())
+            edges.push(spatial.sfm.Edge { a, b, pose, links: move result.links, parallax: pair.parallax_deg/57.29577951308232 })
+        }
+        std.sys.Stdio.eprintln("$a → $b  ${pair.inliers}/${pair.candidates} inliers")
+        report.pairs.push(move pair)
+    }
+    if !allow_fallbacks(device.requested,report.gpu_fallbacks) { return 1 }
+    let start = std.perf.now_ns()
+    let keep = spatial.sfm.consistent_edges(edges, features.len())
+    let verified: Vec<spatial.sfm.Edge> = []
+    let i: u64 = 0
+    for edge in move edges {
+        if keep[i] {
+            verified.push(move edge)
+        } else {
+            report.pairs[edge_rows[i]].valid = false
+            std.sys.Stdio.eprintln("${edge.a} → ${edge.b} rejected by rotation consistency")
+        }
+        i += 1
+    }
+    let model = spatial.sfm.reconstruct(features, verified, k)
+    report.map_ms = elapsed(start)
+    let refine_start = std.perf.now_ns()
+    let anchor = model.anchor
+    let second = model.second
+    let frames = move model.frames
+    let tracks = move model.tracks
+    std.tasks.par_for_chunks_mut(mut tracks,256) { _, mut chunk =>
+        spatial.sfm.align_tracks(mut chunk, patches, w.to_u64(), h.to_u64())
+    }
+    report.refined = spatial.sfm.refine_tracks(mut frames, mut tracks, k, anchor, second)
+    report.refine_ms = elapsed(refine_start)
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let row = ViewReport { name: names[i].clone(), feature_key: keys[i].digest.clone(), registered: frame.registered, features: features[i].pixels.len() }
+        if frame.registered {
+            row.r = rows(frame.pose.r)
+            row.t = coords(frame.pose.t)
+            report.registered += 1
+        } else {
+            row.reason = if row.features == 0 { "No usable features" } else { "Insufficient verified overlap or 3D support" }
+        }
+        report.views.push(move row)
+    }
+    if report.cache_enabled {
+        std.sys.Stdio.eprintln("Reused ${report.features_reused}/${names.len()} feature sets and ${report.pairs_reused}/${report.pairs.len()} pairs. Cache write failures: ${report.cache_write_failures}")
+    }
+    write_run(out, photos, frames, tracks, k, mut report)?
+    std.sys.Stdio.eprintln("${report.registered}/${names.len()} registered, ${report.points.len()} points, ${report.tracks3} in 3+ views. See $out/run.json")
+    if report.registered == names.len() && !report.points.is_empty() { 0 } else { 3 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, BackendSetup, NativeMatcher } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "mask-all" || args[0] == "split-rig" || args[0] == "infill") {
+            if args.len() == 2 && args[1] == "--help" {
+                let help = if args[0] == "mask-all" { MASK_USAGE } else if args[0] == "split-rig" { SPLIT_USAGE } else { INFILL_USAGE }
+                std.sys.Stdio.eprintln(help)
+                return 0
+            }
+            return provide { PersonVision, std.tasks.PoolTasks } {
+                try {
+                    let rest = args[1..args.len()]
+                    if args[0] == "mask-all" { mask_all(rest)? }
+                    else if args[0] == "split-rig" { split_rig(rest)? }
+                    else { infill(rest)? }
+                    0u8
+                } catch {
+                    spatial.storage.Invalid {message} => { std.sys.Stdio.eprintln(message); 2 },
+                    std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Could not read or write $path"); 1 },
+                    std.json.Bad {at,..} => { std.sys.Stdio.eprintln("Invalid JSON input at byte $at"); 2 },
+                }
+            }
+        }
+        if args.len() > 0 && (args[0] == "walk" || args[0] == "walk-early" || args[0] == "slam") {
+            return provide { std.os.Libc, PersonVision, std.tasks.PoolTasks, blas.cblas.Sys } {
+                run_walk(args[1..args.len()],args[0])
+            }
+        }
+        if args.len() > 0 && args[0] == "x5" {
+            return provide { PersonVision, std.tasks.PoolTasks } { run_x5(args[1..args.len()]) }
+        }
+        if args.len() > 0 && args[0] == "spatial" { return provide { std.os.Libc, std.tasks.PoolTasks, blas.cblas.Sys } { run_spatial(args[1..args.len()]) } }
+        if args.len() == 3 && args[0] == "fuse" {
+            try { return provide { std.tasks.PoolTasks } { run_fusion(args[1], args[2])? } }
+            catch {
+                std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid walk configuration or section."); return 2 },
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not read or write $path."); return 1 },
+            }
+        }
+        if args.len() == 1 && args[0] == "--devices" {
+            try { std.sys.Stdio.write_out("${std.json.encode(devices())}\n")? }
+            catch { std.sys.IoError { .. } => { return 1 } }
+            return 0
+        }
+        // The profiler may replay the command to sample its stacks. Give
+        // each process a fresh child directory under the requested output.
+        let profiling = args.len() > 0 && args[0] == "--profile"
+        if profiling { let _ = args.try_remove(0) }
+        let repair = args.len() > 0 && args[0] == "repair"
+        let rig = repair || (args.len() > 0 && args[0] == "rig")
+        let offset: u64 = if rig { 1 } else { 0 }
+        let options = RepairOptions {}
+        let requested_backend = ""
+        let usage = "Usage: bsfm [--profile] [rig] CONFIG.json IMAGE_DIR NEW_RUN_DIR [--window N] [--cache DIR]\n       bsfm [--profile] repair ORDERED.json IMAGE_DIR NEW_RUN_DIR --left RUN --right RUN [--overlap N] [--window N] [--cache DIR]\n       bsfm split-rig --help\n       bsfm mask-all --help\n       bsfm infill --help\n       bsfm --devices\n       bsfm walk --help\n       bsfm slam --help\n       bsfm x5 --help\n       bsfm spatial --help\n       all solvers support --backend auto|cpu|metal|vulkan"
+        if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(usage); return 0 }
+        if args.len() < offset+3 || (args.len()-offset-3)%2 != 0 {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        }
+        if profiling {
+            let path = "${args[offset+2]}/trial-${std.os.current_pid()}"
+            args[offset+2] = move path
+        }
+        let cache = ""
+        let project_masks = ""
+        let slam_links = ""
+        let slam_route = ""
+        let window: u64 = 0
+        let i = offset+3
+        while i < args.len() {
+            if args[i] == "--cache" && cache.is_empty() && !args[i+1].is_empty() {
+                cache = args[i+1].clone()
+            } else if rig && !repair && args[i] == "--slam-route" && slam_route.is_empty() && !args[i+1].is_empty() {
+                slam_route = args[i+1].clone()
+            } else if rig && !repair && args[i] == "--slam-links" && slam_links.is_empty() && !args[i+1].is_empty() {
+                slam_links = args[i+1].clone()
+            } else if rig && !repair && args[i] == "--project-masks" && project_masks.is_empty() && !args[i+1].is_empty() {
+                project_masks = args[i+1].clone()
+            } else if args[i] == "--backend" && requested_backend.is_empty() && !args[i+1].is_empty() {
+                requested_backend = args[i+1].clone()
+            } else if repair && args[i] == "--left" && options.left.is_empty() {
+                options.left = args[i+1].clone()
+            } else if repair && args[i] == "--right" && options.right.is_empty() {
+                options.right = args[i+1].clone()
+            } else if repair && args[i] == "--overlap" {
+                options.overlap = std.num.parse_u64(args[i+1]) ?? 0
+                if options.overlap < 3 || options.overlap > 31 {
+                    std.sys.Stdio.eprintln("Overlap must be between 3 and 31 frames per side.")
+                    return 2
+                }
+            } else if args[i] == "--window" && window == 0 {
+                window = std.num.parse_u64(args[i+1]) ?? 0
+                if window < 1 || window > 63 {
+                    std.sys.Stdio.eprintln("Window must be between 1 and 63 frames.")
+                    return 2
+                }
+            } else {
+                std.sys.Stdio.eprintln(usage)
+                return 2
+            }
+            i += 2
+        }
+        if repair && (options.left.is_empty() || options.right.is_empty()) {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        }
+        if requested_backend.is_empty() { requested_backend = "auto" }
+        if rig { std.sys.Stdio.eprintln("Progress prepare 0/1") }
+        let probe = std.perf.now_ns()
+        let .Some(backend) = select_backend(requested_backend) else {
+            std.sys.Stdio.eprintln("Matcher '$requested_backend' unavailable. Use cpu, auto, metal on Apple Silicon, or vulkan with BSFM_VULKAN_LIBRARY set.")
+            return 2
+        }
+        let backend_ms = elapsed(probe)
+        std.sys.Stdio.eprintln("Matcher ${backend_name(backend)} (requested $requested_backend)")
+        let device = Matcher { id: backend, requested: move requested_backend, ms: backend_ms }
+        try {
+            if rig {
+                provide { std.tasks.PoolTasks } { run_rig(args[1], args[2], args[3], window, cache, options, device, profiling, project_masks, slam_links,slam_route)? }
+            } else {
+                provide { std.tasks.PoolTasks } { run(args[0], args[1], args[2], window, cache, device)? }
+            }
+        } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid camera configuration. Check the calibration, rig manifest or saved components."); 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not read or write $path. Check paths and permissions."); 1 },
+            image.Error.Malformed => { std.sys.Stdio.eprintln("Malformed image data."); 1 },
+            image.Error.Unsupported => { std.sys.Stdio.eprintln("Unsupported image format."); 1 },
+            image.Error.PixelLimit { w, h } => { std.sys.Stdio.eprintln("Image dimensions exceed the pixel limit ($w × $h)."); 1 },
+        }
+    }
+}

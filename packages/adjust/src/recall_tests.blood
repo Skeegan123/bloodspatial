@@ -1,0 +1,101 @@
+namespace spatial.adjust
+
+// Two traversals separated by an excursion. The camera is half
+// a metre off the original path. Closing each pair to zero would be wrong.
+priv fn return_fixture(reserve_original: bool, separated_visits: bool = false) -> (Vec<spatial.geometry.Pose>,Vec<ReturnLine>) {
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let truth = Vec.new<spatial.geometry.V3>()
+    let c = zero
+    let width = if separated_visits { 84u64 } else { 20u64 }
+    let end = 0.3*(width-1).to_f64()
+    for i in 0..(120+width) {
+        let t = i.to_f64()
+        let j = t-120.0
+        let x = if i < width { spatial.geometry.v(0.3*t,0.0,0.0) }
+                else if i < 120 {
+                    let u = t-width.to_f64()
+                    spatial.geometry.v(end+(0.5-end)*u/(120.0-width.to_f64()),0.0,0.6*std.num.min(u,120.0-t))
+                }
+                else { spatial.geometry.v(0.3*j+0.5*(0.6*j).cos(),0.0,0.5*(0.6*j).sin()) }
+        if i > 0 {
+            let delta = x.sub(truth[i-1])
+            let q = spatial.geometry.exp_rotation(up.scale(-0.00025*(t-0.5)))
+            c = c.add(q.apply(delta)).add(up.scale(delta.norm()*0.007))
+        }
+        let r = spatial.geometry.exp_rotation(up.scale(0.00025*t))
+        poses.push(spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) })
+        truth.push(x)
+    }
+    let lines = Vec.new<ReturnLine>()
+    for i in 0..width {
+        if i%32 >= 20 { continue }
+        let j = 120+i
+        let use_raw = reserve_original && i%2 == 1
+        let d = if use_raw { poses[i].r.apply(poses[j].center().sub(poses[i].center())) }
+                else { truth[j].sub(truth[i]) }
+        let r = if use_raw { poses[j].r.mul(poses[i].r.transpose()) } else { spatial.geometry.identity() }
+        lines.push(ReturnLine { a:i,b:j,r,direction:d.scale(1.0/d.norm()),origin_a:zero,origin_b:zero })
+    }
+    (move poses,move lines)
+}
+
+test "disjoint positive baselines correct yaw and preserve the nonzero return distance" {
+    let (poses,lines) = return_fixture(false,true)
+    let times = [i.to_f64() for i in 0..poses.len()]
+    let report = ReturnReport {}
+    let result = close_returns(poses,times,spatial.geometry.v(0.0,1.0,0.0),lines,mut report)
+    assert result.len() == poses.len() && report.accepted
+    assert report.supported_training >= 6 && report.supported_reserved >= 4
+    assert report.passage_count == 3 && report.refits == 3 && report.passages.len() == 3
+    assert report.pooled_withheld.is_some()
+    let members = Set.new<u64>()
+    for group in report.passages {
+        assert group.removed > 0
+        for i in group.indices { assert i < lines.len() && members.insert(i) }
+    }
+    assert members.len() == report.supported_training+report.supported_reserved
+    assert result[0].center().norm() < 1e-10
+    let d = result[120].center().sub(result[0].center()).norm()
+    assert (d-0.5).abs() < 0.1
+    assert spatial.geometry.log_rotation(result[120].r).norm() < 0.01
+}
+
+test "reserved disagreement, shared witnesses, parallel directions and broken clocks fail closed" {
+    let (poses,lines) = return_fixture(true)
+    let times = [i.to_f64() for i in 0..poses.len()]
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let report = ReturnReport {}
+    assert close_returns(poses,times,up,lines,mut report).is_empty()
+    assert !report.accepted && report.candidate.is_some()
+    let repeated = lines[0]
+    lines.push(repeated)
+    assert close_returns(poses,times,up,lines,mut report).is_empty()
+    assert report.status == "invalid or overlapping support"
+    let n = lines.len()-1
+    for l in mut lines { l.direction = spatial.geometry.v(1.0,0.0,0.0) }
+    assert close_returns(poses,times,up,lines[..n],mut report).is_empty()
+    assert report.supported_training == 0 && report.supported_reserved == 0
+    times[60] = times[59]
+    assert close_returns(poses,times,up,lines[..n],mut report).is_empty()
+    assert report.status == "invalid span"
+}
+
+test "agreement on every held line in a single passage cannot authorize correction" {
+    let (poses,lines) = return_fixture(false)
+    let times = [i.to_f64() for i in 0..poses.len()]
+    let report = ReturnReport {}
+    let result = close_returns(poses,times,spatial.geometry.v(0.0,1.0,0.0),lines,mut report)
+    assert result.is_empty() && !report.accepted && report.candidate.is_some()
+    assert report.status == "insufficient separate passages" && report.passage_count == 1 && report.refits == 0
+}
+
+test "linkage joins both folds through a shared third neighbor, never just one endpoint" {
+    let (_,lines) = return_fixture(false,true)
+    let times = [i.to_f64() for i in 0..204u64]
+    let edges = [Crossing { index:i,line:lines[i],yaw:0.0 } for i in [0u64,19,7,20]]
+    edges[3].line.a = 3
+    let (labels,n) = return_groups(edges,times)
+    assert n == 2 && labels == [0,0,0,1]
+}

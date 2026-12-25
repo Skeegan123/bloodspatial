@@ -1,0 +1,189 @@
+namespace spatial.adjust
+
+test "temporal scale corrects visual increments and removes measured tilt only" {
+    let observations = Vec.new<ScaleSample>()
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let c = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..1025u64 {
+        let u = i.to_f64()/1024.0
+        let q = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,0.08*u))
+        let scale = 0.5+0.10*u
+        if i%128 == 0 {
+            observations.push(ScaleSample { index:i,scale,vertical:q.apply(up) })
+        }
+        c = c.add(q.apply(spatial.geometry.v(0.01/scale,0.0,0.0)))
+        let r = q.transpose()
+        poses.push(spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) })
+    }
+    let out = stabilize_span(poses,observations)
+    assert out.len() == poses.len()
+    assert out[512].center().sub(out[256].center()).norm() > 2.55
+    assert out[512].center().sub(out[256].center()).norm() < 2.57
+    assert out[256].r.x.sub(out[768].r.x).norm() < 1e-4
+    assert stabilize_span(poses,observations[0..3]).is_empty()
+    observations[4].scale = 50.0
+    let robust = stabilize_span(poses,observations)
+    assert robust.len() == poses.len() && robust[768].center().sub(out[768].center()).norm() < 0.06
+    observations[4].index = observations[3].index
+    assert stabilize_span(poses,observations).is_empty()
+}
+
+test "temporal metric increments follow a sustained change in local scale" {
+    let s = Vec.new<ScaleSample>()
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let x = 0.0
+    for i in 0..1025u64 {
+        if i%128 == 0 {
+            s.push(ScaleSample { index:i,scale:if i <= 512 { 0.125 } else { 0.75 },vertical:up })
+        }
+        if i > 0 {
+            let t = std.num.clamp((i.to_f64()-512.5)/128.0,0.0,1.0)
+            x += 0.08/(6.0f64.ln()*t).exp()
+        }
+        poses.push(spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-x,0.0,0.0) })
+    }
+    let out = stabilize_span(poses,s)
+    assert out.len() == poses.len()
+    for i in 0..out.len() { assert (out[i].center().x-0.01*i.to_f64()).abs() < 1e-8 }
+    assert stabilize_span(poses,s[0..4]).is_empty()
+    s[3].vertical = spatial.geometry.v(0.0,0.0,0.0)
+    assert stabilize_span(poses,s).is_empty()
+}
+
+test "a short change needs force evidence from both groups of triplets" {
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let r = spatial.geometry.identity()
+    let s = Vec.new<ScaleSample>()
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let m = Motion { times:[],keyframes:[],key_forces:[],rotations:[],lever:zero,returns:[] }
+    let x = 0.0
+    for i in 0..1025u64 {
+        if i%256 == 0 { s.push(ScaleSample { index:i,scale:if i <= 256 { 0.1 } else { 0.7 },vertical:up }) }
+        if i%8 == 0 {
+            m.keyframes.push(i)
+            if i > 0 && i < 1024 { m.key_forces.push(up.scale(9.80665)) }
+        }
+        m.times.push(i.to_f64()/30.0)
+        m.rotations.push(r)
+        if i > 0 {
+            let t = std.num.clamp((i.to_f64()-348.5)/16.0,0.0,1.0)
+            x += 0.2/(7.0f64.ln()*t).exp()
+        }
+        poses.push(spatial.geometry.Pose { r,t:spatial.geometry.v(-x,0.0,0.0) })
+    }
+    let changes = scale_ramps(poses,s,0,m)
+    assert changes.len() == 1 && changes[0].fit_ratio < 0.85 && changes[0].check_ratio < 0.9
+    let result = stabilize_profile(poses,s,changes)
+    assert result.len() == poses.len() && (result[1024].center().x-20.48).abs() < 0.2
+    for i in 0..m.key_forces.len() { if i%4 == 2 { m.key_forces[i] = zero } }
+    assert scale_ramps(poses,s,0,m).is_empty()
+}
+
+test "scale observability in video is invariant to the arbitrary unit of its preview" {
+    let x = spatial.geometry.v(1.0,0.0,0.0)
+    let g = spatial.geometry.v(0.0,9.80665,0.0)
+    let r = spatial.geometry.identity()
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let m = Motion { times:[],keyframes:[],key_forces:[],rotations:[],lever:x.scale(0.02),returns:[] }
+    for i in 0..32u64 {
+        let t = i.to_f64()*0.25
+        m.keyframes.push(i)
+        m.times.push(t)
+        m.rotations.push(r)
+        poses.push(spatial.geometry.Pose { r,t:x.scale(-(t+t.sin())/600.0) })
+    }
+    for i in 1..31u64 {
+        let a = second(poses[i-1].center(),poses[i].center(),poses[i+1].center(),0.25,0.25)
+        m.key_forces.push(g.add(a.scale(600.0)))
+    }
+    assert observe_section(0,poses,m).is_none()
+    let .Some(obs) = observe_temporal(0,poses,m) else { assert false; return }
+    assert (obs.scale-600.0).abs() < 1e-5 && obs.median_error < 1e-8
+    for p in mut poses { p.t = x.scale(0.0) }
+    assert observe_temporal(0,poses,m).is_none()
+}
+
+// Sample a moving rig at video rate with angular motion, a displaced
+// accelerometer and deterministic measurement noise. Only the camera
+// centers change gauge. Generate measured force from the metric path.
+priv fn transition_case(tick: u64) -> bool {
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let imu = Vec.new<spatial.geometry.V3>()
+    let up = spatial.geometry.v(0.0,9.80665,0.0)
+    let lever = spatial.geometry.v(0.011,0.008,-0.016)
+    let m = Motion { times:[],keyframes:[],key_forces:[],rotations:[],lever,returns:[] }
+    let c = spatial.geometry.v(0.0,0.0,0.0)
+    let prev = c
+    for i in 0..2049u64 {
+        let t = i.to_f64()/29.97
+        let r = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.32*(1.4*t).sin(),0.02*t.sin()))
+        let p = spatial.geometry.v(0.8*t+0.075*(6.0*t).sin(),0.04*(4.1*t).cos(),0.09*(3.3*t).sin())
+        let u = if tick == 0 { 0.0 } else { std.num.clamp((i.to_f64()-tick.to_f64()+7.5)/16.0,0.0,1.0) }
+        c = c.add(p.sub(prev).scale(1.0/(0.15*(u*7.0f64.ln()).exp())))
+        prev = p
+        let noise = spatial.geometry.v((9.7*t).sin(),(7.3*t).cos(),(6.4*t).sin()).scale(0.0007)
+        poses.push(spatial.geometry.Pose { r,t:r.apply(c.add(noise)).scale(-1.0) })
+        imu.push(p.add(r.transpose().apply(lever)))
+        m.times.push(t)
+        m.rotations.push(r)
+        if i%8 == 0 { m.keyframes.push(i) }
+    }
+    for j in 1..(m.keyframes.len()-1) {
+        let i = m.keyframes[j]
+        let t = m.times[i]
+        let a = second(imu[i-8],imu[i],imu[i+8],t-m.times[i-8],m.times[i+8]-t)
+        let noise = spatial.geometry.v((2.7*t).sin(),(5.3*t).cos(),(7.4*t).sin()).scale(0.025)
+        m.key_forces.push(m.rotations[i].apply(a.add(up)).add(noise))
+    }
+    let samples = Vec.new<ScaleSample>()
+    let first = 0u64
+    while first+248 < poses.len() {
+        if observe_temporal(first,poses[first..first+249],m) is .Some(o) {
+            samples.push(ScaleSample { index:first+124,scale:o.scale,vertical:o.gravity })
+        }
+        first += 128
+    }
+    assert samples.len() >= 12
+    let changes = scale_ramps(poses,samples,0,m)
+    if tick == 0 { assert changes.is_empty(); return false }
+    let control = stabilize_span(poses,samples)
+    let result = stabilize_profile(poses,samples,changes)
+    assert control.len() == poses.len() && result.len() == poses.len()
+    if changes.is_empty() { assert result[1500].center().sub(control[1500].center()).norm() < 1e-8; return false }
+    assert changes.len() == 1 && changes[0].held >= 4 && changes[0].training >= 4
+    let center = (changes[0].begin+changes[0].end)/2
+    assert (center.to_f64()-tick.to_f64()).abs() < 40.0
+    let b = imu[tick+64].sub(m.rotations[tick+64].transpose().apply(lever))
+    let a = imu[tick-64].sub(m.rotations[tick-64].transpose().apply(lever))
+    let truth = b.sub(a)
+    let before = control[tick+64].center().sub(control[tick-64].center()).sub(truth).norm()
+    let after = result[tick+64].center().sub(result[tick-64].center()).sub(truth).norm()
+    assert after < before
+    let base_cost = 0.0
+    let new_cost = 0.0
+    let base_peak = 0.0
+    let new_peak = 0.0
+    for j in (tick-96)..(tick+96) {
+        let true_a = imu[j].sub(m.rotations[j].transpose().apply(lever))
+        let true_b = imu[j+30].sub(m.rotations[j+30].transpose().apply(lever))
+        let e = control[j+30].center().sub(control[j].center()).sub(true_b.sub(true_a)).norm()
+        let d = result[j+30].center().sub(result[j].center()).sub(true_b.sub(true_a)).norm()
+        base_cost += e*e
+        new_cost += d*d
+        base_peak = std.num.max(base_peak,e)
+        new_peak = std.num.max(new_peak,d)
+    }
+    assert new_cost < base_cost && new_peak < base_peak
+    true
+}
+
+test "guarded force timing handles a noisy fixed scale and several phases of a measured change" {
+    let accepted = 0u64
+    for tick in [0u64,997,1011,1023,1041] {
+        if transition_case(tick) { accepted += 1 }
+    }
+    assert accepted >= 2
+}

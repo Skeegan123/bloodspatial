@@ -1,0 +1,154 @@
+namespace bpack
+
+extern service Assets { fn load(mut out: [u8]) -> u64 = "bpack_viewer"; }
+
+fn embedded_viewer() -> Vec<u8> needs { Assets } fails { spatial.storage.Invalid } {
+    let none: Vec<u8> = []
+    let size = Assets.load(mut none)
+    need(size > 0,"This bpack was built without its viewer. Run tools/build_pack.sh")?
+    let out = Vec.filled(size,0u8)
+    let _ = Assets.load(mut out)
+    move out
+}
+
+/// A run folder names the page. A project keeps each run in NAME/result or
+/// NAME/NUMBER/result.
+fn run_name(folder: str) -> str {
+    let leaf = std.path.file_name(folder) ?? folder
+    if leaf != "result" { return leaf }
+    let above = std.path.parent(folder) ?? ""
+    let name = std.path.file_name(above) ?? ""
+    let id: Option<u64> = try std.num.parse_u64(name)
+    if id.is_some() { name = std.path.file_name(std.path.parent(above) ?? "") ?? "" }
+    if name.is_empty() { leaf } else { name }
+}
+
+// JSON confines "<" to strings, where the escape is equivalent. A saved name
+// therefore cannot close the data element or open a comment.
+fn push_inert(mut out: std.bytes.Bytes, json: str) {
+    for byte in std.bytes.of_str(json) {
+        if byte == '<' { out.push_str("\\u003c") } else { out.push_byte(byte) }
+    }
+}
+
+// The base64 alphabet has no markup. Chunks of whole triples need no padding.
+fn write_binary(file: std.sys.AtomicFile, id: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file.write_all("<script type=\"text/plain\" id=\"$id\">")?
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(data.len(),at+393216)
+        file.write_all(std.enc.base64_str(data[at..end],.Standard))?
+        at = end
+    }
+    file.write_all("</script>\n")?
+}
+
+/// Mask names come from the report, so confine them to one folder.
+fn read_mask(folder: str, name: str, view: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let path = std.path.join(folder,name)
+    let message = "Expected a PNG mask for frame ${view+1} in $folder"
+    need(!name.is_empty() && !name.contains("\\") && (std.path.file_name(name) ?? "") == name && std.sys.Fs.exists(path)?,message)?
+    need(std.sys.Fs.lstat(path)?.kind == .File,message)?
+    let data = spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?
+    let bytes = data.view_of()
+    need(bytes.len() >= 45 && std.bytes.load_u64_be(bytes,0) == 0x89504e470d0a1a0a &&
+         std.bytes.load_u64_be(bytes,8) == 0x0000000d49484452 &&
+         std.bytes.load_u64_be(bytes,bytes.len()-8) == 0x49454e44ae426082,message)?
+    move data
+}
+
+fn numbers(values: [i64]) -> str {
+    let out = "["
+    for i in 0..values.len() { out.push(if i == 0 { "${values[i]}" } else { ",${values[i]}" }) }
+    out.push("]")
+    move out
+}
+
+fn write_data(file: std.sys.AtomicFile, folder: str, masks: Option<str>, run: Run, viewer: [u8], scores: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let ground = floor(run)?
+    write_binary(file,"viewer",viewer)?
+    write_binary(file,"records",encode(run,ground)?)?
+    let photos: Vec<i64> = []
+    let counts: Vec<i64> = []
+    for i in 0..run.views.len() {
+        let path = std.path.join(folder,"view-$i.jpg")
+        let found = std.sys.Fs.exists(path)?
+        if found { write_binary(file,"photo-$i",spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?)? }
+        photos.push(if found { 1 } else { 0 })
+        let n: i64 = 0
+        if masks is .Some(source) {
+            for name in run.views[i].masks {
+                write_binary(file,"mask-$i-$n",read_mask(source,name,i)?)?
+                n += 1
+            }
+        }
+        counts.push(n)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("name",run_name(folder))
+    w.field("points",run.records.count)
+    w.field_bool("checked",run.checked)
+    w.field_raw("ground",ground)?
+    w.field_raw("scores",scores)?
+    w.field_raw("crossing",numbers(run.records.crossing))?
+    w.field_raw("photos",numbers(photos))?
+    w.field_raw("masks",numbers(counts))?
+    w.field_raw("run",run.header)?
+    w.end_object()
+    let data = std.bytes.Bytes.new()
+    push_inert(mut data,w.finish())
+    file.write_all("<script type=\"application/json\" id=\"data\">")?
+    file.write_all(data)?
+    file.write_all("</script>")?
+}
+
+fn write_page(file: std.sys.AtomicFile, folder: str, masks: Option<str>, run: Run, viewer: [u8], scores: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let script = "$SCRIPT\n$REPORT\n$STUDIO"
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(script))
+    let at: u64 = 0
+    for slot in ["__HASH__","__STYLE__","__DATA__","__SCRIPT__"] {
+        let next = PAGE.find(slot) ?? PAGE.len()
+        file.write_all(PAGE[at..next])?
+        at = next+slot.len()
+        match slot {
+            "__HASH__" => file.write_all(std.enc.base64_str(h.finish(),.Standard))?,
+            "__STYLE__" => file.write_all(STYLE)?,
+            "__DATA__" => write_data(file,folder,masks,run,viewer,scores)?,
+            _ => file.write_all(script)?,
+        }
+    }
+    file.write_all(PAGE[at..])?
+}
+
+/// Write RUN/studio.html and return its path. Replace an earlier page only
+/// after the whole run has been read, and never write through a link.
+fn pack(input: str, input_masks: Option<str>, viewer: [u8]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let folder = std.sys.Fs.resolve(input)?
+    let masks: Option<str> = if input_masks is .Some(path) { .Some(std.sys.Fs.resolve(path)?) } else { .None }
+    let output = std.path.join(folder,"studio.html")
+    let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(output)
+    if existing is .Some(s) { need(s.kind == .File,"Refusing to replace $output, which is not a regular file")? }
+    let run = read_run(folder)?
+    let scores = "null"
+    let saved = std.path.join(folder,"scores.json")
+    if std.sys.Fs.exists(saved)? {
+        let data = spatial.storage.read_file(saved,spatial.storage.META_LIMIT)?
+        let .Ok(text) = try std.text.from_utf8_slice(std.json.Cursor.new(data).raw()?) else {
+            fail spatial.storage.Invalid { message:"scores.json is not valid UTF-8" }
+        }
+        scores = text
+    }
+    let file = std.sys.AtomicFile.create(output,0o600)?
+    {
+        errdefer file.abort()
+        write_page(file,folder,masks,run,viewer,scores)?
+    }
+    file.commit()?
+    move output
+}

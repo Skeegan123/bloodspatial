@@ -1,0 +1,220 @@
+namespace bsfm
+
+// Scale the scene without scaling the baseline between the lenses. Refit
+// in the destination gauge and apply the same tests as a fresh solve. A
+// proposed extension must explain every observation or we keep it separate.
+priv fn refit_saved(initial: spatial.geometry.V3, move obs: Vec<RigSample>, poses: [spatial.geometry.Pose],
+                    sensors: [spatial.camera.Sensor], limit: f64, mut point: RigPoint, balance: bool = false) -> bool {
+    if obs.len() < 2 { return false }
+    let rays: Vec<spatial.geometry.Ray> = []
+    let origins: Vec<spatial.geometry.V3> = []
+    for o in obs {
+        let s = sensors[o.sensor]
+        let pixel = spatial.geometry.Pixel { x:o.x-(o.sensor*s.width).to_f64(), y:o.y }
+        let .Some(r) = s.ray(pixel) else { return false }
+        let pose = poses[o.i]
+        let rt = pose.r.transpose()
+        let origin = rt.apply(r.origin.sub(pose.t))
+        rays.push(spatial.geometry.Ray { origin, direction: rt.apply(r.direction) })
+        origins.push(origin)
+    }
+    let xyz = if obs.len() == 2 {
+        let .Some(p) = spatial.geometry.triangulate(rays[0],rays[1]) else { return false }
+        p
+    } else {
+        // During long-walk fusion we already have verified tracks. Use
+        // a softer Cauchy downweighting to reduce the high-error tail.
+        let bound = limit*std.f64.PI/180.0
+        let p = spatial.sfm.refit_landmark(rays,initial,if balance { bound } else { bound/2.0 })
+        if balance {
+            let slope = bound.tan()
+            for ray in rays {
+                let v = p.sub(ray.origin)
+                if ray.direction.cross(v).norm() > slope*ray.direction.dot(v) {
+                    p = spatial.sfm.balance_landmark(rays,p,bound)
+                    break
+                }
+            }
+        }
+        p
+    }
+    let worst = 0.0
+    for j in 0..obs.len() {
+        let d = xyz.sub(rays[j].origin)
+        let depth = d.dot(rays[j].direction)
+        if depth <= 0.0 { return false }
+        let angle = d.cross(rays[j].direction).norm().atan2(depth)*180.0/std.f64.PI
+        if !(angle <= limit) { return false }
+        let id = obs[j].sensor
+        let .Some(q) = sensors[id].project(poses[obs[j].i].apply(xyz)) else { return false }
+        obs[j].u = (id*sensors[id].width).to_f64()+q.x
+        obs[j].v = q.y
+        obs[j].error_deg = angle
+        worst = std.num.max(worst,angle)
+    }
+    if !spatial.sfm.supported_landmark(xyz,origins,worst) { return false }
+    point.xyz = coords(xyz)
+    point.obs = move obs
+    true
+}
+
+// Merge only unambiguous associations. A local point takes precedence if
+// two old observations disagree about the new track or its depth.
+priv fn extend_track(mut local: RigPoint, extra: [RigSample], poses: [spatial.geometry.Pose],
+                     sensors: [spatial.camera.Sensor], limit: f64, balance: bool = false) -> bool {
+    if extra.is_empty() { return true }
+    let combined: Vec<RigSample> = []
+    let i: u64 = 0
+    for sample in extra {
+        while i < local.obs.len() && local.obs[i].i < sample.i {
+            combined.push(local.obs[i])
+            i += 1
+        }
+        if i < local.obs.len() && local.obs[i].i == sample.i { return false }
+        combined.push(sample)
+    }
+    while i < local.obs.len() { combined.push(local.obs[i]); i += 1 }
+    let initial = triple(local.xyz,0)
+    refit_saved(initial,move combined,poses,sensors,limit,mut local,balance)
+}
+
+priv fn observation_id(o: RigSample) -> u64 { o.i*4294967296+o.feature }
+
+priv fn reuse_points(move old: Vec<RigPoint>, base: u64, transform: spatial.sfm.RigAlignment,
+                     owners: Map<u64,u64>, poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
+                     limit: f64, mut points: Vec<RigPoint>) -> bool {
+    let joined: Set<u64> = Set.new()
+    for point in move old {
+        let extra: Vec<RigSample> = []
+        let owner = std.u64.MAX
+        let conflict = false
+        for o in point.obs {
+            let sample = o
+            sample.i += base
+            if owners.lookup(observation_id(sample)) is .Some(index) {
+                if owner != std.u64.MAX && owner != index { conflict = true }
+                owner = index
+            } else { extra.push(sample) }
+        }
+        if owner != std.u64.MAX && !conflict &&
+           extend_track(mut points[owner],extra,poses,sensors,limit) {
+            if points[owner].obs.len() >= 3 { let _ = joined.insert(owner) }
+            continue
+        }
+        if extra.len() < 2 { continue }
+        if base == 0 && extra.len() == point.obs.len() {
+            points.push(move point)
+            continue
+        }
+        let xyz = triple(point.xyz,0)
+        if base > 0 {
+            let first = extra[0]
+            let offset = poses[first.i].r.transpose().apply(sensors[first.sensor].sensor_from_rig.center())
+            xyz = transform.point(xyz).add(offset.scale(1.0-transform.scale))
+        }
+        if refit_saved(xyz,move extra,poses,sensors,limit,mut point) { points.push(move point) }
+    }
+    joined.len() >= 8
+}
+
+priv fn merge_components(move parts: Components, move fit: BoundaryFit, sensors: [spatial.camera.Sensor], mut report: RigReport)
+    -> bool needs { std.sys.Stdio } {
+    let info = move fit.summary
+    let start = info.left_frames
+    let end = start+info.inserted_frames
+    let offset = start-info.overlap_left
+    let local = std.mem.take(mut report.views)
+    report.views = move parts.left.views
+    let i: u64 = 0
+    for view in move local {
+        if i >= info.overlap_left && i < info.local_frames-info.overlap_right { report.views.push(move view) }
+        i += 1
+    }
+    for view in move parts.right.views {
+        let p = fit.right.pose(saved_pose(view))
+        view.r = rows(p.r)
+        view.t = coords(p.t)
+        report.views.push(move view)
+    }
+    let poses = [saved_pose(v) for v in report.views]
+    report.registered = poses.len()
+
+    // Preserve the union of training pairs, including failed searches.
+    // The independent evaluator must not score any of them as held out.
+    let pairs = std.mem.take(mut report.pairs)
+    report.pairs = move parts.left.pairs
+    for pair in parts.right.pairs {
+        let row = pair
+        row.a += end
+        row.b += end
+        report.pairs.push(row)
+    }
+    report.pairs.append_move(move parts.searches)
+    let existing: Set<u64> = Set.new()
+    for pair in report.pairs { let _ = existing.insert(pair.a*poses.len()+pair.b) }
+    for pair in pairs {
+        let row = pair
+        row.a += offset
+        row.b += offset
+        if !existing.contains(row.a*poses.len()+row.b) { report.pairs.push(row) }
+    }
+
+    // Local tracks seen only in the old components are redundant. Index
+    // the others by stable detector identity before stitching old tracks.
+    let owners: Map<u64,u64> = Map.new()
+    let fresh = std.mem.take(mut report.points)
+    for point in move fresh {
+        let touches = false
+        for o in mut point.obs {
+            o.i += offset
+            if o.i >= start && o.i < end { touches = true }
+        }
+        if !touches { continue }
+        for o in point.obs {
+            let key = observation_id(o)
+            if owners.contains(key) { return false }
+            owners.insert(key,report.points.len())
+        }
+        report.points.push(move point)
+    }
+    info.local_points = report.points.len()
+    let old_count = parts.left.points.len()+parts.right.points.len()
+    let limit = spatial.sfm.landmark_limit(report.threshold_deg)
+    if !reuse_points(move parts.left.points,0,fit.right,owners,poses,sensors,limit,mut report.points) ||
+       !reuse_points(move parts.right.points,end,fit.right,owners,poses,sensors,limit,mut report.points) { return false }
+    info.reused_points = report.points.len()-info.local_points
+    info.replaced_points = old_count-info.reused_points
+    // Count each surviving three-view track exactly once at every cut it
+    // crosses. Include the saved tracks in the two adjacent frame totals.
+    let crossing = Vec.filled(info.inserted_frames+1,spatial.sfm.BearingSpread.new())
+    let support = Vec.filled(poses.len(),spatial.sfm.BearingSpread.new())
+    let centers = [pose.center() for pose in poses]
+    for point in report.points {
+        let obs = point.obs
+        if obs.len() < 3 || obs[0].i > end || obs[obs.len()-1].i < start-1 { continue }
+        let xyz = triple(point.xyz,0)
+        for o in obs {
+            if o.i >= start-1 && o.i <= end { support[o.i].observe(centers[o.i],xyz) }
+        }
+        let lo = std.num.max(start,obs[0].i+1)
+        let hi = std.num.min(end,obs[obs.len()-1].i)
+        if lo <= hi {
+            for cut in lo..=hi {
+                let center = centers[cut-1].add(centers[cut]).scale(0.5)
+                crossing[cut-start].observe(center,xyz)
+            }
+        }
+    }
+    info.min_crossing_tracks = crossing[0].count
+    for cut in start..=end {
+        let across = crossing[cut-start]
+        if spatial.sfm.isolated_support(across,support[cut-1],support[cut]) {
+            std.sys.Stdio.eprintln("Tracks are concentrated in a small part of the overlap between frames $cut and ${cut+1}. Check for repeated objects or add intermediate views.")
+            return false
+        }
+        info.min_crossing_tracks = std.num.min(info.min_crossing_tracks,across.count)
+    }
+    if info.min_crossing_tracks < 20 { return false }
+    report.repair = .Some(move info)
+    true
+}

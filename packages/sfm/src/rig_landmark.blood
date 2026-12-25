@@ -1,0 +1,163 @@
+namespace spatial.sfm
+
+/// Keep the wider acquisition threshold for pose estimation. Limit final
+/// observations to about 1.2 central pixels on a 1024 px X5 fisheye.
+pub fn landmark_limit(threshold_deg: f64) -> f64 {
+    std.num.min(threshold_deg,0.25f64)
+}
+
+/// Test the geometry of the observations that survived projection, using
+/// world-space sensor centers (including the rig offset). A two-frame point
+/// lacks an independent check, so require a wider angle and a tighter fit.
+/// The sine test rejects both parallel and antiparallel lines of sight.
+pub fn supported_landmark(xyz: spatial.geometry.V3, origins: [spatial.geometry.V3], worst_deg: f64) -> bool {
+    if origins.len() < 2 || !(worst_deg >= 0.0 && worst_deg <= 0.25) { return false }
+    let pair = origins.len() == 2
+    if pair && worst_deg > 0.1 { return false }
+    let limit = (if pair { 5.0 } else { 2.0 })*std.f64.PI/180.0
+    let sine = limit.sin()
+    for i in 0..origins.len() {
+        let a = xyz.sub(origins[i])
+        for j in (i+1)..origins.len() {
+            let b = xyz.sub(origins[j])
+            let c = a.cross(b)
+            if c.dot(c) > sine*sine*a.dot(a)*b.dot(b) { return true }
+        }
+    }
+    false
+}
+
+/// Refine a point against unit rays in the world frame, holding the solved
+/// poses fixed. Reweight perpendicular line distances by inverse squared
+/// range for angular error, and by a Cauchy weight for gross outliers.
+pub fn refit_landmark(rays: [spatial.geometry.Ray], initial: spatial.geometry.V3, width: f64) -> spatial.geometry.V3 {
+    refit_landmark_weighted(rays,initial,width,[])
+}
+
+/// A robust fit can ignore one of several good rays after a change of
+/// gauge. Try to fit all rays inside the same angular tolerance (radians)
+/// by Lawson reweighting. The caller still checks every projection.
+pub fn balance_landmark(rays: [spatial.geometry.Ray], initial: spatial.geometry.V3, tolerance: f64) -> spatial.geometry.V3 {
+    if rays.len() < 3 || !(tolerance > 0.0) { return initial }
+    let weights = Vec.filled(rays.len(),1.0f64)
+    let p = initial
+    for _ in 0..10u64 {
+        // A wide loss is locally quadratic at sub-degree errors.
+        p = refit_landmark_weighted(rays,p,1.0,weights)
+        let worst = 0.0
+        for i in 0..rays.len() {
+            let ray = rays[i]
+            let v = p.sub(ray.origin)
+            let depth = ray.direction.dot(v)
+            if !(depth > 0.0) { return initial }
+            let angle = ray.direction.cross(v).norm().atan2(depth)
+            weights[i] *= angle
+            worst = std.num.max(worst,angle)
+        }
+        if worst <= tolerance { return p }
+        for w in mut weights { w = w/worst }
+    }
+    initial
+}
+
+priv fn refit_landmark_weighted(rays: [spatial.geometry.Ray], initial: spatial.geometry.V3, width: f64,
+                              weights: [f64]) -> spatial.geometry.V3 {
+    if rays.len() < 3 || !(width > 0.0 && width.is_finite()) { return initial }
+    let p = initial
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    for _ in 0..5u64 {
+        let h = spatial.geometry.M3 { x: zero, y: zero, z: zero }
+        let rhs = zero
+        for i in 0..rays.len() {
+            let r = rays[i]
+            let confidence = if weights.is_empty() { 1.0 } else { weights[i] }
+            let d = r.direction
+            let v = p.sub(r.origin)
+            let depth = d.dot(v)
+            if depth <= 0.0 { return initial }
+            let delta = d.scale(depth).sub(v)
+            let weight = confidence / (width*width*v.dot(v)+delta.dot(delta))
+            // Orthogonal projection onto the plane normal to the bearing.
+            h.x = h.x.add(spatial.geometry.v(1.0-d.x*d.x,-d.x*d.y,-d.x*d.z).scale(weight))
+            h.y = h.y.add(spatial.geometry.v(-d.y*d.x,1.0-d.y*d.y,-d.y*d.z).scale(weight))
+            h.z = h.z.add(spatial.geometry.v(-d.z*d.x,-d.z*d.y,1.0-d.z*d.z).scale(weight))
+            rhs = rhs.add(delta.scale(weight))
+        }
+        let .Some(inv) = point_inverse(mut h, 0.0) else { return initial }
+        let step = inv.apply(rhs)
+        if !step.dot(step).is_finite() { return initial }
+        p = p.add(step)
+    }
+    p
+}
+
+// Zero marks an unaligned corner. Its eightfold noise allowance gives
+// 1/64 the weight of a perfect fit. The same weight must enter both the
+// normal equations and the trial cost.
+priv fn measurement_weight(precision: [Vec<u8>], l: spatial.vision.Link) -> f64 {
+    if precision.is_empty() { return 1.0 }
+    let k = precision[l.a][l.b]
+    if k == 0 { 1.0/64.0 } else { std.num.max(4u8,k).to_f64()/255.0 }
+}
+
+priv fn valid_measurements(model: RigSolution, rays: [Vec<spatial.geometry.Ray>], precision: [Vec<u8>], width: f64) -> bool {
+    if model.frames.len() != rays.len() || !(width > 0.0 && width.is_finite()) { return false }
+    if !precision.is_empty() {
+        if precision.len() != rays.len() { return false }
+        for i in 0..rays.len() {
+            if precision[i].len() != rays[i].len() { return false }
+        }
+    }
+    for t in model.tracks {
+        for l in t.obs {
+            if l.a >= rays.len() || l.b >= rays[l.a].len() { return false }
+        }
+    }
+    true
+}
+
+priv fn refit_multiview(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], precision: [Vec<u8>], width: f64) {
+    let world: Vec<spatial.geometry.Ray> = []
+    let weights: Vec<f64> = []
+    for t in mut model.tracks {
+        if t.obs.len() < 3 { continue }
+        world.clear()
+        weights.clear()
+        let trusted: u64 = 0
+        for l in t.obs {
+            world.push(world_ray(model.frames[l.a].pose,rays[l.a][l.b]))
+            let w = measurement_weight(precision,l)
+            if precision.is_empty() || precision[l.a][l.b] != 0 { trusted += 1 }
+            weights.push(w)
+        }
+        // An aligned pair already constrains depth. Dropping its weights
+        // lets one raw corner at the end of a short track move the point.
+        if trusted < 2 { weights.clear() }
+        t.xyz = refit_landmark_weighted(world,t.xyz,width,weights)
+    }
+}
+
+/// Refit landmarks after photometric alignment and adjust long trajectories.
+/// Rays are unit directions in the rig frame. Width is in radians. Per-ray
+/// precision is 0 for raw detections or 4–255 for both ends of a patch fit.
+/// An empty table gives every ray equal weight. A zero track count means
+/// poses were unchanged, but points can still improve.
+pub fn refine_measurements(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], precision: [Vec<u8>],
+                           width: f64, pairs: [RigPair], observe: RigEvent -> ()) -> PolishStats needs { std.tasks.Tasks } {
+    refine_with_gyro(mut model,rays,precision,width,pairs,[],observe)
+}
+
+/// As refine_measurements, with optional calibrated world-to-rig attitudes.
+/// Only visually linked consecutive frames receive relative orientation factors.
+pub fn refine_with_gyro(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], precision: [Vec<u8>],
+                        width: f64, pairs: [RigPair], rotations: [spatial.geometry.M3],
+                        observe: RigEvent -> ()) -> PolishStats needs { std.tasks.Tasks } {
+    if !valid_measurements(model,rays,precision,width) { return PolishStats {} }
+    refit_multiview(mut model,rays,precision,width)
+    let stats = polish_rig_observed(mut model,rays,width,pairs,precision,rotations,observe)
+    if stats.tracks > 0 { refit_multiview(mut model,rays,precision,width) }
+    // Two-view landmarks never constrain the polish. Solve them once,
+    // after both the measurements and the poses have settled.
+    refit_pairs(mut model,rays)
+    move stats
+}

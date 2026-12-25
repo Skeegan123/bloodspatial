@@ -1,0 +1,250 @@
+namespace spatial.walk
+
+priv fn track_zero() -> spatial.geometry.V3 { spatial.geometry.v(0.0,0.0,0.0) }
+
+priv fn track_point(t: TrackSet, span: TrackSpan, centers: [spatial.geometry.V3],
+                    rotations: [spatial.geometry.M3], origins: [spatial.geometry.V3]) -> TrackPoint {
+    let weight = 1.0/(span.end-span.start).to_f64()
+    let center = track_zero()
+    for k in span.start..span.end {
+        let i = t.hits[k].slot
+        center = center.add(centers[i].add(rotations[i].apply(origins[t.lens[k]])))
+    }
+    center = center.scale(weight)
+    let identity = spatial.geometry.identity()
+    let normal = identity.scale(0.0)
+    let rhs = track_zero()
+    for k in span.start..span.end {
+        let i = t.hits[k].slot
+        let u = rotations[i].apply(t.rays[k])
+        let o = centers[i].add(rotations[i].apply(origins[t.lens[k]]))
+        let projection = identity.sub(spatial.geometry.outer(u,u))
+        normal = normal.add(projection)
+        rhs = rhs.add(projection.apply(o.sub(center)))
+    }
+    normal = normal.scale(weight)
+    let inv = normal.add(identity.scale(1e-10)).inverse() ?? identity.scale(0.0)
+    let point = inv.apply(rhs.scale(weight))
+    let distance = point.norm().max(1e-8)
+    let direction = point.scale(1.0/distance)
+    let xyz = center.add(point)
+    let spread = normal.apply(direction).dot(direction).max(1e-9).sqrt()
+    let error = 0.0f64
+    for k in span.start..span.end {
+        let i = t.hits[k].slot
+        let d = xyz.sub(centers[i].add(rotations[i].apply(origins[t.lens[k]])))
+        error = error.max(d.scale(1.0/d.norm().max(1e-8)).sub(rotations[i].apply(t.rays[k])).norm())
+    }
+    TrackPoint {xyz,direction,distance,spread,error}
+}
+
+priv fn track_triangulate(t: TrackSet, scene: Scene, poses: [spatial.geometry.Pose]) -> Vec<TrackPoint> {
+    let centers = [p.center() for p in poses]
+    let rotations = [p.r.transpose() for p in poses]
+    let origins = [s.sensor_from_rig.center() for s in scene.sensors]
+    [track_point(t,span,centers,rotations,origins) for span in t.spans]
+}
+
+// Poor parallax weakens depth without discarding transverse information.
+priv fn track_covariance(p: TrackPoint, direction: spatial.geometry.V3) -> spatial.geometry.M3 {
+    let s = p.spread.max(0.006)
+    spatial.geometry.identity().add(spatial.geometry.outer(direction,direction).scale(1.0/(s*s))).scale(p.distance*p.distance)
+}
+
+priv fn track_precision(a: TrackPoint, b: TrackPoint, r: spatial.geometry.M3) -> Option<spatial.geometry.M3> {
+    track_covariance(a,a.direction).add(track_covariance(b,r.apply(b.direction))).inverse()
+}
+
+priv fn track_transverse(delta: spatial.geometry.V3, u: spatial.geometry.V3) -> f64 {
+    delta.sub(u.scale(delta.dot(u))).norm()
+}
+
+priv fn track_vector(x:[f64], i:u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(x[i],x[i+1],x[i+2])
+}
+
+// Solve one damped local similarity increment. Never accept an indefinite fit.
+priv fn track_step(mut a: [f64], mut rhs: [f64]) -> bool {
+    for k in 0..7u64 {
+        let pivot = a[k*7+k]
+        if !(pivot > 0.0 && pivot.is_finite()) { return false }
+        for i in (k+1)..7u64 {
+            let m = a[i*7+k]/pivot
+            rhs[i] -= m*rhs[k]
+            for j in (k+1)..7u64 { a[i*7+j] -= m*a[k*7+j] }
+        }
+    }
+    for i in 0..7u64 {
+        let k = 6-i
+        for j in (k+1)..7u64 { rhs[k] -= a[k*7+j]*rhs[j] }
+        rhs[k] /= a[k*7+k]
+    }
+    true
+}
+
+priv fn track_half(points: [TrackPoint], links: [TrackLink], center: spatial.geometry.V3, span: f64,
+                   side: u64, mut errors: [f64]) -> bool {
+    let params: [f64;7] = [0.0;7]
+    let radii: [f64;6] = [0.035,0.015,0.007,0.004,0.003,0.0]
+    let id = spatial.geometry.identity()
+    let a = 0.025*span
+    let sigma: [f64;7] = [a,a,a,0.035,0.035,0.035,0.06]
+    for radius in radii {
+        let held = radius == 0.0
+        let h: [f64;49] = [0.0;49]
+        let rhs: [f64;7] = [0.0;7]
+        let turn = spatial.geometry.exp_rotation(track_vector(params,3))
+        let shift = center.add(track_vector(params,0))
+        for i in 0..links.len() {
+            if (i%2 == side) == held { continue }
+            let link = links[i]
+            let first = points[link.a]
+            let other = points[link.b]
+            let v = turn.apply(other.xyz.sub(center)).scale(1.0+params[6])
+            let delta = v.add(shift).sub(first.xyz)
+            let .Some(precision) = track_precision(first,other,turn) else { return false }
+            let distance = precision.apply(delta).dot(delta).max(0.0)
+            if held { errors[i] = distance.sqrt(); continue }
+            let scale = 1.0+distance/(radius*radius)
+            let w = (link.score*link.score).to_f32().to_f64()/(scale*scale.sqrt())
+            let k = spatial.geometry.skew(v)
+            let jac: [spatial.geometry.V3;7] = [id.x,id.y,id.z,k.x,k.y,k.z,v]
+            for j in 0..7u64 {
+                let left = precision.apply(jac[j]).scale(w)
+                rhs[j] += left.dot(delta)
+                for l in 0..7u64 { h[j*7+l] += left.dot(jac[l]) }
+            }
+        }
+        if held { break }
+        for j in 0..7u64 {
+            let damping = radius*radius/(sigma[j]*sigma[j])
+            h[j*7+j] += damping
+            rhs[j] += damping*params[j]
+        }
+        if !track_step(mut h,mut rhs) { return false }
+        for j in 0..7u64 { params[j] -= rhs[j] }
+    }
+    track_vector(params,0).norm() < 0.055*span && track_vector(params,3).norm() < 0.09 && params[6].abs() < 0.14
+}
+
+priv fn track_spread(points: [TrackPoint], t: TrackSet, links: [TrackLink], errors: [f64],
+                     center: spatial.geometry.V3, first: bool, count: u64) -> bool {
+    let scatter = spatial.geometry.identity().scale(0.0)
+    let lo = std.u64.MAX
+    let hi = 0u64
+    for i in 0..links.len() {
+        if errors[i] >= 0.25*std.f64.PI/180.0 { continue }
+        let k = if first { links[i].a } else { links[i].b }
+        let d = points[k].xyz.sub(center)
+        scatter = scatter.add(spatial.geometry.outer(d,d).scale(1.0/d.dot(d).max(1e-18)))
+        lo = std.num.min(lo,t.spans[k].frame)
+        hi = std.num.max(hi,t.spans[k].frame)
+    }
+    // All eigenvalues must exceed 0.0064 * count. Test positive
+    // definiteness of the shifted symmetric matrix by its leading minors.
+    let m = scatter.sub(spatial.geometry.identity().scale(0.0064*count.to_f64()))
+    lo < hi && m.x.x > 0.0 && m.x.x*m.y.y > m.x.y*m.y.x && m.x.dot(m.y.cross(m.z)) > 0.0
+}
+
+// Interleave disjoint owners in confidence order. Each half must predict
+// the other visit and show support over multiple cameras on both sides.
+priv fn track_region_fit(points: [TrackPoint], t: TrackSet, centers: [spatial.geometry.V3],
+                         links: [TrackLink], span: f64, mut accepted: Vec<TrackLink>) -> bool {
+    let c = track_zero()
+    let d = track_zero()
+    for link in links {
+        c = c.add(centers[t.spans[link.a].frame])
+        d = d.add(centers[t.spans[link.b].frame])
+    }
+    c = c.scale(1.0/links.len().to_f64())
+    d = d.scale(1.0/links.len().to_f64())
+    let errors = Vec.filled(links.len(),0.0f64)
+    for side in 0..2u64 {
+        if !track_half(points,links,d,span,side,mut errors) { return false }
+    }
+    let count = 0u64
+    let even = 0u64
+    for i in 0..links.len() {
+        if errors[i] < 0.25*std.f64.PI/180.0 {
+            count += 1
+            if i%2 == 0 { even += 1 }
+        }
+    }
+    if count < 20 || even < 8 || count-even < 8 ||
+       !track_spread(points,t,links,errors,c,true,count) ||
+       !track_spread(points,t,links,errors,d,false,count) { return false }
+    for i in 0..links.len() {
+        if errors[i] < 0.25*std.f64.PI/180.0 {
+            let v = errors[i]/(0.15*std.f64.PI/180.0)
+            let edge = links[i]
+            edge.score /= 1.0+v*v
+            accepted.push(edge)
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct TrackGeometry {
+    disjoint: u64 = 0, nearby: u64 = 0, independent: u64 = 0
+    tested: u64 = 0, supported: u64 = 0, links: u64 = 0, seconds: f64 = 0.0
+}
+
+priv fn track_span(centers: [spatial.geometry.V3]) -> f64 {
+    let lo = centers[0]
+    let hi = lo
+    for c in centers {
+        lo = spatial.geometry.v(lo.x.min(c.x),lo.y.min(c.y),lo.z.min(c.z))
+        hi = spatial.geometry.v(hi.x.max(c.x),hi.y.max(c.y),hi.z.max(c.z))
+    }
+    hi.sub(lo).norm()
+}
+
+priv fn track_region(t: TrackSet, e: TrackLink, n: u64) -> u64 {
+    (t.spans[e.a].frame/12)*n+t.spans[e.b].frame/12
+}
+
+priv fn track_verify(t: TrackSet, points: [TrackPoint], poses: [spatial.geometry.Pose],
+                     links: [TrackLink], mut stats: TrackGeometry) -> Vec<TrackLink> {
+    let start = std.perf.now_ns()
+    let centers = [p.center() for p in poses]
+    let span = track_span(centers)
+    if !(span > 0.0 && span.is_finite()) { return [] }
+    let groups = Map.new<u64,Vec<TrackLink>>()
+    for e in links {
+        let a = points[e.a]
+        let b = points[e.b]
+        if t.hits[t.spans[e.a].end-1].slot >= t.hits[t.spans[e.b].start].slot ||
+           a.distance.min(b.distance) <= 0.08 || a.error.max(b.error) >= 0.38*std.f64.PI/180.0 { continue }
+        stats.disjoint += 1
+        let d = a.xyz.sub(b.xyz)
+        let limit = 0.06*span+0.10*(a.distance+b.distance)
+        if track_transverse(d,a.direction).min(track_transverse(d,b.direction)) >= limit { continue }
+        stats.nearby += 1
+        let key = track_region(t,e,poses.len())
+        groups.push_entry(key,e)
+    }
+    let keys = [k for k in groups.keys_view()]
+    keys.sort_u64()
+    let last_seen = Vec.filled(t.spans.len(),std.u64.MAX)
+    let accepted: Vec<TrackLink> = []
+    for key in keys {
+        let .Some(ordered) = groups.remove(key) else { continue }
+        ordered.sort_by { a,b => b.score.cmp(a.score) }
+        let distinct: Vec<TrackLink> = []
+        for e in ordered {
+            if last_seen[e.a] != key && last_seen[e.b] != key { distinct.push(e) }
+            last_seen[e.a] = key
+            last_seen[e.b] = key
+        }
+        stats.independent += distinct.len()
+        if distinct.len() >= 20 {
+            stats.tested += 1
+            if track_region_fit(points,t,centers,distinct,span,mut accepted) { stats.supported += 1 }
+        }
+    }
+    accepted.sort_by { a,b => b.score.cmp(a.score) }
+    stats.links = accepted.len()
+    stats.seconds = track_seconds(start)
+    move accepted
+}

@@ -1,0 +1,256 @@
+namespace spatial.sfm
+
+// Homogeneous unit bearings, including z ≤ 0. Dividing by z here would
+// reflect half the observations and destroy the cheirality test.
+priv fn spherical_fit(matches: [Correspondence], ids: [u64]) -> Option<spatial.geometry.M3> {
+    let gram: [f64; 81] = [0.0; 81]
+    let vectors: [f64; 81] = [0.0; 81]
+    for k in ids {
+        let a = matches[k].a
+        let b = matches[k].b
+        let row: [f64; 9] = [b.x*a.x,b.x*a.y,b.x*a.z,b.y*a.x,b.y*a.y,b.y*a.z,b.z*a.x,b.z*a.y,b.z*a.z]
+        for i in 0..9u64 {
+            for j in i..9u64 { gram[i*9+j] += row[i]*row[j] }
+        }
+    }
+    for i in 0..9u64 {
+        for j in 0..i { gram[i*9+j] = gram[j*9+i] }
+    }
+    spatial.geometry.symmetric_eigen(mut gram, mut vectors, 9)
+    let k: u64 = 0
+    for i in 1..9u64 {
+        if gram[i*10] < gram[k*10] { k = i }
+    }
+    for i in 0..9u64 {
+        if i != k && gram[i*10] < 1e-11 { return .None }
+    }
+    .Some(spatial.geometry.M3 {
+        x: spatial.geometry.v(vectors[k], vectors[9+k], vectors[18+k]),
+        y: spatial.geometry.v(vectors[27+k], vectors[36+k], vectors[45+k]),
+        z: spatial.geometry.v(vectors[54+k], vectors[63+k], vectors[72+k])
+    })
+}
+
+// Sampson error projected onto the tangent planes of the two unit spheres.
+priv fn spherical_score(matches: [Correspondence], e: spatial.geometry.M3,
+                        limit: f64, mut ids: Vec<u64>) -> f64 {
+    let et = e.transpose()
+    let score = 0.0
+    ids.clear()
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let x = e.apply(m.a)
+        let y = et.apply(m.b)
+        let v = x.dot(m.b)
+        let d = (x.dot(x)+y.dot(y)-2.0*v*v)*limit
+        if v*v < d {
+            ids.push(i)
+            score += 1.0-v*v/d
+        }
+    }
+    score
+}
+
+priv fn spherical_seed(matches: [Correspondence], width: f64, seed: u64) -> Option<spatial.geometry.Pose> {
+    if matches.len() < 8 { return .None }
+    let ids = Vec.with_capacity<u64>(matches.len())
+    let rng = std.rand.seeded(seed)
+    let sample: [u64; 8] = [0; 8]
+    let best: Option<spatial.geometry.M3> = .None
+    let score = 0.0
+    let limit = width*width
+    for iter in 0..800u64 {
+        let pool = if iter < 160 { std.num.min(matches.len(), 16+iter*2) } else { matches.len() }
+        for i in 0..8u64 {
+            let j = rng.below(pool)
+            let k: u64 = 0
+            while k < i {
+                if sample[k] == j {
+                    j = rng.below(pool)
+                    k = 0
+                } else { k += 1 }
+            }
+            sample[i] = j
+        }
+        let .Some(e) = spherical_fit(matches, sample) else { continue }
+        let current = spherical_score(matches, e, limit, mut ids)
+        if current > score && ids.len() >= 8 {
+            best = .Some(e)
+            score = current
+            for _ in 0..4u64 {
+                let .Some(next) = spherical_fit(matches, ids) else { break }
+                let improved = spherical_score(matches, next, limit, mut ids)
+                if improved <= score { break }
+                score = improved
+                best = .Some(next)
+            }
+        }
+        if iter > 60 && score > 0.7*matches.len().to_f64() { break }
+    }
+    let .Some(e) = best else { return .None }
+    let _ = spherical_score(matches, e, limit, mut ids)
+    let pose = decompose_pair(e, matches, ids)?
+    refine_spherical(pose,matches,ids,limit)
+}
+
+priv fn refine_spherical(pose: spatial.geometry.Pose, matches: [Correspondence], ids: [u64],
+                         limit: f64) -> Option<spatial.geometry.Pose> {
+    // The same epipolar constraint as central perspective, but use the
+    // full 3D line gradients when measuring angular uncertainty.
+    let p = pose
+    for _ in 0..10u64 {
+        let h: [f64; 36] = [0.0; 36]
+        let rhs: [f64; 6] = [0.0; 6]
+        for id in ids {
+            let m = matches[id]
+            let x = p.r.apply(m.a)
+            let y = m.b
+            let a = p.t.cross(x)
+            let b = y.cross(p.t)
+            let v = y.dot(a)
+            let w = 1.0/(a.dot(a)+b.dot(b)+v*v/limit+1e-12)
+            let dr = x.cross(b)
+            let dt = x.cross(y)
+            let j: [f64; 6] = [dr.x,dr.y,dr.z,dt.x,dt.y,dt.z]
+            for i in 0..6u64 {
+                rhs[i] -= w*j[i]*v
+                for k in 0..6u64 { h[6*i+k] += w*j[i]*j[k] }
+            }
+        }
+        for i in 0..6u64 { h[i*7] += 1e-7 }
+        if !solve_linear(mut h, mut rhs, 6) { return .None }
+        let omega = spatial.geometry.v(rhs[0],rhs[1],rhs[2])
+        let shift = spatial.geometry.v(rhs[3],rhs[4],rhs[5])
+        let t = p.t.add(shift)
+        p.r = exp_rotation(omega).mul(p.r)
+        p.t = t.scale(1.0/t.norm())
+        if omega.norm()+shift.norm() < 1e-9 { break }
+    }
+    .Some(p)
+}
+
+// With R known, t must lie in each plane spanned by R a and b. Sample
+// two well-separated plane normals. Require an independent consensus
+// before freeing all five relative pose parameters in the visual fit.
+priv fn gyro_seed(matches: [Correspondence], width: f64, seed: u64, r: spatial.geometry.M3)
+    -> Option<spatial.geometry.Pose> {
+    if matches.len() < 12 { return .None }
+    let normals: Vec<spatial.geometry.V3> = []
+    for m in matches {
+        let n = r.apply(m.a).cross(m.b)
+        let length = n.norm()
+        if length > 2.0*width { normals.push(n.scale(1.0/length)) }
+    }
+    if normals.len() < 8 { return .None }
+    let ids = Vec.with_capacity<u64>(matches.len())
+    let rng = std.rand.seeded(seed)
+    let score = 0.0
+    let best: Option<spatial.geometry.Pose> = .None
+    for _ in 0..96u64 {
+        let t = normals[rng.below(normals.len())].cross(normals[rng.below(normals.len())])
+        let length = t.norm()
+        if length < 0.2 { continue }
+        let p = spatial.geometry.Pose { r, t: t.scale(1.0/length) }
+        let value = spherical_score(matches,pair_essential(p),width*width,mut ids)
+        if ids.len() < 12 || value <= score { continue }
+        let front: u64 = 0
+        for i in ids {
+            if positive_depth(p,matches[i]) { front += 1 }
+        }
+        if front*2 < ids.len() {
+            p.t = p.t.scale(-1.0)
+            front = ids.len()-front
+        }
+        if front < 12 || front*4 < 3*ids.len() { continue }
+        best = .Some(p)
+        score = value
+    }
+    let .Some(p) = best else { return .None }
+    let _ = spherical_score(matches,pair_essential(p),width*width,mut ids)
+    let refined = refine_spherical(p,matches,ids,width*width)?
+    let d = refined.r
+    if !(r.x.dot(d.x)+r.y.dot(d.y)+r.z.dot(d.z) > 1.0+2.0*(std.f64.PI/180.0).cos()) { return .None }
+    .Some(refined)
+}
+
+// Keep the seed sensor origins explicit. The relative sensor baseline d*s
+// implies rig translation t = o_b - R o_a + d*s. Every other sensor pair
+// constrains s through the common normal of its transformed bearing lines.
+priv fn rig_edge(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], pair: RigPair,
+                 width: f64, seed: u64, gyro: Option<spatial.geometry.M3>) -> Option<Edge> {
+    let (edge,_) = rig_edge_source(a,b,pair,width,seed,gyro)?
+    .Some(move edge)
+}
+
+priv fn rig_edge_source(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], pair: RigPair,
+                 width: f64, seed: u64, gyro: Option<spatial.geometry.M3>) -> Option<(Edge,spatial.vision.Link)> {
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..pair.links.len() {
+        let l = pair.links[i]
+        if l.a >= a.len() || l.b >= b.len() { return .None }
+        let g = for k in 0..groups.len() {
+            let first = pair.links[groups[k][0]]
+            if a[l.a].origin.sub(a[first.a].origin).norm() < 1e-10 &&
+               b[l.b].origin.sub(b[first.b].origin).norm() < 1e-10 { break k }
+        } else { groups.len() }
+        if g == groups.len() { groups.push([]) }
+        groups[g].push(i)
+    }
+    groups.sort_by { x,y => y.len().cmp(x.len()) }
+    for group in groups {
+        if group.len() < 8 { break }
+        let matches: Vec<Correspondence> = []
+        for i in group {
+            let l = pair.links[i]
+            matches.push(Correspondence { a: a[l.a].direction, b: b[l.b].direction })
+        }
+        let hypothesis = match gyro {
+            .None => spherical_seed(matches,width,seed),
+            .Some(r) => gyro_seed(matches,width,seed,r),
+        }
+        let .Some(base) = hypothesis else { continue }
+        let first = pair.links[group[0]]
+        let offset = b[first.b].origin.sub(base.r.apply(a[first.a].origin))
+        let rates: Vec<f64> = []
+        for l in pair.links {
+            let n = base.r.apply(a[l.a].direction).cross(b[l.b].direction)
+            let delta = base.r.apply(a[l.a].origin).add(offset).sub(b[l.b].origin)
+            let leverage = n.dot(delta)
+            if leverage.abs() < 1e-10 { continue }
+            let rate = -n.dot(base.t)/leverage
+            if rate.is_finite() { rates.push(rate) }
+        }
+        // Retain both signs when estimating inverse scale. Keeping only
+        // positive ratios would turn noise into an apparent short baseline
+        // under pure translation. Fall back to a unit baseline when weak.
+        let scale = 1.0
+        if rates.len() >= 8 {
+            std.perf.stats.sort_f64(mut rates)
+            let rho = std.perf.stats.median_sorted(rates)
+            for x in mut rates { x = (x-rho).abs() }
+            std.perf.stats.sort_f64(mut rates)
+            let spread = std.perf.stats.median_sorted(rates)
+            if rho > 0.0 && rho > 4.0*spread/rates.len().to_f64().sqrt() { scale = 1.0/rho }
+        }
+        let pose = spatial.geometry.Pose { r: base.r, t: offset.add(base.t.scale(scale)) }
+        let links: Vec<spatial.vision.Link> = []
+        let angles: Vec<f64> = []
+        for l in pair.links {
+            let ra = spatial.geometry.Ray { origin: pose.apply(a[l.a].origin), direction: pose.r.apply(a[l.a].direction) }
+            let rb = b[l.b]
+            let angle = ra.direction.cross(rb.direction).norm()
+            if angle < width { continue }
+            let .Some(xyz) = spatial.geometry.triangulate(ra,rb) else { continue }
+            if ray_error(ra,xyz) > width || ray_error(rb,xyz) > width { continue }
+            links.push(l)
+            angles.push(angle)
+        }
+        if links.len() < 8 || links.len()*4 < group.len() { continue }
+        if gyro.is_some() && links.len() < 12 { continue }
+        std.perf.stats.sort_f64(mut angles)
+        let parallax = std.perf.stats.median_sorted(angles)
+        if parallax < std.num.max(0.005f64, 2.0*width) { continue }
+        return .Some((Edge { a: pair.a, b: pair.b, pose, links: move links, parallax },first))
+    }
+    .None
+}

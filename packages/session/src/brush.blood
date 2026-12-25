@@ -1,0 +1,102 @@
+namespace spatial.session
+
+/// Save edited lens masks for s.frames[frame], where the index starts at zero.
+/// Lenses left out keep their pixels. Selects and returns the new input.
+pub fn save_mask(mut s: Session, mut c: Control, input: u64, frame: u64, edits: [LensMask]) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    need(running(s).is_none(),"Wait for the current job or cancel it.")?
+    if s.input != input { use_input(mut s,input)? }
+    need(frame < s.frames.len(),"Unknown frame")?
+    let changed: Vec<u64> = []
+    let seen = Set.new<u64>()
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        need(edit.lens < s.lenses && seen.insert(edit.lens),"Expected one mask per edited lens")?
+        need(edit.pixels.len() == s.width*s.height,"Expected one grayscale byte per lens pixel")?
+        if read_mask(s,frame,edit.lens)? != edit.pixels { changed.push(i) }
+    }
+    need(!changed.is_empty(),"No mask pixels changed")?
+    if s.format is .Versioned { return paint_versioned(mut s,input,frame,edits,changed)? }
+    paint_legacy(mut s,mut c,input,frame,edits,changed)?
+}
+
+priv fn paint_versioned(mut s: Session, input: u64, frame: u64, edits: [LensMask], changed: [u64]) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let changes: Vec<spatial.storage.LensEdit> = []
+    for i in changed {
+        changes.push(spatial.storage.LensEdit {lens:edits[i].lens,brush:.Pixels {data:edits[i].pixels.clone()}})
+    }
+    let text = spatial.storage.save_masks(s.root,active_revision(s,input),frame+1,changes)?
+    let revision = std.json.Cursor.new(text).field("id")?.as_u64()?
+    let _ = read_history(mut s,.None)?
+    use_input(mut s,revision)?
+    revision
+}
+
+priv fn paint_legacy(mut s: Session, mut c: Control, input: u64, frame: u64, edits: [LensMask], changed: [u64]) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let (text,images) = checked_source(s,input)?
+    let id = begin(mut s,mut c,Settings { kind:.Brush, input, frame:frame+1 })?
+    let i = s.jobs.len()-1
+    try {
+        write_revision(s,c.work.folder,text,images,id,frame,edits,changed)?
+        complete_masks(mut s,i)?
+        finish(mut s,mut c,.Done,"Mask saved")?
+    } catch {
+        spatial.storage.Invalid { message } => {
+            finish(mut s,mut c,.Failed,message)?
+            fail spatial.storage.Invalid { message }
+        },
+        std.sys.IoError { kind, path } => {
+            finish(mut s,mut c,.Failed,"Could not write $path")?
+            fail std.sys.IoError { kind, path }
+        },
+        std.json.Bad { .. } => {
+            finish(mut s,mut c,.Failed,"Invalid mask revision")?
+            invalid("Invalid mask revision")?
+        },
+    }
+    let job = s.jobs[i].clone()
+    add_legacy(mut s,job)
+    use_input(mut s,id)?
+    id
+}
+
+// Hard links keep source files identical, which lets later repairs prove
+// that a section's inputs did not change. Edited lenses get new names.
+priv fn write_revision(s: Session, folder: str, text: str, images: str, id: u64, frame: u64, edits: [LensMask], changed: [u64])
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let output = "$folder/masked/frames"
+    spatial.storage.make_parents("$output/masks")?
+    let rig = std.json.decode<Rig>(text)?
+    let names: Vec<str> = []
+    for lens in 0..s.lenses {
+        let edited: Option<u64> = .None
+        for i in changed { if edits[i].lens == lens { edited = .Some(i) } }
+        if edited.is_none() && !rig.frames[frame].masks.is_empty() {
+            names.push(rig.frames[frame].masks[lens].clone())
+            continue
+        }
+        let name = "brush-$id-${frame+1}-$lens.png"
+        let png = if edited is .Some(i) { spatial.storage.mask_png(s.width,s.height,edits[i].pixels) }
+                  else { spatial.storage.mask_png(s.width,s.height,Vec.filled(s.width*s.height,255u8)) }
+        std.sys.Fs.write_atomic("$output/masks/$name",png)?
+        names.push(move name)
+    }
+    for i in 0..rig.frames.len() {
+        for name in rig.frames[i].images { link_media("$images/$name","$output/$name")? }
+        for name in (if i == frame { names.clone() } else { rig.frames[i].masks.clone() }) {
+            let target = "$output/masks/$name"
+            if !std.sys.Fs.exists(target)? { link_media("$images/masks/$name",target)? }
+        }
+    }
+    let rows = raw_frames(text)?
+    let masks = Map.new<str,str>()
+    masks.insert("masks",std.json.encode(names))
+    rows[frame] = rewrite(rows[frame],masks)?
+    let fields = Map.new<str,str>()
+    fields.insert("frames","[${std.text.join(rows,",")}]")
+    std.sys.Fs.write_atomic("$folder/masked/rig.json",rewrite(text,fields)?)?
+}

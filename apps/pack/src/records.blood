@@ -1,0 +1,150 @@
+namespace bpack
+
+// The layout is documented beside its reader in apps/viewer/src/scene.blood.
+const MAGIC: u32 = 0x31565342
+
+struct Records {
+    points: std.bytes.Bytes, rows: std.bytes.Bytes, count: u64, total: u64
+    // Entry k counts tracks observed on both sides of the cut after frame k.
+    crossing: Vec<i64>, lenses: u64
+    // Tracks with three or more positions, thinned later to fit the floor.
+    supported: Vec<(u64,[f64; 3])>
+}
+
+fn Records.new(views: u64, lenses: u64) -> Records {
+    Records { points:std.bytes.Bytes.new(), rows:std.bytes.Bytes.new(), count:0, total:0,
+              crossing:Vec.filled(views,0i64), lenses, supported:[] }
+}
+
+// Any finite double can reach this point. Refuse one that f32 cannot hold.
+fn push_single(mut out: std.bytes.Bytes, x: f64) fails { spatial.storage.Invalid } {
+    let value = x.to_f32()
+    need(value.is_finite(),"A coordinate exceeds the display range")?
+    out.push_u32_le(value.to_bits())
+}
+
+fn Records.push(mut r: Records, p: spatial.storage.Landmark, strict: bool) fails { spatial.storage.Invalid } {
+    let n = p.obs.len()
+    need(r.count < 0x7fffffff && r.total+n < 0xffffffff,"Too many observations for one page")?
+    let squared: f64 = 0.0
+    let positions: u64 = 0
+    for k in 0..n {
+        let o = p.obs[k]
+        if k == 0 || o.i != p.obs[k-1].i { positions += 1 }
+        squared += o.error_deg*o.error_deg
+        r.rows.push_u32_le((o.i*r.lenses+o.sensor).to_u32())
+        for value in [o.x,o.y,o.u,o.v,o.error_deg] { push_single(mut r.rows,value)? }
+    }
+    for value in p.xyz { push_single(mut r.points,value)? }
+    for value in p.rgb { r.points.push_byte(value) }
+    r.points.push_byte(if strict { 1 } else { 0 })
+    push_single(mut r.points,(squared/n.to_f64()).sqrt())?
+    r.points.push_u32_le(n.to_u32())
+    r.crossing[p.obs[0].i] += 1
+    r.crossing[p.obs[n-1].i] -= 1
+    if positions >= 3 { r.supported.push((r.count,[p.xyz[0],p.xyz[1],p.xyz[2]])) }
+    r.count += 1
+    r.total += n
+}
+
+fn Records.finish(mut r: Records) {
+    for k in 1..r.crossing.len() { r.crossing[k] += r.crossing[k-1] }
+}
+
+/// The floor as JSON, or null. Match the sample that Studio uses.
+fn floor(run: Run) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    if !run.checked { return "null" }
+    let step = run.records.count/24000+1
+    let sample: Vec<Vec<f64>> = []
+    for (id,p) in run.records.supported { if id%step == 0 { sample.push([p[0],p[1],p[2]]) } }
+    spatial.storage.estimate_ground(run.header,sample)?
+}
+
+fn push_vector(mut out: std.bytes.Bytes, p: spatial.geometry.V3) {
+    for value in [p.x,p.y,p.z] { out.push_u64_le(value.to_bits()) }
+}
+fn push_matrix(mut out: std.bytes.Bytes, m: spatial.geometry.M3) {
+    push_vector(mut out,m.x)
+    push_vector(mut out,m.y)
+    push_vector(mut out,m.z)
+}
+
+// Section accelerometers measure an upward specific force at rest. Rotate them
+// into the walk frame to level the view when no floor is available.
+fn gravity(report: std.json.Cursor) -> Option<spatial.geometry.V3> fails { std.json.Bad, spatial.storage.Invalid } {
+    let .Some(walk) = report.opt_field("walk")? else { return .None }
+    let .Some(inertial) = walk.opt_field("inertial")? else { return .None }
+    let .Some(bundle) = inertial.opt_field("bundle")? else { return .None }
+    if !bundle.bool_or("accepted",false)? { return .None }
+    let rotations: Vec<spatial.geometry.M3> = []
+    let sections = walk.field("transforms")?
+    while sections.next_elem()? is .Some(s) {
+        rotations.push(spatial.storage.archive_pose(s.field("r")?.decode<Vec<f64>>()?,[0.0,0.0,0.0])?.r)
+    }
+    let sum = spatial.geometry.v(0.0,0.0,0.0)
+    let n: u64 = 0
+    let rows = inertial.field("observations")?
+    while rows.next_elem()? is .Some(row) {
+        let i = row.field("section")?.as_u64()?
+        let g = row.field("gravity")?.decode<Vec<f64>>()?
+        if i >= rotations.len() || g.len() != 3 { continue }
+        sum = sum.add(rotations[i].apply(spatial.geometry.v(g[0],g[1],g[2])))
+        n += 1
+    }
+    if n < 2 { return .None }
+    let length = sum.norm()/n.to_f64()
+    if length > 0.98 && length < 1.02 { .Some(sum.scale(1.0/sum.norm())) } else { .None }
+}
+
+fn level_axes(run: Run, up: spatial.geometry.V3) -> Option<spatial.geometry.M3> {
+    let registered: Vec<u64> = []
+    for i in 0..run.views.len() { if run.views[i].registered { registered.push(i) } }
+    if registered.is_empty() { return .None }
+    let camera = run.views[registered[registered.len()/2]].pose.r
+    let down = up.scale(-1.0)
+    let right = down.cross(camera.z)
+    if right.norm() < 0.1 { right = down.cross(camera.x) }
+    if !(right.norm() > 0.01) { return .None }
+    right = right.scale(1.0/right.norm())
+    .Some(spatial.geometry.M3 { x:right, y:right.cross(down), z:up })
+}
+
+/// The whole record, ready for base64.
+fn encode(run: Run, ground: str) -> std.bytes.Bytes fails { std.json.Bad, spatial.storage.Invalid } {
+    let report = std.json.Cursor.new(run.header)
+    let flags: u32 = if run.rig { 1 } else { 0 }
+    let axes = spatial.geometry.identity()
+    let origin = spatial.geometry.v(0.0,0.0,0.0)
+    if ground != "null" {
+        let g = std.json.Cursor.new(ground)
+        let pose = spatial.storage.archive_pose(g.field("r")?.decode<Vec<f64>>()?,g.field("origin")?.decode<Vec<f64>>()?)?
+        axes = pose.r
+        origin = pose.t
+        flags += if g.bool_or("walls",false)? { 6 } else { 2 }
+    } else if (gravity(report) ?? .None) is .Some(up) {
+        // Older reports can have only partial section diagnostics.
+        if level_axes(run,up) is .Some(level) { axes = level; flags += 8 }
+    }
+    let width = report.field("width")?.as_u64()?
+    let height = report.field("height")?.as_u64()?
+    need(width > 0 && height > 0 && width <= 65535 && height <= 65535 && width%run.lenses == 0,"Invalid image dimensions")?
+    let out = std.bytes.Bytes.with_capacity(160+104*run.views.len()+run.records.points.len()+run.records.rows.len())
+    for value in [MAGIC.to_u64(),run.views.len(),run.records.count,run.records.total,run.lenses,width,height,flags.to_u64()] {
+        out.push_u32_le(value.to_u32())
+    }
+    for key in ["fx","fy","cx","cy"] {
+        let value: f64 = if run.rig { 0.0 } else { report.field(key)?.as_f64()? }
+        out.push_u64_le(value.to_bits())
+    }
+    push_matrix(mut out,axes)
+    push_vector(mut out,origin)
+    for v in run.views {
+        let registered: f64 = if v.registered { 1.0 } else { 0.0 }
+        out.push_u64_le(registered.to_bits())
+        push_matrix(mut out,v.pose.r)
+        push_vector(mut out,v.pose.t)
+    }
+    out.push_bytes(run.records.points)
+    out.push_bytes(run.records.rows)
+    move out
+}

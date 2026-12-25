@@ -1,0 +1,406 @@
+namespace spatial.viewport
+
+@derive(Copy)
+pub enum Color { Original, Tracks, Error }
+
+/// Suggested point budget while the view is moving.
+pub const MOTION_POINTS: u64 = 135000
+
+/// Packed 0xffBBGGRR, or RGBA bytes in little-endian memory.
+pub const BACKGROUND: u32 = 0xff111010
+pub const RED: u32 = 0xff4d35ff
+pub const GREEN: u32 = 0xffb0d877
+pub const GRAY: u32 = 0xffafa4a4
+pub const AMBER: u32 = 0xff63bdff
+pub const CREAM: u32 = 0xff82d0ff
+
+/// Width and height are raster pixels, with `ratio` of them per logical unit.
+/// Change `revision` whenever the points change, so a motion sample is rebuilt.
+@derive(Copy)
+pub struct Options {
+    pub width: u64, pub height: u64, pub ratio: f64 = 1.0
+    pub filter: spatial.inspection.Filter
+    pub color: Color = .Original, pub pixel_errors: bool = false
+    pub limit: Option<u64> = .None, pub revision: u64 = 0
+    pub grid: bool = true, pub cameras: bool = true, pub axes: bool = true
+    pub selected: Option<u64> = .None, pub picked: Option<u64> = .None
+}
+
+pub fn Options.view_width(o: Options) -> f64 { o.width.to_f64()/o.ratio }
+pub fn Options.view_height(o: Options) -> f64 { o.height.to_f64()/o.ratio }
+
+@derive(Copy)
+struct Subset { points: u64, limit: u64, revision: u64, filter: spatial.inspection.Filter }
+
+const EMPTY: u64 = 0xffffffffffffffff
+
+/// Rows run from the top. Keep one Raster per view so redraws reuse its buffers.
+pub struct Raster {
+    pub width: u64, pub height: u64, pub pixels: Vec<u32>
+    // Ordered depth above the point index. One integer comparison tests depth
+    // and settles ties, and the winner remains available for picking.
+    cells: Vec<u64>
+    ink: Ink
+    markers: Vec<u32>
+    subset: Vec<u32>, key: Option<Subset>
+    ratio: f64
+}
+
+pub fn Raster.new() -> Raster {
+    Raster { width:0, height:0, pixels:[], cells:[], ink:Ink { width:0, height:0, mask:[], touched:[] },
+             markers:[], subset:[], key:.None, ratio:1.0 }
+}
+
+fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64) {
+    r.ratio = ratio
+    if r.width != width || r.height != height {
+        r.width = width
+        r.height = height
+        r.pixels = Vec.filled(width*height,BACKGROUND)
+        r.cells = Vec.filled(width*height,EMPTY)
+        r.ink.resize(width,height)
+        return
+    }
+    std.buf.fill(mut r.pixels.items,BACKGROUND)
+    std.buf.fill(mut r.cells.items,EMPTY)
+}
+
+fn same_filter(a: spatial.inspection.Filter, b: spatial.inspection.Filter) -> bool {
+    if a.minimum != b.minimum || a.strict != b.strict { return false }
+    if a.cut is .Some(i) { return if b.cut is .Some(j) { i == j } else { false } }
+    b.cut.is_none()
+}
+
+// Sample after filtering so a sparse cut keeps all its landmarks. The choice does
+// not depend on the view, so points stay stable during a gesture.
+fn Raster.choose(mut r: Raster, pts: [spatial.inspection.Point], limit: u64, o: Options) {
+    if r.key is .Some(k) {
+        if k.points == pts.len() && k.limit == limit && k.revision == o.revision && same_filter(k.filter,o.filter) { return }
+    }
+    let n: u64 = 0
+    for i in 0..pts.len() { if spatial.inspection.visible(pts[i],o.filter) { n += 1 } }
+    let cap = std.num.max(limit,1)
+    let step = std.num.max((n+cap-1)/cap,1)
+    r.subset.clear()
+    r.subset.reserve((n+step-1)/step)
+    let wait: u64 = 0
+    for i in 0..pts.len() {
+        if !spatial.inspection.visible(pts[i],o.filter) { continue }
+        if wait == 0 { r.subset.push(i.to_u32()); wait = step }
+        wait -= 1
+    }
+    r.key = .Some(Subset { points:pts.len(), limit, revision:o.revision, filter:o.filter })
+}
+
+// Reorder IEEE bits so unsigned comparison agrees with numeric comparison.
+@inline
+fn depth_order(z: f32) -> u32 {
+    let bits = z.to_bits()
+    if (bits >> 31) == 0 { bits | 0x80000000 } else { bits ^ 0xffffffff }
+}
+
+@inline
+fn shade(p: spatial.inspection.Point, mode: Color, pixel_errors: bool) -> u32 {
+    match mode {
+        .Original => p.rgba | 0xff000000,
+        .Tracks => if p.count < 3 { GRAY } else if p.count == 3 { GREEN } else { CREAM },
+        .Error => {
+            let good: f32 = if pixel_errors { 0.5 } else { 0.15 }
+            let fair: f32 = if pixel_errors { 2.0 } else { 0.5 }
+            if p.rms < good { GREEN } else if p.rms < fair { AMBER } else { RED }
+        }
+    }
+}
+
+// Row coefficients and bounds shared by every point in one draw.
+struct Splat {
+    right: spatial.geometry.V3, down: spatial.geometry.V3, forward: spatial.geometry.V3
+    x: f64, y: f64, z: f64, limit_x: f64, limit_y: f64
+    width: u64, height: u64, size: u64, trim: u64, mode: Color, pixel_errors: bool
+}
+
+@inline
+fn paint(mut pixels: [u32], mut cells: [u64], s: Splat, p: spatial.inspection.Point, i: u64) {
+    let a = p.x.to_f64()
+    let b = p.y.to_f64()
+    let c = p.z.to_f64()
+    // The corner is offset by `size` so it stays positive. A nonfinite
+    // coordinate makes both sums nonfinite and fails these tests.
+    let px = s.x+s.right.x*a+s.right.y*b+s.right.z*c
+    if !(px >= 1.0 && px < s.limit_x) { return }
+    let py = s.y+s.down.x*a+s.down.y*b+s.down.z*c
+    if !(py >= 1.0 && py < s.limit_y) { return }
+    let z = s.z+s.forward.x*a+s.forward.y*b+s.forward.z*c
+    let key = (depth_order(z.to_f32()).to_u64() << 32) | i
+    let color = shade(p,s.mode,s.pixel_errors)
+    let x = px.to_u64()
+    let y = py.to_u64()
+    if x < s.size || y < s.size || x > s.width || y > s.height {
+        paint_edge(mut pixels,mut cells,s,x,y,key,color)
+        return
+    }
+    let row = (y-s.size)*s.width+x-s.size
+    for j in 0..s.size {
+        let trim = if j == 0 || j+1 == s.size { s.trim } else { 0 }
+        for k in (row+trim)..(row+s.size-trim) {
+            if key < cells[k] {
+                cells[k] = key
+                pixels[k] = color
+            }
+        }
+        row += s.width
+    }
+}
+
+// Keep the visible part of a point that crosses the edge of the view.
+@inline(never)
+fn paint_edge(mut pixels: [u32], mut cells: [u64], s: Splat, x: u64, y: u64, key: u64, color: u32) {
+    for j in 0..s.size {
+        if y+j < s.size || y+j >= s.height+s.size { continue }
+        let trim = if j == 0 || j+1 == s.size { s.trim } else { 0 }
+        for i in trim..(s.size-trim) {
+            if x+i < s.size || x+i >= s.width+s.size { continue }
+            let k = (y+j-s.size)*s.width+x+i-s.size
+            if key < cells[k] {
+                cells[k] = key
+                pixels[k] = color
+            }
+        }
+    }
+}
+
+fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom: f64, o: Options) {
+    let base: f64 = if pts.len() > 40000 { 1.8 } else { 2.35 }
+    let size = std.num.clamp((o.ratio*base*zoom.sqrt()).round(),1.0,8.0)
+    // A square of `size` pixels is centered on the projection to the nearest pixel.
+    let shift = 0.5+size/2.0
+    let s = Splat {
+        right:view.right, down:view.down, forward:view.forward
+        x:view.x-view.right.dot(view.pivot)+shift, y:view.y-view.down.dot(view.pivot)+shift
+        z:0.0-view.forward.dot(view.pivot)
+        limit_x:o.width.to_f64()+size, limit_y:o.height.to_f64()+size
+        width:o.width, height:o.height, size:size.to_u64(), trim:if size >= 3.0 { 1 } else { 0 }
+        mode:o.color, pixel_errors:o.pixel_errors
+    }
+    if o.limit is .Some(limit) {
+        if pts.len() > limit {
+            r.choose(pts,limit,o)
+            for n in 0..r.subset.len() {
+                let i = r.subset[n].to_u64()
+                paint(mut r.pixels.view_of_mut(),mut r.cells.view_of_mut(),s,pts[i],i)
+            }
+            return
+        }
+    }
+    for i in 0..pts.len() {
+        if spatial.inspection.visible(pts[i],o.filter) { paint(mut r.pixels.view_of_mut(),mut r.cells.view_of_mut(),s,pts[i],i) }
+    }
+}
+
+fn Raster.stroke(mut r: Raster, color: u32) { r.ink.flush(mut r.pixels.view_of_mut(),color) }
+
+fn Raster.floor(mut r: Raster, orbit: Orbit, view: View, ratio: f64) {
+    let origin = view.apply(orbit.grid)
+    let u = orbit.basis.x.scale(orbit.span/10.0)
+    let w = orbit.basis.z.scale(orbit.span/10.0)
+    let ux = view.right.dot(u)
+    let uy = view.down.dot(u)
+    let wx = view.right.dot(w)
+    let wy = view.down.dot(w)
+    let reach: f64 = 18.0
+    for n in 0..37u64 {
+        let i = n.to_f64()-reach
+        r.ink.line(Spot { x:origin.x-reach*ux+i*wx, y:origin.y-reach*uy+i*wy },
+                   Spot { x:origin.x+reach*ux+i*wx, y:origin.y+reach*uy+i*wy },0.85*ratio,false)
+        r.ink.line(Spot { x:origin.x+i*ux-reach*wx, y:origin.y+i*uy-reach*wy },
+                   Spot { x:origin.x+i*ux+reach*wx, y:origin.y+i*uy+reach*wy },0.85*ratio,false)
+    }
+    r.stroke(if orbit.grounded { 0x26afa4a4 } else { 0x17afa4a4 })
+}
+
+fn Raster.reference(mut r: Raster, view: View, cams: [spatial.inspection.Camera],
+                         path: [Option<spatial.geometry.V3>], o: Options) {
+    let last: Option<Spot> = .None
+    let phase: f64 = 0.0
+    for place in path {
+        let .Some(p) = place else { last = .None; continue }
+        let at = view.apply(p).spot()
+        if last is .Some(from) { phase = r.ink.dashes(from,at,2.0*o.ratio,5.0*o.ratio,3.0*o.ratio,phase) }
+        else { phase = 0.0 }
+        last = .Some(at)
+    }
+    if o.selected is .Some(i) {
+        if i < path.len() && i < cams.len() && cams[i].registered {
+            if path[i] is .Some(p) {
+                let at = view.apply(p).spot()
+                r.ink.ring(at,5.0*o.ratio,2.0*o.ratio)
+                r.ink.line(at,view.apply(cams[i].pose.center()).spot(),2.0*o.ratio,false)
+            }
+        }
+    }
+    r.stroke(GRAY)
+}
+
+// The glyph marks the rig's reference direction. A 360 degree camera has no
+// rectangular field of view.
+fn Raster.marker(mut r: Raster, view: View, scale: f64, pose: spatial.geometry.Pose, current: bool, ratio: f64) {
+    let center = pose.center()
+    let radius: f64 = ratio*(if current { 14.0 } else { 7.0 })/scale
+    let world = pose.r.transpose()
+    let p = view.apply(center.add(world.apply(spatial.geometry.v(-1.0,-0.68,0.55)).scale(radius))).spot()
+    let q = view.apply(center.add(world.apply(spatial.geometry.v(1.0,-0.68,0.55)).scale(radius))).spot()
+    let s = view.apply(center.add(world.apply(spatial.geometry.v(0.0,0.92,0.55)).scale(radius))).spot()
+    let tail = view.apply(center.add(world.apply(spatial.geometry.v(0.0,0.0,-1.0)).scale(radius))).spot()
+    r.ink.triangle(p,q,s)
+    r.stroke(if current { 0x994d35ff } else { 0x244d35ff })
+    let thick = ratio*(if current { 2.0 } else { 1.2 })
+    r.ink.line(p,q,thick,true)
+    r.ink.line(q,s,thick,true)
+    r.ink.line(s,p,thick,true)
+    r.ink.line(p,tail,thick,true)
+    r.ink.line(q,tail,thick,true)
+    r.ink.line(s,tail,thick,true)
+    r.stroke(if current { 0xffffffff } else { 0xce4d35ff })
+    if current {
+        r.ink.disc(view.apply(center).spot(),2.8*ratio)
+        r.stroke(RED)
+    }
+}
+
+fn Raster.path(mut r: Raster, view: View, cams: [spatial.inspection.Camera], o: Options) {
+    let last: Option<Spot> = .None
+    let registered: u64 = 0
+    for c in cams {
+        if !c.registered { last = .None; continue }
+        registered += 1
+        let at = view.apply(c.pose.center()).spot()
+        if last is .Some(from) { r.ink.line(from,at,1.65*o.ratio,true) }
+        last = .Some(at)
+    }
+    r.stroke(0xbc4d35ff)
+
+    // Thin crowded markers on screen. Every center remains selectable, and
+    // zooming in reveals the individual directions.
+    let scale = view.right.norm()
+    let spacing: f64 = o.ratio*(if registered > 500 { 46.0 } else { 24.0 })
+    let border = 24.0*o.ratio
+    let width = o.width.to_f64()
+    let height = o.height.to_f64()
+    let cols = ((width+2.0*border)/spacing).to_u64()+3
+    let rows = ((height+2.0*border)/spacing).to_u64()+3
+    if r.markers.len() == cols*rows { std.buf.fill(mut r.markers.items,0) }
+    else { r.markers = Vec.filled(cols*rows,0u32) }
+    let chosen = o.selected ?? EMPTY
+    for i in 0..cams.len() {
+        if !cams[i].registered || i == chosen { continue }
+        let p = view.apply(cams[i].pose.center())
+        if !(p.x >= 0.0-border && p.y >= 0.0-border && p.x <= width+border && p.y <= height+border) { continue }
+        let col = ((p.x+border)/spacing).to_u64()+1
+        let row = ((p.y+border)/spacing).to_u64()+1
+        let crowded = false
+        for y in (row-1)..(row+2) {
+            for x in (col-1)..(col+2) {
+                let id = r.markers[y*cols+x]
+                if id == 0 { continue }
+                let q = view.apply(cams[id.to_u64()-1].pose.center())
+                if (p.x-q.x)*(p.x-q.x)+(p.y-q.y)*(p.y-q.y) < spacing*spacing { crowded = true }
+            }
+        }
+        if crowded { continue }
+        r.markers[row*cols+col] = i.to_u32()+1
+        r.marker(view,scale,cams[i].pose,false,o.ratio)
+    }
+    if chosen < cams.len() && cams[chosen].registered { r.marker(view,scale,cams[chosen].pose,true,o.ratio) }
+}
+
+// Red is display right, green is forward and blue is up.
+fn Raster.compass(mut r: Raster, orbit: Orbit, o: Options) {
+    let axes = orbit.axes()
+    let c = Spot { x:52.0*o.ratio, y:o.height.to_f64()-48.0*o.ratio }
+    let ends: [spatial.geometry.V3;3] = [orbit.basis.x,orbit.basis.z,orbit.basis.y.scale(-1.0)]
+    let colors: [u32;3] = [0xff584dff,0xff89bc80,0xffff9f79]
+    for k in 0..3u64 {
+        let end = Spot { x:c.x+27.0*o.ratio*axes.x.dot(ends[k]), y:c.y+27.0*o.ratio*axes.y.dot(ends[k]) }
+        r.ink.line(c,end,1.6*o.ratio,false)
+        r.ink.disc(end,4.0*o.ratio)
+        r.stroke(colors[k])
+    }
+    r.ink.disc(c,3.0*o.ratio)
+    r.stroke(0xfff5f6f7)
+}
+
+fn Raster.landmark(mut r: Raster, view: View, p: spatial.inspection.Point,
+                        cams: [spatial.inspection.Camera], rays: [u64], o: Options) {
+    let at = view.apply(position(p)).spot()
+    let chosen = o.selected ?? EMPTY
+    let observed = false
+    for i in rays {
+        if i == chosen { observed = true }
+        if i < cams.len() && i != chosen && cams[i].registered {
+            r.ink.line(at,view.apply(cams[i].pose.center()).spot(),o.ratio,false)
+        }
+    }
+    r.stroke(0xb0b0d877)
+    if chosen < cams.len() && cams[chosen].registered && observed {
+        r.ink.line(at,view.apply(cams[chosen].pose.center()).spot(),2.0*o.ratio,false)
+        r.stroke(RED)
+    }
+    r.ink.ring(at,8.0*o.ratio,4.32*o.ratio)
+    r.stroke(BACKGROUND)
+    r.ink.ring(at,8.0*o.ratio,2.24*o.ratio)
+    r.stroke(GREEN)
+    r.ink.disc(at,1.92*o.ratio)
+    r.stroke(RED)
+}
+
+/// Depth tests the points, then lays camera and selection marks over them.
+/// `rays` lists frames that observe `picked`. `path` holds reference centers by
+/// frame in the current world. An empty view leaves an empty raster.
+pub fn Raster.draw(mut r: Raster, orbit: Orbit, pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera],
+                   rays: [u64], path: [Option<spatial.geometry.V3>], options: Options)
+    requires options.ratio > 0.0 && options.ratio <= 16.0 && options.width <= 32768 && options.height <= 32768 &&
+             pts.len() < 0xffffffff && cams.len() < 0xffffffff {
+    let o = options
+    r.reset(o.width,o.height,o.ratio)
+    if o.width == 0 || o.height == 0 { return }
+    let view = orbit.view(o.view_width(),o.view_height(),o.ratio)
+    if o.grid { r.floor(orbit,view,o.ratio) }
+    r.splat(view,pts,orbit.zoom,o)
+    if !path.is_empty() { r.reference(view,cams,path,o) }
+    if o.cameras { r.path(view,cams,o) }
+    if o.axes && o.view_width() > 550.0 { r.compass(orbit,o) }
+    if o.picked is .Some(i) {
+        if i < pts.len() && spatial.inspection.visible(pts[i],o.filter) { r.landmark(view,pts[i],cams,rays,o) }
+    }
+}
+
+pub fn render(orbit: Orbit, pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera],
+              rays: [u64], path: [Option<spatial.geometry.V3>], options: Options) -> Raster {
+    let r = Raster.new()
+    r.draw(orbit,pts,cams,rays,path,options)
+    r
+}
+
+/// Point owning the closest drawn pixel in logical units. Equal distances
+/// prefer the nearer point. Hidden and filtered points cannot be selected.
+pub fn Raster.pick(r: Raster, x: f64, y: f64, radius: f64) -> Option<u64> {
+    if !(x.is_finite() && y.is_finite() && radius > 0.0 && radius.is_finite()) { return .None }
+    let cx = x*r.ratio
+    let cy = y*r.ratio
+    let reach = radius*r.ratio
+    let ys = cells(cy-reach,cy+reach,r.height)
+    let xs = cells(cx-reach,cx+reach,r.width)
+    let best = reach*reach
+    let found: u64 = EMPTY
+    for j in ys.from..ys.to {
+        for i in xs.from..xs.to {
+            let key = r.cells[j*r.width+i]
+            if key == EMPTY { continue }
+            let dx = i.to_f64()+0.5-cx
+            let dy = j.to_f64()+0.5-cy
+            let d = dx*dx+dy*dy
+            if d < best || (d == best && key < found) { best = d; found = key }
+        }
+    }
+    if found == EMPTY { .None } else { .Some(found & 0xffffffff) }
+}

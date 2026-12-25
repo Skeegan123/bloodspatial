@@ -1,0 +1,111 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct SourceLens {
+    source: str, frame: Option<u64>, pts: Option<i64>, time_base: Option<Vec<u64>>
+}
+
+@derive(std.Json)
+priv struct WalkCapture { hashes:Map<str,str>, lenses:Vec<Vec<SourceLens>> }
+
+priv fn walk_input(move job: spatial.storage.WalkJob, work: str, o: spatial.storage.SolveOptions,
+                   move history: History, move motion: Option<spatial.adjust.Motion>, adaptive: bool,
+                   loops: bool, all: bool, previous: str) -> Walk fails { std.json.Bad, spatial.storage.Invalid } {
+    let rig = std.json.decode<RigInput>(job.spec)?
+    let cap = std.json.decode<WalkCapture>(job.capture)?
+    let n = rig.frames.len()
+    x5_require(n > 256 && !rig.raw_tracks && n == cap.lenses.len(),"Long walks require refined tracks")?
+    x5_require(!loops || rig.sensors.len() == 2,"Loop search needs two lenses")?
+    let sensors: Vec<spatial.camera.Sensor> = []
+    for s in rig.sensors {
+        let .Some(c) = rig_camera(s,rig.width,rig.height) else {
+            fail spatial.storage.Invalid { message:"Invalid rig sensor" }
+        }
+        sensors.push(move c)
+    }
+    let scene = spatial.walk.Scene { width:rig.width,height:rig.height,layout:rig.layout.clone(),
+        sensors:move sensors,images:job.images.clone(),masks:"${job.root}/masks",
+        frames:[spatial.walk.Frame { name:f.name.clone(),images:f.images.clone(),masks:f.masks.clone() } for f in rig.frames] }
+    let ids: Vec<u64> = []
+    let times: Vec<f64> = []
+    let source = cap.lenses[0][0].source.clone()
+    for i in 0..n {
+        let sample = cap.lenses[i][0]
+        ids.push(sample.frame ?? i)
+        if sample.pts is .Some(t) {
+            let .Some(base) = sample.time_base else { fail spatial.storage.Invalid { message:"Missing time base" } }
+            times.push(t.to_f64()*base[0].to_f64()/base[1].to_f64())
+        } else { source = "" }
+    }
+    x5_require(times.len() == n || times.is_empty(),"Inconsistent source clocks")?
+    if motion is .Some(m) { x5_require(m.times.len() == n,"Inconsistent motion samples")? }
+    if !previous.is_empty() { history.windows = retained_plan(previous,source,ids)? }
+    if history.windows.is_empty() { history.windows = windows(n) }
+    x5_require(safe_plan(history.windows,n,8),"Invalid section windows")?
+    let row = Attempt { positions:n,revision:job.id }
+    let evidence = Evidence { previous:if previous.is_empty() { "" } else { spatial.storage.digest(previous) } }
+    Walk { job:move job,work:work.clone(),options:o.clone(),scene:move scene,rig:move rig,
+           motion:move motion,indices:move ids,times:move times,source:move source,hashes:move cap.hashes,
+           adaptive,loops,all_sections:all,history:move history,row:move row,evidence:move evidence }
+}
+
+priv fn offsets(times: [f64], slots: [u64], window: u64, wide: bool) -> Vec<u64> {
+    if window != 5 { return [] }
+    if !times.is_empty() {
+        let gaps = [times[slots[i]]-times[slots[i-1]] for i in 1..slots.len()]
+        std.perf.stats.sort_f64(mut gaps)
+        let dt = std.perf.stats.median_sorted(gaps)
+        if dt > 0.0 && dt < 0.05 {
+            if wide { return [3,5,8,13,21,29,34,42,55,63] }
+            return [3,5,8,13,21]
+        }
+        if dt > 0.0 && dt < 0.10 {
+            if wide { return [1,2,3,5,8,13,21,29,34] }
+            return [1,2,3,5,8]
+        }
+    }
+    if wide { return [i for i in 1..13u64] }
+    []
+}
+
+
+priv fn remember_pairs(mut h: History, indices: [u64], slots: [u64], pairs: [RigPairRow])
+    fails { spatial.storage.Invalid } {
+    for p in pairs {
+        x5_require(p.a < p.b && p.b < slots.len(),"Invalid local pair")?
+        let a = indices[slots[p.a]]
+        let b = indices[slots[p.b]]
+        let key = "$a/$b"
+        if h.pair_ids.lookup(key) is .Some(i) {
+            if p.candidates > h.pairs[i].candidates {
+                let initial = h.pairs[i].first_candidates ?? h.pairs[i].candidates
+                h.pairs[i].first_candidates = .Some(initial)
+                h.pairs[i].candidates = p.candidates
+            }
+            if p.verified_inliers is .Some(count) {
+                let best = std.num.max(count,h.pairs[i].verified_inliers ?? 0)
+                h.pairs[i].verified_inliers = .Some(best)
+            }
+        } else {
+            h.pair_ids.insert(move key,h.pairs.len())
+            h.pairs.push(WalkPair { a,b,candidates:p.candidates,verified_inliers:p.verified_inliers,revisit_links:p.revisit_links })
+        }
+    }
+}
+
+priv fn current_pairs(mut r: Walk) -> Vec<WalkPair> {
+    let positions = Map.new<u64,u64>()
+    for i in 0..r.indices.len() { positions.insert(r.indices[i],i) }
+    let pairs: Vec<WalkPair> = []
+    for p in r.history.pairs {
+        let .Some(a) = positions.lookup(p.a) else { continue }
+        let .Some(b) = positions.lookup(p.b) else { continue }
+        let local = p.clone()
+        local.a = a
+        local.b = b
+        pairs.push(local)
+    }
+    r.row.unique_pairs = r.history.pairs.len()
+    r.row.excluded_pairs = r.row.unique_pairs-pairs.len()
+    move pairs
+}

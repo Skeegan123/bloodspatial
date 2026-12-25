@@ -1,0 +1,720 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct SensorSpec {
+    model: str
+    fx: f64 = 0.0, fy: f64 = 0.0, xi: f64 = -1.0, d: Vec<f64> = []
+    f: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0, max_angle_deg: f64 = 0.0
+    r: Vec<f64> = [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+    t: Vec<f64> = [0.0,0.0,0.0]
+}
+
+@derive(std.Json)
+priv struct Capture { name: str, images: Vec<str>, masks: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct RigInput {
+    width: u64, height: u64
+    sensors: Vec<SensorSpec>, frames: Vec<Capture>
+    walk_gaps: Vec<u64> = []
+    walk_roll: bool = false
+    walk_swap_after: u64 = 0
+    walk_rotations: Vec<Vec<f64>> = []
+    walk_gyro_ba: bool = false
+    revisits: bool = true, adaptive: Option<bool> = .None
+    raw_tracks: bool = false, high_detail: bool = false, threshold_deg: f64 = 0.5, layout: str = "separate"
+}
+
+priv fn rig_camera(spec: SensorSpec, w: u64, h: u64) -> Option<spatial.camera.Sensor> {
+    if spec.r.len() != 9 || spec.t.len() != 3 { return .None }
+    let rotation = spatial.geometry.M3 {
+        x: spatial.geometry.v(spec.r[0],spec.r[1],spec.r[2]),
+        y: spatial.geometry.v(spec.r[3],spec.r[4],spec.r[5]),
+        z: spatial.geometry.v(spec.r[6],spec.r[7],spec.r[8])
+    }
+    let lens: spatial.camera.Lens = if spec.model == "equirectangular" {
+        .Equirectangular
+    } else if spec.model == "mei" {
+        if spec.d.len() != 13 { return .None }
+        let d: [f64; 13] = [0.0; 13]
+        for i in 0..13u64 { d[i] = spec.d[i] }
+        .Mei { calibration: spatial.camera.Mei {
+            fx: spec.fx, fy: spec.fy, cx: spec.cx, cy: spec.cy, xi: spec.xi,
+            max_angle: spec.max_angle_deg*std.f64.PI/180.0, d
+        } }
+    } else if spec.model == "equidistant" {
+        .Equidistant { f: spec.f, cx: spec.cx, cy: spec.cy, max_angle: spec.max_angle_deg*std.f64.PI/180.0 }
+    } else { return .None }
+    let sensor = spatial.camera.Sensor {
+        width: w, height: h, lens: move lens,
+        sensor_from_rig: spatial.geometry.Pose { r: rotation, t: spatial.geometry.v(spec.t[0],spec.t[1],spec.t[2]) }
+    }
+    if !sensor.valid() { return .None }
+    .Some(move sensor)
+}
+
+priv fn rig_basename(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") &&
+    !name.contains(":") && !name.contains("\0")
+}
+
+priv fn rig_cameras(spec: RigInput) -> Option<Vec<spatial.camera.Sensor>> {
+    if spec.width < 32 || spec.height < 32 || spec.width > 65535 || spec.height > 65535 ||
+       spec.sensors.is_empty() || spec.sensors.len()*spec.width > 65535 ||
+       spec.frames.len() < 2 || spec.frames.len() > 256 ||
+       !(spec.threshold_deg > 0.0 && spec.threshold_deg*std.f64.PI/180.0 < 0.2) { return .None }
+    let sensors: Vec<spatial.camera.Sensor> = []
+    for s in spec.sensors {
+        let .Some(sensor) = rig_camera(s, spec.width, spec.height) else { return .None }
+        sensors.push(move sensor)
+    }
+    let files = if spec.layout == "insp" {
+        if spec.width != spec.height || sensors.len() != 2 { return .None }
+        1u64
+    } else if spec.layout == "separate" {
+        sensors.len()
+    } else { return .None }
+    let names: Set<str> = Set.new()
+    let images: Set<str> = Set.new()
+    for frame in spec.frames {
+        if frame.name.is_empty() || !names.insert(frame.name.clone()) || frame.images.len() != files { return .None }
+        for name in frame.images {
+            if !rig_basename(name) || !images.insert(name.clone()) { return .None }
+        }
+        if !frame.masks.is_empty() && frame.masks.len() != sensors.len() { return .None }
+        for name in frame.masks {
+            if !rig_basename(name) { return .None }
+        }
+    }
+    .Some(move sensors)
+}
+
+// Feature indices stay local to the descriptor array. Only valid sensor
+// rays enter the frame-wide solver array, which is shared across lenses.
+priv struct Channel { features: spatial.vision.Features, indices: Vec<u64> }
+
+@derive(Copy)
+// The original feature number remains stable across mask repair, cache
+// reuse and any compaction of the solver's working set. The entire rig
+// preview is limited to 65535x65535 and each sensor to 12300 corners.
+priv struct Detection { sensor: u64, pixel: spatial.geometry.Pixel, feature: u32, rgb: [u8; 3], precision: u8 = 0 }
+
+priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [u8],
+                      high_detail: bool, adaptive: bool) -> spatial.vision.Features {
+    let w = sensor.width
+    let h = sensor.height
+    // Include both octaves' patch margins around the seam, but accept
+    // feature centers only on the original copy of the panorama.
+    let pad: u64 = if sensor.lens is .Equirectangular { 32 } else { 0 }
+    let stride = w+2*pad
+    let mask = Vec.filled(stride*h,0u8)
+    let gray = luminance(im)
+    let data = if pad == 0 {
+        move gray
+    } else {
+        let extended = Vec.filled(stride*h,0u8)
+        for y in 0..h {
+            let offset = y*stride+pad
+            extended.copy_from_slice(offset,gray,y*w,w)
+            extended.copy_from_slice(offset-pad,gray,(y+1)*w-pad,pad)
+            extended.copy_from_slice(offset+w,gray,y*w,pad)
+        }
+        move extended
+    }
+    if sensor.lens is .Equidistant { f, cx, cy, max_angle } {
+        let radius = f*max_angle
+        for y in 0..h {
+            let dy = y.to_f64()+0.5-cy
+            for x in 0..w {
+                let dx = x.to_f64()+0.5-cx
+                let i = y*w+x
+                if dx*dx+dy*dy <= radius*radius && (allowed.is_empty() || allowed[i] >= 128) { mask[i] = 255 }
+            }
+        }
+    } else if pad == 0 {
+        if allowed.is_empty() {
+            mask.clear()
+        } else {
+            for i in 0..allowed.len() { mask[i] = if allowed[i] >= 128 { 255 } else { 0 } }
+        }
+    } else {
+        for y in 0..h {
+            let offset = y*stride+pad
+            for x in 0..w {
+                if allowed.is_empty() || allowed[y*w+x] >= 128 { mask[offset+x] = 255 }
+            }
+        }
+    }
+    if adaptive {
+        spatial.vision.extract_adaptive(data, stride, h, mask)
+    } else {
+        spatial.vision.extract_with_contrast(data, stride, h, mask, high_detail)
+    }
+}
+
+priv fn rig_detect(sensor: spatial.camera.Sensor, im: image.Image, id: u64, allowed: [u8], high_detail: bool, adaptive: bool,
+                   cache: str, key: str, mut hits: u64, mut failures: u64,
+                   mut rays: Vec<spatial.geometry.Ray>, mut detections: Vec<Detection>) -> Channel needs { std.sys.Fs } {
+    let w = sensor.width
+    let pad: u64 = if sensor.lens is .Equirectangular { 32 } else { 0 }
+    let saved: Option<spatial.vision.Features> = if cache.is_empty() { .None } else { load_features(cache,key,w+2*pad,sensor.height) }
+    let features = if saved is .Some(f) {
+        hits += 1
+        move f
+    } else {
+        let fresh = lens_features(sensor,im,allowed,high_detail,adaptive)
+        if !cache.is_empty() && !save_features(cache,key,fresh) { failures += 1 }
+        move fresh
+    }
+    let indices = Vec.filled(features.pixels.len(), std.u64.MAX)
+    for j in 0..indices.len() {
+        let p = features.pixels[j]
+        let pixel = spatial.geometry.Pixel { x: p.x-pad.to_f64(), y: p.y }
+        let .Some(ray) = sensor.ray(pixel) else { continue }
+        let k = 4*(pixel.y.to_u64()*w+pixel.x.to_u64())
+        indices[j] = rays.len()
+        rays.push(ray)
+        detections.push(Detection { sensor: id, pixel, feature: indices[j].to_u32(), rgb: [im.pixels[k], im.pixels[k+1], im.pixels[k+2]] })
+    }
+    Channel { features: move features, indices: move indices }
+}
+
+priv fn interleave_links(a: [Channel], b: [Channel], ranked: [Vec<spatial.vision.Link>], swap: bool) -> Vec<spatial.vision.Link> {
+    // Interleave ranked candidate lists so the early pose samples are
+    // drawn from all sensors, even if one hemisphere is texture-poor.
+    let longest: u64 = 0
+    for rows in ranked { longest = std.num.max(longest, rows.len()) }
+    let links: Vec<spatial.vision.Link> = []
+    for j in 0..longest {
+        for i in 0..ranked.len() {
+            if j >= ranked[i].len() { continue }
+            let link = ranked[i][j]
+            let left = a[i].indices[link.a]
+            let target = if swap { 1-i } else { i }
+            let right = b[target].indices[link.b]
+            if left != std.u64.MAX && right != std.u64.MAX {
+                links.push(spatial.vision.Link { a: left, b: right })
+            }
+        }
+    }
+    move links
+}
+
+// Workers return errors to the caller. Report only the first bad frame in
+// input order, even if later frames finish decoding first.
+priv struct FrameError { code: u8, message: str }
+priv struct RigMedia { images: str, masks: str }
+priv struct LensImage { image: image.Image, allowed: Vec<u8> }
+priv struct FrameFeatures {
+    key: str, lens_keys: Vec<str>, hits: u64, failures: u64
+    bearings: Vec<spatial.geometry.Ray>, obs: Vec<Detection>, checksum: u64, channels: Vec<Channel>, counts: Vec<u64>
+}
+
+priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64) -> Result<Vec<LensImage>, FrameError>
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let frame = input.frames[i]
+    let w = input.width
+    let h = input.height
+    let width = w*input.sensors.len()
+    let decoded: Vec<LensImage> = []
+    let preview_bytes = if out.is_empty() || input.sensors.len() == 1 { 0u64 } else { width*h*4 }
+    let scratch = image.Image { w:w.to_u32(), h:h.to_u32(), pixels:Vec.with_capacity(preview_bytes) }
+    let lenses: Vec<image.Image> = []
+    if input.layout == "insp" {
+        lenses = insp_lenses(media.images, frame.images[0], w)?
+        if lenses.len() != 2 {
+            return .Err(FrameError { code: 2, message: "Expected a side-by-side INSP image for ${frame.name}." })
+        }
+    }
+    for j in 0..input.sensors.len() {
+        let im = if input.layout == "insp" {
+            let .Some(lens) = lenses.try_remove(0) else {
+                return .Err(FrameError { code: 2, message: "Missing INSP lens for ${frame.name}." })
+            }
+            move lens
+        } else {
+            let path = std.path.join(media.images, frame.images[j])
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 256*1024*1024)?
+            image.decode(bytes.view_of(), image.Caps.default())?
+        }
+        if im.w.to_u64() != w || im.h.to_u64() != h {
+            return .Err(FrameError { code: 2, message: "Rig sensor dimensions do not match ${frame.name}." })
+        }
+        let allowed: Vec<u8> = []
+        if !frame.masks.is_empty() {
+            let path = std.path.join(media.masks, frame.masks[j])
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 256*1024*1024)?
+            let src = image.decode_into(bytes.view_of(), image.Caps.default(), mut scratch.pixels)?
+            if src.w.to_u64() != w || src.h.to_u64() != h {
+                return .Err(FrameError { code: 2, message: "Mask dimensions must match the working lens image for ${frame.name}." })
+            }
+            allowed = luminance(scratch)
+            scratch.pixels.clear()
+        }
+        decoded.push(LensImage { image: move im, allowed: move allowed })
+    }
+    if !out.is_empty() {
+        let target = "$out/view-${i+offset}.jpg"
+        if decoded.len() == 1 {
+            write_preview(target,image.jpeg_encode(decoded[0].image,90)?)?
+        } else {
+            let preview = image.Image { w: width.to_u32(), h: h.to_u32(), pixels: move scratch.pixels }
+            for y in 0..h {
+                for lens in decoded {
+                    preview.pixels.push_bytes(lens.image.pixels[4*y*w..4*(y+1)*w])
+                }
+            }
+            write_preview(target,image.jpeg_encode(preview,90)?)?
+        }
+    }
+    .Ok(move decoded)
+}
+
+priv fn load_frame(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64) -> Result<Vec<LensImage>, FrameError>
+    needs { std.sys.Fs } {
+    read_lenses(input,media,out,i,offset) catch {
+        std.sys.IoError { path, .. } => .Err(FrameError { code: 1, message: "Could not read or write $path. Check paths and permissions." }),
+        image.Error.Malformed => .Err(FrameError { code: 1, message: "Malformed image data." }),
+        image.Error.Unsupported => .Err(FrameError { code: 1, message: "Unsupported image format." }),
+        image.Error.PixelLimit { w, h } => .Err(FrameError { code: 1, message: "Image dimensions exceed the pixel limit ($w × $h)." }),
+    }
+}
+
+priv fn frame_features(sensors: [spatial.camera.Sensor], lenses: [LensImage], high_detail: bool, adaptive: bool,
+                       cache: str, domain: str) -> FrameFeatures needs { std.sys.Fs } {
+    let key = rig_feature_key(domain,lenses,false)
+    let lens_keys: Vec<str> = []
+    let hits: u64 = 0
+    let failures: u64 = 0
+    let obs: Vec<Detection> = []
+    let bearings: Vec<spatial.geometry.Ray> = []
+    let channels: Vec<Channel> = []
+    let counts: Vec<u64> = []
+    for j in 0..sensors.len() {
+        let previous = bearings.len()
+        let lens_key = if cache.is_empty() { "" } else { rig_feature_key("$domain/lens/$j",lenses[j..j+1],true) }
+        channels.push(rig_detect(sensors[j], lenses[j].image, j, lenses[j].allowed, high_detail, adaptive,
+                                 cache, lens_key, mut hits, mut failures, mut bearings, mut obs))
+        if !cache.is_empty() { lens_keys.push(move lens_key) }
+        counts.push(bearings.len()-previous)
+    }
+    FrameFeatures { key: move key, lens_keys: move lens_keys, hits, failures, checksum: frame_checksum(lenses),
+                    obs: move obs, bearings: move bearings, channels: move channels, counts: move counts }
+}
+
+// Once a frame leaves the match window, no later local edge can
+// reference it. Only retain rays on verified edges, in detector order.
+// Keyframes also retain the prefix used for long-range matching. The
+// repair solver uses original indices throughout and skips this step.
+priv fn compact_frame(i: u64, mut rays: Vec<spatial.geometry.Ray>, mut samples: Vec<Detection>,
+                      mut edges: Vec<spatial.sfm.Edge>, mut keys: Vec<Keyframe>, mut pending: Vec<spatial.sfm.RigPair>) {
+    let ids = Vec.filled(rays.len(),std.u64.MAX)
+    let saved = !keys.is_empty() && keys[keys.len()-1].index == i
+    if saved {
+        for channel in keys[keys.len()-1].channels {
+            for id in channel.indices {
+                if id != std.u64.MAX { ids[id] = 0 }
+            }
+        }
+    }
+    for e in edges {
+        if e.a == i { for l in e.links { ids[l.a] = 0 } }
+        if e.b == i { for l in e.links { ids[l.b] = 0 } }
+    }
+    for p in pending {
+        if p.a == i { for l in p.links { ids[l.a] = 0 } }
+        if p.b == i { for l in p.links { ids[l.b] = 0 } }
+    }
+    let count: u64 = 0
+    for j in 0..ids.len() {
+        if ids[j] == std.u64.MAX { continue }
+        ids[j] = count
+        count += 1
+    }
+    let kept = Vec.with_capacity<spatial.geometry.Ray>(count)
+    let obs = Vec.with_capacity<Detection>(count)
+    for j in 0..ids.len() {
+        if ids[j] == std.u64.MAX { continue }
+        kept.push(rays[j])
+        obs.push(samples[j])
+    }
+    if saved {
+        let k = keys.len()-1
+        for channel in mut keys[k].channels {
+            for id in mut channel.indices {
+                if id != std.u64.MAX { id = ids[id] }
+            }
+        }
+    }
+    rays = move kept
+    samples = move obs
+    for p in mut pending {
+        if p.a == i { for l in mut p.links { l.a = ids[l.a] } }
+        if p.b == i { for l in mut p.links { l.b = ids[l.b] } }
+    }
+    for e in mut edges {
+        if e.a == i { for l in mut e.links { l.a = ids[l.a] } }
+        if e.b == i { for l in mut e.links { l.b = ids[l.b] } }
+    }
+}
+
+priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: str, options: RepairOptions,
+                device: Matcher, profiling: bool, project_masks: str, slam_links: str, slam_route: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, std.json.Bad } {
+    let backend = device.id
+    let raw = std.sys.Fs.read(config)?
+    let input = std.json.decode_bytes<RigInput>(raw)?
+    let .Some(sensors) = rig_cameras(input) else {
+        std.sys.Stdio.eprintln("Expected calibrated sensors and 2–256 unique frames. Supply one image per sensor or a single INSP, and optionally one mask per sensor.")
+        return 2
+    }
+    let total = input.frames.len()
+    let repairing = !options.left.is_empty()
+    if input.walk_swap_after != 0 && (repairing || sensors.len() != 2 || total%2 != 0 || input.walk_swap_after != total/2) {
+        std.sys.Stdio.eprintln("Expected two equal visits of a dual-lens rig.")
+        return 2
+    }
+    let rotations: Vec<spatial.geometry.M3> = []
+    if !input.walk_rotations.is_empty() || input.walk_gyro_ba {
+        if repairing || input.walk_rotations.len() != total {
+            std.sys.Stdio.eprintln("Expected one world-to-rig rotation per frame in a reconstruction.")
+            return 2
+        }
+        for row in input.walk_rotations {
+            let .Some(pose) = fusion_pose(row,[0.0,0.0,0.0]) else {
+                std.sys.Stdio.eprintln("Invalid walk rotation. Use nine row-major entries of a proper rotation.")
+                return 2
+            }
+            rotations.push(pose.r)
+        }
+    }
+    if repairing && !project_masks.is_empty() {
+        std.sys.Stdio.eprintln("Project masks are only supported for rig reconstruction.")
+        return 2
+    }
+    let media = RigMedia { images: dir.clone(), masks: if project_masks.is_empty() { "$dir/masks" } else { project_masks.clone() } }
+    let previews = if project_masks.is_empty() { out.clone() } else { "" }
+    let window = if (total > 64 || repairing) && requested_window == 0 { 5u64 } else { requested_window }
+    let offset: u64 = 0
+    let sources: Option<Components> = .None
+    if repairing {
+        let left = read_component(options.left)?
+        let right = read_component(options.right)?
+        let a = left.views.len()
+        let b = right.views.len()
+        if a < options.overlap || b < options.overlap || a+b >= total || total-a-b+2*options.overlap > 64 ||
+           left.adaptive != right.adaptive || !compatible(left,input,0) || !compatible(right,input,total-b) {
+            std.sys.Stdio.eprintln("Need two complete, compatible rig snapshots at the ends of the manifest and a nonempty gap. Keep the local solve within 64 frames.")
+            return 2
+        }
+        offset = a-options.overlap
+        input.adaptive = .Some(left.adaptive)
+        let all = std.mem.take(mut input.frames)
+        for i in offset..(total-b+options.overlap) {
+            let v = all[i]
+            input.frames.push(Capture { name:v.name.clone(), images:v.images.clone(), masks:v.masks.clone() })
+        }
+        sources = .Some(Components { left: move left, right: move right, frames: move all })
+    }
+    let w = input.width
+    let h = input.height
+    let width = w*sensors.len()
+    if width*h > image.DEFAULT_MAX_PIXELS {
+        std.sys.Stdio.eprintln("Combined preview exceeds ${image.DEFAULT_MAX_PIXELS} pixels per frame.")
+        return 2
+    }
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Output already exists. Choose a new directory to preserve previous results.")
+        return 2
+    }
+    if std.path.parent_view(out) is .Some(parent) {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    }
+    std.sys.Fs.create_dir_mode(out, 0o700)?
+    if !cache.is_empty() && !std.sys.Fs.exists(cache)? {
+        if std.path.parent_view(cache) is .Some(parent) {
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        }
+        std.sys.Fs.create_dir_mode(cache,0o700)?
+    }
+    let report = RigReport { cache_enabled: !cache.is_empty(), width, height: h, layout: input.layout.clone(), sensors: [],
+        backend_requested: device.requested.clone(), backend: backend_name(backend), backend_ms: device.ms,
+        threads: std.tasks.Tasks.width(), adaptive: !input.high_detail && !input.raw_tracks && (input.adaptive ?? (input.frames.len() > 64)),
+        raw_tracks: input.raw_tracks, high_detail: input.high_detail, threshold_deg: input.threshold_deg, pair_window: window }
+    let domain = "bsfm/rig-features/v1/$w/$h/${report.adaptive}/${report.high_detail}/${std.json.encode(input.sensors)}"
+    let channels: Vec<Vec<Channel>> = []
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let samples: Vec<Vec<Detection>> = []
+    let checksums: Vec<u64> = []
+    let n = input.frames.len()
+    // Dense video needs translation as well as overlap. The project planner
+    // can space the same row budget over wider, explicitly recorded offsets.
+    let gaps = input.walk_gaps.clone()
+    if gaps.is_empty() {
+        let span = if window == 0 { n-1 } else { std.num.min(window, n-1) }
+        gaps = [i+1 for i in 0..span]
+    } else {
+        if project_masks.is_empty() || gaps.len() > window { return 2 }
+        let previous: u64 = 0
+        for delta in gaps {
+            if delta <= previous || delta > 63 || delta >= n { return 2 }
+            previous = delta
+        }
+    }
+    let priors = Vec.new<spatial.sfm.RoutePrior>()
+    let guidance = RouteUse { sha256:"",frames:[] }
+    if !slam_route.is_empty() {
+        if project_masks.is_empty() || repairing || !slam_links.is_empty() { return 2 }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(slam_route,1048576)?
+        let route = std.json.decode_bytes<Vec<RoutePose>>(bytes)?
+        if !route_inputs(route,input.frames,mut priors,mut guidance) {
+            std.sys.Stdio.eprintln("Mismatched SLAM route.")
+            return 2
+        }
+    }
+    let constraints: Vec<SlamEdge> = []
+    if !slam_links.is_empty() {
+        if project_masks.is_empty() || repairing { return 2 }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(slam_links,24*1024*1024)?
+        constraints = std.json.decode_bytes<Vec<SlamEdge>>(bytes)?
+    }
+    let .Some(pending_rows) = slam_pending(constraints,n,gaps) else {
+        std.sys.Stdio.eprintln("Invalid SLAM matches.")
+        return 2
+    }
+    let pending = move pending_rows
+    let reach = gaps[gaps.len()-1]
+    let expected_pairs: u64 = 0
+    for delta in gaps { expected_pairs += n-delta }
+    std.sys.Stdio.eprintln("Progress prepare 1/1")
+    std.sys.Stdio.eprintln("Progress features 0/$n")
+    // Bound both passes by decoded pixels, allowing one large panorama.
+    // After mapping, poses and landmarks stay live alongside the cutouts.
+    // Halve the pixel budget there to leave room for that extra state.
+    let batch = std.num.min(report.threads, std.num.max(1u64, (32*1024*1024)/(width*h)))
+    // The full frame count participates in pair seeding, even before the
+    // last batch has been decoded. Pair order stays lexicographic.
+    for _ in 0..n { rays.push([]) }
+    let edges: Vec<spatial.sfm.Edge> = []
+    let threshold = report.threshold_deg*std.f64.PI/180.0
+    let keys: Vec<Keyframe> = []
+    let first: u64 = 0
+    let base: u64 = 0
+    while first < n {
+        let end = std.num.min(n, first+batch)
+        let indices = [i for i in first..end]
+        let start = std.perf.now_ns()
+        let loaded = std.tasks.par_map(indices) { i => load_frame(input,media,previews,i,offset) }
+        let frames: Vec<Vec<LensImage>> = []
+        for result in move loaded {
+            match move result {
+                .Ok(lenses) => frames.push(move lenses),
+                .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
+            }
+        }
+        report.decode_ms += elapsed(start)
+        profile_stage(profiling,"decode",end)
+        let detect = std.perf.now_ns()
+        let found = std.tasks.par_map(frames) { lenses => frame_features(sensors, lenses, input.high_detail, report.adaptive, cache, domain) }
+        frames.clear()
+        report.features_ms += elapsed(detect)
+        profile_stage(profiling,"extract",end)
+        for f in move found {
+            let frame = input.frames[report.views.len()]
+            let count = f.bearings.len()
+            std.sys.Stdio.eprintln("${frame.name}  $count calibrated rays")
+            report.lens_features_reused += f.hits
+            if f.hits == sensors.len() { report.features_reused += 1 }
+            report.cache_write_failures += f.failures
+            report.views.push(RigView { feature_key: move f.key, lens_feature_keys: move f.lens_keys,
+                name: frame.name.clone(), images: frame.images.clone(), masks: frame.masks.clone(),
+                features: count, features_per_sensor: move f.counts, observations_per_sensor: Vec.filled(sensors.len(), 0) })
+            let index = report.views.len()-1
+            if !slam_checked(constraints,report.views[index],index) {
+                std.sys.Stdio.eprintln("SLAM feature identity changed at $index.")
+                return 2
+            }
+            checksums.push(f.checksum)
+            channels.push(move f.channels)
+            rays[report.views.len()-1] = move f.bearings
+            samples.push(move f.obs)
+        }
+        first = end
+        std.sys.Stdio.eprintln("Progress features $end/$n")
+        // Match complete rows in the original lexicographic order. Once
+        // the right edge of the window is available, retire its left frame.
+        let limit = if end == n { n } else if end > reach { end-reach } else { 0u64 }
+        if limit <= base { continue }
+        let matching = std.perf.now_ns()
+        let rows: Vec<RigPairRow> = []
+        for a in base..limit {
+            for delta in gaps {
+                let b = a+delta
+                if b >= end { break }
+                rows.push(RigPairRow { a, b, candidates: 0 })
+            }
+        }
+        if base == 0 { std.sys.Stdio.eprintln("Progress match 0/$expected_pairs") }
+        let pairs = Vec.with_capacity<spatial.sfm.RigPair>(rows.len())
+        let found_pairs = std.tasks.par_map_dynamic(rows, 1) { p =>
+            rig_candidates(cache,report.views,p.a,p.b,channels[p.a-base],channels[p.b-base],backend,
+                           input.walk_roll && p.b-p.a <= 3, p.a < input.walk_swap_after && p.b >= input.walk_swap_after)
+        }
+        for result in move found_pairs {
+            report.lens_pairs_reused += result.hits
+            if result.hits == sensors.len() { report.pairs_reused += 1 }
+            report.gpu_pairs += result.stats.gpu
+            report.gpu_expanded += result.stats.expanded
+            report.gpu_fallbacks += result.stats.fallbacks
+            if !allow_fallbacks(device.requested,result.stats.fallbacks) { return 1 }
+            report.cache_write_failures += result.failures
+            report.pairs.push(RigPairRow { a: result.pair.a, b: result.pair.b, candidates: result.pair.links.len() })
+            pairs.push(move result.pair)
+        }
+        let done = report.pairs.len()
+        report.match_ms += elapsed(matching)
+        profile_stage(profiling,"match",limit)
+        std.sys.Stdio.eprintln("Progress match $done/$expected_pairs")
+        let start = std.perf.now_ns()
+        let (verified,assisted) = if priors.is_empty() {
+            spatial.sfm.verify_rig_assisted(rays,pairs,threshold,report.seed,rotations)
+        } else {
+            let fit = spatial.sfm.verify_from_spans(rays,pairs,threshold,report.seed,rotations,priors)
+            guidance.attempted += fit.attempted
+            guidance.pairs += pairs.len()
+            guidance.direct.append_move(move fit.direct)
+            guidance.seeded.append_move(move fit.seeded)
+            (move fit.edges,fit.gyro)
+        }
+        report.gyro_pairs += assisted
+        // Verification returns an ordered subsequence of the submitted
+        // pairs. A rejected pair has zero inliers. Legacy rows and later
+        // revisit searches don't have this measurement.
+        let j: u64 = 0
+        for i in (done-pairs.len())..done {
+            let row = report.pairs[i]
+            let count: u64 = 0
+            if j < verified.len() && verified[j].a == row.a && verified[j].b == row.b {
+                count = verified[j].links.len()
+                j += 1
+            }
+            report.pairs[i].verified_inliers = .Some(count)
+        }
+        edges.append_move(move verified)
+        for i in base..limit {
+            if input.revisits && !report.raw_tracks && n > 64 && i%4 == 2 {
+                keys.push(keyframe(i,channels[0]))
+            }
+            if !repairing {
+                compact_frame(i,mut rays[i],mut samples[i],mut edges,mut keys,mut pending)
+            }
+            let _ = channels.try_remove(0)
+        }
+        base = limit
+        report.verify_ms += elapsed(start)
+        profile_stage(profiling,"verify",base)
+        std.sys.Stdio.eprintln("Progress verify $done/$expected_pairs")
+    }
+    if !pending.is_empty() {
+        let start = std.perf.now_ns()
+        slam_verify(pending,rays,threshold,mut report,mut edges)
+        report.verify_ms += elapsed(start)
+        expected_pairs += pending.len()
+    }
+    report.verified_pairs = edges.len()
+    if profiling {
+        let consistent = spatial.sfm.consistent_edges(edges,n)
+        for j in 0..edges.len() {
+            let edge = edges[j]
+            std.sys.Stdio.eprintln("Edge ${edge.a} ${edge.b} links=${edge.links.len()} consistent=${consistent[j]}")
+        }
+    }
+    std.sys.Stdio.eprintln("Progress mapping 0/$n")
+    let start = std.perf.now_ns()
+    let fit = spatial.sfm.map_rig(rays,move edges,threshold) { event => progress(event,profiling) }
+    report.map_ms = elapsed(start)
+    profile_stage(profiling,"map",n)
+    std.sys.Stdio.eprintln("Progress mapping $n/$n")
+    std.sys.Stdio.eprintln("Progress refine 0/1")
+    let refine = std.perf.now_ns()
+    let extra = MatchStats {}
+    if !report.raw_tracks {
+        let patch_batch = std.num.min(report.threads, std.num.max(1u64, (16*1024*1024)/(width*h)))
+        let result = align_rig(input,media,patch_batch,checksums,sensors,fit.frames,fit.tracks,mut samples,mut rays)
+        match move result {
+            .Ok(count) => { report.aligned = count },
+            .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
+        }
+        profile_stage(profiling,"align",n)
+        let robust_width = spatial.sfm.landmark_limit(report.threshold_deg)*std.f64.PI/360.0
+        let revisits = find_revisits(fit.frames,keys,mut report,backend,mut extra)
+        keys.clear()
+        profile_stage(profiling,"revisit",n)
+        let precision: Vec<Vec<u8>> = []
+        for frame in samples { precision.push([m.precision for m in frame]) }
+        if !input.walk_gyro_ba { rotations.clear() }
+        let stats = spatial.sfm.refine_with_gyro(mut fit,rays,precision,robust_width,revisits,rotations) { event =>
+            progress(event,profiling)
+        }
+        report.pose_tracks = stats.tracks
+        report.gyro_factors = stats.gyro_factors
+        profile_stage(profiling,"polish",n)
+        report.revisit_pairs = revisits.len()
+        let local_count = report.pairs.len()-revisits.len()
+        for i in 0..stats.per_pair.len() {
+            report.pairs[local_count+i].revisit_links = stats.per_pair[i]
+        }
+        report.revisit_inliers = stats.links
+        report.revisit_verified = stats.pairs
+    }
+    std.sys.Stdio.eprintln("Progress refine 1/1")
+    match move sources {
+        .None => measure_rig(move fit,sensors,rays,samples,mut report),
+        .Some(parts) => {
+            std.sys.Stdio.eprintln("Progress repair 0/1")
+            input.frames = std.mem.take(mut parts.frames)
+            let .Some(alignment) = anchor_gap(mut parts,options.overlap,input,sensors,dir,cache,domain,mut fit,rays,report,backend,mut extra) else { return 3 }
+            measure_rig(move fit,sensors,rays,samples,mut report)
+            if report.suspect_scale || !merge_components(move parts,move alignment,sensors,mut report) {
+                std.sys.Stdio.eprintln("Repair rejected. Insufficient consistent tracks through the gap.")
+                return 3
+            }
+            copy_previews(options.left,out,0,offset,0)?
+            let right_start = offset+n-options.overlap
+            copy_previews(options.right,out,options.overlap,total-right_start,right_start)?
+            std.sys.Stdio.eprintln("Progress repair 1/1")
+        },
+    }
+    rays.clear()
+    samples.clear()
+    if !allow_fallbacks(device.requested,extra.fallbacks) { return 1 }
+    report.gpu_revisit_pairs = extra.gpu
+    report.gpu_expanded += extra.expanded
+    report.gpu_fallbacks += extra.fallbacks
+    report.sensors = move input.sensors
+    report.refine_ms = elapsed(refine)
+    profile_stage(profiling,"measure",n)
+    std.sys.Stdio.eprintln("Progress export 0/1")
+    publish_rig(out,mut report,if priors.is_empty() { "" } else { std.json.encode(guidance) })?
+    profile_stage(profiling,"publish",n)
+    std.sys.Stdio.eprintln("Progress export 1/1")
+    if report.repair is .Some(info) {
+        std.sys.Stdio.eprintln("Inserted ${info.inserted_frames} frames. Kept ${info.reused_poses} poses and ${info.reused_points} landmarks. Weakest cut: ${info.min_crossing_tracks} tracks in 3+ frames.")
+        if info.return_pairs > 0 {
+            std.sys.Stdio.eprintln("Checked ${info.return_pairs} return pairs. Reused ${info.return_cache_hits}/${info.return_frames} keyframes. Adjusted alignment: ${info.return_adjusted}.")
+        }
+    }
+    if report.cache_enabled {
+        std.sys.Stdio.eprintln("Reused ${report.features_reused}/$n feature sets and ${report.pairs_reused} pair matches. Cache write failures: ${report.cache_write_failures}")
+        std.sys.Stdio.eprintln("Reused ${report.lens_features_reused}/${n*sensors.len()} lens feature sets and ${report.lens_pairs_reused}/${expected_pairs*sensors.len()} local lens matches.")
+    }
+    if !report.raw_tracks {
+        std.sys.Stdio.eprintln("Filtered ${report.quality_rejected_tracks} tracks for angular error, weak depth or insufficient patch support.")
+    }
+    std.sys.Stdio.eprintln("${report.registered}/$total rig frames, ${report.points.len()} points, ${report.tracks3} in 3+ frames. See $out/run.json")
+    if report.suspect_scale {
+        std.sys.Stdio.eprintln("Unreliable scale. Most observations are closer than the lens spacing. Check calibration and try a different frame interval.")
+        return 3
+    }
+    if report.registered == total && !report.points.is_empty() { 0 } else { 3 }
+}

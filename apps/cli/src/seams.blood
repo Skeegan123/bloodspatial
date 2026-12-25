@@ -1,0 +1,91 @@
+namespace bsfm
+
+// Oversample both upright views relative to the grid receiving detections.
+priv const SEAM_SIDE: u64 = 512
+priv const SEAM_GRID: u64 = 320
+
+@derive(Copy)
+priv struct SeamPixel {
+    source: u32 = std.u32.MAX
+    targets: [u32; 2] = [std.u32.MAX; 2]
+}
+
+priv fn seam_cameras(specs: [SensorSpec], side: u64) -> Vec<spatial.camera.Sensor> fails { spatial.storage.Invalid } {
+    let pair = Vec.new<spatial.camera.Sensor>()
+    spatial.storage.require(specs.len() == 2, "X5 seam recovery needs two sensors")?
+    for spec in specs {
+        spatial.storage.require(spec.model == "mei" && spec.xi > 1.0 && spec.max_angle_deg >= 90.0 &&
+                                spec.max_angle_deg <= 110.0, "X5 seam recovery needs factory MEI calibration")?
+        let .Some(sensor) = rig_camera(spec,side,side) else {
+            fail spatial.storage.Invalid { message:"Invalid X5 seam calibration" }
+        }
+        // Directions are at infinity. Keep sensor_from_rig rotation only,
+        // leaving the input calibration and its metric baseline untouched.
+        sensor.sensor_from_rig.t = spatial.geometry.v(0.0,0.0,0.0)
+        pair.push(move sensor)
+    }
+    move pair
+}
+
+priv fn seam_pixel(pair: [spatial.camera.Sensor], ray: spatial.geometry.V3) -> SeamPixel {
+    let sample = SeamPixel {}
+    let best = -1.0
+    for j in 0..pair.len() {
+        let sensor = pair[j]
+        let .Some(p) = sensor.project(ray) else { continue }
+        let z = sensor.sensor_from_rig.r.z.dot(ray)
+        let side = sensor.width
+        // Prefer the lens nearest its optical axis for the input. Both lenses
+        // receive predictions at the rim, outside the central 45 degrees.
+        if z > best {
+            best = z
+            sample.source = ((j*side+p.y.to_u64())*side+p.x.to_u64()).to_u32()
+        }
+        if z < 0.5f64.sqrt() {
+            let scale = SEAM_GRID.to_f64()/side.to_f64()
+            let x = std.num.min(SEAM_GRID-1,(p.x*scale).to_u64())
+            let y = std.num.min(SEAM_GRID-1,(p.y*scale).to_u64())
+            sample.targets[j] = (y*SEAM_GRID+x).to_u32()
+        }
+    }
+    sample
+}
+
+// Rig axes point right, down and forward. Sample a 152° by 212° sweep
+// at pixel centers so both sides overlap across the poles.
+priv fn seam_map(pair: [spatial.camera.Sensor], sign: f64) -> Vec<SeamPixel> {
+    let angles = [(i.to_f64()+0.5)/SEAM_SIDE.to_f64()-0.5 for i in 0..SEAM_SIDE]
+    let across = [a*152.0*std.f64.PI/180.0 for a in angles]
+    let map = Vec.with_capacity<SeamPixel>(SEAM_SIDE*SEAM_SIDE)
+    for angle in angles {
+        let t = angle*212.0*std.f64.PI/180.0
+        for a in across {
+            let ray = spatial.geometry.v(sign*a.cos()*t.cos(),a.cos()*t.sin(),-sign*a.sin())
+            map.push(seam_pixel(pair,ray))
+        }
+    }
+    move map
+}
+
+priv fn seam_view(map: [SeamPixel], rgbx: [u8]) -> Vec<u8> {
+    let rgba = Vec.filled(map.len()*4,255u8)
+    for i in 0..map.len() {
+        let src = map[i].source
+        if src == std.u32.MAX {
+            for j in 0..3u64 { rgba[4*i+j] = 0 }
+        } else {
+            for j in 0..3u64 { rgba[4*i+j] = rgbx[4*src.to_u64()+j] }
+        }
+    }
+    move rgba
+}
+
+priv fn merge_seam(map: [SeamPixel], extra: [u8], mut native: Vec<MaskPlane>) {
+    for i in 0..map.len() {
+        if extra[i] != 0 { continue }
+        for j in 0..2u64 {
+            let dst = map[i].targets[j]
+            if dst != std.u32.MAX { native[j].pixels[dst.to_u64()] = 0 }
+        }
+    }
+}

@@ -1,0 +1,108 @@
+namespace spatial.storage
+
+priv fn archive_index(a: Archive, ids: [Vec<str>], ground: str) -> std.bytes.Bytes fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version",a.version)
+    w.field_raw("header",a.header)?
+    w.key("identities")
+    w.begin_array()
+    for row in ids { w.value(row) }
+    w.end_array()
+    w.field("chunks",a.chunks)
+    w.field_str("crossing",a.crossing)
+    w.field_raw("summary",a.summary)?
+    if ground != "null" { w.field_raw("ground",ground)? }
+    w.end_object()
+    w.finish_bytes()
+}
+
+/// Stream a schema 2 rig report into immutable geometry and measurement
+/// objects. Publish the index only after checking the final track totals.
+pub fn save_archive(root: str, report_path: str, ids: [Vec<str>]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let path = absolute(report_path)?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    require(before.kind == .File,"Expected a regular rig report")?
+    let (header,start) = report_prefix(fd)?
+    let h = archive_rig(header,ids)?
+    let folder = "$root/objects"
+    let totals = track_totals(h)?
+    let chunks = stream_report(fd,start,folder,h,mut totals)?
+    require(before == std.sys.Fs.stat_fd(fd)?, "Report changed while reading")?
+    finish_archive(root,move header,h,ids,move totals,move chunks)?
+}
+
+priv fn finish_archive(root: str, move header: str, h: ArchiveRig, ids: [Vec<str>], move totals: TrackTotals,
+                       move chunks: Vec<Chunk>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let folder = "$root/objects"
+    let count = totals.points
+    let (crossing,summary) = archive_metrics(h,move totals)?
+    let version: u64 = 1
+    for c in chunks { if c.observations > BLOCK_LINKS { version = 2; break } }
+    let a = Archive { key:"", version, positions:h.views.len(), lenses:h.sensors.len(), header:move header,
+                      summary:std.json.encode(summary), ground:"null", crossing:move crossing, chunks:move chunks, count }
+    let ground = archive_ground(root,a)?
+    let index = archive_index(a,ids,ground)?
+    put_object(folder,index,"",META_LIMIT)?
+}
+
+priv fn archive_json(c: std.json.Cursor) -> str fails { std.json.Bad, Invalid } {
+    let bytes = c.raw()?
+    std.text.from_utf8_slice(bytes) catch { _ => fail Invalid { message:"Invalid archive JSON encoding" } }
+}
+
+@derive(std.Json)
+priv struct ArchiveIndex {
+    version: u64, identities: Vec<Vec<str>>, chunks: Vec<Chunk>, crossing: str
+    @std.Json(raw: true) header: str
+    @std.Json(raw: true) summary: str
+    @std.Json(raw: true) ground: str = ""
+}
+
+/// Opening authenticates only the index. A damaged block must not prevent
+/// recovery of a landmark in another block or inspection of the pose table.
+pub fn open_archive(root: str, key: str, ids: [Vec<str>]) -> Archive
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let doc = std.json.decode_bytes<ArchiveIndex>(get_object("$root/objects",key,"",META_LIMIT)?)?
+    let version = doc.version
+    require(version == 1 || version == 2, "Unsupported archive version")?
+    require(doc.identities.len() == ids.len, "Archive belongs to a different capture")?
+    for i in 0..ids.len { require(doc.identities[i] == ids[i], "Mismatched lens identities")? }
+    let h = archive_rig(doc.header,ids)?
+    let positions = h.views.len()
+    let count: u64 = 0
+    for c in doc.chunks {
+        check_chunk(c,version,positions)?
+        count += c.count
+    }
+    let summary = std.json.Cursor.new(doc.summary)
+    require(summary.field("points")?.as_u64()? == count && doc.crossing.len() == 8*positions &&
+            std.enc.is_lower_hex(doc.crossing), "Invalid archive summary")?
+    if doc.ground.is_empty() { doc.ground = "null" }
+    else {
+        let frame = std.json.Cursor.new(doc.ground)
+        let _ = archive_pose(frame.field("r")?.decode<Vec<f64>>()?,frame.field("origin")?.decode<Vec<f64>>()?)?
+    }
+    Archive { key:key.clone(), version, positions, lenses:h.sensors.len(), header:move doc.header,
+              summary:move doc.summary, ground:move doc.ground, crossing:move doc.crossing, chunks:move doc.chunks, count }
+}
+
+/// Re-read all objects and recompute coverage, crossing counts, track support
+/// and feature ownership across chunk boundaries.
+pub fn verify_archive(root: str, a: Archive)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let index = get_object("$root/objects",a.key,"",META_LIMIT)?
+    let ids = std.json.Cursor.new(index).field("identities")?.decode<Vec<Vec<str>>>()?
+    let h = archive_rig(a.header,ids)?
+    let totals = track_totals(h)?
+    for k in 0..a.chunks.len() {
+        let block = archive_block(root,a,k)?
+        for point in block { check_landmark(h,mut totals,point)? }
+    }
+    let (crossing,summary) = archive_metrics(h,move totals)?
+    let saved = std.json.decode<ArchiveSummary>(a.summary)?
+    require(a.crossing == crossing && saved == summary, "Inconsistent archive summary")?
+}

@@ -1,0 +1,242 @@
+namespace spatial.sparse
+
+// A panel packs consecutive Cholesky columns with the same trailing
+// rows. Every column has the same stride, with padding above the diagonal.
+priv struct Panel {
+    first: u64,
+    width: u64,
+    rows: Vec<u64>,
+    values: Vec<f64>
+}
+
+priv struct Cholesky {
+    panels: Vec<Panel>,
+    fill: u64
+}
+
+@derive(Copy)
+priv struct Entry { column: u64, value: f64 }
+
+priv fn permute(a: Csr, order: [u64], scale: [f64]) -> Vec<Vec<Entry>> {
+    let rank = Vec.filled(a.n,0u64)
+    for i in 0..a.n { rank[order[i]] = i }
+    let input: Vec<Vec<Entry>> = [[] for i in 0..a.n]
+    for i in 0..a.n {
+        let u = rank[i]
+        for k in a.offsets[i]..a.offsets[i+1] {
+            let j = a.columns[k]
+            let v = rank[j]
+            input[std.num.max(u,v)].push(Entry { column: std.num.min(u,v), value: a.values[k]*scale[i]*scale[j] })
+        }
+    }
+    move input
+}
+
+// Walk the elimination tree from each input edge up to the current
+// row. The first row below a column's diagonal is its parent. Visiting
+// a shared ancestor once per row enumerates exactly the fill of L.
+priv fn structure(input: [Vec<Entry>], mut owner: [u64]) -> Cholesky {
+    let n = input.len()
+    let seen = Vec.filled(n,n)
+    let parent = Vec.filled(n,n)
+    let counts = Vec.filled(n,1u64)
+    for i in 0..n {
+        for e in input[i] {
+            let j = e.column
+            while j < i && seen[j] != i {
+                seen[j] = i
+                counts[j] += 1
+                if parent[j] == n { parent[j] = i }
+                j = parent[j]
+            }
+        }
+    }
+    let panels: Vec<Panel> = []
+    let fill = 0u64
+    let first = 0u64
+    while first < n {
+        let end = first+1
+        // The parent's rows contain the child's tail. Equal lengths
+        // imply identical tails. Cap padding even for a dense separator.
+        while end < n && end-first < 32 && counts[end-1] == counts[end]+1 && parent[end-1] == end {
+            end += 1
+        }
+        for i in first..end {
+            owner[i] = panels.len()
+            fill += counts[i]
+        }
+        let width = end-first
+        let indices = Vec.with_capacity<u64>(counts[first])
+        indices.push(first)
+        let values = Vec.filled(width*counts[first],0.0f64)
+        panels.push(Panel { first, width, rows: move indices, values: move values })
+        first = end
+    }
+    // Repeat the symbolic walk only for row indices. A panel stores
+    // a single shared row list, with no per-column copies of the tail.
+    for i in 0..n { seen[i] = n }
+    for i in 0..n {
+        for e in input[i] {
+            let j = e.column
+            while j < i && seen[j] != i {
+                seen[j] = i
+                let k = owner[j]
+                if panels[k].first == j { panels[k].rows.push(i) }
+                j = parent[j]
+            }
+        }
+    }
+    Cholesky { panels: move panels, fill }
+}
+
+priv fn scatter(mut p: Panel, e: Entry, row: u64, mut cursor: u64) {
+    while p.rows[cursor] < row { cursor += 1 }
+    p.values[(e.column-p.first)*p.rows.len()+cursor] = e.value
+}
+
+priv fn assemble(a: Csr, order: [u64], scale: [f64], mut owner: [u64]) -> Cholesky {
+    let input = permute(a,order,scale)
+    let f = structure(input,mut owner)
+    let cursor = Vec.filled(f.panels.len(),0u64)
+    for i in 0..a.n {
+        for e in input[i] {
+            let p = owner[e.column]
+            scatter(mut f.panels[p],e,i,mut cursor[p])
+        }
+    }
+    move f
+}
+
+@overflow(wrap)
+priv fn update(mut dst: [f64], d: u64, src: [f64], begin: u64, count: u64, col: u64, stride: u64, width: u64) {
+    let j = 0u64
+    while j+4 <= width {
+        let p = j*stride
+        let a = std.simd.f64x2.splat(-src[p+col])
+        let b = std.simd.f64x2.splat(-src[p+stride+col])
+        let c = std.simd.f64x2.splat(-src[p+2*stride+col])
+        let e = std.simd.f64x2.splat(-src[p+3*stride+col])
+        let i = 0u64
+        while i+2 <= count {
+            let r = p+begin+i
+            let x = std.simd.f64x2.load_slice(dst,d+i)
+            x = a.fma(std.simd.f64x2.load_slice(src,r),x)
+            x = b.fma(std.simd.f64x2.load_slice(src,r+stride),x)
+            x = c.fma(std.simd.f64x2.load_slice(src,r+2*stride),x)
+            x = e.fma(std.simd.f64x2.load_slice(src,r+3*stride),x)
+            x.store_slice(mut dst,d+i)
+            i += 2
+        }
+        if i < count {
+            for k in j..(j+4) {
+                dst[d+i] = (-src[k*stride+col]).fma(src[k*stride+begin+i],dst[d+i])
+            }
+        }
+        j += 4
+    }
+    while j < width {
+        let p = j*stride
+        let a = -src[p+col]
+        let f = std.simd.f64x2.splat(a)
+        let i = 0u64
+        while i+2 <= count {
+            let x = f.fma(std.simd.f64x2.load_slice(src,p+begin+i),std.simd.f64x2.load_slice(dst,d+i))
+            x.store_slice(mut dst,d+i)
+            i += 2
+        }
+        if i < count { dst[d+i] = a.fma(src[p+begin+i],dst[d+i]) }
+        j += 1
+    }
+}
+
+// Source rows form a clique. Each tail therefore maps to increasing
+// positions in the target. Update contiguous runs of those positions.
+priv fn contribute(mut target: Panel, source: Panel, first: u64, end: u64, pos: [u64]) {
+    let n = source.rows.len()
+    let begin = first
+    while begin < n {
+        let slot = pos[source.rows[begin]]
+        let stop = n
+        if pos[source.rows[n-1]]-slot != n-1-begin {
+            stop = begin+1
+            while stop < n && pos[source.rows[stop]] == slot+(stop-begin) { stop += 1 }
+        }
+        for col in first..std.num.min(end,stop) {
+            let start = std.num.max(begin,col)
+            let dst = (source.rows[col]-target.first)*target.rows.len()+slot+(start-begin)
+            update(mut target.values,dst,source.values,start,stop-start,col,n,source.width)
+        }
+        begin = stop
+    }
+}
+
+priv fn diagonal_block(mut p: Panel, a: Csr, order: [u64], scale: [f64]) -> bool {
+    let stride = p.rows.len()
+    for k in 0..p.width {
+        let row = order[p.first+k]
+        let original = a.values[a.offsets[row+1]-1]*scale[row]*scale[row]
+        let base = k*stride
+        let d = p.values[base+k]
+        if !d.is_finite() || d <= 16.0*std.f64.EPSILON*original { return false }
+        let root = d.sqrt()
+        p.values[base+k] = root
+        for i in (k+1)..stride { p.values[base+i] /= root }
+        for j in (k+1)..p.width {
+            let v = p.values[base+j]
+            let dst = j*stride
+            for i in j..stride { p.values[dst+i] -= v*p.values[base+i] }
+        }
+    }
+    true
+}
+
+priv fn factor(a: Csr, order: [u64], scale: [f64]) -> Option<Cholesky> {
+    let owner = Vec.filled(a.n,0u64)
+    let f = assemble(a,order,scale,mut owner)
+    let cursor = [p.width for p in f.panels]
+    let pending: Vec<Vec<u64>> = [[] for i in 0..f.panels.len()]
+    let pos = Vec.filled(a.n,0u64)
+    for i in 0..f.panels.len() {
+        let target = std.mem.replace(mut f.panels[i],Panel { first: 0, width: 0, rows: [], values: [] })
+        for k in 0..target.rows.len() { pos[target.rows[k]] = k }
+        let prior = std.mem.take(mut pending[i])
+        for j in prior {
+            let source = f.panels[j]
+            let first = cursor[j]
+            let end = first+1
+            while end < source.rows.len() && owner[source.rows[end]] == i { end += 1 }
+            contribute(mut target,source,first,end,pos)
+            cursor[j] = end
+            if end < source.rows.len() { pending[owner[source.rows[end]]].push(j) }
+        }
+        if !diagonal_block(mut target,a,order,scale) { return .None }
+        if target.width < target.rows.len() { pending[owner[target.rows[target.width]]].push(i) }
+        f.panels[i] = move target
+    }
+    .Some(move f)
+}
+
+priv fn substitute(f: Cholesky, order: [u64], scale: [f64], mut x: [f64]) {
+    let y = [x[i]*scale[i] for i in order]
+    for p in f.panels {
+        let stride = p.rows.len()
+        for k in 0..p.width {
+            let base = k*stride
+            let col = p.first+k
+            y[col] /= p.values[base+k]
+            for i in (k+1)..stride { y[p.rows[i]] -= p.values[base+i]*y[col] }
+        }
+    }
+    for j in 0..f.panels.len() {
+        let p = f.panels[f.panels.len()-1-j]
+        let stride = p.rows.len()
+        for q in 0..p.width {
+            let k = p.width-1-q
+            let base = k*stride
+            let col = p.first+k
+            for i in (k+1)..stride { y[col] -= p.values[base+i]*y[p.rows[i]] }
+            y[col] /= p.values[base+k]
+        }
+    }
+    for i in 0..order.len() { x[order[i]] = y[i]*scale[order[i]] }
+}

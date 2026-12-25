@@ -1,0 +1,250 @@
+namespace spatial.sfm
+
+// Reduce in the same fixed blocks even with a single worker. Changing the
+// summation order with worker count could change an LM acceptance decision.
+priv fn bearing_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+                     xyz: [spatial.geometry.V3], width: f64, quality: [Vec<u8>]) -> f64 needs { std.tasks.Tasks } {
+    if tracks.len() < 4096 { return block_cost(frames,rays,tracks,xyz,width,quality) }
+    let starts = [i*1024 for i in 0..((tracks.len()+1023)/1024)]
+    let costs = std.tasks.par_map_dynamic(starts,1) { i =>
+        let end = std.num.min(i+1024,tracks.len())
+        block_cost(frames,rays,tracks[i..end],xyz[i..end],width,quality)
+    }
+    let sum = 0.0
+    for cost in costs { sum += cost }
+    sum
+}
+
+// Project the predicted unit vector onto the tangent plane of the measured
+// bearing. Its length is sin(angle). Reject reversed rays separately.
+priv fn block_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+                   xyz: [spatial.geometry.V3], width: f64, quality: [Vec<u8>]) -> f64 {
+    let cost = 0.0
+    for i in 0..tracks.len() {
+        for l in tracks[i].obs {
+            let e = ray_error(rays[l.a][l.b], frames[l.a].pose.apply(xyz[i]))
+            let weight = measurement_weight(quality,l)
+            cost += weight*(if e < width { e*e } else { width*(2.0*e-width) })
+        }
+    }
+    cost
+}
+
+priv fn add_bearing(mut sys: NormalSystem, mut dc: [f64], frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                    track: RigTrack, width: f64, quality: [Vec<u8>], slots: [u64]) -> bool {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let start = sys.rows.len()
+    let c = spatial.geometry.M3 { x: zero, y: zero, z: zero }
+    let rhs = zero
+    for l in track.obs {
+        let ray = rays[l.a][l.b]
+        let f = frames[l.a].pose
+        let q = f.apply(track.xyz)
+        let v = q.sub(ray.origin)
+        if v.dot(ray.direction) <= 0.0 { return false }
+        let inv = 1.0/v.norm()
+        let d = v.scale(inv)
+        let (x,y) = tangent_rows(ray.direction)
+        let u = x.dot(d)
+        let w = y.dot(d)
+        let error = (u*u+w*w).sqrt()
+        let weight = if error <= width { 1.0 } else { width/error }
+        weight *= measurement_weight(quality,l)
+        // D(v/|v|) = (I - ddᵀ)/|v|. Rotation acts on q, not q-origin.
+        let rt = f.r.transpose()
+        let a = derivative(q, rt, x.sub(d.scale(u)).scale(inv))
+        let b = derivative(q, rt, y.sub(d.scale(w)).scale(inv))
+        // Fixed observations constrain the point, omitting only the
+        // camera terms, just as for the original single anchor.
+        let slot = slots[l.a]
+        accumulate(mut sys, mut dc, mut c, mut rhs, slot, a, b, -u, -w, weight)
+    }
+    // A landmark can recede until its depth becomes unobservable. Retain
+    // its two directional constraints, suppressing the step along the first
+    // line of sight only when the undamped point block loses rank. The
+    // separate parallax gate still rejects such depths from the cloud.
+    let trace = c.x.x+c.y.y+c.z.z
+    if c.x.dot(c.y.cross(c.z)) <= 1e-15*trace*trace*trace {
+        let first = track.obs[0]
+        let center = world_ray(frames[first.a].pose,rays[first.a][first.b]).origin
+        let d = track.xyz.sub(center)
+        let norm2 = d.dot(d)
+        if !(norm2 > 0.0 && norm2.is_finite() && trace > 0.0) { return false }
+        let w = d.scale(trace/norm2)
+        c.x = c.x.add(w.scale(d.x))
+        c.y = c.y.add(w.scale(d.y))
+        c.z = c.z.add(w.scale(d.z))
+    }
+    eliminate(mut sys, mut dc, start, mut c, rhs)
+}
+
+@derive(Copy)
+priv enum LinearStep { Solved, Unobservable { track: u64 }, Failed }
+
+priv fn bearing_step(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+                     width: f64, quality: [Vec<u8>], slots: [u64], pattern: [CameraRow], lambda: f64,
+                     factors: [GyroFactor], mut dc: [f64], mut xyz: [spatial.geometry.V3]) -> LinearStep {
+    let count: u64 = 0
+    for track in tracks { count += track.obs.len() }
+    let sys = normal_system(dc.len(),std.u64.MAX,lambda,count,tracks.len())
+    sys.upper = !pattern.is_empty()
+    for i in 0..tracks.len() {
+        if !add_bearing(mut sys,mut dc,frames,rays,tracks[i],width,quality,slots) { return .Unobservable { track: i } }
+    }
+    add_gyro(mut sys.h,mut dc,frames,slots,factors,lambda)
+    if !solve_normal(mut sys, mut dc, mut xyz, pattern) { return .Failed }
+    for i in 0..tracks.len() { xyz[i] = tracks[i].xyz.add(xyz[i]) }
+    .Solved
+}
+
+// A single sensor center admits a similarity gauge. Calibrated offsets
+// across lenses are fixed lengths, so scaling a multi-center scene here
+// would change its angular residuals.
+priv fn refine_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>], mut tracks: Vec<RigTrack>,
+                   anchor: u64, second: u64, width: f64, tolerance: f64, observe: RigEvent -> ()) needs { std.tasks.Tasks } {
+    let _ = refine_steps(mut frames,rays,mut tracks,anchor,second,width,20,[],[],[],tolerance,observe)
+}
+
+priv fn refine_steps(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>], mut tracks: Vec<RigTrack>,
+                     anchor: u64, second: u64, width: f64, steps: u64, fixed: [bool], quality: [Vec<u8>],
+                     factors: [GyroFactor], tolerance: f64, observe: RigEvent -> ()) -> bool needs { std.tasks.Tasks } {
+    let accepted = false
+    if tracks.len() < 8 { return false }
+    let xyz = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
+    let first = tracks[0].obs[0]
+    let origin = rays[first.a][first.b].origin
+    // Multiple fixed poses already set the scale, even for central rigs.
+    let central = fixed.is_empty()
+    for track in tracks {
+        xyz.push(track.xyz)
+        for l in track.obs {
+            if origin.sub(rays[l.a][l.b].origin).norm() > 1e-10 { central = false }
+        }
+    }
+    // Fixed and unregistered cameras have no unknowns. Their identity
+    // rows are decoupled, so dropping them preserves pivot order while
+    // keeping early solves proportional to the registered portion.
+    let slots = Vec.filled(frames.len(),std.u64.MAX)
+    let free: u64 = 0
+    for i in 0..frames.len() {
+        if i == anchor || !frames[i].registered || (!fixed.is_empty() && fixed[i]) { continue }
+        slots[i] = free
+        free += 1
+    }
+    let pattern = camera_rows(mut slots,free,tracks)
+    let bands = plan_bands(tracks,slots,free,std.tasks.Tasks.width())
+    let work = band_workspace(bands,6*free)
+    let h = Vec.with_capacity<f64>(if bands.is_empty() { 0 } else { 36*free*free })
+    let baseline = frames[second].pose.apply(origin).sub(origin).norm()
+    let cost = bearing_cost(frames,rays,tracks,xyz,width,quality)+gyro_cost(frames,factors)
+    if !cost.is_finite() { return false }
+    // The second adjustment starts at an already optimized solution.
+    let lambda = if quality.is_empty() { 1e-3 } else { 1e-4 }
+    for step in 0..steps {
+        let dc = Vec.filled(6*free,0.0f64)
+        let ok = if bands.is_empty() {
+            bearing_step(frames,rays,tracks,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
+        } else {
+            solve_bands(bands,mut work,mut h,frames,rays,tracks,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
+        }
+        match ok {
+            .Unobservable { track } => {
+                observe(RigEvent.Degenerate { free, step, track, observations: tracks[track].obs.len(), radius: tracks[track].xyz.norm() })
+                break
+            },
+            .Failed => { break },
+            .Solved => {},
+        }
+        let trial = frames.clone()
+        for i in 0..trial.len() {
+            if slots[i] == std.u64.MAX { continue }
+            let base = 6*slots[i]
+            trial[i].pose = perturb_pose(frames[i].pose,dc[base..base+6])
+        }
+        if central {
+            let scale = baseline/trial[second].pose.apply(origin).sub(origin).norm()
+            if !scale.is_finite() || scale <= 0.0 { break }
+            for i in 0..trial.len() {
+                if i == anchor || !trial[i].registered { continue }
+                let pose = trial[i].pose
+                trial[i].pose.t = pose.t.scale(scale).add(pose.r.apply(origin).sub(origin).scale(scale-1.0))
+            }
+            for p in mut xyz { p = origin.add(p.sub(origin).scale(scale)) }
+        }
+        let next = bearing_cost(trial,rays,tracks,xyz,width,quality)+gyro_cost(trial,factors)
+        observe(RigEvent.Adjustment { free, points: tracks.len(), step, damping: lambda, cost, trial: next })
+        if !next.is_finite() || next > cost {
+            lambda *= 10.0
+            continue
+        }
+        accepted = true
+        frames = move trial
+        for i in 0..tracks.len() { tracks[i].xyz = xyz[i] }
+        if cost-next <= 1e-12+tolerance*cost { break }
+        cost = next
+        lambda = std.num.max(1e-10,lambda*0.3)
+    }
+    accepted
+}
+
+/// Revisit global camera drift using the refined measurements, with the
+/// original coordinate frame and independent support at each camera.
+/// Use the solver's frame and feature order, unit directions in rig space,
+/// and angular width in radians. Refit multi-view points after a change.
+/// A zero track count means the original poses and points are untouched.
+pub fn polish_rig(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64, pairs: [RigPair]) -> PolishStats {
+    if !valid_measurements(model,rays,[],width) { return PolishStats {} }
+    let stats = provide { std.tasks.Tasks.Deterministic } { polish_rig_observed(mut model,rays,width,pairs,[],[],quiet) }
+    if stats.tracks != 0 { refit_pairs(mut model,rays) }
+    move stats
+}
+
+priv fn polish_rig_observed(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64,
+                            pairs: [RigPair], quality: [Vec<u8>], rotations: [spatial.geometry.M3], observe: RigEvent -> ())
+    -> PolishStats needs { std.tasks.Tasks } {
+    if model.frames.len() <= 64 || model.frames.len() > 256 || model.anchor == model.second ||
+       model.anchor >= model.frames.len() || model.second >= model.frames.len() { return PolishStats {} }
+    let active: Vec<RigTrack> = []
+    let support = Vec.filled(model.frames.len(),0u64)
+    for t in model.tracks {
+        if t.obs.len() < 3 { continue }
+        let obs: Vec<spatial.vision.Link> = []
+        for l in t.obs {
+            let f = model.frames[l.a]
+            if ray_error(rays[l.a][l.b],f.pose.apply(t.xyz)) < 2.0*width { obs.push(l) }
+        }
+        if obs.len() < 3 { continue }
+        // A subset left after trimming may have lost its only usable
+        // baseline. Do not let one unobservable depth abort the bundle.
+        let first = obs[0]
+        let d = t.xyz.sub(world_ray(model.frames[first.a].pose,rays[first.a][first.b]).origin)
+        let depth = for l in obs {
+            let v = t.xyz.sub(world_ray(model.frames[l.a].pose,rays[l.a][l.b]).origin)
+            let cross = d.cross(v)
+            if cross.dot(cross) > 0.0001*d.dot(d)*v.dot(v) { break true }
+        } else { false }
+        if !depth { continue }
+        for l in obs { support[l.a] += 1 }
+        active.push(RigTrack { xyz: t.xyz, obs: move obs })
+    }
+    for n in support { if n < 12 { return PolishStats {} } }
+    let stats = PolishStats { tracks: active.len() }
+    tie_revisits(model.frames,rays,mut active,pairs,mut stats)
+    let factors = gyro_factors(model.frames,active,rotations)
+    stats.gyro_factors = factors.len()
+    if !refine_steps(mut model.frames,rays,mut active,model.anchor,model.second,width*0.5,10,[],quality,factors,1e-6,observe) {
+        return PolishStats {}
+    }
+    move stats
+}
+
+priv fn refit_pairs(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>]) {
+    for t in mut model.tracks {
+        if t.obs.len() != 2 { continue }
+        let a = t.obs[0]
+        let b = t.obs[1]
+        let u = world_ray(model.frames[a.a].pose,rays[a.a][a.b])
+        let v = world_ray(model.frames[b.a].pose,rays[b.a][b.b])
+        if spatial.geometry.triangulate(u,v) is .Some(x) { t.xyz = x }
+    }
+}

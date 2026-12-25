@@ -1,0 +1,118 @@
+namespace bsfm
+
+// Capabilities stay in the host. Native code only handles distance tiles,
+// with the same ranking policy and geometry on every backend.
+extern service BackendSetup {
+    fn probe(id: u32) -> i32 = "bsfm_gpu_probe"
+}
+
+// Only searches cross the task boundary. Native command buffers and
+// result memory belong to one call and the pipelines are immutable.
+shareable extern service NativeMatcher {
+    fn nearest(id: u32, a: [u8], b: [u8], mut out: [u32]) -> i32 = "bsfm_gpu_nearest"
+    fn batch(id: u32, data: [u8], jobs: [u32], mut out: [u32]) -> i32 = "bsfm_gpu_batch"
+}
+
+// Check an uneven tile and a cross-tile tie on the actual driver before
+// trusting its rankings. A wrong result must never enter the match cache.
+priv fn device_ready(id: u32) -> bool needs { BackendSetup, NativeMatcher } {
+    if BackendSetup.probe(id) != 1 { return false }
+    let a = Vec.filled(2*128,0u8)
+    let b = Vec.filled(33*128,255u8)
+    for j in 0..128u64 {
+        a[128+j] = 255
+        b[j] = 0
+        b[32*128+j] = 0
+    }
+    let rows = Vec.filled(3*35,0u32)
+    if NativeMatcher.nearest(id,a,b,mut rows) != 1 { return false }
+    if rows[0] != 0 || rows[3] != 1 { return false }
+    for i in 0..35u64 {
+        if rows[3*i+1] != 0 { return false }
+        if i < 2 {
+            if rows[3*i+2] != 0 { return false }
+        } else {
+            let expected = if i == 2 || i == 34 { 0u32 } else { 1u32 }
+            if rows[3*i] != expected || rows[3*i+2] != 8323200 { return false }
+        }
+    }
+    if id == 1 {
+        // Also check both orders in one dispatch, with different tile
+        // bounds and overlapping input ranges but disjoint result rows.
+        a.push_bytes(b)
+        let both = Vec.filled(6*35,0u32)
+        if NativeMatcher.batch(id,a,[0,2,2,33,2,33,0,2],mut both) != 1 { return false }
+        for i in 0..rows.len() {
+            if both[i] != rows[i] || both[rows.len()+i] != rows[(i+6)%rows.len()] { return false }
+        }
+    }
+    true
+}
+
+// The same startup self-test serves both the device inventory and a solve.
+// Drivers may still fail later, so explicit requests always recheck.
+@derive(std.Json)
+priv struct Devices { cpu: bool = true, metal: bool, vulkan: bool, preferred: str }
+
+priv fn devices() -> Devices needs { BackendSetup, NativeMatcher } {
+    let metal = device_ready(1)
+    let vulkan = device_ready(2)
+    Devices { metal, vulkan, preferred: if metal { "metal" } else if vulkan { "vulkan" } else { "cpu" } }
+}
+
+priv fn select_backend(name: str) -> Option<u32> needs { BackendSetup, NativeMatcher } {
+    if name == "cpu" { return .Some(0) }
+    if (name == "auto" || name == "metal") && device_ready(1) { return .Some(1) }
+    if (name == "auto" || name == "vulkan") && device_ready(2) { return .Some(2) }
+    if name == "auto" { .Some(0) } else { .None }
+}
+
+priv fn backend_name(id: u32) -> str {
+    if id == 1 { "metal" } else if id == 2 { "vulkan" } else { "cpu" }
+}
+
+priv struct Matcher { id: u32, requested: str, ms: f64 }
+
+@derive(Copy)
+priv struct MatchStats { gpu: u64 = 0, expanded: u64 = 0, fallbacks: u64 = 0 }
+
+priv fn add_stats(mut stats: MatchStats, other: MatchStats) {
+    stats.gpu += other.gpu
+    stats.expanded += other.expanded
+    stats.fallbacks += other.fallbacks
+}
+
+priv fn allow_fallbacks(requested: str, failures: u64) -> bool needs { std.sys.Stdio } {
+    if failures == 0 { return true }
+    if requested != "auto" {
+        std.sys.Stdio.eprintln("GPU matching failed. Rerun with --backend cpu or auto to allow a CPU fallback.")
+        return false
+    }
+    std.sys.Stdio.eprintln("Retried $failures GPU matches on the CPU.")
+    true
+}
+
+priv fn match_descriptors(a: spatial.vision.Features, b: spatial.vision.Features, backend: u32, mut stats: MatchStats)
+    -> Vec<spatial.vision.Link> needs { NativeMatcher } {
+    if backend != 0 {
+        let (x,y) = spatial.vision.search_extent(a,b)
+        if x < 2 || y < 2 { return [] }
+        for pass in 0..2u64 {
+            let na = if pass == 0 { x } else { a.pixels.len() }
+            let nb = if pass == 0 { y } else { b.pixels.len() }
+            let rows = Vec.filled(3*(na+nb),0u32)
+            if NativeMatcher.nearest(backend,a.descriptor_bytes()[..na*128],b.descriptor_bytes()[..nb*128],mut rows) != 1 { break }
+            match spatial.vision.match_neighbors(a,b,rows) {
+                .Ready { links } => {
+                    stats.gpu += 1
+                    stats.expanded += pass
+                    return move links
+                },
+                .Expand => continue,
+                .Invalid => break,
+            }
+        }
+        stats.fallbacks += 1
+    }
+    spatial.vision.match_features(a,b)
+}

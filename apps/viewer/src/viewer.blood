@@ -1,0 +1,200 @@
+namespace viewer
+
+// A small C ABI over the shared viewport for one packed run. The page passes the
+// handle back on every call. Indices are zero-based, positions and radii are
+// logical pixels, and -1 stands for no selection. A callback cannot write to the
+// caller's buffer, so those calls take the viewer out of its box and return it.
+
+struct Viewer {
+    scene: Scene, raster: spatial.viewport.Raster, orbit: spatial.viewport.Orbit
+    home: spatial.viewport.Orbit, whole: spatial.viewport.Orbit
+    filter: spatial.inspection.Filter
+    picked: Option<u64>, rays: Vec<u64>
+}
+
+/// Returns zero when the packed record is damaged or from another version.
+@export("viewer_open")
+pub fn open(data: [u8]) -> u64 {
+    let .Some(scene) = parse(data) else { return 0 }
+    let home = spatial.viewport.frame(scene.points,scene.cameras,scene.ground,false)
+    let whole = spatial.viewport.frame(scene.points,scene.cameras,scene.ground,true)
+    std.hot.box_new(Viewer { scene:move scene, raster:spatial.viewport.Raster.new(), orbit:home, home, whole
+                             filter:spatial.inspection.Filter {}, picked:.None, rays:[] })
+}
+
+/// Show tracks with `minimum` views, strict tracks at zero, or tracks spanning
+/// `cut` when it is not negative. Returns the number of visible points.
+@export("viewer_filter")
+pub fn filter(id: u64, minimum: u32, cut: i32) -> u32 {
+    std.hot.with_box_mut<Viewer,u32>(id) { a =>
+        a.filter = spatial.inspection.Filter {
+            minimum:minimum.to_u64(), strict:minimum == 0 && cut < 0
+            cut:if cut < 0 { .None } else { .Some(cut.to_u64()) }
+        }
+        spatial.inspection.count(a.scene.points,a.filter).to_u32()
+    }
+}
+
+/// 0 orbit, 1 pan, 2 zoom by `x` at (y, z), 3 frame the path, 4 fit every point,
+/// 5 top view, 6 center the orbit on point `x`.
+@export("viewer_move")
+pub fn navigate(id: u64, kind: u32, x: f64, y: f64, z: f64, width: f64, height: f64) {
+    std.hot.with_box_mut<Viewer,()>(id) { a =>
+        a.orbit = match kind {
+            0 => spatial.viewport.orbit(a.orbit,x,y),
+            1 => spatial.viewport.pan(a.orbit,x,y),
+            2 => spatial.viewport.zoom(a.orbit,x,y,z,width,height),
+            3 => a.home,
+            4 => a.whole,
+            5 => spatial.viewport.top(a.home,a.scene.points,a.scene.cameras),
+            6 => if x >= 0.0 && x < a.scene.points.len().to_f64() {
+                spatial.viewport.focus(a.orbit,spatial.viewport.position(a.scene.points[x.to_u64()]))
+            } else { a.orbit },
+            _ => a.orbit,
+        }
+    }
+}
+
+/// Fill RGBA pixels from the top row. `mode` is 0 color, 1 tracks or 2 error.
+/// `marks` adds the grid (1), cameras (2) and axes (4). 8 thins a moving cloud.
+@export("viewer_draw")
+pub fn draw(id: u64, width: u32, height: u32, ratio: f64, mode: u32, marks: u32, selected: i32, mut out: [u32]) -> bool {
+    let size = width.to_u64()*height.to_u64()
+    if size != out.len() || width > 32768 || height > 32768 || !(ratio > 0.0 && ratio <= 16.0) { return false }
+    let a = std.hot.box_take<Viewer>(id)
+    let options = spatial.viewport.Options {
+        width:width.to_u64(), height:height.to_u64(), ratio, filter:a.filter
+        color:if mode == 1 { .Tracks } else if mode == 2 { .Error } else { .Original }
+        pixel_errors:!a.scene.rig
+        limit:if marks & 8 != 0 { .Some(spatial.viewport.MOTION_POINTS) } else { .None }
+        // The page draws numbered frusta for a perspective run.
+        grid:marks & 1 != 0, cameras:marks & 2 != 0 && a.scene.rig, axes:marks & 4 != 0
+        selected:if selected < 0 { .None } else { .Some(selected.to_u64()) }, picked:a.picked
+    }
+    a.raster.draw(a.orbit,a.scene.points,a.scene.cameras,a.rays,[],options)
+    let _ = std.slice.copy_from<u32>(mut out,a.raster.pixels)
+    std.hot.box_put(id,move a)
+    true
+}
+
+@export("viewer_pick")
+pub fn pick(id: u64, x: f64, y: f64, radius: f64) -> i32 {
+    std.hot.with_box<Viewer,i32>(id) { a =>
+        if a.raster.pick(x,y,radius) is .Some(i) { i.to_i32() } else { -1 }
+    }
+}
+
+@export("viewer_pick_camera")
+pub fn pick_camera(id: u64, x: f64, y: f64, radius: f64, width: f64, height: f64) -> i32 {
+    std.hot.with_box<Viewer,i32>(id) { a =>
+        if spatial.viewport.pick_camera(a.orbit,a.scene.cameras,width,height,x,y,radius) is .Some(i) { i.to_i32() } else { -1 }
+    }
+}
+
+/// Mark a point and the cameras that observe it. Returns its observation count,
+/// or zero after clearing an unknown or filtered point.
+@export("viewer_select")
+pub fn select(id: u64, point: i32) -> u32 {
+    std.hot.with_box_mut<Viewer,u32>(id) { a =>
+        a.picked = .None
+        a.rays.clear()
+        if point >= 0 && point.to_u64() < a.scene.points.len() {
+            let k = point.to_u64()
+            if spatial.inspection.visible(a.scene.points[k],a.filter) {
+                a.picked = .Some(k)
+                for j in a.scene.tracks[k].to_u64()..a.scene.tracks[k+1].to_u64() {
+                    let frame = a.scene.rows[j].slot.to_u64()/a.scene.lenses
+                    if a.rays.is_empty() || a.rays[a.rays.len()-1] != frame { a.rays.push(frame) }
+                }
+            }
+        }
+        if a.picked is .Some(k) { a.scene.tracks[k+1]-a.scene.tracks[k] } else { 0u32 }
+    }
+}
+
+const FIELDS: u64 = 8
+
+/// Write observed x, y, projected u, v, error, frame, sensor and point per row.
+/// List the marked track at -1, or a frame's visible observations. Returns the
+/// number of rows, writing only those that fit. Pixels span the whole photo.
+@export("viewer_rows")
+pub fn rows(id: u64, frame: i32, mut out: [f64]) -> u32 {
+    let a = std.hot.box_take<Viewer>(id)
+    let from: u64 = 0
+    let to: u64 = 0
+    if frame < 0 {
+        if a.picked is .Some(k) { from = a.scene.tracks[k].to_u64(); to = a.scene.tracks[k+1].to_u64() }
+    } else if frame.to_u64() < a.scene.cameras.len() {
+        from = a.scene.frames[frame.to_u64()].to_u64()
+        to = a.scene.frames[frame.to_u64()+1].to_u64()
+    }
+    let n: u64 = 0
+    for k in from..to {
+        let r = a.scene.rows[if frame < 0 { k } else { a.scene.order[k].to_u64() }]
+        if !spatial.inspection.visible(a.scene.points[r.point.to_u64()],a.filter) { continue }
+        let at = n*FIELDS
+        n += 1
+        if at+FIELDS > out.len() { continue }
+        let slot = r.slot.to_u64()
+        let values: [f64; 8] = [r.x.to_f64(),r.y.to_f64(),r.u.to_f64(),r.v.to_f64(),r.error.to_f64(),
+                                (slot/a.scene.lenses).to_f64(),(slot%a.scene.lenses).to_f64(),r.point.to_f64()]
+        for j in 0..FIELDS { out[at+j] = values[j] }
+    }
+    std.hot.box_put(id,move a)
+    n.to_u32()
+}
+
+/// Screen x, y of a camera center. A perspective view adds its four frustum
+/// corners. Returns the number of values, or zero for an unregistered frame.
+@export("viewer_camera")
+pub fn camera(id: u64, frame: u32, width: f64, height: f64, mut out: [f64]) -> u32 {
+    let a = std.hot.box_take<Viewer>(id)
+    let i = frame.to_u64()
+    let n: u32 = 0
+    if i < a.scene.cameras.len() && a.scene.cameras[i].registered && out.len() >= 10 {
+        let p = a.orbit.project(a.scene.cameras[i].pose.center(),width,height)
+        out[0] = p.x
+        out[1] = p.y
+        n = 2
+        if !a.scene.rig {
+            for k in 0..4u64 {
+                let q = a.orbit.project(a.scene.corners[4*i+k],width,height)
+                out[2+2*k] = q.x
+                out[3+2*k] = q.y
+            }
+            n = 10
+        }
+    }
+    std.hot.box_put(id,move a)
+    n
+}
+
+/// Binary PLY of the visible points in world coordinates, or on the floor at
+/// Z = 0 with `aligned`. Returns the size, and writes only when it all fits.
+@export("viewer_ply")
+pub fn ply(id: u64, aligned: bool, mut out: [u8]) -> u32 {
+    let a = std.hot.box_take<Viewer>(id)
+    let floor: Option<spatial.inspection.Ground> = if aligned { a.scene.floor } else { .None }
+    let n = spatial.inspection.count(a.scene.points,a.filter)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("ply\nformat binary_little_endian 1.0\nelement vertex $n\n")
+    buf.push_str("property float x\nproperty float y\nproperty float z\n")
+    buf.push_str("property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n")
+    let size = buf.len()+15*n
+    if (aligned && floor.is_none()) || size > 0xffffffff { size = 0 }
+    else if size == out.len() {
+        for p in a.scene.points {
+            if !spatial.inspection.visible(p,a.filter) { continue }
+            let xyz: [f32; 3] = [p.x,p.y,p.z]
+            if floor is .Some(g) {
+                let q = g.axes.apply(spatial.viewport.position(p).sub(g.origin))
+                xyz = [q.x.to_f32(),q.y.to_f32(),q.z.to_f32()]
+            }
+            for value in xyz { buf.push_u32_le(value.to_bits()) }
+            for shift in [0u32,8,16] { buf.push_byte(((p.rgba >> shift) & 255).to_u8()) }
+        }
+        let _ = std.slice.copy_bytes(mut out,buf)
+    }
+    std.hot.box_put(id,move a)
+    size.to_u32()
+}

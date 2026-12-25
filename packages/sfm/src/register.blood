@@ -1,0 +1,146 @@
+namespace spatial.sfm
+
+@derive(Copy)
+priv struct Tie { xyz: spatial.geometry.V3, pixel: spatial.geometry.Pixel }
+
+/// A verified relative rotation and translation direction leave only a scale.
+/// Intersect that line with each 2D–3D constraint and start at the median.
+priv fn place(reference: spatial.geometry.Pose, relative: spatial.geometry.Pose, ties: [Tie], k: spatial.camera.Pinhole) -> Option<spatial.geometry.Pose> {
+    let r = relative.r.mul(reference.r)
+    let t = relative.r.apply(reference.t)
+    let d = relative.t
+    let scales: Vec<f64> = []
+    for tie in ties {
+        let ray = k.normalized(tie.pixel)
+        let cross = ray.cross(d)
+        let denom = cross.dot(cross)
+        if denom < 1.0e-8 { continue }
+        let p = r.apply(tie.xyz).add(t)
+        let scale = -ray.cross(p).dot(cross)/denom
+        if scale > 0.0 && scale.is_finite() { scales.push(scale) }
+    }
+    if scales.len() < 6 { return .None }
+    std.perf.stats.sort_f64(mut scales)
+    let initial = spatial.geometry.Pose { r, t: t.add(d.scale(std.perf.stats.median_sorted(scales))) }
+    polish_pose(initial, ties, k)
+}
+
+/// Robust motion-only Gauss–Newton with a left perturbation [omega, delta t].
+priv fn polish_pose(initial: spatial.geometry.Pose, ties: [Tie], k: spatial.camera.Pinhole) -> Option<spatial.geometry.Pose> {
+    let pose = initial
+    for iteration in 0..15u64 {
+        let h: [f64; 36] = [0.0; 36]
+        let rhs: [f64; 6] = [0.0; 6]
+        let count: u64 = 0
+        let width: f64 = if iteration < 4 { 12.0 } else { 2.0 }
+        for tie in ties {
+            let q = pose.apply(tie.xyz)
+            let .Some(p) = k.project(q) else { continue }
+            let dx = tie.pixel.x-p.x
+            let dy = tie.pixel.y-p.y
+            let err = dx*dx+dy*dy
+            if err > width*width*100.0 { continue }
+            let w = 1.0/(1.0 + err/(width*width))
+            let x = q.x/q.z
+            let y = q.y/q.z
+            let z = 1.0/q.z
+            let jx: [f64; 6] = [-x*y, 1.0+x*x, -y, z, 0.0, -x*z]
+            let jy: [f64; 6] = [-1.0-y*y, x*y, x, 0.0, z, -y*z]
+            for i in 0..6u64 {
+                let wx = w*k.fx*jx[i]
+                let wy = w*k.fy*jy[i]
+                rhs[i] += wx*dx + wy*dy
+                for j in 0..6u64 {
+                    h[6*i+j] += wx*k.fx*jx[j] + wy*k.fy*jy[j]
+                }
+            }
+            count += 1
+        }
+        if count < 6 || !solve_linear(mut h, mut rhs, 6) { return .None }
+        let omega = spatial.geometry.v(rhs[0],rhs[1],rhs[2])
+        let translation = spatial.geometry.v(rhs[3],rhs[4],rhs[5])
+        let dr = exp_rotation(omega)
+        pose = spatial.geometry.Pose { r: dr.mul(pose.r), t: dr.apply(pose.t).add(translation) }
+        if iteration >= 4 && omega.norm()+translation.norm() < 1.0e-9 { break }
+    }
+    .Some(pose)
+}
+
+priv fn inverse_pose(p: spatial.geometry.Pose) -> spatial.geometry.Pose {
+    spatial.geometry.Pose { r: p.r.transpose(), t: p.center() }
+}
+
+/// Evaluate each edge from a registered camera, using the same set of
+/// world-space tracks so the inlier scores can be compared directly.
+priv fn next_camera(frames: [Frame], edges: [Edge], groups: [Vec<Observation>], k: spatial.camera.Pinhole) -> Option<(u64, spatial.geometry.Pose)> {
+    let candidates: Vec<Vec<Tie>> = []
+    for _ in 0..frames.len() { candidates.push([]) }
+    for group in groups {
+        let .Some(t) = locate(group, frames, k, 4.0) else { continue }
+        for o in group {
+            if !frames[o.view_id].registered {
+                candidates[o.view_id].push(Tie { xyz: t.xyz, pixel: o.pixel })
+            }
+        }
+    }
+    let best: Option<(u64, spatial.geometry.Pose)> = .None
+    let support: u64 = 0
+    for e in edges {
+        if frames[e.a].registered == frames[e.b].registered { continue }
+        let forward = frames[e.a].registered
+        let target = if forward { e.b } else { e.a }
+        let known = if forward { e.a } else { e.b }
+        let relative = if forward { e.pose } else { inverse_pose(e.pose) }
+        let .Some(pose) = place(frames[known].pose, relative, candidates[target], k) else { continue }
+        let count: u64 = 0
+        for tie in candidates[target] {
+            if squared_error(k, pose.apply(tie.xyz), tie.pixel) < 16.0 { count += 1 }
+        }
+        if count >= 8 && count > support && count*3 >= candidates[target].len() {
+            best = .Some((target, pose))
+            support = count
+        }
+    }
+    best
+}
+
+pub struct Reconstruction {
+    pub frames: Vec<Frame>
+    pub tracks: Vec<Track>
+    pub anchor: u64
+    pub second: u64
+}
+
+/// All feature indices must refer to the feature sets that produced the edges.
+/// An unconnected dataset still yields one frame record for every input.
+pub fn reconstruct(features: [spatial.vision.Features], edges: [Edge], k: spatial.camera.Pinhole) -> Reconstruction
+    requires features.len() <= 64 {
+    let origin = spatial.geometry.Pose { r: spatial.geometry.identity(), t: spatial.geometry.v(0.0,0.0,0.0) }
+    let frames: Vec<Frame> = Vec.filled(features.len(), Frame { pose: origin, registered: false })
+    let tracks: Vec<Track> = []
+    let anchor: u64 = 0
+    let second: u64 = 0
+    let support: u64 = 0
+    let pose = origin
+    for e in edges {
+        if e.links.len() > support && e.parallax > 0.01 {
+            support = e.links.len()
+            anchor = e.a
+            second = e.b
+            pose = e.pose
+        }
+    }
+    if support >= 8 {
+        let groups = components(features, edges)
+        frames[anchor] = Frame { pose: origin, registered: true }
+        frames[second] = Frame { pose, registered: true }
+        for _ in 2..features.len() {
+            let .Some(next) = next_camera(frames, edges, groups, k) else { break }
+            frames[next.0] = Frame { pose: next.1, registered: true }
+        }
+        for group in groups {
+            if locate(group, frames, k, 4.0) is .Some(track) { tracks.push(move track) }
+        }
+    }
+    Reconstruction { frames: move frames, tracks: move tracks, anchor, second }
+}

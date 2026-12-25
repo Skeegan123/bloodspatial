@@ -1,0 +1,91 @@
+namespace spatial.sfm
+
+/// Matched bearings across two reconstruction components. The left ray
+/// is in destination coordinates. The right ray and its rig center are in
+/// source coordinates. The physical lens offset is not a scene distance.
+pub struct ReturnMatch {
+    pub left: spatial.geometry.Ray
+    pub right: spatial.geometry.Ray
+    pub center: spatial.geometry.V3
+    pub pair: u64
+}
+
+@derive(Copy)
+priv struct ReturnResidual {
+    jac: [f64;4], value: f64
+}
+
+// Signed first-order angular error. Rotate the second component about
+// the join and change its scale. Differentiate the coplanarity numerator
+// and hold its normalizer constant within one Gauss-Newton iteration.
+priv fn return_residual(m: ReturnMatch, a: RigAlignment, pivot: spatial.geometry.V3) -> Option<ReturnResidual> {
+    let c = a.point(m.center)
+    let o = c.add(a.rotation.apply(m.right.origin.sub(m.center)))
+    let u = m.left.direction
+    let v = a.rotation.apply(m.right.direction)
+    let t = o.sub(m.left.origin)
+    let n = u.cross(v)
+    let p = t.cross(u)
+    let q = t.cross(v)
+    if !(p.dot(n) > 0.0 && q.dot(n) > 0.0) { return .None }
+    let d = (p.dot(p)+q.dot(q)).sqrt()
+    if !(d > 1e-10) { return .None }
+    let r = o.sub(pivot).cross(n).add(v.cross(p)).scale(1.0/d)
+    .Some(ReturnResidual { jac:[r.x,r.y,r.z,c.sub(pivot).dot(n)/d], value:t.dot(n)/d })
+}
+
+/// Refine a provisional similarity about the center of the shared poses.
+/// Never free the component poses. Require independent support from at
+/// least two return pairs and preserve the local boundary tolerances.
+pub fn refine_return(initial: RigAlignment, matches: [ReturnMatch], counts: [u64],
+                     src: [spatial.geometry.Pose], dst: [spatial.geometry.Pose]) -> Option<RigAlignment> {
+    if matches.len() < 32 || counts.len() < 2 || src.len() < 3 || src.len() != dst.len() { return .None }
+    let pivot = spatial.geometry.v(0.0,0.0,0.0)
+    for p in dst { pivot = pivot.add(p.center()) }
+    pivot = pivot.scale(1.0/dst.len().to_f64())
+    let result = RigAlignment { rotation:initial.rotation, shift:initial.shift, scale:initial.scale,
+                                max_angle_deg:0.0, max_center_over_span:0.0 }
+    for step in 0..14u64 {
+        let width = if step < 4 { 0.035 } else if step < 8 { 0.009 } else { 0.0025 }
+        let h: [f64;16] = [0.0;16]
+        let b: [f64;4] = [0.0;4]
+        for m in matches {
+            if m.pair >= counts.len() { return .None }
+            let .Some(r) = return_residual(m,result,pivot) else { continue }
+            let w = 1.0/(1.0+r.value*r.value/(width*width))
+            for j in 0..4u64 {
+                b[j] -= w*r.jac[j]*r.value
+                for k in 0..4u64 { h[j*4+k] += w*r.jac[j]*r.jac[k] }
+            }
+        }
+        if !solve_linear(mut h,mut b,4) { return .None }
+        let dr = exp_rotation(spatial.geometry.v(b[0],b[1],b[2]))
+        result.rotation = dr.mul(result.rotation)
+        result.scale *= 1.0+b[3]
+        result.shift = pivot.add(dr.apply(result.shift.sub(pivot)).scale(1.0+b[3]))
+        if !((result.scale/initial.scale-1.0).abs() < 0.1) { return .None }
+    }
+    let inliers = Vec.filled(counts.len(),0u64)
+    // A new fit cannot win by throwing away matches it made worse.
+    // Cap each contribution so distant outliers do not dominate.
+    let gain = 0.0
+    let locations = Vec.filled(counts.len(),pivot)
+    for m in matches {
+        let before = if return_residual(m,initial,pivot) is .Some(r) { r.value.abs() } else { 0.02 }
+        let after = if return_residual(m,result,pivot) is .Some(r) { r.value.abs() } else { 0.02 }
+        gain += std.num.min(before,0.02f64)-std.num.min(after,0.02f64)
+        if after <= 0.004 {
+            inliers[m.pair] += 1
+            locations[m.pair] = m.center
+        }
+    }
+    let first = counts.len()
+    let independent = false
+    for i in 0..counts.len() {
+        if inliers[i] < 12 || 3*inliers[i] < counts[i] { continue }
+        if first == counts.len() { first = i }
+        if locations[first].sub(locations[i]).norm() > 1e-8 { independent = true }
+    }
+    if !independent || gain <= 0.0 { return .None }
+    check_overlap(move result,src,dst)
+}

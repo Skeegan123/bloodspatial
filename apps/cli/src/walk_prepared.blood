@@ -1,0 +1,76 @@
+namespace bsfm
+
+priv fn walk_motion(video: str, ids: [u64], step: u64, imu: str) -> Option<spatial.adjust.Motion>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if imu == "off" || step == 0 { return .None }
+    let rec = spatial.storage.open_recording(video)?
+    let raw = spatial.x5.read_motion(video,rec.count) catch {
+        spatial.x5.Invalid { message } => {
+            if imu == "require" { fail spatial.storage.Invalid { message } }
+            return .None
+        },
+        _ => ?,
+    }
+    let m = spatial.x5.grid_motion(raw,ids,step) catch {
+        spatial.x5.Invalid { message } => fail spatial.storage.Invalid { message },
+    }
+    if m.keyframes.len() < 12 { return .None }
+    .Some(spatial.adjust.Motion { times:move m.times,rotations:move m.rotations,keyframes:move m.keyframes,
+        key_forces:move m.forces,lever:m.lever,returns:[] })
+}
+
+priv struct PreparedOptions { loops:bool, all:bool, previous:str, imu:str }
+
+priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveOptions, flags: PreparedOptions)
+    -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let root = spatial.storage.absolute(path)?
+    let lock = spatial.storage.walk_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let job = spatial.storage.walk_job(root,selected,o)?
+    let n = std.json.decode<RigInput>(job.spec)?.frames.len()
+    x5_require(flags.imu == "auto" || flags.imu == "off" || flags.imu == "require","Unknown IMU policy")?
+    if n <= 256 {
+        x5_require(flags.previous.is_empty() && flags.imu != "require","Expected a long walk")?
+        let short = o.clone()
+        short.force_revisits = flags.loops
+        return spatial.storage.solve_short(job,short)?
+    }
+    let work = spatial.storage.scratch_dir("$root/scratch")?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let history = History { folder:"$work/sections" }
+    spatial.storage.ensure_dir(history.folder)?
+    let previous = if flags.previous.is_empty() { "" } else { x5_read(spatial.storage.absolute(flags.previous)?)? }
+    let lineage = spatial.storage.previous_walk(job)?
+    let motion: Option<spatial.adjust.Motion> = .None
+    let loops = flags.loops
+    if !lineage.is_empty() {
+        let plan = std.json.decode<WalkPlan>(lineage)?
+        let cap = std.json.decode<WalkCapture>(job.capture)?
+        let ids = [cap.lenses[i][0].frame ?? i for i in 0..cap.lenses.len()]
+        if plan.frames == ids { history.windows = move plan.windows }
+        for skipped in plan.omitted {
+            if !ids.contains(skipped.frame) { history.omitted.push(skipped.clone()) }
+        }
+        history.prior = move plan.requests
+        history.step = plan.step
+        loops = loops || plan.loops
+        if flags.imu != "off" && plan.imu {
+            let video = std.json.Cursor.new(job.capture).field("video")?.as_str()?
+            motion = walk_motion(video,ids,plan.step,"require")?
+        }
+    }
+    x5_require(flags.imu != "require" || motion.is_some(),"Expected a walk with a retained X5 sampling grid")?
+    let adaptive = history.step != 0
+    let r = walk_input(move job,work,o,move history,move motion,adaptive,loops,flags.all,previous)?
+    solve_walk(mut r) catch {
+        spatial.storage.Invalid { message } => {
+            let pairs = current_pairs(mut r)
+            let evidence = walk_evidence(r,pairs,message)?
+            std.sys.Stdio.write_out("$evidence\n")?
+            fail spatial.storage.Invalid { message }
+        },
+        _ => ?,
+    }
+}

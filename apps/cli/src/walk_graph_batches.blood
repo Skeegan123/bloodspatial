@@ -1,0 +1,81 @@
+namespace bsfm
+
+priv fn graph_bytes(folder: str) -> u64 needs { std.sys.Fs }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let total = 0u64
+    for file in std.sys.Fs.list(folder)? {
+        let s = std.sys.Fs.lstat("$folder/${file.name}")?
+        x5_require(s.kind == .File && s.len <= std.u64.MAX-total,"Unexpected visual graph scratch entry")?
+        total += s.len
+    }
+    total
+}
+
+// Blood 0.0.19 does not expose filesystem capacity. If a POSIX capacity
+// reading is unavailable, use one detector directory at a time.
+priv fn graph_can_overlap(path: str, size: u64) -> bool needs { std.sys.Process } {
+    if !path.starts_with("/") || size == 0 { return false }
+    let cmd = std.sys.command("/bin/df")
+    cmd.args = ["-Pk",path.clone()]
+    cmd.env = .Some(["LC_ALL=C"])
+    let .Ok(result) = try std.sys.run_bytes(cmd,16384) else { return false }
+    if result.status != .Code(0) || result.truncated { return false }
+    let lines = (result.stdout.to_str() ?? "").lines()
+    if lines.len() != 2 { return false }
+    let fields = lines[1].split(" ")
+    fields.retain { s => !s.is_empty() }
+    if fields.len() < 6 || !fields[4].ends_with("%") { return false }
+    let free_kib = std.num.parse_u64(fields[3]) ?? 0
+    free_kib >= size/512 + if size%512 == 0 { 0u64 } else { 1u64 }
+}
+
+priv fn graph_batches(r: Walk, index: FusionInput, mut g: spatial.walk.TrackGraph, mut stats: GraphRun)
+    -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let request = index.clone()
+    let prepared = false
+    let previous = 0u64
+    for i in 0..r.local.len() {
+        let folder = "${r.work}/graph-work/detectors-$i"
+        if !prepared {
+            request.detection_section = .Some(i)
+            let start = std.perf.now_ns()
+            let ok = fuse_walk(r,request,"graph-work/detectors-$i")?
+            stats.detector_seconds += seconds(start)
+            if !ok { return false }
+        }
+        let size = graph_bytes(folder)?
+        stats.detector_peak_bytes = std.num.max(stats.detector_peak_bytes,previous+size)
+        let a = r.local[i].start
+        let b = if i+1 < r.local.len() { r.local[i+1].start } else { g.poses.len() }
+        prepared = false
+        previous = 0
+        if r.options.threads >= 4 && i+1 < r.local.len() && graph_can_overlap(r.work,size) {
+            // Start a single producer on the next range. Reap it before
+            // reusing its request file or allowing scratch cleanup.
+            let config = "${r.work}/graph-work/detectors.json"
+            request.detection_section = .Some(i+1)
+            std.sys.Fs.write_atomic(config,std.json.encode(request))?
+            let args: Vec<str> = ["fuse",move config,"${r.work}/graph-work/detectors-${i+1}"]
+            let cmd = child_command(r.job.binary,move args,r.options.threads)
+            let start = std.perf.now_ns()
+            let child = x5_start(cmd)?
+            {
+                errdefer child.abort()
+                spatial.walk.track_batch(mut g,folder,a,b)?
+                stats.detector_overlap_seconds += seconds(start)
+            }
+            let status = child.wait()?
+            stats.detector_seconds += seconds(start)
+            if status == .Code(3) { return false }
+            x5_require(status == .Code(0),"Detector recovery failed")?
+            previous = size
+            prepared = true
+        } else {
+            spatial.walk.track_batch(mut g,folder,a,b)?
+        }
+        std.sys.Fs.remove_tree(folder)?
+    }
+    spatial.walk.track_finish(mut g,r.work)?
+    true
+}

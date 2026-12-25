@@ -1,0 +1,129 @@
+namespace bsfm
+
+test "A speculative section must bind both lenses, mask bytes and exact exposure clocks after import" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let stream = spatial.x5.Stream { index:0,width:64,height:32,num:1,den:60000,ticks:[0,1001] }
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("fixture"),count:2,streams:[move stream] }
+        let samples = spatial.storage.exposure_data(rec,[0,1])?
+        let frames = x5_frames([0,1],true)
+        let rig = x5_rig(X5Options { source:"",size:32 },"[{\"model\":\"mei\"},{\"model\":\"mei\"}]",frames,"separate")?
+        std.sys.Fs.make_dir_all("/frames/masks")?
+        std.sys.write_text("/rig.json",rig)?
+        std.sys.write_text("/source-frames.json",samples.sidecar)?
+        let prefix = Map.new<str,str>()
+        let mask = spatial.storage.mask_png(32,32,Vec.filled(1024,255u8))
+        for frame in frames {
+            for name in frame.images {
+                std.sys.write_text("/frames/$name",name)?
+                std.sys.Fs.write_atomic("/frames/masks/$name",mask)?
+                if frame.name == frames[0].name {
+                    prefix.insert(name.clone(),spatial.storage.digest(name))
+                    prefix.insert("masks/$name",spatial.storage.digest(mask))
+                }
+            }
+        }
+        let src = spatial.storage.Prepared { rig:"/rig.json",images:"/frames" }
+        let _ = spatial.storage.initialize("/project",src,"",0)?
+        spatial.storage.confirm_provisional("/project",samples.lenses,1,prefix)?
+        // A changed worker receipt must fail before importing a section
+        // or the cache, even if the capture and prepared pixels agree.
+        std.sys.Fs.make_dir_all("/worker/cache")?
+        std.sys.Fs.create_dir("/sections")?
+        std.sys.write_text("/worker/done","")?
+        let rows: Vec<RoutePose> = [RoutePose {frame:0,r:[]},RoutePose {frame:1,r:[]}]
+        let route = std.json.encode(rows)
+        let job = EarlyJob { dir:"/worker",options:"{}",route:route.clone() }
+        let input = EarlyInput { options:"{}",images:"/frames",rig:rig.clone(),lenses:samples.lenses.clone(),
+                                 motion:"null",indices:[0,1],source:"",route:route.clone() }
+        let history = History { folder:"/sections" }
+        let outcome = EarlyOutcome { prepared:1,covered:0,hashes:prefix.clone(),solves:[],
+                                     requests:Map.new<str,RequestRecord>(),route_sha256:spatial.storage.digest("[]") }
+        std.sys.Fs.write_atomic("/worker/input.json",std.json.encode(input))?
+        std.sys.Fs.write_atomic("/worker/result.json",std.json.encode(outcome))?
+        let changed: Option<u64> = try take_early(job,"/project",mut history)
+        assert changed.is_none() && std.sys.Fs.exists("/worker/cache")? && history.requests.len() == 0
+        assert std.sys.Fs.list("/sections")?.is_empty()
+        rec.streams[0].ticks[0] += 1
+        let wrong = spatial.storage.exposure_data(rec,[0,1])?
+        let clock: Option<()> = try spatial.storage.confirm_provisional("/project",wrong.lenses,1,prefix)
+        assert clock.is_none()
+        prefix.insert("masks/${frames[0].images[1]}",spatial.storage.digest("edit"))
+        let stale: Option<()> = try spatial.storage.confirm_provisional("/project",samples.lenses,1,prefix)
+        assert stale.is_none()
+    }
+}
+
+test "provisional guidance preserves every section including direct turns and rejects shifted clocks" {
+    let n = 257u64
+    let ids = [400+8*i for i in 0..n]
+    let plan = preview_fixture(n)
+    plan.candidates = n
+    for i in 0..n {
+        plan.views[i].reliable = true
+        if i > 0 {
+            plan.views[i].direct = .Some(DirectTurn { from:ids[i-1],r:rows(spatial.geometry.identity()),
+                candidates:80,fitted:52,held:20,confirmed:16,front:32,rear:36,parallax:0.05 })
+        }
+    }
+    plan.direct_pairs = n-1
+    assert early_guidance(plan,ids)?.is_empty()
+    plan.single_decode = true
+    assert early_guidance(plan,ids[..256])?.is_empty()
+    plan.mask_batches = 1
+    assert early_guidance(plan,ids)?.is_empty()
+    plan.mask_batches = 0
+    let encoded = early_guidance(plan,ids)?
+    assert !encoded.is_empty()
+    let worker = early_route(encoded,ids)?
+    let main = route_for(plan,ids)
+    for part in windows(n) {
+        let slots = walk_slots(part.start,part.end,1)
+        let text = section_route(worker,slots)
+        assert text == section_route(main,slots)
+        let rows = std.json.decode<Vec<RoutePose>>(text)?
+        assert rows[0].direct.is_none() && rows[1].direct.is_some() && valid_preview_route(rows)
+    }
+    let original = spatial.storage.digest(encoded)
+    assert early_route_matches(encoded,encoded,original)
+    worker[2].direct = .None
+    let changed = std.json.encode(worker)
+    assert !early_route_matches(encoded,changed,spatial.storage.digest(changed))
+    assert !early_route_matches(encoded,encoded,spatial.storage.digest(changed))
+    assert !early_route_matches(encoded,"","") && early_route_matches("","","")
+    ids[1] += 1
+    let drift: Option<Vec<RoutePose>> = try early_route(encoded,ids)
+    assert drift.is_none()
+}
+
+test "an incomplete X5 mask pair cannot release the next section" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/worker")?
+        let job = MaskJob { dir:"/unused",mode:"x5",side:1024,padding:.None }
+        let p = X5Pipeline { graph_flag:"",job:move job,sensors:[],cache:X5Cache {},early_dir:"/worker" }
+        let base = spatial.storage.video_name(45)
+        for name in ["$base-0.png","$base-1.png","masks/$base-0.png"] {
+            p.hashes.insert(name.clone(),spatial.storage.digest(name))
+        }
+        let missing: Option<()> = try early_publish(p,[45],1)
+        assert missing.is_none() && !std.sys.Fs.exists("/worker/batch-0.json")?
+        p.hashes.insert("masks/$base-1.png",spatial.storage.digest("rear"))
+        early_publish(p,[45],1)?
+        let batch = std.json.decode_bytes<EarlyBatch>(x5_bytes("/worker/batch-0.json")?)?
+        assert batch.end == 1 && batch.hashes.len() == 4
+    }
+}
+
+test "the guided worker refuses a changed second lens or scratch mask after producer publication" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/ready")?
+        for name in ["rear.png","mask.png"] {
+            let path = "/ready/$name"
+            let hash = spatial.storage.digest("original")
+            std.sys.write_text(path,"original")?
+            early_check_file(path,hash)?
+            std.sys.write_text(path,"modified")?
+            let stale: Option<()> = try early_check_file(path,hash)
+            assert stale.is_none()
+        }
+    }
+}

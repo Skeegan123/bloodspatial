@@ -1,0 +1,111 @@
+namespace spatial.adjust
+
+test "sensor camera derivative rotates about the rig center with a displaced lens" {
+    let q = spatial.geometry.exp_rotation(spatial.geometry.v(-0.6,0.8,0.1))
+    let origin = spatial.geometry.v(0.03,-0.05,0.04)
+    let v = spatial.geometry.v(1.1,0.2,2.3)
+    let delta = v.sub(q.apply(origin))
+    let unit = delta.scale(1.0/delta.norm())
+    let columns = sensor_camera_columns(bearing_projector(unit).scale(1.0/delta.norm()),v)
+    let h = 1e-6f64
+    for k in 0..6u64 {
+        let axis = spatial.geometry.identity().row(k%3)
+        let predictions = [unit; 2]
+        for side in 0..2u64 {
+            let step = axis.scale(if side == 0 { -h } else { h })
+            let turn = if k < 3 { q } else { spatial.geometry.exp_rotation(step).mul(q) }
+            let point = if k < 3 { v.sub(step) } else { v }
+            let rig = turn.transpose().apply(point).sub(origin)
+            predictions[side] = q.apply(rig.scale(1.0/rig.norm()))
+        }
+        let measured = predictions[1].sub(predictions[0]).scale(0.5/h)
+        assert measured.sub(columns[k]).norm() < 1e-8
+    }
+}
+
+test "sensor fit recovers scale, lowers independent track error and preserves a rejected input" {
+    let n = 16u64
+    let scale = 1.3f64
+    let dt = 0.25f64
+    let centers = [spatial.geometry.v(0.2*i.to_f64(),0.1*(0.7*i.to_f64()).cos(),0.0) for i in 0..n]
+    let poses = [spatial.geometry.Pose { r:spatial.geometry.identity(),t:c.scale(-1.0) } for c in centers]
+    let motion = Motion {
+        times:[i.to_f64()*dt for i in 0..n], keyframes:[i for i in 0..n],
+        rotations:[p.r for p in poses], lever:spatial.geometry.v(0.03,0.0,-0.01), key_forces:[], returns:[]
+    }
+    for i in 1..(n-1) {
+        let ay = 2.0*((0.7f64).cos()-1.0)*centers[i].y/(dt*dt)
+        motion.key_forces.push(spatial.geometry.v(0.0,9.81+scale*ay,0.0))
+    }
+    let rows = Measurements { slots:[],rays:[],origins:[] }
+    for i in 0..(n-2) {
+        for j in 0..6u64 {
+            let point = spatial.geometry.v(centers[i].x-0.7+0.32*j.to_f64(),0.25*(j%3).to_f64()-0.2,3.0)
+            for k in i..(i+3) {
+                let origin = spatial.geometry.v(0.02,0.0,if k%2 == 0 { 0.03 } else { -0.03 })
+                let ray = point.sub(centers[k]).sub(origin)
+                rows.slots.push(k)
+                rows.rays.push(ray.scale(1.0/ray.norm()))
+                rows.origins.push(origin)
+            }
+        }
+    }
+    poses[8].t.y += 0.0015
+    let (adjusted,report) = sensor(poses,rows,motion)
+    assert report.accepted && report.landmarks == 72 && report.held_out == 12
+    assert report.validation_after_deg < report.validation_before_deg
+    assert (report.scale-scale).abs() < 0.01
+    assert adjusted[0].t.sub(poses[0].t).norm() == 0.0
+    assert adjusted[8].center().sub(centers[8]).norm() < 0.0015
+
+    // An exact return in the input cannot improve. A late rejection
+    // must discard the entire optimized trajectory, including pose 8.
+    let slots: Vec<u64> = [0,1,2,3,8,9,10,11]
+    let views = [poses[i] for i in slots]
+    motion.returns.push(Visit { slots:move slots,views:move views })
+    let (original,late) = sensor(poses,rows,motion)
+    assert !late.accepted && late.reason == "Loop did not improve consistent geometry"
+    assert late.steps.len() > 0 && late.returns_after.len() == 1
+    assert original[8].t.sub(poses[8].t).norm() == 0.0
+
+    motion.returns.clear()
+    for p in mut poses { p.t.y = 0.0 }
+    let (unchanged,rejected) = sensor(poses,rows,motion)
+    assert !rejected.accepted && rejected.reason == "Scale unobservable at constant velocity"
+    assert unchanged.len() == poses.len()
+    for i in 0..n { assert unchanged[i].t.sub(poses[i].t).norm() == 0.0 }
+}
+
+test "sensor force derivatives include the rotating IMU lever, gravity and scale" {
+    let q = spatial.geometry.exp_rotation(spatial.geometry.v(-0.6,0.2,0.1))
+    let center = spatial.geometry.v(2.0,1.0,-0.2)
+    let frames: Vec<RigFrame> = []
+    let gyro: Vec<spatial.geometry.M3> = []
+    for i in 0..4u64 {
+        let a = i.to_f64()
+        let r = spatial.geometry.exp_rotation(spatial.geometry.v(0.2*a,-0.01*a*a,0.02*a)).mul(q)
+        if i > 0 { gyro.push(r.transpose().mul(frames[i-1].q)) }
+        frames.push(RigFrame { c:center.add(spatial.geometry.v(0.03*a,0.002*a*a,0.04*a)),q:r })
+    }
+    let gravity = spatial.geometry.v(0.02,9.81,-0.01)
+    let lever = spatial.geometry.v(-0.025,0.03,0.035)
+    let force = SensorForce { slots:[1,2,3],coeff:[16.0,-32.0,16.0],force:gravity }
+    let (a,arm,_) = sensor_acceleration(frames,force,lever)
+    force.force = frames[2].q.transpose().apply(a.scale(1.2).add(arm).add(gravity).add(spatial.geometry.v(0.02,-0.1,0.03)))
+    let state = SensorState { frames:move frames,scale:1.2,gravity }
+    let f = SensorFactors { initial:state.clone(),gyro:move gyro,forces:[move force],lever }
+    // At the initial poses the relative-motion priors have zero
+    // gradient. Perturb every reduced column to isolate the force factor.
+    let n = 26u64
+    let eval = sensor_assembly(n)
+    let _ = sensor_motion(state,f,mut eval,false)
+    let trial = sensor_assembly(0)
+    for i in 0..n {
+        let dir = Vec.filled(n,0.0f64)
+        dir[i] = 1.0
+        let h = 1e-7f64
+        let (lo,_) = sensor_motion(sensor_step(state,dir,[],-h),f,mut trial,false)
+        let (hi,_) = sensor_motion(sensor_step(state,dir,[],h),f,mut trial,false)
+        assert ((hi-lo)/(2.0*h)+2.0*eval.normal.rhs[i]).abs() < 1e-5
+    }
+}

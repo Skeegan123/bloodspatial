@@ -1,0 +1,147 @@
+namespace bsfm
+
+priv struct FlowPoint {
+    feature: u64, lens: u64, pixel: spatial.geometry.Pixel, ray: spatial.geometry.Ray
+    dx: f64 = 0.0, dy: f64 = 0.0
+}
+
+priv struct FrameFlow {
+    evidence: Option<FlowBridge> = .None, measured: u64 = 0
+    ready: bool = false, held: u64 = 0, confirmed: u64 = 0
+    anchor: u64 = 0, points: Vec<FlowPoint> = [], images: Vec<spatial.vision.FlowImage> = []
+    pose: Option<spatial.geometry.Pose> = .None
+}
+
+// Reset image coordinates from measured detections after a mapping update.
+// Feature numbers must still address a real 3D landmark in the referenced key.
+priv fn reset_flow(mut flow: FrameFlow, map: spatial.sfm.SlamMap, step: spatial.sfm.SlamStep,
+                   current: SlamImage, rays: [spatial.geometry.Ray]) {
+    flow.ready = false
+    flow.pose = step.pose
+    flow.points.clear()
+    if step.pose.is_none() { return }
+    let indices = Vec.filled(rays.len,std.u64.MAX)
+    flow.anchor = step.index
+    if step.keyframe {
+        let mapped = map.supported(step.index)
+        for i in 0..mapped.len() { if mapped[i] { indices[i] = i } }
+    } else {
+        let best = 0u64
+        for t in step.tests {
+            if t.links.len() > best { flow.anchor = t.key; best = t.links.len() }
+        }
+        for t in step.tests {
+            if t.key == flow.anchor { for l in t.links { indices[l.b] = l.a } }
+        }
+    }
+    for lens in 0..2u64 {
+        let channel = current.key.channels[lens]
+        let count = 0u64
+        for i in 0..channel.indices.len() {
+            let j = channel.indices[i]
+            if j >= rays.len || indices[j] == std.u64.MAX { continue }
+            flow.points.push(FlowPoint { feature:indices[j],lens,pixel:channel.features.pixels[i],ray:rays[j] })
+            count += 1
+            if count == 320 { break }
+        }
+    }
+}
+
+priv fn flow_view(mut tracking: PreviewMap, keys: Selection, frame: u64, move lenses: Vec<std.json.Value>,
+                  images: [spatial.vision.FlowImage], gyro: Option<spatial.geometry.M3>)
+    -> Preview needs { std.tasks.Tasks } {
+    tracking.flow.ready = false
+    let i = keys.views.len()
+    let view = Preview { frame,lenses:move lenses,mapping:false,state:"waiting",reason:"waiting for baseline" }
+    if i == 0 || keys.views[i-1].submap.is_none() { return move view }
+    view.state = "lost"
+    view.reason = "insufficient tracked bearings"
+    let flow = tracking.flow
+    let .Some(initial) = flow.pose else { return move view }
+    let moved = std.tasks.par_map_dynamic(flow.points,32) { p =>
+        let sensor = tracking.sensors[p.lens]
+        let ref = p.pixel
+        if gyro is .Some(g) {
+            ref = sensor.project(p.ray.origin.add(g.apply(p.ray.direction))) ?? ref
+        }
+        let guess = spatial.geometry.Pixel { x:ref.x+p.dx,y:ref.y+p.dy }
+        let measured: Option<FlowPoint> = .None
+        if spatial.vision.follow(flow.images[p.lens],images[p.lens],p.pixel,guess) is .Some(q) {
+            if sensor.ray(q) is .Some(r) {
+                measured = .Some(FlowPoint { feature:p.feature,lens:p.lens,pixel:q,ray:r,dx:q.x-ref.x,dy:q.y-ref.y })
+            }
+        }
+        move measured
+    }
+    let observed = Vec.new<spatial.sfm.FlowObservation>()
+    let next = Vec.new<FlowPoint>()
+    for result in move moved {
+        if result is .Some(p) {
+            observed.push(spatial.sfm.FlowObservation { feature:p.feature,ray:p.ray })
+            next.push(move p)
+        }
+    }
+    let anchor = flow.anchor
+    tracking.flow.points = move next
+    view.features = observed.len()
+    view.reference = .Some(keys.views[anchor].frame)
+    let seed = initial
+    if gyro is .Some(g) { seed.r = g.mul(initial.r); seed.t = g.apply(initial.t) }
+    let .Some(fit) = tracking.live.tracker.locate(anchor,observed,seed,0.012) else { return move view }
+    if gyro.is_some() {
+        let diff = spatial.geometry.log_rotation(fit.pose.r.mul(seed.r.transpose())).norm()
+        view.gyro_error_deg = .Some(diff*180.0/std.f64.PI)
+        if diff > 0.025 { view.reason = "turn disagrees with flow pose"; return move view }
+    }
+    tracking.flow.points = [tracking.flow.points[i].clone() for i in fit.accepted]
+    tracking.flow.pose = .Some(fit.pose)
+    tracking.flow.ready = true
+    tracking.flow.measured = observed.len()
+    tracking.flow.held = fit.held
+    tracking.flow.confirmed = fit.confirmed
+    view.r = rows(fit.pose.r)
+    view.t = coords(fit.pose.t)
+    view.state = "tracked"
+    view.reason = "verified optical flow"
+    view.held = fit.held
+    view.confirmed = fit.confirmed
+    view.submap = keys.views[i-1].submap
+    view.inliers = fit.support
+    view.common = fit.support
+    view.active = keys.views[i-1].active
+    view.checks.push(SlamCheck { key:keys.views[anchor].frame,candidates:observed.len(),ties:observed.len(),
+                     inliers:fit.support,accepted:fit.support,reason:"verified" })
+    move view
+}
+
+// Extraction and mapping use different clocks. Verify common landmark
+// identities at three actual candidates, never at adjacent mapping rows.
+priv fn candidate_overlap(mut time: Timeline, tracking: PreviewMap, mut plan: Selection, view: Preview) {
+    if view.span.is_none() || time.grid == 0 || plan.views[time.last].span != view.span {
+        time.before.clear()
+        time.middle.clear()
+    }
+    let .Some(pose) = tracking.flow.pose else { return }
+    let ids = tracking.live.tracker.landmarks(tracking.flow.anchor)
+    let now = Map.new<u64,spatial.geometry.V3>()
+    let angles = Vec.new<f64>()
+    let front = 0u64
+    for point in tracking.flow.points {
+        if point.feature >= ids.len() { continue }
+        let .Some(id) = ids[point.feature] else { continue }
+        if now.contains(id) { continue }
+        let direction = pose.r.transpose().apply(point.ray.direction)
+        now.insert(id,direction)
+        if !time.middle.contains(id) { continue }
+        let .Some(old) = time.before.lookup(id) else { continue }
+        angles.push(old.cross(direction).norm())
+        if point.lens == 0 { front += 1 }
+    }
+    if !angles.is_empty() {
+        std.perf.stats.sort_f64(mut angles)
+        plan.views[time.last].bridge_front = front
+        plan.views[time.last].bridge_rear = angles.len()-front
+        plan.views[time.last].bridge_parallax = std.perf.stats.median_sorted(angles)
+    }
+    time.before = std.mem.replace(mut time.middle,move now)
+}

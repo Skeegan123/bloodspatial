@@ -1,0 +1,151 @@
+namespace bsfm
+
+priv fn seed_sections(local: [spatial.walk.Section], poses: [spatial.geometry.Pose])
+    -> Vec<spatial.walk.Transform> fails { spatial.storage.Invalid } {
+    let transforms: Vec<spatial.walk.Transform> = []
+    for part in local {
+        let adjusted = poses[part.start..part.start+part.views.len()]
+        let .Some(s) = spatial.adjust.seed_similarity(adjusted,part.views) else {
+            fail spatial.storage.Invalid { message:"Degenerate section transform" }
+        }
+        transforms.push(spatial.walk.Transform { r:rows(s.q),t:coords(s.d),scale:s.scale })
+    }
+    move transforms
+}
+
+priv fn fusion_request(r: Walk, poses: [spatial.geometry.Pose], transforms: [spatial.walk.Transform],
+                       visits: [FusionVisit]) -> FusionInput fails { spatial.storage.Invalid } {
+    x5_require(r.local.len() == transforms.len() && poses.len() == r.indices.len(),"Incomplete section graph")?
+    let sections: Vec<FusionSection> = []
+    for i in 0..r.local.len() {
+        let part = r.local[i]
+        let s = transforms[i]
+        sections.push(FusionSection { start:part.start,path:part.path.clone(),scale:s.scale,r:s.r.clone(),t:s.t.clone() })
+    }
+    // A sparse first window can have required a wide retry.
+    let first = if r.evidence.sections[0].wide { "section-0-wide" } else { "section-0" }
+    FusionInput { rig:"${r.work}/$first.json",sections:move sections,
+                  poses:[FusionPose { r:rows(p.r),t:coords(p.t) } for p in poses],visits:[v.clone() for v in visits] }
+}
+
+priv fn fuse_walk(r: Walk, input: FusionInput, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let config = "${r.work}/$name.json"
+    std.sys.Fs.write_atomic(config,std.json.encode(input))?
+    let args: Vec<str> = ["fuse",config.clone(),"${r.work}/$name"]
+    let cmd = child_command(r.job.binary,move args,r.options.threads)
+    walk_child(cmd)? == 0
+}
+
+priv fn visit_status(text: str, fused: [VisitSummary]) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    if fused.is_empty() { return text.clone() }
+    let log = std.json.Cursor.new(text)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    walk_fields(mut w,log,["attempts"])?
+    w.key("attempts")
+    w.begin_array()
+    let rows = log.field("attempts")?
+    let count = 0u64
+    while rows.next_elem()? is .Some(row) {
+        w.begin_object()
+        walk_fields(mut w,row,["fused"])?
+        if row.opt_field("fusion_index")? is .Some(value) {
+            let i = value.as_u64()?
+            x5_require(i < fused.len(),"Unknown visit in fusion")?
+            w.field("fused",fused[i].accepted)
+            count += 1
+        }
+        w.end_object()
+    }
+    x5_require(count == fused.len(),"Missing visit diagnostics")?
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn walk_publish(mut r: Walk, input: FusionInput) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let started = std.perf.now_ns()
+    let result = "${r.work}/fused"
+    let ok = fuse_walk(r,input,"fused")?
+    r.evidence.fusion_seconds = seconds(started)
+    r.evidence.failed_fusion = true
+    if !ok {
+        r.evidence.candidate_poses = input.poses.clone()
+        if r.all_sections { weak_sections(mut r,100)? }
+        fail spatial.storage.Invalid { message:"Native section fusion rejected" }
+    }
+    let text = x5_read("$result/summary.json")?
+    let summary = std.json.decode<FusionSummary>(text)?
+    r.evidence.fusion = move text
+    x5_require(summary.joins.len()+1 == r.local.len() && input.visits.len() == summary.visits.len(),
+               "Missing fusion diagnostics")?
+    for j in summary.joins { x5_require(j.support >= 20,"Inadequate three-view join support")? }
+    let loops = visit_status(r.evidence.loops,summary.visits)?
+    r.evidence.loops = move loops
+    let pairs = current_pairs(mut r)
+    let header = fused_header(mut r,result,summary,input.poses,mut pairs) catch {
+        spatial.storage.Invalid { message } => {
+            r.evidence.candidate_poses = input.poses.clone()
+            if r.all_sections && r.evidence.weak_fused.is_empty() { weak_sections(mut r,100)? }
+            fail spatial.storage.Invalid { message }
+        },
+        _ => ?,
+    }
+    r.evidence.failed_fusion = false
+    if r.original is .Some(original) {
+        x5_require(std.sys.Fs.stat(r.recording)? == original,"Source recording changed during solve")?
+    }
+    spatial.storage.save_fusion(r.job,move header,result,r.local.len(),walk_lineage(r))?
+}
+
+priv fn walk_reconstruct(mut r: Walk) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    if !local_sections(mut r)? {
+        if r.all_sections { weak_sections(mut r,20)? }
+        fail spatial.storage.Invalid { message:"Incomplete registration after local retries" }
+    }
+    if !join_sections(mut r)? {
+        if r.all_sections { weak_sections(mut r,20)? }
+        fail spatial.storage.Invalid { message:"Inconsistent section overlap after retries" }
+    }
+    backbone(mut r)?
+    let graph = spatial.walk.align(r.local,r.anchors,r.bridges,.None,r.motion)?
+    r.evidence.graph = graph.evidence.clone()
+    let sample: Option<spatial.walk.InertialSample> = .None
+    let accepted = false
+    if r.motion is .Some(m) {
+        let s = spatial.walk.inertial_sample(r.local,r.scene)?
+        let inertial = spatial.walk.inertial(graph.poses,s,m,[])
+        r.evidence.bundle = move inertial.evidence
+        accepted = inertial.accepted
+        r.evidence.sensor_scale = inertial.metres_per_unit
+        graph.poses = move inertial.poses
+        sample = .Some(move s)
+    }
+    let visits = if r.loops { walk_visits(mut r,mut graph,sample)? } else { [] }
+    if accepted { graph.transforms = seed_sections(r.local,graph.poses)? }
+    let input = fusion_request(r,graph.poses,graph.transforms,visits)?
+    let scale = r.evidence.sensor_scale
+    let before: Vec<spatial.geometry.V3> = if scale.is_some() { [p.center() for p in graph.poses] } else { [] }
+    if r.loops && accepted { walk_graph(mut r,mut graph,mut input)? }
+    if sample is .Some(rows) && r.motion is .Some(motion) {
+        r.evidence.units = spatial.walk.scene_units(rows,before,graph.poses,scale,motion)
+    }
+    r.evidence.transforms = move graph.transforms
+    walk_publish(mut r,input)?
+}
+
+priv fn solve_walk(mut r: Walk) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    defer { if r.job.budget > 0 { let _: Option<u64> = try spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive) } }
+    walk_reconstruct(mut r) catch {
+        spatial.walk.Invalid { message } => fail spatial.storage.Invalid { message },
+        _ => ?,
+    }
+}

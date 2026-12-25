@@ -1,0 +1,196 @@
+namespace spatial.sfm
+
+/// Evidence for a second visual hypothesis, tried only after the usual gates
+/// reject the strongest one. A withheld quarter never proposes or selects a
+/// pose. It must confirm the image-only fit before joining the final refit.
+/// Counts describe distinct landmarks at the most recently checked pose.
+@derive(std.Json)
+pub struct SecondTrial {
+    pub source_reason: str, pub source_error_deg: f64, pub source_inliers: u64
+    pub landmarks: u64 = 0, pub trained: u64 = 0, pub held: u64 = 0, pub confirmed: u64 = 0
+    pub support: u64 = 0, pub primary: u64 = 0, pub secondary: u64 = 0, pub references: u64 = 0
+    pub split_deg: Option<f64> = .None, pub error_deg: Option<f64> = .None
+    pub accepted: bool = false, pub reason: str = "too few shared landmarks"
+}
+
+priv const SECOND_SAMPLES: u64 = 192
+
+priv struct SecondEvidence {
+    pairs: Vec<RigPair>, ties: Vec<RigTie>, check: Vec<RigTie>
+}
+
+// Check both directions before discarding any link. A landmark reaching a
+// second detection is ambiguous even if the first detection also had two
+// owners. Preserve input link order for refinement and map extension.
+priv fn second_ties(s: SlamMap, frame: SlamKey, matches: [RigPair]) -> SecondEvidence {
+    let points = Vec.filled(frame.rays.len(),Option<Mapped>.None)
+    let bad = Vec.filled(frame.rays.len(),false)
+    let detection = Map.new<u64,u64>()
+    for pair in matches {
+        let .Some(k) = slam_slot(s,pair.a) else { continue }
+        if k+3 < s.keys.len() || frame.index-pair.a > 5 { continue }
+        for l in pair.links {
+            let .Some(p) = s.keys[k].points[l.a] else { continue }
+            if detection.lookup(p.id) is .Some(i) {
+                if i != l.b { bad[i] = true; bad[l.b] = true }
+            } else { detection.insert(p.id,l.b) }
+            if points[l.b] is .Some(old) { if old.id != p.id { bad[l.b] = true } }
+            else { points[l.b] = .Some(p) }
+        }
+    }
+    let ties = Vec.new<RigTie>()
+    for i in 0..points.len() {
+        if bad[i] { continue }
+        let .Some(p) = points[i] else { continue }
+        let ray = frame.rays[i]
+        let (x,y) = tangent_rows(ray.direction)
+        ties.push(RigTie { xyz:p.xyz,ray,x,y })
+    }
+    let pairs = Vec.with_capacity<RigPair>(matches.len())
+    for pair in matches {
+        let links = [l for l in pair.links if !bad[l.b]]
+        pairs.push(RigPair { a:pair.a,b:pair.b,links:move links })
+    }
+    let check = [ties[i].clone() for i in 0..ties.len() if i%4 == (i/4)%4]
+    SecondEvidence { pairs:move pairs,ties:move ties,check:move check }
+}
+
+priv fn second_near(p: spatial.geometry.Pose, ties: [RigTie], width: f64) -> Vec<RigTie> {
+    [t.clone() for t in ties if ray_error(t.ray,p.apply(t.xyz)) < width]
+}
+
+// With a fixed turn, two bearings to mapped points determine translation.
+priv fn second_shift(r: spatial.geometry.M3, a: RigTie, b: RigTie) -> Option<spatial.geometry.V3> {
+    if a.ray.direction.cross(b.ray.direction).norm() < 0.2 { return .None }
+    let m = spatial.geometry.identity().scale(0.0)
+    let v = spatial.geometry.v(0.0,0.0,0.0)
+    for t in [a.clone(),b.clone()] {
+        let d = t.ray.direction
+        let n = spatial.geometry.identity().add(spatial.geometry.outer(d,d).scale(-1.0))
+        m = m.add(n)
+        v = v.add(n.apply(t.ray.origin.sub(r.apply(t.xyz))))
+    }
+    let shift = m.inverse()?.apply(v)
+    if shift.finite() { .Some(shift) } else { .None }
+}
+
+// Score the actual pose against the same observations after each fit.
+// The trial reports the latest counts. The step also preserves the weaker
+// of the independent withheld check and the later consistency checks.
+priv fn verify_second(s: SlamMap, frame: SlamKey, data: SecondEvidence, target: spatial.geometry.M3,
+                      width: f64, p: spatial.geometry.Pose, refined: bool, mut trial: SecondTrial,
+                      mut candidate: SlamStep) -> bool {
+    let error = spatial.geometry.log_rotation(p.r.mul(target.transpose())).norm()
+    trial.error_deg = .Some(error*180.0/std.f64.PI)
+    trial.confirmed = slam_inliers(p,data.check,width)
+    trial.support = slam_inliers(p,data.ties,width)
+    trial.primary = 0
+    trial.secondary = 0
+    trial.references = 0
+    for t in second_near(p,data.ties,width) {
+        if t.ray.origin.sub(frame.rays[0].origin).norm() < 1e-9 { trial.primary += 1 } else { trial.secondary += 1 }
+    }
+    let best = 0u64
+    let reference = 0u64
+    let visual = 0u64
+    for j in 0..data.pairs.len() {
+        let pair = data.pairs[j]
+        let .Some(k) = slam_slot(s,pair.a) else { trial.reason = "unknown second pose key"; return false }
+        let ties = slam_ties(s.keys[k],frame,pair)
+        let recent = k+3 >= s.keys.len() && frame.index-pair.a <= 5
+        let n = if recent { slam_inliers(p,ties,width) } else { 0u64 }
+        let prior = if refined { candidate.tests[j].inliers } else { n }
+        candidate.tests[j].ties = ties.len()
+        candidate.tests[j].inliers = n
+        candidate.tests[j].reason = "disagrees with selected pose"
+        // Refreshing the test count must not bypass extend_map's 3/4 gate.
+        if prior < 16 || n < 16 || 4*n < 3*prior { continue }
+        candidate.tests[j].reason = "pose support"
+        trial.references += 1
+        let verified = std.num.min(prior,n)
+        if verified >= 24 && n > best { best = n; reference = pair.a; visual = verified }
+    }
+    trial.reason = if refined { "withheld bearings disagree after refinement" } else { "withheld bearings disagree" }
+    if trial.confirmed < 10 || 2*trial.confirmed < data.check.len() { return false }
+    trial.reason = if refined { "second pose lost support after refinement" } else { "second pose lacks support" }
+    if trial.support < 32 || 2*trial.support < data.ties.len() { return false }
+    trial.reason = if refined { "second pose lost two-lens support after refinement" } else { "second pose lacks two-lens support" }
+    if trial.primary < 8 || trial.secondary < 8 { return false }
+    trial.reason = if refined { "turn disagrees after refinement" } else { "turn disagrees with second pose" }
+    if !(error < 0.018) { return false }
+    trial.reason = if refined { "second pose lost independent keys after refinement" } else { "second pose lacks independent keys" }
+    if trial.references < 2 || best < 24 { return false }
+    candidate.pose = .Some(p)
+    candidate.reference = .Some(reference)
+    candidate.inliers = best
+    candidate.visual_support = visual
+    candidate.held = data.check.len()
+    candidate.confirmed = std.num.min(candidate.confirmed,trial.confirmed)
+    candidate.gyro_error_deg = trial.error_deg
+    true
+}
+
+// Joint depth fitting may lose bearings that were not in its own subset.
+// Commit the new hypothesis only once every final gate has passed.
+priv fn finish_second(s: SlamMap, frame: SlamKey, data: SecondEvidence, target: spatial.geometry.M3,
+                      width: f64, q: spatial.geometry.Pose, mut trial: SecondTrial, mut step: SlamStep)
+    -> Option<spatial.geometry.Pose> needs { std.tasks.Tasks } {
+    let candidate = step.clone()
+    candidate.adjusted = 0
+    candidate.gyro_used = false
+    candidate.confirmed = trial.confirmed
+    if !verify_second(s,frame,data,target,width,q,false,mut trial,mut candidate) { return .None }
+    let fit = slam_refine(s,frame,data.pairs,width,q,mut candidate)
+    if !verify_second(s,frame,data,target,width,fit,true,mut trial,mut candidate) { return .None }
+    trial.accepted = true
+    trial.reason = "verified"
+    step = move candidate
+    .Some(fit)
+}
+
+/// Look for a pose near the measured turn among all recent bearings. The turn
+/// only chooses where to look. All six parameters are then refitted from
+/// images alone, and the ordinary turn gate still applies to that result.
+priv fn second_pose(s: SlamMap, frame: SlamKey, data: SecondEvidence, target: spatial.geometry.M3,
+                    last: spatial.geometry.Pose, width: f64, mut trial: SecondTrial, mut step: SlamStep)
+    -> Option<spatial.geometry.Pose> needs { std.tasks.Tasks } {
+    let ties = data.ties
+    let check = data.check
+    trial.landmarks = ties.len()
+    let train = [ties[i].clone() for i in 0..ties.len() if i%4 != (i/4)%4]
+    trial.held = check.len()
+    if check.len() < 10 || train.len() < 24 { return .None }
+    let turn = target.mul(last.r.transpose())
+    let best = spatial.geometry.Pose { r:target,t:turn.apply(last.t) }
+    let most = second_near(best,train,width).len()
+    let rng = std.rand.seeded(6151+frame.index)
+    for _ in 0..SECOND_SAMPLES {
+        let a = train[rng.below(train.len())]
+        let b = train[rng.below(train.len())]
+        let .Some(t) = second_shift(target,a,b) else { continue }
+        let p = spatial.geometry.Pose { r:target,t }
+        let n = second_near(p,train,width).len()
+        if n > most { most = n; best = p }
+    }
+    trial.reason = "no second consensus"
+    let group = second_near(best,train,width)
+    trial.trained = group.len()
+    if group.len() < 24 { return .None }
+    let p = refine_rig_pose(best,group,width*0.45)?
+    group = second_near(p,train,width)
+    trial.trained = group.len()
+    if group.len() < 24 { return .None }
+    p = refine_rig_pose(p,group,width*0.35)?
+    trial.reason = "withheld bearings disagree"
+    trial.confirmed = slam_inliers(p,check,width)
+    if trial.confirmed < 10 || 2*trial.confirmed < check.len() { return .None }
+    // Disjoint halves must recover the same turn without the gyro.
+    trial.reason = "unstable second pose"
+    let left = refine_rig_pose(p,[group[i].clone() for i in 0..group.len() if i%2 == 0],width*0.45)?
+    let right = refine_rig_pose(p,[group[i].clone() for i in 0..group.len() if i%2 == 1],width*0.45)?
+    let split = spatial.geometry.log_rotation(left.r.mul(right.r.transpose())).norm()
+    trial.split_deg = .Some(split*180.0/std.f64.PI)
+    if !(split < 0.012) { return .None }
+    let q = refine_rig_pose(p,second_near(p,ties,width),width*0.35)?
+    finish_second(s,frame,data,target,width,q,mut trial,mut step)
+}

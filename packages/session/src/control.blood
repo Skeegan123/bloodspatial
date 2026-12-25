@@ -1,0 +1,466 @@
+namespace spatial.session
+
+priv struct Stage {
+    phase: str, args: Vec<str>, frames: u64 = 0, partial: bool = false, side: str = ""
+}
+
+priv struct Work {
+    folder: str = "", stages: Vec<Stage> = [], at: u64 = 0, log: str = "", line: std.bytes.Bytes
+    rays: u64 = 0, began: u64 = 0, threads: u64 = 1, parent: Option<u64> = .None
+}
+
+/// Owns the project lock and at most one child process group. Keep it in the
+/// window loop and always pass it to close.
+pub linear struct Control {
+    priv lock: Option<std.os.Fd>, priv child: Option<std.sys.IoChild>, priv work: Work, priv scratch: str
+}
+
+@derive(Copy)
+pub enum Update {
+    Idle,
+    Progress,
+    /// Mask jobs also select their new input. Results are never opened automatically.
+    Finished { job: u64 },
+}
+
+pub struct LensMask { pub lens: u64, pub pixels: Vec<u8> }
+
+priv fn finish(mut s: Session, mut c: Control, status: Status, stage: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let i = s.jobs.len()-1
+    s.jobs[i].status = status
+    s.jobs[i].stage = stage.clone()
+    s.jobs[i].elapsed = seconds(c)
+    s.jobs[i].raw = ""
+    c.work.stages = []
+    c.work.parent = .None
+    save_index(s)?
+}
+
+priv fn seconds(c: Control) -> f64 needs { std.sys.Clock } {
+    ((std.sys.Clock.now()-c.work.began)/10000000).to_f64()/100.0
+}
+
+// Browsing leaves a project untouched. The first edit or solve creates this folder.
+priv fn scratch(s: Session, mut c: Control) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if c.scratch.is_empty() {
+        spatial.storage.ensure_dir("${s.root}/scratch")?
+        c.scratch = spatial.storage.scratch_dir("${s.root}/scratch")?
+    }
+    c.scratch.clone()
+}
+
+priv fn begin(mut s: Session, mut c: Control, o: Settings) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let id = s.jobs.len()+1
+    let folder = if s.format is .Legacy { job_dir(s.root,id) } else { "${scratch(s,mut c)?}/job-$id" }
+    std.sys.Fs.create_dir_mode(folder,0o700)?
+    errdefer { let _ = try std.sys.Fs.remove(folder) }
+    let wall = std.sys.Clock.wall().ns.to_f64()/1000000000.0
+    c.work = Work { folder:folder.clone(), line:std.bytes.Bytes.new(), began:std.sys.Clock.now(), threads:o.threads }
+    s.jobs.push(Job { id, settings:o.clone(), status:.Running, stage:"Preparing", started:wall })
+    errdefer s.jobs.truncate(id-1)
+    save_index(s)?
+    id
+}
+
+priv fn hold(mut c: Control, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut c.child,.Some(move child))
+    if move old is .Some(process) { std.sys.IoChild.abort(move process) }
+}
+
+priv fn spawn(mut s: Session, mut c: Control)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let phase = c.work.stages[c.work.at].phase.clone()
+    let cmd = std.sys.command(s.binary)
+    cmd.args = c.work.stages[c.work.at].args.clone()
+    let env: Vec<str> = []
+    for (key,value) in std.sys.Env.vars() {
+        if key != "BLOOD_THREADS" && key != "BSFM_STUDIO_PROGRESS" && !key.starts_with("BLOOD_PROFILE") { env.push("$key=$value") }
+    }
+    env.push("BLOOD_THREADS=${c.work.threads}")
+    env.push("BSFM_STUDIO_PROGRESS=1")
+    cmd.env = .Some(move env)
+    c.work.log = "${c.work.folder}/${std.text.ascii_lower_str(phase).replace(" ","-")}.log"
+    c.work.rays = 0
+    c.work.line.clear()
+    std.sys.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.work.log),.CreateNew,0o600)?)
+    let i = s.jobs.len()-1
+    s.jobs[i].stage = move phase
+    s.jobs[i].progress = []
+    s.jobs[i].raw = ""
+    // Resetting SIGPIPE stops an orphan at its next progress line if this process dies.
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null, stdout:.Capture, stderr:.MergeStdout,
+                                                           own_group:true, reset_sigpipe:true })?
+    hold(mut c,move child)
+}
+
+priv fn count(mut job: Job, name: str, done: u64, total: u64) {
+    for i in 0..job.progress.len() {
+        if job.progress[i].name == name {
+            job.progress[i] = Counter { name:name.clone(), done, total }
+            return
+        }
+    }
+    job.progress.push(Counter { name:name.clone(), done, total })
+}
+
+priv fn fraction(text: str) -> Option<(u64,u64)> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    let done: Option<u64> = try std.num.parse_u64(parts[0])
+    let total: Option<u64> = try std.num.parse_u64(parts[1])
+    if done is .Some(a) { if total is .Some(b) { return .Some((a,b)) } }
+    .None
+}
+
+priv fn accept_line(mut job: Job, phase: str, frames: u64, mut rays: u64, line: str) {
+    let words = line.split(" ")
+    if words.len() == 3 && words[0] == "Progress" {
+        if fraction(words[2]) is .Some(pair) {
+            job.stage = "$phase · ${words[1]}"
+            count(mut job,words[1],pair.0,pair.1)
+            return
+        }
+    }
+    if words.len() == 2 && words[0] == "Masking" {
+        if fraction(words[1]) is .Some(pair) { count(mut job,"masking",pair.0,pair.1); return }
+    }
+    if frames > 0 && line.ends_with(" calibrated rays") {
+        rays += 1
+        for c in job.progress { if c.name == "prepare" { return } }
+        job.stage = "$phase · features"
+        count(mut job,"features",rays,frames)
+        return
+    }
+    if line.starts_with("Solving ") { job.stage = "$phase · $line" }
+    // Solver records stay in the log file. The revision holds the same data.
+    if line.is_empty() || line.starts_with("{\"") { return }
+    if job.log.len() >= 12 { let _ = job.log.try_remove(0) }
+    job.log.push(line[0..line.floor_char_boundary(std.num.min(line.len(),1000u64))].clone())
+}
+
+priv fn take_line(mut s: Session, mut c: Control) {
+    let line = c.work.line.to_str() ?? ""
+    c.work.line.clear()
+    let i = s.jobs.len()-1
+    let stage = c.work.stages[c.work.at]
+    let phase = stage.phase.clone()
+    let frames = stage.frames
+    accept_line(mut s.jobs[i],phase,frames,mut c.work.rays,line.trim())
+}
+
+// Parse complete lines only. Keep a bounded prefix of very long lines while
+// saving every byte to the job's log file.
+priv fn take_output(mut s: Session, mut c: Control, data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(c.work.log,.Append)?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data)?
+    }
+    std.sys.Fs.close(move fd)?
+    for byte in data {
+        if byte == 10 { take_line(mut s,mut c) }
+        else if c.work.line.len() < 4096 { c.work.line.push_byte(byte) }
+    }
+}
+
+priv fn drain(mut s: Session, mut c: Control, mut child: std.sys.IoChild, ended: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    // An active child cannot hold the UI indefinitely by writing continuously.
+    while ended || total < 1048576 {
+        let data = std.bytes.Bytes.new()
+        let n = child.read_stdout_within(mut data,0) catch {
+            std.sys.IoError { kind:.TimedOut, .. } => break,
+            _ => ?,
+        }
+        if n == 0 { break }
+        total += n
+        take_output(mut s,mut c,data)?
+    }
+}
+
+// The project removes a finished solve's scratch files. A killed one cannot.
+priv fn clean_scratch(s: Session, pid: u32) needs { std.sys.Fs } {
+    if s.format is .Legacy { return }
+    let folder = "${s.root}/scratch"
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+    for entry in entries {
+        if entry.name.starts_with(".spatial-$pid-") { let _ = try std.sys.Fs.remove_tree("$folder/${entry.name}") }
+    }
+}
+
+priv fn stop_child(s: Session, mut c: Control) needs { std.sys.Fs, std.sys.Process } {
+    let child = std.mem.replace(mut c.child,.None)
+    if move child is .Some(process) {
+        let pid = process.pid()
+        std.sys.IoChild.abort(move process)
+        clean_scratch(s,pid)
+    }
+}
+
+// Saving can fail after a stage starts, so end its process as well.
+priv fn fail_job(mut s: Session, mut c: Control, message: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    stop_child(s,mut c)
+    let i = s.jobs.len()-1
+    s.jobs[i].solution = .None
+    s.jobs[i].input = .None
+    finish(mut s,mut c,.Failed,message)?
+}
+
+/// Validate and launch a job without waiting for its result. Input errors
+/// leave the history unchanged. Later failures appear on the returned job.
+pub fn start(mut s: Session, mut c: Control, o: Settings) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if problem(s,o) is .Some(message) { invalid(message)? }
+    if s.format is .Versioned { return start_versioned(mut s,mut c,o)? }
+    let (text,images) = checked_source(s,o.input)?
+    let id = begin(mut s,mut c,o)?
+    try {
+        plan(s,mut c,o,text,images)?
+        note_sides(mut s,c)
+        spawn(mut s,mut c)?
+        save_index(s)?
+    } catch {
+        spatial.storage.Invalid { message } => fail_job(mut s,mut c,message)?,
+        std.sys.IoError { path, .. } => fail_job(mut s,mut c,"Could not read or write $path")?,
+        std.json.Bad { .. } => fail_job(mut s,mut c,"Invalid rig or saved run")?,
+    }
+    id
+}
+
+priv fn start_versioned(mut s: Session, mut c: Control, o: Settings) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let _ = read_history(mut s,.None)?
+    let parent = active_revision(s,o.input)
+    let args: Vec<str> = ["spatial","solve",s.root.clone(),"--revision","$parent","--backend",o.backend.clone(),
+        "--window","${o.window}","--threads","${o.threads}","--detector",o.detector.clone(),"--binary",s.binary.clone()]
+    let id = begin(mut s,mut c,o)?
+    c.work.parent = .Some(parent)
+    c.work.stages = [Stage { phase:"Reconstruct", args:move args, frames:s.frames.len() }]
+    try { spawn(mut s,mut c)? } catch {
+        std.sys.IoError { path, .. } => fail_job(mut s,mut c,"Could not start $path")?,
+    }
+    id
+}
+
+// An edit or solve continues the shown result when it used the same masks.
+priv fn active_revision(s: Session, input: u64) -> u64 {
+    if s.solution is .Some(id) {
+        if find_solution(s,id) is .Some(i) { if s.solutions[i].input == input { return id } }
+    }
+    input
+}
+
+priv fn note_sides(mut s: Session, c: Control) {
+    let i = s.jobs.len()-1
+    if s.jobs[i].settings.kind != .Repair { return }
+    // Sections without a build stage were reused.
+    s.jobs[i].left = "saved"
+    s.jobs[i].right = "saved"
+    for stage in c.work.stages {
+        if stage.side == "left" { s.jobs[i].left = "" }
+        if stage.side == "right" { s.jobs[i].right = "" }
+    }
+}
+
+priv fn plan(s: Session, mut c: Control, o: Settings, text: str, images: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let work = c.work.folder.clone()
+    if o.kind == .Automask {
+        std.sys.Fs.write_atomic("$work/rig.json",text)?
+        let args: Vec<str> = ["mask-all","$work/rig.json",images.clone(),"$work/masked","--mode",o.mode.clone()]
+        if o.padding is .Some(n) { args.push("--padding"); args.push("$n") }
+        c.work.threads = s.max_threads
+        c.work.stages = [Stage { phase:"Masking", args:move args }]
+        return
+    }
+    let rig = std.json.decode<Rig>(text)?
+    let n = rig.frames.len()
+    let detail = if o.detector == "default" { rig.high_detail } else { o.detector == "detail" }
+    let requested = if o.detector == "default" { rig.adaptive ?? (n > 64) } else { o.detector == "adaptive" }
+    let adaptive = !detail && !rig.raw_tracks && requested
+    let fields = Map.new<str,str>()
+    fields.insert("high_detail","$detail")
+    fields.insert("adaptive","$adaptive")
+    let spec = rewrite(text,fields)?
+    std.sys.Fs.write_atomic("$work/rig.json",spec)?
+    spatial.storage.make_parents(s.cache)?
+    let flags: Vec<str> = ["--window","${o.window}","--cache",s.cache.clone()]
+    if o.backend != "auto" { flags.push("--backend"); flags.push(o.backend.clone()) }
+    let command: Vec<str> = [kind_name(o.kind),"$work/rig.json",images.clone(),"$work/output"]
+    for flag in flags { command.push(flag.clone()) }
+    if o.kind == .Reconstruct {
+        c.work.stages = [Stage { phase:"Reconstruct", args:move command, frames:n, partial:true }]
+        return
+    }
+    command.push("--overlap")
+    command.push("${o.overlap}")
+    let raw = raw_frames(text)?
+    let stages: Vec<Stage> = []
+    for left in [true,false] {
+        let side = if left { "left" } else { "right" }
+        let from: u64 = if left { 0 } else { o.last }
+        let to = if left { o.first-1 } else { n }
+        let path = if o.reuse { component(s,left,o.input,rig,images,rig.frames[from..to],detail,adaptive)? } else { "" }
+        if path.is_empty() {
+            path = "$work/$side"
+            fields.insert("frames","[${std.text.join(raw.slice(from,to),",")}]")
+            std.sys.Fs.write_atomic("$path.json",rewrite(text,fields)?)?
+            let args: Vec<str> = ["rig","$path.json",images.clone(),path.clone()]
+            for flag in flags { args.push(flag.clone()) }
+            stages.push(Stage { phase:"Build $side section", args:move args, frames:to-from, side:side.clone() })
+        }
+        command.push("--$side")
+        command.push(move path)
+    }
+    stages.push(Stage { phase:"Repair", args:move command, frames:o.last-o.first+1+2*o.overlap })
+    c.work.stages = move stages
+}
+
+priv fn complete_masks(mut s: Session, i: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let id = s.jobs[i].id
+    let (text,images) = legacy_source(s,id)?
+    let rig = std.json.decode<Rig>(text)?
+    let base = std.json.decode<Rig>(s.rig)?
+    need(same_shots(base.frames,rig.frames,false) && base.width == rig.width && base.height == rig.height &&
+         std.json.encode(base.sensors) == std.json.encode(rig.sensors),"Masking changed frame order or calibration")?
+    s.jobs[i].fingerprint = fingerprint(text,images)?
+    s.jobs[i].input = .Some(id)
+}
+
+priv fn complete(mut s: Session, mut c: Control, code: u8)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let i = s.jobs.len()-1
+    let id = s.jobs[i].id
+    if s.jobs[i].settings.kind == .Automask {
+        complete_masks(mut s,i)?
+        finish(mut s,mut c,.Done,"Masks ready")?
+        let job = s.jobs[i].clone()
+        add_legacy(mut s,job)
+        use_input(mut s,id)?
+        return
+    }
+    let folder = c.work.folder.clone()
+    let rig = std.json.decode<Rig>(text_of(spatial.storage.read_file("$folder/rig.json",4194304)?)?)?
+    let h = read_header("$folder/output")?
+    need(same_shots(view_shots(h),rig.frames,true),"Published run differs from input")?
+    s.jobs[i].solution = .Some(id)
+    s.jobs[i].registered = .Some(h.registered)
+    s.jobs[i].backend = h.backend.clone()
+    let stage = if h.suspect_scale { "Check scale" } else if code != 0 { "Partial reconstruction" } else { "Complete" }
+    finish(mut s,mut c,if code == 0 { .Done } else { .Partial },stage)?
+    let job = s.jobs[i].clone()
+    add_legacy(mut s,job)
+}
+
+// Returns whether the whole job ended.
+priv fn advance(mut s: Session, mut c: Control, exit: std.sys.Exit) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let i = s.jobs.len()-1
+    if s.format is .Versioned {
+        // The project index decides whether a solve was saved.
+        if read_history(mut s,c.work.parent)? {
+            let revision = s.jobs[i].revision ?? 0
+            finish(mut s,mut c,.Done,"Saved revision $revision")?
+            return true
+        }
+        need(exit != .Code(0),"The solver finished without saving a revision")?
+    }
+    let stage = c.work.stages[c.work.at].clone()
+    let code: Option<u8> = match exit { .Code { code } => .Some(code), .Signal { .. } | .Unknown => .None }
+    let published = stage.partial && code == .Some(3) && std.sys.Fs.exists("${c.work.folder}/output/run.json")?
+    if code != .Some(0) && !published {
+        let suffix = match exit { .Code { code } => "exit $code", .Signal { number } => "signal $number", .Unknown => "unknown status" }
+        invalid("${stage.phase} failed ($suffix)")?
+    }
+    if stage.side == "left" { s.jobs[i].left = "computed" }
+    if stage.side == "right" { s.jobs[i].right = "computed" }
+    if c.work.at+1 < c.work.stages.len() {
+        c.work.at += 1
+        spawn(mut s,mut c)?
+        save_index(s)?
+        return false
+    }
+    complete(mut s,mut c,code ?? 0)?
+    true
+}
+
+/// Collect available output and advance the job without waiting.
+pub fn poll(mut s: Session, mut c: Control) -> Update
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(i) = running(s) else { return .Idle }
+    let id = s.jobs[i].id
+    let taken = std.mem.replace(mut c.child,.None)
+    let .Some(child) = move taken else { return .Idle }
+    let pid = child.pid()
+    let failure = ""
+    let exit: Option<std.sys.Exit> = .None
+    try {
+        exit = child.try_wait()?
+        drain(mut s,mut c,mut child,exit.is_some())?
+    } catch { std.sys.IoError { path, .. } => { failure = "Could not follow the job at $path" } }
+    if exit.is_none() && failure.is_empty() {
+        hold(mut c,move child)
+        s.jobs[i].elapsed = seconds(c)
+        return .Progress
+    }
+    // This also ends any helper that outlived its parent.
+    std.sys.IoChild.abort(move child)
+    clean_scratch(s,pid)
+    if !c.work.line.is_empty() { take_line(mut s,mut c) }
+    if failure.is_empty() {
+        try {
+            if !advance(mut s,mut c,exit ?? .Unknown)? { return .Progress }
+        } catch {
+            spatial.storage.Invalid { message } => { failure = move message },
+            std.sys.IoError { path, .. } => { failure = "Could not read or write $path" },
+            std.json.Bad { .. } => { failure = "Invalid solver output" },
+        }
+    }
+    if !failure.is_empty() { fail_job(mut s,mut c,failure)? }
+    .Finished { job:id }
+}
+
+/// End the active process group. Earlier inputs and results are unaffected.
+/// A versioned solution that was already saved stays accepted.
+pub fn cancel(mut s: Session, mut c: Control, id: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let .Some(i) = running(s) else { fail spatial.storage.Invalid { message:"Job is no longer active" } }
+    need(s.jobs[i].id == id,"Job is no longer active")?
+    stop_child(s,mut c)
+    if s.format is .Versioned && read_history(mut s,c.work.parent)? {
+        let revision = s.jobs[i].revision ?? 0
+        finish(mut s,mut c,.Done,"Saved revision $revision")?
+    } else {
+        finish(mut s,mut c,.Cancelled,"Cancelled")?
+    }
+}
+
+/// Consume the controller. This cancels active work and releases the lock.
+pub fn close(mut s: Session, move c: Control) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if running(s) is .Some(i) {
+        let id = s.jobs[i].id
+        let _: Option<()> = try cancel(mut s,mut c,id)
+    }
+    release(s,move c)
+}
+
+priv fn release(s: Session, move c: Control) needs { std.sys.Fs, std.sys.Process } {
+    stop_child(s,mut c)
+    let Control { lock, child, work: _, scratch } = move c
+    if move child is .Some(process) { std.sys.IoChild.abort(move process) }
+    if !scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(scratch) }
+    if move lock is .Some(fd) { std.sys.close_quiet(move fd) }
+}

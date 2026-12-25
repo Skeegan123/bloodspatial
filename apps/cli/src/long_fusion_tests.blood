@@ -1,0 +1,171 @@
+namespace bsfm
+
+// Two six-frame sections have four common cameras. The second world
+// is half the scale of the first. The physical lens offset is unchanged.
+priv fn fusion_fixture(start: u64, sensor: spatial.camera.Sensor, poses: [spatial.geometry.Pose]) -> RigReport {
+    let spec = SensorSpec { model:"equidistant", f:100.0, cx:128.0, cy:128.0,
+                            max_angle_deg:90.0, t:[-0.03,0.0,0.0] }
+    let report = RigReport { layout:"separate", width:256, height:256, sensors:[move spec], threshold_deg:0.5,
+                             high_detail:false, adaptive:false, pair_window:5, registered:6, threads:1 }
+    let scale = if start == 0 { 1.0 } else { 2.0 }
+    for i in start..(start+6) {
+        let hash = std.hash.Blake3.new()
+        hash.update("frame-$i")
+        report.views.push(RigView { name:"frame-$i", images:["$i.png"], masks:[], features:50, features_per_sensor:[50],
+            feature_key:std.enc.hex_32(hash.finish()), observations_per_sensor:[0], registered:true,
+            r:rows(poses[i].r), t:coords(poses[i].t.scale(1.0/scale)) })
+    }
+    let n: u64 = if start == 0 { 22 } else { 23 }
+    for k in 0..n {
+        let xyz = spatial.geometry.v(k.to_f64()*0.06,0.25,3.0)
+        let offset = sensor.sensor_from_rig.center()
+        let local = xyz.sub(offset).scale(1.0/scale).add(offset)
+        let point = RigPoint { xyz:coords(local), rgb:[101,120,234], obs:[] }
+        let times: Vec<u64> = if start == 0 { [1,2,4] } else if k == 22 { [5,6,7] } else { [2,4,7] }
+        for i in times {
+            let .Some(pixel) = sensor.project(poses[i].apply(xyz)) else { return move report }
+            // Swap one pair of overlapping observations. Neither incoming
+            // track may weld the two pre-existing owners together.
+            let feature = if start > 0 && i == 4 && k >= 20 { 41-k } else { k }
+            point.obs.push(RigSample { i:i-start, feature, sensor:0, x:pixel.x, y:pixel.y,
+                                       u:pixel.x, v:pixel.y, error_deg:0.0 })
+        }
+        report.points.push(move point)
+    }
+    move report
+}
+
+// Two positions from either end of an eight-pose route. The first two
+// observations would normally retire before the second shard is read.
+priv fn visit_fixture(line: bool) -> RigReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = spatial.geometry.identity()
+    let poses = [spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.5*i.to_f64(),0.0,0.0) } for i in 0..8u64]
+    let sensor = spatial.camera.Sensor { width:256, height:256,
+        lens:.Equidistant { f:100.0, cx:128.0, cy:128.0, max_angle:std.f64.PI/2.0 },
+        sensor_from_rig:spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.03,0.0,0.0) } }
+    let left = fusion_fixture(0,sensor,poses)
+    let right = fusion_fixture(2,sensor,poses)
+    let visit = fusion_fixture(0,sensor,poses)
+    visit.registered = 4
+    visit.views.clear()
+    visit.points.clear()
+    let slots: Vec<u64> = [0,1,6,7]
+    for i in slots {
+        let v = if i < 2 { left.views[i] } else { right.views[i-2] }
+        visit.views.push(RigView { name:v.name.clone(), images:v.images.clone(), masks:[], features:50,
+            features_per_sensor:[50], feature_key:v.feature_key.clone(), observations_per_sensor:[0],
+            registered:true, r:rows(id), t:coords(poses[i].t) })
+    }
+    for k in 0..27u64 {
+        let y = if line { 0.0 } else { -0.75+0.375*(k/5).to_f64() }
+        let xyz = spatial.geometry.v(1.15+(k%5).to_f64()*0.3,y,3.0)
+        let offset = sensor.sensor_from_rig.center()
+        let a = RigPoint { xyz:coords(xyz), rgb:[100,110,120], obs:[] }
+        let b = RigPoint { xyz:coords(xyz.sub(offset).scale(0.5).add(offset)), rgb:[100,110,120], obs:[] }
+        // Even proposals without an owner must triangulate in the common
+        // frame. Their saved coordinates use a different gauge.
+        let p = RigPoint { xyz:[0.0,0.0,-2.0], rgb:[100,110,120], obs:[] }
+        for j in 0..slots.len() {
+            let i = slots[j]
+            let .Some(q) = sensor.project(poses[i].apply(xyz)) else { return move visit }
+            let o = RigSample { i:j, feature:23+k, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 }
+            if j < 2 { a.obs.push(o) } else {
+                let shifted = o
+                shifted.i = i-2
+                b.obs.push(shifted)
+            }
+            // Split two owners. Also corrupt a new sample and a repeated
+            // detector, both of which must fail final ray verification.
+            if j == 3 && (k == 23 || k == 24) { o.feature = 23+47-k }
+            if j == 3 && k >= 25 { o.y += 12.0 }
+            p.obs.push(o)
+        }
+        if k != 22 { left.points.push(move a) }
+        if k < 20 || k == 23 || k == 24 || k == 26 { right.points.push(move b) }
+        visit.points.push(move p)
+    }
+    std.sys.write_text("left",std.json.encode(left))?
+    std.sys.write_text("right",std.json.encode(right))?
+    let rig = RigInput { width:256, height:256, sensors:move left.sensors,
+        frames:[Capture { name:v.name.clone(), images:v.images.clone() } for v in left.views] }
+    std.sys.write_text("rig",std.json.encode(rig))?
+    let plan = FusionInput { rig:"rig", poses:[FusionPose { r:rows(p.r), t:coords(p.t) } for p in poses],
+        sections:[FusionSection { start:0, path:"left", r:rows(id), t:[0.0,0.0,0.0], scale:1.0 },
+                  FusionSection { start:2, path:"right", r:rows(id), t:[0.0,0.0,0.0], scale:2.0 }],
+        visits:[FusionVisit { path:"visit", slots:move slots }] }
+    std.sys.write_text("plan",std.json.encode(plan))?
+    move visit
+}
+
+test "noncontiguous returns fuse only distinct detector owners with consistent final rays" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let model = visit_fixture(false)?
+        std.sys.write_text("visit",std.json.encode(model))?
+        assert run_fusion("plan","out")? == 0
+        let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
+        let row = result.visits[0]
+        assert row.accepted && row.support == 23 && row.merged == 20 && row.extended == 2 && row.added == 1
+        assert row.crossing == 27 && row.rejected == 4 && row.conflicts == 2
+        assert result.visit_tracks == 23 && result.visit_observations == 92
+        assert result.points == 53 && result.observations == 195
+        assert result.input_points == result.points+result.merged+result.rejected
+        let saved = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
+        let owned: Set<u64> = Set.new()
+        for p in saved {
+            for o in p.obs { assert owned.insert(observation_id(o)) }
+            if p.obs[0].feature >= 23 && p.obs[0].feature < 46 {
+                assert p.obs.len() == 4 && p.obs[2].i == 6 && p.obs[3].i == 7
+                assert (p.xyz[2]-3.0).abs() < 1e-8
+            }
+        }
+        model.views[0].feature_key = model.views[1].feature_key.clone()
+        std.sys.write_text("visit",std.json.encode(model))?
+        assert run_fusion("plan","stale")? == 2
+        assert !std.sys.Fs.exists("stale/summary.json")?
+    }
+}
+
+test "a return supported only along a straight edge preserves both original clouds" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let model = visit_fixture(true)?
+        std.sys.write_text("visit",std.json.encode(model))?
+        assert run_fusion("plan","out")? == 0
+        let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
+        assert !result.visits[0].accepted && result.visits[0].support == 23
+        assert result.visit_tracks == 0 && result.points == 72 && result.observations == 187
+    }
+}
+
+test "a scaled section shares each detector once and a weak geometric join stays unpublished" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let id = spatial.geometry.identity()
+        let poses = [spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.2*i.to_f64(),0.0,0.0) } for i in 0..8u64]
+        let sensor = spatial.camera.Sensor { width:256, height:256,
+            lens:.Equidistant { f:100.0, cx:128.0, cy:128.0, max_angle:std.f64.PI/2.0 },
+            sensor_from_rig:spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.03,0.0,0.0) } }
+        let left = fusion_fixture(0,sensor,poses)
+        let right = fusion_fixture(2,sensor,poses)
+        std.sys.write_text("left",std.json.encode(left))?
+        std.sys.write_text("right",std.json.encode(right))?
+        let rig = RigInput { width:256, height:256, sensors:move left.sensors,
+            frames:[Capture { name:v.name.clone(), images:v.images.clone() } for v in left.views] }
+        std.sys.write_text("rig",std.json.encode(rig))?
+        let plan = FusionInput { rig:"rig", poses:[FusionPose { r:rows(p.r), t:coords(p.t) } for p in poses],
+            sections:[FusionSection { start:0, path:"left", r:rows(id), t:[0.0,0.0,0.0], scale:1.0 },
+                      FusionSection { start:2, path:"right", r:rows(id), t:[0.0,0.0,0.0], scale:2.0 }] }
+        std.sys.write_text("plan",std.json.encode(plan))?
+        assert run_fusion("plan","out")? == 0
+        let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
+        assert result.joins.len() == 1 && result.joins[0].cut == 4
+        assert result.joins[0].support == 20 && result.joins[0].extended == 20
+        assert result.conflicts == 2 && result.rejected == 2 && result.merged == 20
+        assert result.points == 23 && result.observations == 89
+        let points = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
+        assert points[0].obs.len() == 4 && points[0].obs[3].i == 7
+        assert (points[22].xyz[0]-1.32).abs() < 1e-8 && (points[22].xyz[2]-3.0).abs() < 1e-8
+        right.points[0].obs[2].x += 20.0
+        std.sys.write_text("right",std.json.encode(right))?
+        assert run_fusion("plan","bad")? == 3
+        assert !std.sys.Fs.exists("bad/summary.json")?
+    }
+}

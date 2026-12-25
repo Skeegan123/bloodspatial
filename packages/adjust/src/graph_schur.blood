@@ -1,0 +1,116 @@
+namespace spatial.adjust
+
+// Camera-camera terms are block diagonal before eliminating points.
+// Accumulate one 6x6 block per camera and project it onto knots only once.
+priv struct GraphCamera {
+    cc: spatial.geometry.M3
+    ct: spatial.geometry.M3
+    tt: spatial.geometry.M3
+    center: spatial.geometry.V3
+    turn: spatial.geometry.V3
+}
+
+priv fn GraphCamera.add(mut h: GraphCamera, j: GraphJacobian) {
+    let c = j.center.transpose()
+    let t = j.turn.transpose()
+    h.cc = h.cc.add(c.mul(j.center))
+    h.ct = h.ct.add(c.mul(j.turn))
+    h.tt = h.tt.add(t.mul(j.turn))
+    h.center = h.center.sub(c.apply(j.residual))
+    h.turn = h.turn.sub(t.apply(j.residual))
+}
+
+priv fn GraphCamera.accumulate(h: GraphCamera, b: GraphBasis, mut normal: RigNormal) {
+    for i in 0..b.columns.len() {
+        let x = b.columns[i]
+        let center = h.cc.apply(x.center).add(h.ct.apply(x.turn))
+        let turn = h.ct.transpose().apply(x.center).add(h.tt.apply(x.turn))
+        normal.rhs[b.start+i] += x.center.dot(h.center)+x.turn.dot(h.turn)
+        for j in 0..=i {
+            let y = b.columns[j]
+            add_entry(mut normal,b.start+i,b.start+j,y.center.dot(center)+y.turn.dot(turn))
+        }
+    }
+}
+
+priv struct GraphPointBlock {
+    inverse: spatial.geometry.M3
+    gradient: spatial.geometry.V3
+}
+
+// Use only columns touched by the current point. Multiple cameras and
+// lenses can contribute to the same knot, including its diagonal block.
+priv fn graph_visual(rig: [RigFrame], rows: Measurements, fit: [GraphLandmark], cutoff: f64,
+                     curve: [GraphBasis], mut normal: RigNormal)
+    -> (f64, Vec<GraphPointBlock>) fails { GraphFailure } {
+    let cost = 0.0
+    let zero = spatial.geometry.identity().scale(0.0)
+    let cameras = Vec.filled(rig.len(),GraphCamera { cc: zero, ct: zero, tt: zero, center: zero.x, turn: zero.x })
+    let blocks = Vec.with_capacity<GraphPointBlock>(fit.len())
+    let keys: Vec<u64> = []
+    let cross = Vec.filled(normal.rhs.len()+6,zero.x)
+    let used = Vec.filled((normal.rhs.len()+6)/7,false)
+    for p in fit {
+        let h = spatial.geometry.identity().scale(1e-9)
+        let gradient = zero.x
+        let width = graph_width(p,cutoff)
+        for j in p.track.begin..p.track.end {
+            let i = rows.slots[j]
+            let s = graph_project(p,rig[i],rows,j)
+            cost += graph_loss(s,width)
+            let jac = graph_linearize(p,s,width)
+            cameras[i].add(jac)
+            let trans = jac.point.transpose()
+            h = h.add(trans.mul(jac.point))
+            gradient = gradient.add(trans.apply(jac.residual))
+            let b = curve[i]
+            for k in 0..b.columns.len() {
+                let col = b.start+k+6
+                let value = trans.apply(graph_camera(jac,b.columns[k]))
+                let knot = col/7
+                if !used[knot] {
+                    keys.push(knot)
+                    used[knot] = true
+                    for u in (7*knot)..(7*knot+7) { cross[u] = zero.x }
+                }
+                cross[col] = cross[col].add(value)
+            }
+        }
+        let .Some(inverse) = h.inverse() else { fail GraphFailure { reason: "Singular graph landmark" } }
+        blocks.push(GraphPointBlock { inverse, gradient })
+        for i in 0..keys.len() {
+            let knot = keys[i]
+            let reduced = [zero.x;7]
+            for k in 0..7u64 {
+                let col = 7*knot+k
+                if col < 6 { continue }
+                reduced[k] = inverse.apply(cross[col])
+                normal.rhs[col-6] += reduced[k].dot(gradient)
+            }
+            for j in 0..=i {
+                let start = 7*keys[j]
+                subtract_block(mut normal,knot,keys[j],reduced,cross[start..start+7])
+            }
+            used[knot] = false
+        }
+        keys.clear()
+    }
+    for i in 0..cameras.len() { cameras[i].accumulate(curve[i],mut normal) }
+    (cost,move blocks)
+}
+
+// Recompute individual cross terms to avoid retaining a Jacobian per
+// observation. Only the inverse and right hand side survive the solve.
+priv fn graph_backsub(rig: [RigFrame], rows: Measurements, p: GraphLandmark, cutoff: f64,
+                      block: GraphPointBlock, change: [GraphDelta]) -> spatial.geometry.V3 {
+    let width = graph_width(p,cutoff)
+    let rhs = block.gradient
+    for j in p.track.begin..p.track.end {
+        let i = rows.slots[j]
+        let jac = graph_linearize(p,graph_project(p,rig[i],rows,j),width)
+        rhs = rhs.add(jac.point.transpose().apply(graph_camera(jac,change[i])))
+    }
+    let delta = block.inverse.apply(rhs).scale(-1.0)
+    let shift = change[rows.slots[p.track.begin]].center
+    graph_bound(graph_relative(p,delta,shift),block.inverse,p.point.z)
+}

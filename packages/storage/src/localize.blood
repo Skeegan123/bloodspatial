@@ -1,0 +1,109 @@
+namespace spatial.storage
+
+@derive(std.Json, Copy)
+priv struct Localized {
+    captures: u64 = 0, images: u64 = 0, copied: u64 = 0, copied_bytes: u64 = 0
+    linked: u64 = 0, existing: u64 = 0
+}
+
+priv fn published_media(root: str, key: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(valid_key(key),"Invalid capture digest")?
+    let media = "$root/media"
+    if !std.sys.Fs.exists(media)? { return false }
+    check_dir(media)?
+    let marker = "$media/$key.ready"
+    if !std.sys.Fs.exists(marker)? { return false }
+    require(utf8(read_file(marker,65)?)? == "$key\n","Invalid local media marker for $key")?
+    check_dir("$media/$key")?
+    true
+}
+
+/// A marker selects the whole capture. Callers must still check the digest
+/// of every image they consume. Never retry a failed local read at the origin.
+pub fn capture_images(root: str, key: str, original: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if published_media(root,key)? { "$root/media/$key" } else { original.clone() }
+}
+
+priv fn copy_image(source: str, path: str, expected: str) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let data = read_file(source,IMAGE_LIMIT)?
+    require(!data.is_empty() && digest(data) == expected,"Source image changed: $source")?
+    let out = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer out.abort()
+        out.write_all(data)?
+    }
+    link_new(move out,path)?
+    data.len()
+}
+
+// The digest map names only verified files inside this project. In particular
+// a later edit in an external preparation directory cannot change a new copy.
+priv fn stage_capture(root: str, key: str, cap: SavedCapture, mut copies: Map<str,str>, mut report: Localized) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let complete = published_media(root,key)?
+    let folder = "$root/media/$key"
+    if !complete { ensure_dir(folder)? }
+    for frame in cap.spec.frames {
+        for name in frame.images {
+            let .Some(hash) = cap.hashes.get_view(name) else { fail Invalid { message:"Missing image digest" } }
+            let path = "$folder/$name"
+            if complete || std.sys.Fs.exists(path)? {
+                report.existing += 1
+            } else if copies.get_view(hash) is .Some(prior) {
+                // Missing files may be staged only from an intact preparation.
+                // A restore without it must supply even the shared names.
+                require(image_hash(cap.images,name)? == hash,"Source image changed: ${cap.images}/$name")?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(prior),std.path.OsPath.from_str(path))?
+                report.linked += 1
+            } else {
+                report.copied_bytes += copy_image("${cap.images}/$name",path,hash)?
+                report.copied += 1
+            }
+            require(image_hash(folder,name)? == hash,"Local image changed: $path")?
+            if !copies.contains(hash) { copies.insert(hash.to_owned(),move path) }
+            report.images += 1
+        }
+    }
+    if !complete { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    report.captures += 1
+    !complete
+}
+
+// Operate holds the project lock. Leave unmarked files resumable on failure.
+// Publish only after checking every revision, including masks on older branches.
+priv fn localize(p: Project) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let media = "${p.root}/media"
+    let keys = Set.new<str>()
+    for i in 0..p.index.history.len() {
+        let s = snapshot(p,i)?
+        check_capture(p.root,s.capture,s.constraints,.Offline)?
+        let _ = keys.insert(s.rev.capture.clone())
+    }
+    ensure_dir(media)?
+    let copies = Map.new<str,str>()
+    let report = Localized {}
+    let pending = Vec.new<str>()
+    for key in keys.items_view() {
+        let cap = std.json.decode<SavedCapture>(record(p.root,key)?)?
+        if stage_capture(p.root,key,cap,mut copies,mut report)? { pending.push(key.clone()) }
+    }
+    require(open_project(p.root)?.original == p.original,"Project changed during localization")?
+    if !pending.is_empty() {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p.root))?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media))?
+    }
+    for key in pending {
+        let marker = "$media/$key.ready"
+        let out = std.sys.AtomicFile.create(marker,0o600)?
+        {
+            errdefer out.abort()
+            out.write_all("$key\n")?
+        }
+        publish_new(move out,marker)?
+    }
+    std.json.encode(report)
+}

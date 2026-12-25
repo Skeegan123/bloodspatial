@@ -1,0 +1,103 @@
+namespace bsplat
+
+priv const MODEL_BLOCK: u64 = 4096
+
+// The body hash precedes the vertex bytes. Compute it first so the second
+// pass can stream straight to the exclusive writer without reopening for write.
+priv fn write_model(file: std.sys.AtomicFile, count: u64, record: str,
+                    transfer: (u64,bool,mut [f32]) -> bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let block = std.bytes.Bytes.with_capacity(MODEL_BLOCK*BYTES)
+    let rows = Vec.filled(16*std.num.min(count,MODEL_BLOCK),0.0f32)
+    let model = rows.view_of_mut()
+    let prefix = ""
+    for pass in 0..2u64 {
+        let body = std.crypto.Sha256.new()
+        let first = 0u64
+        while first < count {
+            let n = std.num.min(count-first,MODEL_BLOCK)
+            spatial.storage.require(transfer(first,false,mut model[..16*n]),"Cannot read Metal scene")?
+            for i in 0..n { append_vertex(mut block,gaussian(model,16*i))? }
+            if pass == 0 { body.update(block) }
+            else { file.write_all(block)? }
+            block.clear()
+            first += n
+        }
+        if pass == 0 {
+            prefix = header(record,count,std.enc.hex_32(body.finish()))
+            file.write_all(prefix)?
+        }
+    }
+    move prefix
+}
+
+// Reload the actual staged bytes over the corresponding trained rows.
+// The last block enables rendering only after the complete file validates.
+priv fn stage_model(file: std.sys.AtomicFile, count: u64, record: str, limit: u64,
+                    transfer: (u64,bool,mut [f32]) -> bool)
+    -> (str,std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.require(count > 0 && count <= limit,"Invalid Metal model length")?
+    let tmp = file.temp_path()
+    let created = std.sys.Fs.stat_os(tmp)?
+    spatial.storage.require(created.kind == .File && created.len == 0,"Expected empty model staging file")?
+    let prefix = write_model(file,count,record,transfer)?
+    let fd = std.sys.Fs.open_os(tmp,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    spatial.storage.require(stamp.kind == .File && stamp.file_id() == created.file_id() &&
+        stamp.len == prefix.len()+count*BYTES,"Changed or truncated model staging file")?
+    let head = std.sys.Fs.read_exact_at(fd,0,prefix.len())?
+    spatial.storage.require(std.bytes.cmp(head,prefix) == .Equal,"Invalid staged PLY header")?
+    let digest = std.crypto.Sha256.new()
+    let body = std.crypto.Sha256.new()
+    digest.update(head)
+    let model = Vec.with_capacity<f32>(16*std.num.min(count,MODEL_BLOCK))
+    let first = 0u64
+    while first < count {
+        let n = std.num.min(count-first,MODEL_BLOCK)
+        let block = std.sys.Fs.read_exact_at(fd,prefix.len()+first*BYTES,n*BYTES)?
+        body.update(block)
+        digest.update(block)
+        model.clear()
+        unpack_vertices(mut model,block)?
+        if first+n == count {
+            spatial.storage.require(header(record,count,std.enc.hex_32(body.finish())) == prefix &&
+                std.sys.Fs.stat_fd(fd)? == stamp,"Corrupt staged PLY")?
+        }
+        spatial.storage.require(transfer(first,true,mut model),"Cannot reload Metal scene")?
+        first += n
+    }
+    (std.enc.hex_32(digest.finish()),move stamp)
+}
+
+// Close the scoring interval with a fresh no-follow content and identity
+// check. Publication still uses the project's exclusive link operation.
+priv fn check_model(file: std.sys.AtomicFile, stamp: std.sys.Stat, digest: str)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let tmp = file.temp_path()
+    let path = tmp.to_str() catch {
+        std.Malformed { .. } => fail spatial.storage.Invalid { message:"Invalid staged model path" },
+    }
+    let current = std.sys.Fs.stat_os(tmp)?
+    spatial.storage.require(current.kind == .File && current.file_id() == stamp.file_id() &&
+        current.len == stamp.len && spatial.storage.file_hash(path)? == digest &&
+        std.sys.Fs.stat_os(tmp)? == current,"Staged PLY changed during evaluation")?
+}
+
+priv fn score_export(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, count: u64, record: str, dest: str)
+    -> Evaluation needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+    fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
+    let path = "$dest/model.ply"
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    let result = {
+        errdefer file.abort()
+        let (digest,stamp) = stage_model(file,count,record,data.capacity) { first,upload,mut rows =>
+            Device.model_block(first.to_u32(),if upload { 1u32 } else { 0u32 },mut rows) == 1
+        }?
+        let scored = evaluate(mut data,cache,[],true,"$dest/final","",digest)?
+        check_model(file,stamp,digest)?
+        move scored
+    }
+    spatial.storage.inspection_publish(move file,path)?
+    move result
+}

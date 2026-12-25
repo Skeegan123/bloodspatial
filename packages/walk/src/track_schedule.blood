@@ -1,0 +1,180 @@
+namespace spatial.walk
+
+@derive(std.Json)
+priv struct TrackSearchStats {
+    tracks: u64 = 0, blocks: u64 = 0, sequence_pairs: u64 = 0
+    visual_pairs_added: u64 = 0, block_pairs: u64 = 0, links: u64 = 0
+    retrieval_seconds: f64 = 0.0, matching_seconds: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct TrackSearch {
+    upright: TrackSearchStats = TrackSearchStats {}
+    oriented: TrackSearchStats = TrackSearchStats {}
+    tracks: u64 = 0, block_pairs: u64 = 0, links: u64 = 0, seconds: f64 = 0.0
+}
+
+priv struct TrackBlocks {
+    order: Vec<u64>, frames: Vec<u64>, starts: Vec<u64> = [], sizes: Vec<u64> = []
+    block: Vec<u64> = [], centers: Vec<spatial.geometry.V3> = []
+}
+
+priv fn track_blocks(t: TrackSet, poses: [spatial.geometry.Pose]) -> TrackBlocks {
+    let order = [i for i in 0..t.spans.len()]
+    order.sort_by { i,j => t.spans[i].frame.cmp(t.spans[j].frame) }
+    let frames = [t.spans[i].frame for i in order]
+    let result = TrackBlocks {order:move order,frames:move frames}
+    let i = 0u64
+    while i < result.frames.len() {
+        let j = i+1
+        while j < result.frames.len() && result.frames[j]/4 == result.frames[i]/4 { j += 1 }
+        let chunks = (j-i+1535)/1536
+        for k in 0..chunks {
+            let begin = i+k*(j-i)/chunks
+            let end = i+(k+1)*(j-i)/chunks
+            for _ in begin..end { result.block.push(result.starts.len()) }
+            result.starts.push(begin)
+            result.sizes.push(end-begin)
+            result.centers.push(poses[result.frames[(begin+end)/2]].center())
+        }
+        i = j
+    }
+    move result
+}
+
+// One vote per source. Its two closest vocabulary cells compete for a
+// unique winner. Local neighbors never count as evidence of a return.
+priv fn track_votes(features: [f32], b: TrackBlocks) -> Vec<Map<u64,f64>>
+    needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
+    let labels = track_words(features)?
+    let buckets: Vec<Vec<u64>> = [[] for _ in 0..4096u64]
+    for i in 0..labels.len() {
+        buckets[labels[i].first].push(i)
+        buckets[labels[i].second].push(i)
+    }
+    let results = Vec.filled(labels.len(),TrackWinner {})
+    for k in 0..buckets.len() {
+        let probes = buckets[k]
+        let members: Vec<u64> = []
+        for i in probes { if labels[i].first == k { members.push(i) } }
+        if members.is_empty() { continue }
+        if members.len() > 512 {
+            // Match the reference gallery's floating stride and fixed endpoints.
+            let step = (members.len()-1).to_f64()/511.0
+            let selected = [members[(i.to_f64()*step).floor().to_u64()] for i in 0..511u64]
+            selected.push(members[members.len()-1])
+            members = move selected
+        }
+        let target = track_gather(features,members)
+        let j = 0u64
+        while j < probes.len() {
+            let end = std.num.min(j+1024,probes.len())
+            let source = track_gather(features,probes[j..end])
+            let scores = Vec.filled((end-j)*members.len(),0.0f32)
+            require(track_scores(source,target,mut scores),"Invalid visual index dimensions")?
+            for i in j..end {
+                let id = probes[i]
+                let block = b.block[id]
+                let hit = results[id]
+                for m in 0..members.len() {
+                    let other = members[m]
+                    if track_gap(block,b.block[other]) > 3 {
+                        track_score(mut hit,other,scores[(i-j)*members.len()+m])
+                    }
+                }
+                results[id] = hit
+            }
+            j = end
+        }
+    }
+    let votes = [Map.new<u64,f64>() for _ in 0..b.sizes.len()]
+    for i in 0..results.len() {
+        let hit = results[i]
+        if hit.next >= 0.0 && hit.best > hit.next && hit.next < 1.0-1e-6 {
+            let x = b.block[i]
+            let y = b.block[hit.index]
+            let margin = (hit.best.min(1.0)-hit.next)/(1.0-hit.next)
+            let score = (margin*margin).to_f64()/(b.sizes[x]*b.sizes[y]).to_f64().sqrt()
+            let previous = votes[x].lookup(y) ?? 0.0
+            votes[x].insert(y,previous+score)
+        }
+    }
+    move votes
+}
+
+priv fn track_pair_id(i: u64, j: u64) -> u64 {
+    (std.num.min(i,j)<<32) | std.num.max(i,j)
+}
+
+// Splitting a busy exposure across matrix batches gives several blocks
+// the same camera center. Finish the exposure at a quota boundary without
+// counting unrelated stops at the same location. Bound the extra pairs.
+priv fn track_spatial_pairs(b: TrackBlocks, i: u64, ids: [u64], mut pairs: Set<u64>) {
+    let added = 0u64
+    let distant = 0u64
+    let extra = 0u64
+    let last = std.u64.MAX
+    for k in 0..std.num.min(100u64,ids.len()) {
+        let j = ids[k]
+        let frame = b.frames[b.starts[j]+b.sizes[j]/2]
+        if k >= 96 && frame != last { break }
+        let gap = track_gap(i,j)
+        if gap <= 3 { continue }
+        if k < 96 && (added < 16 || (gap > 24 && distant < 12)) {
+            added += 1
+            if gap > 24 { distant += 1 }
+        } else if frame == last && extra < 4 {
+            extra += 1
+        } else { continue }
+        let _ = pairs.insert(track_pair_id(i,j))
+        last = frame
+    }
+}
+
+priv fn track_schedule(features: [f32], b: TrackBlocks, mut stats: TrackSearchStats) -> Vec<u64>
+    needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
+    let n = b.sizes.len()
+    let pairs = Set.new<u64>()
+    for i in 0..n {
+        for j in (i+1)..std.num.min(i+4,n) { let _ = pairs.insert(track_pair_id(i,j)) }
+    }
+    stats.sequence_pairs = pairs.len()
+    if n <= 24 {
+        for i in 0..n {
+            for j in (i+1)..n { let _ = pairs.insert(track_pair_id(i,j)) }
+        }
+    } else {
+        let votes = track_votes(features,b)?
+        for i in 0..n {
+            let ranked = [k for k in votes[i].keys_view()]
+            ranked.sort_by { u,v =>
+                let x = votes[i].lookup(u) ?? 0.0
+                let y = votes[i].lookup(v) ?? 0.0
+                if x == y { u.cmp(v) } else { y.cmp(x) }
+            }
+            let expanded: Vec<u64> = []
+            for j in ranked[..std.num.min(16u64,ranked.len())] {
+                let _ = pairs.insert(track_pair_id(i,j))
+                let distinct = expanded.len() < 3
+                for k in expanded { if track_gap(k,j) <= 1 { distinct = false } }
+                if distinct {
+                    expanded.push(j)
+                    if j > 0 { let _ = pairs.insert(track_pair_id(i,j-1)) }
+                    if j+1 < n { let _ = pairs.insert(track_pair_id(i,j+1)) }
+                }
+            }
+        }
+    }
+    stats.visual_pairs_added = pairs.len()-stats.sequence_pairs
+    // Spatial proposals may add work but never reject an appearance match.
+    for i in 0..n {
+        let ids = [j for j in 0..n]
+        let distance = [b.centers[i].sub(c).norm() for c in b.centers]
+        ids.sort_by { j,k => distance[j].cmp(distance[k]) }
+        track_spatial_pairs(b,i,ids,mut pairs)
+    }
+    stats.block_pairs = pairs.len()
+    let sorted = [k for k in pairs.items_view()]
+    sorted.sort_u64()
+    move sorted
+}

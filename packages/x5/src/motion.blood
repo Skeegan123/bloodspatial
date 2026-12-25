@@ -1,0 +1,117 @@
+namespace spatial.x5
+
+/// A complete display timeline from the X5 v3 shutter and raw 1 kHz IMU records.
+pub struct Motion {
+    priv exposures: Vec<Exposure>
+    priv samples: u64, fps: u64, delay_s: f64
+}
+
+@derive(Copy)
+priv struct MotionClock { first_us: i64, delay_s: f64, fps: u64 }
+
+priv fn motion_clock(m: Metadata) -> MotionClock fails { Invalid } {
+    let model = m.blobs.get(2) ?? []
+    let ranges = m.blobs.get(65) ?? []
+    let scales = fields(ranges)?
+    let fps = m.integers.get(20) ?? 0
+    require(std.bytes.cmp(model,"Insta360 X5") == .Equal &&
+            m.integers.lookup(80) == .Some(1) && (m.integers.get(68) ?? 0) == 0 && !m.blobs.contains(68) &&
+            m.integers.lookup(29) == .Some(1) && m.integers.lookup(62) == .Some(1) &&
+            (fps == 30 || fps == 60) && scales.blobs.is_empty() && scales.integers.len() == 2 &&
+            scales.integers.lookup(1) == .Some(32) && scales.integers.lookup(2) == .Some(2000),
+            "Unsupported X5 motion profile")?
+    let first = m.integers.get(24) ?? std.u64.MAX
+    let data = m.blobs.get(28) ?? []
+    require(data.len() == 8 && first <= std.i64.MAX.to_u64(), "Invalid X5 motion clock origin")?
+    let delay = std.f64.from_bits(std.bytes.load_u64_le(data,0))*0.001
+    require(delay.abs() <= 0.1, "Invalid X5 motion clock delay")?
+    MotionClock { first_us:first.to_i64(), delay_s:delay, fps }
+}
+
+// Keep shutter ticks integral until the origin is subtracted. Extra timestamps
+// may precede or follow the display interval, but the entire clock must advance.
+priv fn exposure_times(data: [u8], clock: MotionClock, count: u64) -> Vec<Exposure> fails { Invalid } {
+    let exposures = Vec.with_capacity<Exposure>(count)
+    let previous: i64 = -1
+    let fps = clock.fps.to_f64()
+    for i in 0..data.len()/16 {
+        let tick = std.bytes.load_i64_le(data,16*i)
+        require(tick > previous, "Non-monotone X5 exposure clock")?
+        if tick >= clock.first_us && exposures.len() < count {
+            if exposures.is_empty() {
+                require(tick == clock.first_us, "Unaligned X5 exposure clock")?
+            } else {
+                require(((tick-previous).to_f64()*1e-6*fps-1.0).abs() < 0.02, "Invalid X5 frame spacing")?
+            }
+            let shutter = std.f64.from_bits(std.bytes.load_u64_le(data,16*i+8))
+            require(shutter > 0.0 && shutter*fps <= 1.02, "Invalid X5 shutter duration")?
+            let time = (tick-clock.first_us).to_f64()*1e-6+SHUTTER_OFFSET_S-0.5*shutter
+            exposures.push(Exposure { time })
+        }
+        previous = tick
+    }
+    require(exposures.len() == count, "Unaligned X5 exposure clock")?
+    move exposures
+}
+
+priv fn raw_axes(data: [u8], at: u64) -> spatial.geometry.V3 fails { Invalid } {
+    let x = std.bytes.load_u16_le(data,at)
+    let y = std.bytes.load_u16_le(data,at+2)
+    let z = std.bytes.load_u16_le(data,at+4)
+    require(x > 0 && y > 0 && z > 0 && x < 65535 && y < 65535 && z < 65535, "Clipped X5 IMU sample")?
+    spatial.geometry.v(x.to_f64()-32768.0,y.to_f64()-32768.0,z.to_f64()-32768.0)
+}
+
+priv fn imu_sample(data: [u8], at: u64, clock: MotionClock) -> ImuSample fails { Invalid } {
+    let tick = std.bytes.load_i64_le(data,at)
+    require(tick >= 0, "Negative X5 IMU timestamp")?
+    ImuSample {
+        time:(tick-clock.first_us).to_f64()*1e-6-clock.delay_s,
+        acceleration:raw_axes(data,at+8)?.scale(32.0*9.80665/32768.0),
+        gyro:raw_axes(data,at+14)?.scale(2000.0*std.f64.PI/180.0/32768.0)
+    }
+}
+
+priv fn integrate_record(fd: std.os.Fd, imu: Record, clock: MotionClock, mut exposures: [Exposure])
+needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let samples = imu.size/20
+    require(imu.size%20 == 0 && samples >= 2 && samples.to_f64() <= (exposures[exposures.len()-1].time+2.0)*2000.0,
+            "Invalid X5 sample count")?
+    let first = imu_sample(std.sys.Fs.read_exact_at(fd,imu.offset,20)?,0,clock)?
+    require(first.time <= exposures[0].time, "X5 IMU begins after first exposure")?
+    let state = Integrator { previous:first }
+    let buffer = std.bytes.Bytes.new()
+    let index: u64 = 1
+    while index < samples {
+        let n = std.num.min(samples-index,32768u64)
+        buffer.clear()
+        require(std.sys.Fs.read_at(fd,imu.offset+index*20,n*20,mut buffer)? == n*20, "Truncated X5 IMU record")?
+        for i in 0..n {
+            advance(mut state,mut exposures,imu_sample(buffer,i*20,clock)?)?
+        }
+        index += n
+        state.orientation = project_rotation(state.orientation)
+    }
+    require(state.reached == exposures.len(), "X5 IMU ends before last exposure")?
+    accumulate_moments(mut exposures)
+}
+
+/// Count is the number of original display frames, before any selection.
+pub fn read_motion(path: str, count: u64) -> Motion needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(count >= 2 && count <= 1000000, "Invalid X5 video frame count")?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    require(info.kind == .File, "Expected a regular X5 file")?
+    let records = directory(fd,info.len)?
+    let clock = motion_clock(metadata_from_directory(fd,records)?)?
+    let .Some(imu) = records.lookup(3) else { fail Invalid { message:"Missing raw X5 IMU record" } }
+    let .Some(shutter) = records.lookup(4) else { fail Invalid { message:"Missing X5 exposure record" } }
+    require(imu.format == 0 && shutter.format == 0, "Unsupported X5 motion record format")?
+    require(shutter.size%16 == 0 && shutter.size/16 >= count && shutter.size/16 <= count+64,
+            "X5 exposure count differs from video")?
+    let exposures = exposure_times(std.sys.Fs.read_exact_at(fd,shutter.offset,shutter.size)?,clock,count)?
+    integrate_record(fd,imu,clock,mut exposures)?
+    require(std.sys.Fs.stat_fd(fd)? == info && std.sys.Fs.stat(path)? == info, "X5 recording changed during motion import")?
+    Motion { exposures:move exposures, samples:imu.size/20, fps:clock.fps, delay_s:clock.delay_s }
+}

@@ -1,0 +1,216 @@
+namespace spatial.viewport
+
+/// Orthographic orbit camera. Pan and all pointer arguments are logical units
+/// with the origin at the top left and y down. Display axes are right, down and
+/// forward, so a smaller depth is nearer. Basis rows map world to display axes.
+@derive(Copy)
+pub struct Orbit {
+    pub yaw: f64, pub pitch: f64, pub pan_x: f64, pub pan_y: f64, pub zoom: f64
+    basis: spatial.geometry.M3, pivot: spatial.geometry.V3
+    center: spatial.geometry.V3, grid: spatial.geometry.V3
+    span: f64, wide: f64, high: f64, home: f64
+    grounded: bool, walls: bool
+}
+
+@derive(Copy)
+pub struct Screen { pub x: f64, pub y: f64, pub depth: f64 }
+
+const HALF_PI: f64 = 1.5707963267948966
+const HOME_PITCH: f64 = 0.58
+const SAMPLES: u64 = 32000
+
+@derive(Copy)
+struct Range { lo: f64, hi: f64 }
+fn Range.size(r: Range) -> f64 { r.hi-r.lo }
+fn Range.mid(r: Range) -> f64 { (r.lo+r.hi)/2.0 }
+fn Range.include(r: Range, d: f64) -> Range {
+    if !d.is_finite() { return r }
+    Range { lo:std.num.min(r.lo,d), hi:std.num.max(r.hi,d) }
+}
+fn Range.none() -> Range { Range { lo:std.f64.from_bits(std.f64.INF), hi:0.0-std.f64.from_bits(std.f64.INF) } }
+
+@derive(Copy)
+struct Extent { near: Range, all: Range }
+
+pub fn position(p: spatial.inspection.Point) -> spatial.geometry.V3 {
+    spatial.geometry.v(p.x.to_f64(),p.y.to_f64(),p.z.to_f64())
+}
+
+// Quantiles come from an even sample. The full range includes every finite point.
+fn extent(pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera], axis: spatial.geometry.V3) -> Extent {
+    let path = Range.none()
+    for c in cams { if c.registered { path = path.include(c.pose.center().dot(axis)) } }
+    let step = (pts.len()+SAMPLES-1)/SAMPLES
+    let sample: Vec<f64> = Vec.with_capacity<f64>(SAMPLES)
+    let full = path
+    let next: u64 = 0
+    for i in 0..pts.len() {
+        let d = position(pts[i]).dot(axis)
+        if i == next {
+            next += step
+            if d.is_finite() { sample.push(d) }
+        }
+        full = full.include(d)
+    }
+    if full.lo > full.hi {
+        let unit = Range { lo:-1.0, hi:1.0 }
+        return Extent { near:unit, all:unit }
+    }
+    if sample.is_empty() { return Extent { near:full, all:full } }
+    std.slice.sort_f64(mut sample.view_of_mut())
+    let trim = sample.len()/100
+    let lo = sample[trim]
+    let hi = sample[sample.len()-1-trim]
+    let margin = (hi-lo)*0.095
+    let near = Range {
+        lo:std.num.min(std.num.max(full.lo,lo-margin),path.lo)
+        hi:std.num.max(std.num.min(full.hi,hi+margin),path.hi)
+    }
+    Extent { near, all:full }
+}
+
+fn Orbit.axes(o: Orbit) -> spatial.geometry.M3 {
+    let cy = o.yaw.cos()
+    let sy = o.yaw.sin()
+    let cp = o.pitch.cos()
+    let sp = o.pitch.sin()
+    let turn = spatial.geometry.M3 {
+        x:spatial.geometry.v(cy,0.0,sy)
+        y:spatial.geometry.v(sp*sy,cp,0.0-sp*cy)
+        z:spatial.geometry.v(0.0-cp*sy,sp,cp*cy)
+    }
+    turn.mul(o.basis)
+}
+
+// Fit projected extents, so a few distant points do not shrink the scene.
+fn Orbit.fit(o: Orbit, pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera], all: bool) -> Orbit {
+    let axes = o.axes()
+    let across = extent(pts,cams,axes.x)
+    let along = extent(pts,cams,axes.y)
+    let x = if all { across.all } else { across.near }
+    let y = if all { along.all } else { along.near }
+    let small = o.span*1e-9
+    let pivot = o.center.add(axes.x.scale(x.mid()-o.center.dot(axes.x))).add(axes.y.scale(y.mid()-o.center.dot(axes.y)))
+    Orbit { pivot, wide:if x.size() > small { x.size() } else { o.span },
+            high:if y.size() > small { y.size() } else { o.span }, zoom:1.0, pan_x:0.0, pan_y:0.0, ..o }
+}
+
+// Ground rows are right, forward, up. Without a floor, use the middle camera.
+fn display_axes(cams: [spatial.inspection.Camera], ground: Option<spatial.inspection.Ground>) -> spatial.geometry.M3 {
+    if ground is .Some(g) { return spatial.geometry.M3 { x:g.axes.x, y:g.axes.z.scale(-1.0), z:g.axes.y } }
+    let count: u64 = 0
+    for c in cams { if c.registered { count += 1 } }
+    let seen: u64 = 0
+    for c in cams {
+        if !c.registered { continue }
+        if seen == count/2 { return c.pose.r }
+        seen += 1
+    }
+    spatial.geometry.identity()
+}
+
+/// Initial view. `all` includes every outlier, otherwise frame the path and
+/// nearby structure. This scans the points, so call it for resets, not redraws.
+pub fn frame(pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera],
+             ground: Option<spatial.inspection.Ground>, all: bool) -> Orbit {
+    let basis = display_axes(cams,ground)
+    let world = basis.transpose()
+    // The central box uses the quantiles without the margin of the projected fit.
+    let x = extent(pts,cams,basis.x).near
+    let y = extent(pts,cams,basis.y).near
+    let z = extent(pts,cams,basis.z).near
+    let widest = std.num.max(x.size(),std.num.max(y.size(),z.size()))
+    let span: f64 = if widest > 0.0 && widest.is_finite() { widest } else { 1.0 }
+    let center = world.apply(spatial.geometry.v(x.mid(),y.mid(),z.mid()))
+    let xx: f64 = 0.0
+    let xz: f64 = 0.0
+    let zz: f64 = 0.0
+    for c in cams {
+        if !c.registered { continue }
+        let p = basis.apply(c.pose.center().sub(center))
+        xx += p.x*p.x
+        xz += p.x*p.z
+        zz += p.z*p.z
+    }
+    let home = (2.0*xz).atan2(xx-zz)/2.0+0.28
+    let grid = world.apply(spatial.geometry.v(x.mid(),y.hi,z.mid()))
+    let walls = false
+    if ground is .Some(g) { grid = g.origin; walls = g.walls }
+    let o = Orbit {
+        yaw:home, pitch:HOME_PITCH, pan_x:0.0, pan_y:0.0, zoom:1.0
+        basis, pivot:center, center, grid, span, wide:span, high:span, home
+        grounded:ground.is_some(), walls
+    }
+    o.fit(pts,cams,all)
+}
+
+/// Floor plan of the path and nearby structure, squared to detected walls.
+pub fn top(o: Orbit, pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera]) -> Orbit {
+    let yaw = if o.walls { (o.home/HALF_PI).round()*HALF_PI } else { o.home }
+    Orbit { yaw, pitch:HALF_PI, ..o }.fit(pts,cams,false)
+}
+
+/// The near side of the cloud follows the pointer along both screen axes.
+pub fn orbit(o: Orbit, dx: f64, dy: f64) -> Orbit {
+    if !(dx.is_finite() && dy.is_finite()) { return o }
+    Orbit { yaw:o.yaw-dx*0.005, pitch:std.num.clamp(o.pitch+dy*0.005,-1.56,1.56), ..o }
+}
+
+pub fn pan(o: Orbit, dx: f64, dy: f64) -> Orbit {
+    if !(dx.is_finite() && dy.is_finite()) { return o }
+    Orbit { pan_x:o.pan_x+dx, pan_y:o.pan_y+dy, ..o }
+}
+
+/// Scale by `factor` while the scene under the logical position (x, y) stays put.
+pub fn zoom(o: Orbit, factor: f64, x: f64, y: f64, width: f64, height: f64) -> Orbit {
+    if !(factor > 0.0 && factor.is_finite() && x.is_finite() && y.is_finite()) { return o }
+    let next = std.num.clamp(o.zoom*factor,0.2,20.0)
+    let keep = 1.0-next/o.zoom
+    Orbit { pan_x:o.pan_x+(x-width/2.0-o.pan_x)*keep, pan_y:o.pan_y+(y-height/2.0-10.0-o.pan_y)*keep, zoom:next, ..o }
+}
+
+/// Orbit around a world position and bring it to the middle of the view.
+pub fn focus(o: Orbit, point: spatial.geometry.V3) -> Orbit {
+    if !point.finite() { return o }
+    Orbit { pivot:point, pan_x:0.0, pan_y:0.0, ..o }
+}
+
+/// World to continuous screen coordinates, at `ratio` raster pixels per unit.
+/// Rows are already scaled. The depth stays in world units from the pivot.
+struct View {
+    right: spatial.geometry.V3, down: spatial.geometry.V3, forward: spatial.geometry.V3
+    pivot: spatial.geometry.V3, x: f64, y: f64
+}
+
+fn Orbit.view(o: Orbit, width: f64, height: f64, ratio: f64) -> View {
+    let axes = o.axes()
+    let fit = std.num.min(std.num.max(20.0,width-24.0)/o.wide,std.num.max(20.0,height-98.0)/o.high)
+    let scale = 0.9*o.zoom*fit*ratio
+    View { right:axes.x.scale(scale), down:axes.y.scale(scale), forward:axes.z, pivot:o.pivot,
+           x:(width/2.0+o.pan_x)*ratio, y:(height/2.0+10.0+o.pan_y)*ratio }
+}
+
+fn View.apply(a: View, world: spatial.geometry.V3) -> Screen {
+    let p = world.sub(a.pivot)
+    Screen { x:a.x+a.right.dot(p), y:a.y+a.down.dot(p), depth:a.forward.dot(p) }
+}
+
+/// Logical screen position of a world point, for native labels.
+pub fn Orbit.project(o: Orbit, p: spatial.geometry.V3, width: f64, height: f64) -> Screen {
+    o.view(width,height,1.0).apply(p)
+}
+
+/// Registered frame whose center is nearest the cursor, regardless of occlusion.
+pub fn pick_camera(o: Orbit, cams: [spatial.inspection.Camera], width: f64, height: f64,
+                   x: f64, y: f64, radius: f64) -> Option<u64> {
+    let view = o.view(width,height,1.0)
+    let found: Option<u64> = .None
+    let best = radius*radius
+    for i in 0..cams.len() {
+        if !cams[i].registered { continue }
+        let p = view.apply(cams[i].pose.center())
+        let d = (p.x-x)*(p.x-x)+(p.y-y)*(p.y-y)
+        if d < best { best = d; found = .Some(i) }
+    }
+    found
+}

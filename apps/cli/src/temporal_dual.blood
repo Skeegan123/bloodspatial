@@ -1,0 +1,109 @@
+namespace bsfm
+
+// Dense offsets are local to the preview. The extraction slice refers
+// to the original grid even if joint decoding is disabled mid-flight.
+priv struct TemporalSlot {
+    first: u64, end: u64, start: u64, next: u64, seek: bool, dir: str
+}
+
+// Common X5 sync intervals divide 360 frames. Move the first boundary
+// past the decoder's 200 ms seek margin. Only the split changes. Always
+// validate both stream clocks, including irregular and edited timelines.
+priv fn temporal_end(stream: spatial.x5.Stream, first: u64, total: u64) -> u64 {
+    if total-first <= TEMPORAL_BATCH { return total }
+    let end = first+360
+    if first == 0 {
+        let sync = x5_seconds(stream,end)
+        while end < TEMPORAL_BATCH && x5_seconds(stream,end)-sync < 0.200001 { end += 1 }
+    }
+    end
+}
+
+priv fn temporal_slot(rec: spatial.storage.Recording, all: [u64], grid: [u64], scratch: str,
+                      first: u64, start: u64, joint: bool) -> TemporalSlot {
+    let end = if all[0] == 0 { temporal_end(rec.streams[0],first,all.len) }
+              else { std.num.min(first+TEMPORAL_BATCH,all.len) }
+    let next = start
+    if joint {
+        while next < grid.len && grid[next] <= all[end-1] { next += 1 }
+    }
+    let seek = all[first] > 0 && x5_seekable(rec,all[first..end])
+    TemporalSlot { first,end,start,next,seek,dir:"$scratch/$first" }
+}
+
+priv fn temporal_separate(mut plan: Selection) {
+    plan.single_decode = false
+    plan.decode_fallback = "combined decode failed, separate color extraction"
+}
+
+// A successful decoder can still omit a PNG. Keep the two verified
+// grayscale streams and stop staging color, including from later children
+// already launched by the time the error was discovered.
+priv fn temporal_accept(mut plan: Selection, rec: spatial.storage.Recording, ids: [u64], frames: [u64],
+                        dir: str, seek: bool, stage: str, side: u64)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(gray) = temporal_gray(rec,ids,dir,seek)? else { return false }
+    if plan.single_decode && !frames.is_empty() && !x5_collect(rec,frames,seek,"$dir/grid",stage,side,.Some(gray))? {
+        temporal_separate(mut plan)
+    }
+    true
+}
+
+priv fn temporal_retry_gray(rec: spatial.storage.Recording, opts: X5Options, flag: str, ids: [u64], dir: str, seek: bool)
+    -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(dir)?
+    let retry = temporal_decode(rec,opts,flag,ids,dir,seek,[])?
+    retry.wait()? == .Code(0) && temporal_gray(rec,ids,dir,seek)?.is_some()
+}
+
+priv fn temporal_complete(mut plan: Selection, rec: spatial.storage.Recording, run: WalkRun, flag: str, all: [u64],
+                          stage: str, slot: TemporalSlot, status: std.sys.Exit)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let ids = all[slot.first..slot.end]
+    let frames = run.report.selected[slot.start..slot.next]
+    if status == .Code(0) && temporal_accept(mut plan,rec,ids,frames,slot.dir,slot.seek,stage,run.opts.size)? { return }
+    // Retry a failed joint command with the same seek and no PNG branch.
+    // At most one retry needs to decode from the display origin.
+    if !frames.is_empty() {
+        temporal_separate(mut plan)
+        if slot.seek && temporal_retry_gray(rec,run.opts,flag,ids,slot.dir,true)? { return }
+    }
+    if slot.seek && plan.decode_fallback.is_empty() { plan.decode_fallback = "decoder retry by display index" }
+    x5_require((slot.seek || !frames.is_empty()) && temporal_retry_gray(rec,run.opts,flag,ids,slot.dir,false)?,
+               "Invalid preview display times")?
+}
+
+// The oldest decoder owns the next input to tracking. Do not launch a
+// third batch until its directory has been consumed and removed. decode_s
+// counts the union of outstanding intervals, including overlapping tracking
+// exactly once and excluding tracking after the last child has finished.
+priv fn temporal_dual(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                      run: WalkRun, flag: str, all: [u64], stage: str, scratch: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let grid = run.report.selected
+    let decode = std.perf.now_ns()
+    let slot = temporal_slot(rec,all,grid,scratch,0,0,plan.single_decode)
+    let pending = temporal_decode(rec,run.opts,flag,all[slot.first..slot.end],slot.dir,slot.seek,grid[slot.start..slot.next])?
+    {
+        errdefer pending.abort()
+        while slot.end < all.len {
+            let next = temporal_slot(rec,all,grid,scratch,slot.end,slot.next,plan.single_decode)
+            let child = temporal_decode(rec,run.opts,flag,all[next.first..next.end],next.dir,next.seek,grid[next.start..next.next])?
+            // Before replacement the error guard owns the first child.
+            // After replacement it owns the second, while wait consumes the first.
+            let oldest = std.mem.replace(mut pending,move child)
+            let result = oldest.wait()?
+            temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
+            plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(next.end-slot.first)*plan.side*plan.side)
+            temporal_track(mut tracking,mut time,mut plan,rec,grid,all[slot.first..slot.end],slot.dir,all.len)?
+            std.sys.Fs.remove_tree(slot.dir)?
+            slot = move next
+        }
+    }
+    let result = pending.wait()?
+    temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
+    plan.decode_s += seconds(decode)
+    x5_require(!plan.single_decode || slot.next == grid.len(),"Incomplete candidate images")?
+    temporal_track(mut tracking,mut time,mut plan,rec,grid,all[slot.first..slot.end],slot.dir,all.len)?
+}

@@ -1,0 +1,132 @@
+namespace bsfm
+
+priv const SPATIAL_USAGE: str = "Usage: bsfm spatial COMMAND PROJECT [options]\n  init PROJECT RIG IMAGES [--video INSV] [--run DIR] [--cache-mib N]\n  insert PROJECT RIG IMAGES [--video INSV]\n  localize PROJECT\n  history PROJECT\n  info PROJECT [--frame N]\n  track PROJECT INDEX\n  poses PROJECT\n  verify PROJECT [--offline]\n  mask PROJECT --frame N --lens N (--png PATH | --exclude X Y W H)\n  solve PROJECT [--backend cpu|metal|vulkan|auto] [--window N] [--threads N]\n                [--detector default|standard|adaptive|detail] [--fresh] [--binary PATH]\n                [--loops] [--all-sections] [--windows-from REJECTED.json] [--imu auto|off|require]\n  export PROJECT OUTPUT [--align-floor]\n  clear-cache PROJECT\nUse --revision N except for init, localize, history and clear-cache. Frames start at 1, lenses and tracks at 0."
+
+priv struct SpatialArgs {
+    action: str, paths: Vec<str> = [], flags: Map<str,str>, rect: Option<spatial.storage.Brush> = .None
+}
+
+priv fn spatial_number(text: str) -> u64 fails { spatial.storage.Invalid } {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail spatial.storage.Invalid { message:"Expected an unsigned integer, got $text" },
+        std.Overflow { .. } => fail spatial.storage.Invalid { message:"Integer out of range" },
+    }
+}
+
+priv fn spatial_args(args: [str]) -> SpatialArgs fails { spatial.storage.Invalid } {
+    spatial.storage.require(args.len() >= 2,SPATIAL_USAGE)?
+    let parsed = SpatialArgs { action:args[0].clone(), flags:Map.new<str,str>() }
+    let i = 1u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if !key.starts_with("--") { parsed.paths.push(key.clone()); continue }
+        spatial.storage.require(!parsed.flags.contains(key),"Duplicate option $key")?
+        if key == "--loops" || key == "--all-sections" || key == "--offline" || key == "--fresh" || key == "--align-floor" {
+            parsed.flags.insert(key.clone(),"true")
+        } else if key == "--exclude" {
+            spatial.storage.require(i+4 <= args.len() && parsed.rect.is_none(),"Expected --exclude X Y WIDTH HEIGHT")?
+            parsed.rect = .Some(.Exclude { x:spatial_number(args[i])?,y:spatial_number(args[i+1])?,
+                                        width:spatial_number(args[i+2])?,height:spatial_number(args[i+3])? })
+            i += 4
+        } else {
+            spatial.storage.require(i < args.len() && !args[i].is_empty() && !args[i].starts_with("--"),"Missing value for $key")?
+            parsed.flags.insert(key.clone(),args[i].clone())
+            i += 1
+        }
+    }
+    let n: u64 = if parsed.action == "init" || parsed.action == "insert" { 3 }
+                 else if parsed.action == "track" || parsed.action == "export" { 2 } else { 1 }
+    spatial.storage.require(parsed.paths.len() == n && (parsed.action == "mask" || parsed.rect.is_none()),SPATIAL_USAGE)?
+    move parsed
+}
+
+priv fn spatial_optional(mut flags: Map<str,str>, key: str) -> Option<u64> fails { spatial.storage.Invalid } {
+    if flags.remove(key) is .Some(value) { return .Some(spatial_number(value)?) }
+    .None
+}
+
+priv fn spatial_operation(mut a: SpatialArgs) -> spatial.storage.Operation
+    needs { std.os.Libc } fails { spatial.storage.Invalid } {
+    let name = a.action
+    if name == "localize" { return .Localize }
+    if name == "history" { return .History }
+    if name == "clear-cache" { return .ClearCache }
+    if name == "verify" { return .Verify(a.flags.remove("--offline").is_some()) }
+    if name == "info" { return .Info(spatial_optional(mut a.flags,"--frame")?) }
+    if name == "track" { return .Track(spatial_number(a.paths[1])?) }
+    if name == "poses" { return .Poses }
+    if name == "export" { return .Export { output:a.paths[1].clone(),align:a.flags.remove("--align-floor").is_some() } }
+    if name == "insert" {
+        return .Insert(spatial.storage.Prepared { rig:a.paths[1].clone(), images:a.paths[2].clone(),
+                                                  video:a.flags.take_or_default("--video") })
+    }
+    if name == "mask" {
+        let frame = spatial_number(a.flags.take_or_default("--frame"))?
+        let lens = spatial_number(a.flags.take_or_default("--lens"))?
+        if a.rect is .Some(rect) { return .Mask { frame,lens,brush:rect.clone() } }
+        let .Some(path) = a.flags.remove("--png") else {
+            fail spatial.storage.Invalid { message:"Expected --exclude or --png" }
+        }
+        return .Mask { frame,lens,brush:.Png(move path) }
+    }
+    if name == "solve" {
+        let bin = a.flags.remove("--binary") ?? (std.os.self_path() ?? "")
+        let maximum = std.num.min(64u64,std.os.cpu_count())
+        let threads = spatial_optional(mut a.flags,"--threads")? ?? std.num.min(maximum,8u64)
+        spatial.storage.require(threads >= 1 && threads <= maximum,"Expected 1 to $maximum threads")?
+        return .Solve(spatial.storage.SolveOptions { binary:move bin, threads,
+            detector:a.flags.take_or("--detector","default"), backend:a.flags.take_or("--backend","cpu"),
+            window:spatial_optional(mut a.flags,"--window")? ?? 5, fresh:a.flags.remove("--fresh").is_some() })
+    }
+    fail spatial.storage.Invalid { message:SPATIAL_USAGE }
+}
+
+priv fn spatial_command(args: [str]) -> str
+    needs { std.os.Libc, std.tasks.Tasks, blas.cblas.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if args.is_empty() || args[0] == "--help" || (args.len() == 2 && args[1] == "--help") {
+        return SPATIAL_USAGE
+    }
+    let a = spatial_args(args)?
+    if a.action == "init" {
+        let src = spatial.storage.Prepared { rig:a.paths[1].clone(), images:a.paths[2].clone(),
+                                            video:a.flags.take_or_default("--video") }
+        let run = a.flags.take_or_default("--run")
+        let budget = spatial_optional(mut a.flags,"--cache-mib")? ?? 512
+        spatial.storage.require(a.flags.is_empty(),SPATIAL_USAGE)?
+        return spatial.storage.initialize(a.paths[0],src,run,budget)?
+    }
+    let selected: Option<u64> = if a.action == "localize" || a.action == "history" || a.action == "clear-cache" { .None }
+                   else { spatial_optional(mut a.flags,"--revision")? }
+    let action = spatial_operation(mut a)?
+    if action is .Solve(o) {
+        let flags = PreparedOptions { loops:a.flags.remove("--loops").is_some(),
+            all:a.flags.remove("--all-sections").is_some(),previous:a.flags.take_or_default("--windows-from"),
+            imu:a.flags.take_or("--imu","auto") }
+        spatial.storage.require(a.flags.is_empty(),SPATIAL_USAGE)?
+        return run_prepared(a.paths[0],selected,o,flags)?
+    }
+    spatial.storage.require(a.flags.is_empty(),SPATIAL_USAGE)?
+    spatial.storage.operate(a.paths[0],selected,action)?
+}
+
+priv fn run_spatial(args: [str]) -> u8
+    needs { std.os.Libc, std.tasks.Tasks, blas.cblas.Sys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    try {
+        let result = spatial_command(args)?
+        std.sys.Stdio.write_out("$result\n")?
+        0u8
+    } catch {
+        spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.json.Bad { at, field, expected, .. } => {
+            let where = field ?? "value"
+            std.sys.Stdio.eprintln("Invalid project JSON at byte $at in $where. Expected $expected.")
+            2
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("Could not access $path ($kind).")
+            1
+        },
+    }
+}

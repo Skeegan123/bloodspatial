@@ -1,0 +1,227 @@
+namespace spatial.adjust
+
+@derive(Copy,std.Json)
+pub struct SensorReturn {
+    pub center_over_span: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub loss: f64 = 0.0
+}
+
+/// Diagnostics are populated in gate order. A rejected fit retains the
+/// original poses and leaves metrics beyond its failed gate at defaults.
+@derive(std.Json)
+pub struct SensorReport {
+    pub accepted: bool = false
+    pub reason: str = ""
+    pub keyframes: u64 = 0
+    pub gyro_p95_deg: f64 = 0.0
+    pub excitation: f64 = 0.0
+    pub initial_scale: f64 = 0.0
+    pub gravity_norm: f64 = 0.0
+    pub initial_force_median: f64 = 0.0
+    pub returns_before: Vec<SensorReturn> = []
+    pub sampled_tracks: u64 = 0
+    pub triangulated: u64 = 0
+    pub covered: u64 = 0
+    pub landmarks: u64 = 0
+    pub observations: u64 = 0
+    pub held_out: u64 = 0
+    pub initial_cost: f64 = 0.0
+    pub steps: Vec<f64> = []
+    pub pivot_fallbacks: u64 = 0
+    pub peak_fill: u64 = 0
+    pub max_residual: f64 = 0.0
+    pub validation_before_deg: f64 = 0.0
+    pub validation_after_deg: f64 = 0.0
+    pub validation_rejected: u64 = 0
+    pub scale: f64 = 0.0
+    pub scale_range: Vec<f64> = []
+    pub max_step_m: f64 = 0.0
+    pub max_turn_deg: f64 = 0.0
+    pub final_force_median: f64 = 0.0
+    pub final_gyro_p95_deg: f64 = 0.0
+    pub returns_after: Vec<SensorReturn> = []
+}
+
+priv struct SensorFailure { reason: str }
+
+priv struct SensorState {
+    frames: Vec<RigFrame>
+    gravity: spatial.geometry.V3
+    scale: f64
+    points: Vec<spatial.geometry.V3> = []
+}
+
+priv struct SensorForce {
+    slots: [u64; 3]
+    coeff: [f64; 3]
+    force: spatial.geometry.V3
+}
+
+priv struct SensorPair {
+    a: u64, b: u64
+    shift: spatial.geometry.V3
+    relative: spatial.geometry.M3
+}
+
+priv struct SensorLoop {
+    pairs: Vec<SensorPair>
+    sigma: f64
+    span: f64
+}
+
+priv struct SensorFactors {
+    initial: SensorState
+    gyro: Vec<spatial.geometry.M3>
+    forces: Vec<SensorForce>
+    lever: spatial.geometry.V3
+    loops: Vec<SensorLoop> = []
+}
+
+priv const SENSOR_RAD: f64 = std.f64.PI/180.0
+
+/// Joint fit of world-to-rig poses and sampled three-view landmarks.
+/// Internal q is rig-to-world, c is in world units, scale in metres per
+/// unit, time in seconds, lever in rig metres and specific force in m/s².
+pub fn sensor(poses: [spatial.geometry.Pose], rows: Measurements,
+              motion: Motion) -> (Vec<spatial.geometry.Pose>, SensorReport) {
+    let report = SensorReport {}
+    let result = sensor_fit(poses,rows,motion,mut report) catch {
+        SensorFailure { reason } => {
+            report.reason = move reason
+            let original = [pose for pose in poses]
+            return (move original,move report)
+        }
+    }
+    report.accepted = true
+    (move result,move report)
+}
+
+priv fn sensor_require(ok: bool, message: str) fails { SensorFailure } {
+    if !ok { fail SensorFailure { reason:message.clone() } }
+}
+
+priv fn sensor_turn(a: RigFrame, b: RigFrame, relative: spatial.geometry.M3) -> spatial.geometry.V3 {
+    spatial.geometry.log_rotation(b.q.mul(relative).mul(a.q.transpose()))
+}
+
+priv fn sensor_prepare(poses: [spatial.geometry.Pose], m: Motion,
+                       mut report: SensorReport) -> SensorFactors fails { SensorFailure } {
+    let n = poses.len()
+    let k = m.keyframes.len()
+    sensor_require(valid_poses(poses) && m.rotations.len() == n,"Invalid rotation")?
+    let timing = "Invalid or insufficient keyframe timing"
+    sensor_require(m.times.len() == n && k >= 12 && k <= n,timing)?
+    for i in 0..n {
+        sensor_require(m.times[i].is_finite() && (i == 0 || m.times[i] > m.times[i-1]),timing)?
+        sensor_require(spatial.geometry.valid_rotation(m.rotations[i]),"Invalid rotation")?
+    }
+    for i in 0..k {
+        sensor_require(m.keyframes[i] < n && (i == 0 || m.keyframes[i] > m.keyframes[i-1]),timing)?
+    }
+    let force_error = "Invalid force or lever arm"
+    sensor_require(m.key_forces.len() == k-2 && m.lever.norm() < 0.3,force_error)?
+    for force in m.key_forces { sensor_require(force.finite(),force_error)? }
+    let frames = rig_frames(poses)
+    let gyro = Vec.with_capacity<spatial.geometry.M3>(n-1)
+    let errors = Vec.with_capacity<f64>(n-1)
+    let worst = 0.0f64
+    for i in 1..n {
+        let rotation = m.rotations[i].mul(m.rotations[i-1].transpose())
+        gyro.push(rotation)
+        let angle = sensor_turn(frames[i-1],frames[i],rotation).norm()/SENSOR_RAD
+        worst = worst.max(angle)
+        errors.push(angle)
+    }
+    report.keyframes = k
+    report.gyro_p95_deg = percentile(errors,0.95)
+    sensor_require(report.gyro_p95_deg < 1.0 && worst < 8.0,"Gyro and visual increments disagree")?
+
+    // Adjacent differences of mean velocities match the triangular time
+    // kernel used to integrate specific force between keyframes.
+    let forces = Vec.with_capacity<SensorForce>(k-2)
+    let acc = Vec.with_capacity<spatial.geometry.V3>(k-2)
+    let measured = Vec.with_capacity<spatial.geometry.V3>(k-2)
+    for i in 0..(k-2) {
+        let slots: [u64; 3] = [m.keyframes[i],m.keyframes[i+1],m.keyframes[i+2]]
+        let dt = m.times[slots[1]]-m.times[slots[0]]
+        let next = m.times[slots[2]]-m.times[slots[1]]
+        sensor_require(dt > 0.1 && dt < 2.0 && next > 0.1 && next < 2.0,"Unsupported inertial cadence")?
+        let u = 1.0/dt
+        let v = 1.0/next
+        let sum = dt+next
+        let coeff: [f64; 3] = [2.0*u/sum,-2.0*(u+v)/sum,2.0*v/sum]
+        let f = SensorForce { slots,coeff,force:m.key_forces[i] }
+        let (a,arm,effect) = sensor_acceleration(frames,f,m.lever)
+        acc.push(a)
+        forces.push(move f)
+        measured.push(effect.sub(arm))
+    }
+    let .Some(fit) = metric_fit(acc,measured,5,1e-6) else {
+        fail SensorFailure { reason:"Scale unobservable at constant velocity" }
+    }
+    report.excitation = fit.excitation.sqrt()*fit.scale
+    report.initial_scale = fit.scale
+    report.gravity_norm = fit.gravity.norm()
+    report.initial_force_median = fit.median_error
+    sensor_require(fit.scale > 0.25 && fit.scale < 4.0 && report.gravity_norm > 9.2 && report.gravity_norm < 10.4
+                   && report.excitation > 0.18 && fit.median_error < (0.8*report.excitation).min(0.55),
+                   "Weak excitation or inconsistent sensor scale")?
+    let initial = SensorState { frames:move frames,gravity:fit.gravity,scale:fit.scale }
+    let factors = SensorFactors { initial:move initial,gyro:move gyro,forces:move forces,lever:m.lever }
+    for visit in m.returns { factors.loops.push(sensor_visit(poses,visit)?) }
+    let eval = sensor_assembly(0)
+    for visit in factors.loops {
+        report.returns_before.push(sensor_loop(factors.initial.frames,visit,mut eval))
+    }
+    for stats in report.returns_before {
+        sensor_require(stats.center_over_span <= 0.10 && stats.angle_deg <= 10.0,
+                       "Loop disagrees with input trajectory")?
+    }
+    move factors
+}
+
+// Estimate scale from motion within each visit independently. The shift
+// between visits is measured in the first rig, including any separation.
+priv fn sensor_visit(poses: [spatial.geometry.Pose], visit: Visit) -> SensorLoop fails { SensorFailure } {
+    let n = visit.views.len()
+    let width = n/2
+    let invalid = "Invalid loop cameras"
+    sensor_require(n == 2*width && width >= 4 && width <= 128 && visit.slots.len() == n
+                   && valid_poses(visit.views),invalid)?
+    for i in 0..n {
+        sensor_require(visit.slots[i] < poses.len() && (i == 0 || visit.slots[i] > visit.slots[i-1]),invalid)?
+    }
+    let scales: [f64; 2] = [0.0; 2]
+    let extent = std.f64.INFINITY
+    let x = [p.center() for p in visit.views]
+    for part in 0..2u64 {
+        let begin = part*width
+        let end = begin+width
+        let base = [poses[visit.slots[i]] for i in begin..end]
+        let .Some(size) = span(x[begin..end]) else { fail SensorFailure { reason:"No translation to constrain scale" } }
+        let .Some(fit) = fit_similarity(base,visit.views[begin..end]) else { fail SensorFailure { reason:"No shared baseline" } }
+        scales[part] = fit.scale
+        extent = extent.min(size)
+    }
+    sensor_require(scales[0].max(scales[1]) <= 1.35*scales[0].min(scales[1]),"Disagreeing loop scales")?
+    let scale = (scales[0]*scales[1]).sqrt()
+    let pairs = Vec.with_capacity<SensorPair>(width)
+    for i in 0..width {
+        let j = width+i
+        let shift = visit.views[i].r.apply(x[j].sub(x[i])).scale(scale)
+        let relative = visit.views[j].r.mul(visit.views[i].r.transpose())
+        pairs.push(SensorPair { a:visit.slots[i],b:visit.slots[j],shift,relative })
+    }
+    let start = visit.slots[0]
+    let last = visit.slots[n-1]
+    let count = std.num.min(256u64,last-start+1)
+    let stride = (last-start).to_f64()/(count-1).to_f64()
+    let path = Vec.with_capacity<spatial.geometry.V3>(count)
+    for i in 0..count {
+        let slot = if i+1 == count { last } else { (start.to_f64()+stride*i.to_f64()).to_u64() }
+        path.push(poses[slot].center())
+    }
+    let .Some(length) = span(path) else { fail SensorFailure { reason:"No translation to constrain scale" } }
+    SensorLoop { pairs:move pairs,sigma:0.01*scale*extent,span:length }
+}

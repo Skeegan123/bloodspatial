@@ -1,0 +1,91 @@
+namespace bsfm
+
+// Paths are also the provenance inputs, in binary, model, detector and
+// vocabulary order. Never pass a model name that could trigger a download.
+priv fn sam_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let app = "/Applications/Spirula Studio.app/Contents/MacOS/spirula"
+    let cli = std.sys.Env.var("BSFM_SPIRULA") ?? (std.sys.which("spirula",.BinaryOnly) ?? app)
+    let .Some(binary) = std.sys.which(cli,.BinaryOnly) else {
+        fail spatial.storage.Invalid { message:"Set BSFM_SPIRULA to an installed Spirula executable" }
+    }
+    let home = std.sys.home_dir() ?? ""
+    let root = std.sys.Env.var("BSFM_SAM_MODELS") ?? "~/.cache/spirula-studio/models"
+    spatial.storage.require(!root.is_empty() && (!root.starts_with("~/") || !home.is_empty()),
+                            "Set BSFM_SAM_MODELS to a local model directory")?
+    let dir = std.sys.Fs.resolve(if root.starts_with("~/") { "$home/${root[2..root.len()]}" } else { root.clone() })?
+    let paths: Vec<str> = [std.sys.Fs.resolve(binary)?]
+    for name in ["sam2.1_hiera_base_plus_f16.ggml","grounding-dino-base.safetensors","bert-base-uncased-vocab.txt"] {
+        let path = "$dir/$name"
+        spatial.storage.require(std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .File &&
+                                std.sys.Fs.stat(path)?.len > 0, "Missing local SAM file $name. Check BSFM_SAM_MODELS")?
+        paths.push(move path)
+    }
+    move paths
+}
+
+priv fn sam_name(i: u64, input: bool) -> str {
+    let name = if input { "" } else { "frame_" }
+    std.text.push_u64_pad_start(mut name,i,if input { 6 } else { 5 },std.text.Char('0'))
+    name.push(".png")
+    move name
+}
+
+// A full set of output indices alone cannot identify reordered inputs.
+// Match Spirula's reported index and staged filename for every frame.
+priv fn sam_order(log: str, count: u64) -> bool {
+    let next = 0u64
+    for line in log.lines() {
+        if !line.starts_with("frame ") { continue }
+        let prefix = "frame $next: ${sam_name(next,true)}"
+        if next >= count || !(line == prefix || line.starts_with("$prefix ")) { return false }
+        next += 1
+    }
+    next == count
+}
+
+priv fn sam_lens(job: MaskJob, paths: [str], frames: [Capture], lens: u64, work: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let inputs = "$work/input"
+    let raw = "$work/raw"
+    std.sys.Fs.create_dir_mode(inputs,0o700)?
+    for i in 0..frames.len() {
+        let data = mask_source(job,frames[i].images[lens])?
+        std.sys.Fs.write_atomic("$inputs/${sam_name(i,true)}",data)?
+    }
+    let cmd = std.sys.command(paths[0])
+    cmd.args = ["sam","track","--model",paths[1].clone(),"--detector",paths[2].clone(),
+                "--frames",inputs.clone(),"--out",raw.clone(),"--text","person","--mask-mode","image",
+                "--remove-prompted","--dilate-ratio","0","--max-size","0"]
+    let out = std.sys.run_bytes(cmd,4194304)?
+    spatial.storage.require(out.status == .Code(0) && !out.truncated, "Local Spirula segmentation failed")?
+    let log = std.text.from_utf8_lossy(out.stdout)
+    log.push("\n")
+    log.push(std.text.from_utf8_lossy(out.stderr))
+    spatial.storage.require(sam_order(log,frames.len()), "Could not confirm SAM frame order")?
+    spatial.storage.check_dir(raw)?
+    let count = 0u64
+    for entry in std.sys.Fs.list(raw)? {
+        if entry.name.ends_with(".png") { count += 1 }
+    }
+    spatial.storage.require(count == frames.len(), "Expected one SAM mask per image")?
+    for i in 0..frames.len() {
+        let data = spatial.storage.read_file("$raw/${sam_name(i,false)}",spatial.storage.IMAGE_LIMIT)?
+        spatial.storage.require(data.len() >= 26 && data.view_of()[24] == 8 && data.view_of()[25] == 0,
+                                "Expected an 8-bit grayscale SAM mask")?
+        let pixels = spatial.storage.mask_pixels(data,job.side,job.side)?
+        save_mask(job,frames[i].images[lens],MaskPlane { w:job.side, h:job.side, pixels:move pixels })?
+    }
+}
+
+priv fn sam_masks(job: MaskJob, frames: [Capture]) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let paths = sam_paths()?
+    for lens in 0..2u64 {
+        let work = "${job.dir}/masks/.sam-$lens"
+        std.sys.Fs.create_dir_mode(work,0o700)?
+        errdefer { let _ = try std.sys.Fs.remove_tree(work) }
+        sam_lens(job,paths,frames,lens,work)?
+        std.sys.Fs.remove_tree(work)?
+    }
+}

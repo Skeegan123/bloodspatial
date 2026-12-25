@@ -1,0 +1,648 @@
+namespace spatial.vision
+
+/// Pixel centers in the input frame. Descriptor rows share the same indices.
+pub struct Features {
+    pub pixels: Vec<spatial.geometry.Pixel>
+    priv descriptors: Vec<u8>
+    priv norm2: Vec<u32>
+    priv width: u64
+    priv height: u64
+}
+
+@derive(Copy)
+pub struct Link { pub a: u64, pub b: u64 }
+
+/// Detect corners at full and half resolution. A nonempty mask uses the
+/// input dimensions, with zero excluding a feature center. Invalid sizes
+/// produce no features, as does an image too small for a descriptor.
+pub fn extract(gray: [u8], width: u64, height: u64, mask: [u8]) -> Features {
+    extract_with_contrast(gray, width, height, mask, false)
+}
+
+/// Allow weaker corners on low-contrast surfaces while keeping the same
+/// per-tile budget, descriptor and matching criteria.
+pub fn extract_with_contrast(gray: [u8], width: u64, height: u64, mask: [u8], high_detail: bool) -> Features {
+    // The smaller eigenvalue of the gradient matrix scales quadratically.
+    extract_pyramid(gray, width, height, mask, if high_detail { 16.0 } else { 64.0 }, false, std.u64.MAX)
+}
+
+/// Preserve the usual full and half resolution detections, then try weaker
+/// full-resolution corners only where both scales left little structure.
+pub fn extract_adaptive(gray: [u8], width: u64, height: u64, mask: [u8]) -> Features {
+    extract_pyramid(gray, width, height, mask, 64.0, true, std.u64.MAX)
+}
+
+/// Return exactly the first limit features of extract, preserving detector
+/// order and descriptor indices. Skip the coarse image if the fine one fills it.
+pub fn extract_prefix(gray: [u8], width: u64, height: u64, mask: [u8], limit: u64) -> Features {
+    extract_pyramid(gray, width, height, mask, 64.0, false, limit)
+}
+
+priv const FINE_LIMIT: u64 = 11400
+
+priv fn extract_pyramid(gray: [u8], width: u64, height: u64, mask: [u8], minimum: f64, adaptive: bool,
+                        limit: u64) -> Features {
+    let out = Features { pixels: [], descriptors: [], norm2: [], width, height }
+    if limit == 0 || width < 32 || height < 32 || gray.len() / width != height || gray.len() % width != 0 {
+        return move out
+    }
+    if mask.len() != 0 && mask.len() != gray.len() { return move out }
+    let tables = descriptor_tables()
+    let smooth = blur(gray, width, height)
+    // Favor precise full-resolution centers. Keep a second octave for
+    // features that remain distinctive across changes in scale.
+    let reserve = detect(mut out, smooth, width, height, mask, width, 1, std.num.min(limit,FINE_LIMIT),
+                         minimum, adaptive,tables)
+    let fine = out.pixels.len()
+    if fine < limit && width >= 64 && height >= 64 {
+        let half: Vec<u8> = Vec.with_capacity((width / 2) * (height / 2))
+        for y in 0..(height / 2) {
+            for x in 0..(width / 2) {
+                let k = 2 * (y * width + x)
+                let sum = smooth[k].to_u32() + smooth[k+1].to_u32()
+                    + smooth[k+width].to_u32() + smooth[k+width+1].to_u32()
+                half.push(((sum + 2) / 4).to_u8())
+            }
+        }
+        let coarse = blur(half, width / 2, height / 2)
+        let _ = detect(mut out, coarse, width / 2, height / 2, mask, width, 2,
+                       std.num.min(900u64,limit-fine), minimum, false,tables)
+    }
+    if !reserve.is_empty() && fine < FINE_LIMIT { fill_sparse(mut out, smooth, fine, move reserve,tables) }
+    move out
+}
+
+priv fn blur(gray: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(gray.len(), 0)
+    for y in 1..(h-1) {
+        let i = y*w
+        blur_row(gray[i-w..i],gray[i..i+w],gray[i+w..i+w+w],mut out[i..i+w])
+    }
+    move out
+}
+
+// Each positive weighted sum is at most 16*255+8. Keep all boundary
+// checks outside the inner loop so the three rows can be vectorized.
+@overflow(wrap)
+priv fn blur_row(top: [u8], mid: [u8], bottom: [u8], mut out: [u8]) {
+    let w = out.len()
+    if w < 3 || top.len() != w || mid.len() != w || bottom.len() != w { return }
+    for i in 1..(w-1) {
+        out[i] = ((row(top,i)+2*row(mid,i)+row(bottom,i)+8)/16).to_u8()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row(gray: [u8], i: u64) -> u32 {
+    gray[i-1].to_u32() + 2*gray[i].to_u32() + gray[i+1].to_u32()
+}
+
+// A 3×3 window has at most 9 × 255² = 585225 in each signed sum.
+// All terms are integral, so a separable rolling sum gives the same f64
+// eigenvalue and subpixel interpolation as recomputing nine gradients.
+@overflow(wrap)
+priv fn corner_peaks(image: [u8], w: u64, h: u64, mask: [u8], stride: u64, scale: u64,
+                     minimum: f64, adaptive: bool, mut reserve: Vec<Peak>) -> Vec<Peak> {
+    // Nonmaximum suppression and subpixel fitting need three score rows.
+    // Keep the centers of peaks instead of an f64 for every image pixel.
+    let cutoff = if adaptive { 16.0 } else { minimum }
+    let scores = Vec.filled(3*w,0.0f64)
+    let peaks: Vec<Peak> = []
+    // Keep a pair of preceding gradient rows and the vertical sum for
+    // each component. The horizontal pass then works on adjacent pixels.
+    let xx_rows = Vec.filled(3*w,0i32)
+    let xy_rows = Vec.filled(3*w,0i32)
+    let yy_rows = Vec.filled(3*w,0i32)
+    for y in 12..(h-12) {
+        let bottom = ((y-1)%3)*w
+        let current = (y%2)*w
+        let previous = w-current
+        for x in 12..(w-12) {
+            let i = y*w+x
+            let dx = image[i+1].to_i32()-image[i-1].to_i32()
+            let dy = image[i+w].to_i32()-image[i-w].to_i32()
+            let vxx = dx*dx
+            xx_rows[2*w+x] = xx_rows[current+x] + xx_rows[previous+x] + vxx
+            xx_rows[current+x] = vxx
+            let vxy = dx*dy
+            xy_rows[2*w+x] = xy_rows[current+x] + xy_rows[previous+x] + vxy
+            xy_rows[current+x] = vxy
+            let vyy = dy*dy
+            yy_rows[2*w+x] = yy_rows[current+x] + yy_rows[previous+x] + vyy
+            yy_rows[current+x] = vyy
+        }
+        if y < 14 { continue }
+        for x in 13..(w-13) {
+            let xx = (xx_rows[2*w+x-1]+xx_rows[2*w+x]+xx_rows[2*w+x+1]).to_f64()
+            let xy = (xy_rows[2*w+x-1]+xy_rows[2*w+x]+xy_rows[2*w+x+1]).to_f64()
+            let yy = (yy_rows[2*w+x-1]+yy_rows[2*w+x]+yy_rows[2*w+x+1]).to_f64()
+            scores[bottom+x] = (xx + yy - ((xx-yy)*(xx-yy) + 4.0*xy*xy).sqrt()) * 0.5
+        }
+        if y < 16 { continue }
+        let top = (y%3)*w
+        let middle = ((y-2)%3)*w
+        for x in 14..(w-14) {
+            let i = middle+x
+            let j = top+x
+            let k = bottom+x
+            let s = scores[i]
+            if s < cutoff || s <= scores[i-1] || s < scores[i+1] { continue }
+            if s <= scores[j-1] || s <= scores[j] || s <= scores[j+1] { continue }
+            if s < scores[k-1] || s < scores[k] || s < scores[k+1] { continue }
+            let pixel = spatial.geometry.Pixel {
+                x: (x.to_f64()+0.5+offset(scores[i-1],s,scores[i+1]))*scale.to_f64(),
+                y: ((y-2).to_f64()+0.5+offset(scores[j],s,scores[k]))*scale.to_f64()
+            }
+            let peak = Peak { i: (y-2)*w+x, strength: s.to_u64(), pixel }
+            if s >= minimum {
+                peaks.push(peak)
+            } else if mask.is_empty() || mask[pixel.y.to_u64()*stride+pixel.x.to_u64()] != 0 {
+                reserve.push(peak)
+            }
+        }
+    }
+    move peaks
+}
+
+@derive(Copy)
+priv struct Peak { i: u64, strength: u64, pixel: spatial.geometry.Pixel }
+
+priv fn offset(left: f64, mid: f64, right: f64) -> f64 {
+    let curvature = 2.0*mid - left - right
+    if curvature > 0.0 { 0.5*(right-left) / curvature } else { 0.0 }
+}
+
+priv fn suppress(mut blocked: [u8], w: u64, i: u64) {
+    for dy in 0..9 {
+        for dx in 0..9 { blocked[i-4*w-4 + dy*w + dx] = 1 }
+    }
+}
+
+priv fn detect(mut out: Features, image: [u8], w: u64, h: u64, mask: [u8], stride: u64,
+               scale: u64, limit: u64, minimum: f64, adaptive: bool, tables: DescriptorTables) -> Vec<Peak> {
+    let reserve: Vec<Peak> = []
+    let peaks = corner_peaks(image,w,h,mask,stride,scale,minimum,adaptive,mut reserve)
+    peaks.sort_by { a, b => b.strength.cmp(a.strength) }
+
+    // Limit crowding in textured regions so a single facade cannot dominate.
+    let columns = (w+63)/64
+    let counts: Vec<u64> = Vec.filled(columns*((h+63)/64), 0)
+    let blocked: Vec<u8> = Vec.filled(image.len(), 0)
+    let start = out.pixels.len()
+    // Reserve coarse pixels that already contain a finer detection.
+    if scale > 1 {
+        for p in out.pixels {
+            let i = (p.y.to_u64()/scale)*w+p.x.to_u64()/scale
+            blocked[i] = 1
+        }
+    }
+    for peak in peaks {
+        let i = peak.i
+        if blocked[i] != 0 { continue }
+        let x = i % w
+        let y = i / w
+        let tile = (y/64)*columns + x/64
+        if counts[tile] >= 56 { continue }
+        let p = peak.pixel
+        if !mask.is_empty() && mask[p.y.to_u64()*stride + p.x.to_u64()] == 0 { continue }
+        describe(mut out, image, w, i, tables)
+        out.pixels.push(p)
+        if out.pixels.len() - start >= limit { break }
+        counts[tile] += 1
+        suppress(mut blocked, w, i)
+    }
+    move reserve
+}
+
+// Fill empty 32px cells first. A second corner helps if the first is
+// ambiguous, with at most eight additions per 64px tile. Count both
+// octaves at their subpixel centers, keeping the fine budget separate.
+priv fn fill_sparse(mut out: Features, image: [u8], fine: u64, move reserve: Vec<Peak>, tables: DescriptorTables) {
+    let w = out.width
+    let columns = (w+31)/32
+    let tiles = (w+63)/64
+    let cells = Vec.filled(columns*((out.height+31)/32), 0u64)
+    let counts = Vec.filled(tiles*((out.height+63)/64), 0u64)
+    let blocked = Vec.filled(image.len(), 0u8)
+    for j in 0..out.pixels.len() {
+        let x = out.pixels[j].x.to_u64()
+        let y = out.pixels[j].y.to_u64()
+        cells[(y/32)*columns + x/32] += 1
+        if j < fine { counts[(y/64)*tiles + x/64] += 1 }
+        suppress(mut blocked, w, y*w+x)
+    }
+    reserve.sort_by { a, b => b.strength.cmp(a.strength) }
+    let remaining = FINE_LIMIT-fine
+    for level in 0..2u64 {
+        for candidate in reserve {
+            let i = candidate.i
+            if blocked[i] != 0 { continue }
+            let x = candidate.pixel.x.to_u64()
+            let y = candidate.pixel.y.to_u64()
+            let cell = (y/32)*columns + x/32
+            let tile = (y/64)*tiles + x/64
+            if cells[cell] != level || counts[tile] >= 56 { continue }
+            describe(mut out, image, w, i, tables)
+            out.pixels.push(candidate.pixel)
+            cells[cell] += 1
+            counts[tile] += 1
+            suppress(mut blocked, w, i)
+            remaining -= 1
+            if remaining == 0 { return }
+        }
+    }
+}
+
+// A blurred image repeats small, integer-valued gradients many times.
+// Reuse their exact f64 values and keep the analytic path for strong edges.
+@derive(Copy)
+priv struct Gradient { magnitude: f64, fraction: f64, bin: u64 }
+
+@derive(Copy)
+priv struct Footprint { base: u64, w00: f64, w01: f64, w10: f64, w11: f64 }
+
+priv struct DescriptorTables { gradients: Vec<Gradient>, cells: Vec<Footprint> }
+
+priv fn gradient(dx: f64, dy: f64) -> Gradient {
+    let angle = dy.atan2(dx)*(4.0/std.f64.PI)+8.0
+    let bin = angle.to_u64()
+    Gradient { magnitude: (dx*dx+dy*dy).sqrt(), fraction: angle-bin.to_f64(), bin }
+}
+
+priv fn descriptor_tables() -> DescriptorTables {
+    let gradients = Vec.with_capacity<Gradient>(129*129)
+    for y in 0..129u64 {
+        for x in 0..129u64 { gradients.push(gradient(x.to_f64()-64.0,y.to_f64()-64.0)) }
+    }
+    // Cell centers at 2.5, 8.5, 14.5 and 20.5. Preserve the exact order
+    // of operations here and at quantization to keep cache compatibility.
+    let cells = Vec.with_capacity<Footprint>(24*24)
+    for y in 0..24u64 {
+        let v = (y.to_f64()+3.5)/6.0
+        let r = v.to_u64()
+        let a = 1.0-(v-r.to_f64()).abs()
+        let b = 1.0-(v-(r+1).to_f64()).abs()
+        for x in 0..24u64 {
+            let u = (x.to_f64()+3.5)/6.0
+            let c = u.to_u64()
+            let p = 1.0-(u-c.to_f64()).abs()
+            let q = 1.0-(u-(c+1).to_f64()).abs()
+            cells.push(Footprint { base: 6*r+c, w00: p*a, w01: q*a, w10: p*b, w11: q*b })
+        }
+    }
+    DescriptorTables { gradients: move gradients, cells: move cells }
+}
+
+// One 6x6 plane per orientation makes adjacent columns a SIMD pair.
+// The last pair starts at 7*36+6 relative to the footprint, so a
+// 260-element span covers both bins even at the bottom right.
+@inline(always)
+priv fn vote(mut cells: [f64], g: Gradient, t: Footprint) {
+    let first = g.bin%8
+    let next = (first+1)%8
+    let m = std.simd.f64x2.splat(g.magnitude)
+    let p = first*36
+    let q = next*36
+    let w0 = std.simd.f64x2.from_array([t.w00,t.w01])*m
+    let w1 = std.simd.f64x2.from_array([t.w10,t.w11])*m
+    let h0 = std.simd.f64x2.splat(1.0-g.fraction)
+    let h1 = std.simd.f64x2.splat(g.fraction)
+    std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(cells,p)+w0*h0,mut cells,p)
+    std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(cells,q)+w0*h1,mut cells,q)
+    std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(cells,p+6)+w1*h0,mut cells,p+6)
+    std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(cells,q+6)+w1*h1,mut cells,q+6)
+}
+
+// Interpolate upright gradients into four cells and two orientation bins.
+// A one-cell border absorbs votes outside the window. Only the interior
+// 4 x 4 cells contribute to L1 normalization and the 128 descriptor bytes.
+@overflow(wrap)
+priv fn describe(mut out: Features, image: [u8], w: u64, center: u64, tables: DescriptorTables) {
+    let hist: [f64; 288] = [0.0; 288]
+    for y in 0..24u64 {
+        let start = center - 12*w - 12 + y*w
+        for x in 0..24u64 {
+            let i = start+x
+            let dx = image[i+1].to_i32()-image[i-1].to_i32()
+            let dy = image[i+w].to_i32()-image[i-w].to_i32()
+            let g = if dx >= -64 && dx <= 64 && dy >= -64 && dy <= 64 {
+                tables.gradients[((dy+64)*129+(dx+64)).to_u64()]
+            } else { gradient(dx.to_f64(),dy.to_f64()) }
+            let t = tables.cells[y*24+x]
+            vote(mut hist[t.base..t.base+260],g,t)
+        }
+    }
+    // Read in cell-major order to keep normalization and byte rounding
+    // independent of the layout used to accumulate the votes.
+    let sum: f64 = 0.0
+    for row in 1..5u64 {
+        for k in 8..40u64 { sum += hist[6*row+k/8+(k%8)*36] }
+    }
+    let length: u32 = 0
+    for row in 1..5u64 {
+        for k in 8..40u64 {
+            let q = (255.0*(hist[6*row+k/8+(k%8)*36]/sum).sqrt()+0.5).to_u8()
+            out.descriptors.push(q)
+            length += q.to_u32()*q.to_u32()
+        }
+    }
+    out.norm2.push(length)
+}
+
+// 128 unsigned byte products sum to at most 8,323,200, well inside u32.
+priv fn dot(a: [u8], ai: u64, b: [u8], bi: u64) -> u32 {
+    // Check each complete row once before the eight SIMD loads.
+    let lhs = a[ai*128..ai*128+128]
+    let rhs = b[bi*128..bi*128+128]
+    let acc = std.simd.u32x4.splat(0)
+    for k in 0..8 {
+        let x = std.simd.u8x16.load(lhs, k*16)
+        let y = std.simd.u8x16.load(rhs, k*16)
+        acc = std.simd.u8x16.udot(acc, x, y)
+    }
+    std.simd.u32x4.reduce_add(acc)
+}
+
+@derive(Copy)
+priv struct Neighbor { index: u64 = 0, distance: u32 = std.u32.MAX, second: u32 = std.u32.MAX }
+
+priv fn offer(mut n: Neighbor, index: u64, distance: u32) {
+    if distance < n.distance {
+        n.second = n.distance
+        n.distance = distance
+        n.index = index
+    } else if distance < n.second {
+        n.second = distance
+    }
+}
+
+@derive(Copy)
+priv struct Ranked { link: Link, ratio: u64 }
+
+// Both directions must have a runner-up to establish distinctiveness.
+priv fn mutual(forward: [Neighbor], reverse: [Neighbor]) -> Vec<Link> {
+    let pairs: Vec<Ranked> = []
+    for i in 0..forward.len() {
+        let f = forward[i]
+        if f.second == std.u32.MAX { continue }
+        let r = reverse[f.index]
+        if r.second == std.u32.MAX { continue }
+        if i != r.index || f.second == 0 || r.second == 0 { continue }
+        // Distances are squared, so 0.72 corresponds to a ratio of 0.85.
+        let ratio = f.distance.to_u64()*1000000 / std.num.min(f.second, r.second).to_u64()
+        if ratio < 720000 {
+            pairs.push(Ranked { link: Link { a: i, b: f.index }, ratio })
+        }
+    }
+    pairs.sort_by { l, r => l.ratio.cmp(r.ratio) }
+    [p.link for p in pairs]
+}
+
+// Each norm is recomputed from 128 bytes, including on cache reads.
+// 2 dot(a,b) <= |a|² + |b|² <= 16,646,400, so no u32 operation wraps.
+@overflow(wrap)
+priv fn distance(a: Features, i: u64, b: Features, j: u64) -> u32 {
+    a.norm2[i] + b.norm2[j] - 2*dot(a.descriptors, i, b.descriptors, j)
+}
+
+// Interpret a target's next four bytes as a repeated word. The native
+// optimizer folds the stack round trip to an in-register broadcast.
+@inline(always)
+priv fn repeat_word(x: u32) -> simd<u8,16> {
+    let lane: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(std.simd.u32x4.splat(x),mut lane,0)
+    std.simd.u8x16.load(lane,0)
+}
+
+// Reuse each target descriptor and its reverse search across four source
+// rows. Both directions still visit candidates in their original order,
+// including the last incomplete group. Neighbor state spans grid cells.
+@overflow(wrap)
+priv fn scan(a: Features, b: Features, left: [u64], right: [u64],
+             mut forward: [Neighbor], mut reverse: [Neighbor]) {
+    if right.is_empty() { return }
+    let na = left.len()
+    for group in 0..(na/4) {
+        let idx = left[group*4..group*4+4]
+        let x0 = a.descriptors[idx[0]*128..idx[0]*128+128]
+        let x1 = a.descriptors[idx[1]*128..idx[1]*128+128]
+        let x2 = a.descriptors[idx[2]*128..idx[2]*128+128]
+        let x3 = a.descriptors[idx[3]*128..idx[3]*128+128]
+        // Transpose four descriptors in 4-byte words once per group.
+        // Each UDOT lane then accumulates one whole source's contribution.
+        let packed: [u8; 512] = [0; 512]
+        for row in 0..32u64 {
+            let words = std.simd.u32x4.from_array([std.bytes.load_u32_le(x0,row*4),std.bytes.load_u32_le(x1,row*4),
+                std.bytes.load_u32_le(x2,row*4),std.bytes.load_u32_le(x3,row*4)])
+            std.simd.u32x4.store(words,mut packed,row*16)
+        }
+        let first: [u32; 4] = [0; 4]
+        let second: [u32; 4] = [0; 4]
+        let matches: [u32; 4] = [0; 4]
+        let norms: [u32; 4] = [0; 4]
+        for lane in 0..4u64 {
+            let n = forward[idx[lane]]
+            first[lane] = n.distance
+            second[lane] = n.second
+            matches[lane] = n.index.to_u32()
+            norms[lane] = a.norm2[idx[lane]]
+        }
+        let best = std.simd.u32x4.from_array(first)
+        let next = std.simd.u32x4.from_array(second)
+        let chosen = std.simd.u32x4.from_array(matches)
+        let norm = std.simd.u32x4.from_array(norms)
+        for j in right {
+            let back = reverse[j]
+            let target = b.descriptors[j*128..j*128+128]
+            let d0 = std.simd.u32x4.splat(0)
+            let d1 = std.simd.u32x4.splat(0)
+            let d2 = std.simd.u32x4.splat(0)
+            let d3 = std.simd.u32x4.splat(0)
+            for k in 0..8u64 {
+                let y = std.simd.u32x4.load(target,16*k)
+                d0 = std.simd.u8x16.udot(d0,std.simd.u8x16.load(packed,64*k),repeat_word(std.simd.u32x4.lane(y,0)))
+                d1 = std.simd.u8x16.udot(d1,std.simd.u8x16.load(packed,64*k+16),repeat_word(std.simd.u32x4.lane(y,1)))
+                d2 = std.simd.u8x16.udot(d2,std.simd.u8x16.load(packed,64*k+32),repeat_word(std.simd.u32x4.lane(y,2)))
+                d3 = std.simd.u8x16.udot(d3,std.simd.u8x16.load(packed,64*k+48),repeat_word(std.simd.u32x4.lane(y,3)))
+            }
+            let dot4 = (d0+d1)+(d2+d3)
+            let dist = norm + std.simd.u32x4.splat(b.norm2[j]) - (dot4 + dot4)
+            chosen = std.simd.u32x4.select(dist < best, std.simd.u32x4.splat(j.to_u32()), chosen)
+            next = std.simd.u32x4.min(next, std.simd.u32x4.max(dist,best))
+            best = std.simd.u32x4.min(best,dist)
+            if std.simd.u32x4.reduce_min(dist) < back.second {
+                let values = std.simd.u32x4.to_array(dist)
+                for lane in 0..4u64 {
+                    offer(mut back, idx[lane], values[lane])
+                }
+                reverse[j] = back
+            }
+        }
+        matches = std.simd.u32x4.to_array(chosen)
+        first = std.simd.u32x4.to_array(best)
+        second = std.simd.u32x4.to_array(next)
+        for lane in 0..4u64 {
+            forward[idx[lane]] = Neighbor { index: matches[lane].to_u64(), distance: first[lane], second: second[lane] }
+        }
+    }
+    for i in left[(na/4*4)..] {
+        let best = forward[i]
+        for j in right {
+            let d = distance(a, i, b, j)
+            offer(mut best, j, d)
+            offer(mut reverse[j], i, d)
+        }
+        forward[i] = best
+    }
+}
+
+priv fn exhaustive(a: Features, b: Features, na: u64, nb: u64) -> Vec<Link> {
+    let forward = Vec.filled(na, Neighbor {})
+    let reverse = Vec.filled(nb, Neighbor {})
+    let left = [i for i in 0..na]
+    let right = [i for i in 0..nb]
+    scan(a, b, left, right, mut forward, mut reverse)
+    mutual(forward, reverse)
+}
+
+priv const CELL: u64 = 64
+
+// Counting sort in detector order. Each cell is a span of a single
+// descriptor index array, including empty cells and partial edge tiles.
+priv struct Grid { start: Vec<u64>, ids: Vec<u64> }
+
+priv fn grid(f: Features) -> Grid {
+    let columns = (f.width+CELL-1)/CELL
+    let n = columns*((f.height+CELL-1)/CELL)
+    let start = Vec.filled(n+1,0u64)
+    for p in f.pixels {
+        let tile = (p.y.to_u64()/CELL)*columns+p.x.to_u64()/CELL
+        start[tile] += 1
+    }
+    for i in 1..n { start[i] += start[i-1] }
+    start[n] = f.pixels.len()
+    let ids = Vec.filled(f.pixels.len(),0u64)
+    for j in 0..ids.len() {
+        let i = ids.len()-j-1
+        let p = f.pixels[i]
+        let tile = (p.y.to_u64()/CELL)*columns+p.x.to_u64()/CELL
+        start[tile] -= 1
+        ids[start[tile]] = i
+    }
+    Grid { start: move start, ids: move ids }
+}
+
+/// Find mutual descriptor matches, most distinctive first. For large images
+/// predict the motion of each cell from its nearest strong correspondence.
+/// The 3x3 target window allows for parallax and small local scale changes.
+pub fn match_features(a: Features, b: Features) -> Vec<Link> {
+    let na = a.norm2.len()
+    let nb = b.norm2.len()
+    if na < 2 || nb < 2 { return [] }
+    // Search globally when the sample would cover most of either side,
+    // or when sparse overlap leaves too few motion hints.
+    let (x, y) = search_extent(a, b)
+    let seeds = exhaustive(a, b, x, y)
+    if x == na && y == nb { return move seeds }
+    if seeds.len() < 8 { return exhaustive(a, b, na, nb) }
+    guided(a, b, seeds)
+}
+
+/// Size of the initial all-to-all search. An accelerator only replaces
+/// distance evaluation and top-two reduction, never the matching policy.
+pub fn search_extent(a: Features, b: Features) -> (u64, u64) {
+    let na = a.norm2.len()
+    let nb = b.norm2.len()
+    // Cover every descriptor in a 1600-feature revisit keyframe. For
+    // larger pairs only the strongest 1024 seed the motion field, then
+    // all rows participate in the guided search.
+    if na <= 1600 || nb <= 1600 { (na, nb) } else { (1024, 1024) }
+}
+
+/// Read-only rows of 128 consecutive unsigned descriptor bytes.
+pub fn Features.descriptor_bytes(f: Features) -> [u8] { f.descriptors[..] }
+
+/// Large pairs with few consistent motion hints need one second search
+/// over the complete descriptors. Reuse the same accelerator for it.
+pub enum MatchResult { Invalid, Expand, Ready { links: Vec<Link> } }
+
+/// First the forward rows, then reverse. Each triple holds a zero-based
+/// index, best squared distance and second squared distance. Ties must
+/// include the second copy, even when both distances are zero.
+pub fn match_neighbors(a: Features, b: Features, rows: [u32]) -> MatchResult {
+    let (x,y) = search_extent(a,b)
+    let full = rows.len() == 3*(a.norm2.len()+b.norm2.len())
+    let na = if full { a.norm2.len() } else { x }
+    let nb = if full { b.norm2.len() } else { y }
+    if na < 2 || nb < 2 || rows.len() != 3*(na+nb) { return .Invalid }
+    let .Some(forward) = unpack_neighbors(rows[..3*na],nb) else { return .Invalid }
+    let .Some(reverse) = unpack_neighbors(rows[3*na..],na) else { return .Invalid }
+    let seeds = mutual(forward,reverse)
+    if full { return .Ready { links: move seeds } }
+    if seeds.len() < 8 { return .Expand }
+    .Ready { links: guided(a,b,seeds) }
+}
+
+priv fn unpack_neighbors(rows: [u32], limit: u64) -> Option<Vec<Neighbor>> {
+    let nearest = Vec.filled(rows.len()/3,Neighbor {})
+    for i in 0..nearest.len() {
+        let index = rows[3*i].to_u64()
+        let d = rows[3*i+1]
+        let second = rows[3*i+2]
+        if index >= limit || d > second || second > 8323200 { return .None }
+        nearest[i] = Neighbor { index, distance: d, second }
+    }
+    .Some(move nearest)
+}
+
+priv fn guided(a: Features, b: Features, seeds: [Link]) -> Vec<Link> {
+    let na = a.norm2.len()
+    let nb = b.norm2.len()
+    let left = grid(a)
+    let right = grid(b)
+    let cols = (a.width+CELL-1)/CELL
+    let nx = (b.width+CELL-1)/CELL
+    let ny = (b.height+CELL-1)/CELL
+    let forward = Vec.filled(na, Neighbor {})
+    let reverse = Vec.filled(nb, Neighbor {})
+    // One scan per neighborhood preserves candidate order and lets the
+    // same packed source rows serve all nine right-hand cells.
+    let neighbors: Vec<u64> = []
+    for tile in 0..(left.start.len()-1) {
+        if left.start[tile] == left.start[tile+1] { continue }
+        let x = ((tile%cols)*CELL+CELL/2).to_f64()
+        let y = ((tile/cols)*CELL+CELL/2).to_f64()
+        let best = std.f64.INFINITY
+        let tx: u64 = 0
+        let ty: u64 = 0
+        for s in seeds {
+            let dx = x-a.pixels[s.a].x
+            let dy = y-a.pixels[s.a].y
+            let d = dx*dx+dy*dy
+            if d < best {
+                best = d
+                tx = std.num.max(0.0f64, b.pixels[s.b].x+dx).to_u64()/CELL
+                ty = std.num.max(0.0f64, b.pixels[s.b].y+dy).to_u64()/CELL
+            }
+        }
+        let x0 = if tx > 0 { tx-1 } else { 0 }
+        let y0 = if ty > 0 { ty-1 } else { 0 }
+        if x0 >= nx || y0 >= ny { continue }
+        neighbors.clear()
+        for row in y0..std.num.min(ny, ty+2) {
+            let first = right.start[row*nx+x0]
+            let end = right.start[row*nx+std.num.min(nx,tx+2)]
+            for id in right.ids[first..end] { neighbors.push(id) }
+        }
+        scan(a,b,left.ids[left.start[tile]..left.start[tile+1]],neighbors,mut forward,mut reverse)
+    }
+    mutual(forward, reverse)
+}
+
+/// Bounded descriptor snapshot in detector order. Indices are unchanged.
+pub fn feature_prefix(f: Features, limit: u64) -> Features {
+    let n = std.num.min(limit,f.pixels.len())
+    Features { pixels: f.pixels.slice(0,n), descriptors: f.descriptors.slice(0,128*n),
+        norm2: f.norm2.slice(0,n), width: f.width, height: f.height }
+}

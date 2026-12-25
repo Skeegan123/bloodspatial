@@ -1,0 +1,146 @@
+namespace bsplat
+
+extern service Device {
+    fn probe(surface: u32) -> i32 = "bsplat_probe"
+    fn load(w: u32, h: u32, mode: u32, limit: u32, capacity: u32, model: [f32]) -> i32 = "bsplat_load"
+    fn surfaces(rows: [f32]) -> i32 = "bsplat_surfaces"
+    fn finish(count: u32) -> i32 = "bsplat_finish"
+    fn model_block(first: u32, upload: u32, mut rows: [f32]) -> i32 = "bsplat_model_block"
+    fn window(mut evidence: [f32], mut logits: [f32], last: u32) -> i32 = "bsplat_window"
+    fn gather(sources: [u32], mut rows: [f32]) -> i32 = "bsplat_gather"
+    fn replace(slots: [u32], rows: [f32], active: u32) -> i32 = "bsplat_replace"
+    fn step(camera: [f32], target: [f32], packed: [u32], bits: u32, denominator: u32,
+            rate: f32, ranges: [f32], mut rgb: [f32], mut stats: [u32]) -> i32 = "bsplat_step"
+}
+
+// Four float4 records per Gaussian. Store the initial log radius separately
+// for Adam's center rate and scale bounds, and put quaternion w last.
+priv fn pack_gaussian(mut model: Vec<f32>, g: spatial.splat.Gaussian, base: f64) {
+    let c = g.center
+    let l = g.log_scale
+    let q = g.rotation
+    let a = g.rgb
+    for x in [c.x,c.y,c.z,g.logit,l.x,l.y,l.z,base,q.v.x,q.v.y,q.v.z,q.w,a.x,a.y,a.z,0.0] {
+        model.push(x.to_f32())
+    }
+}
+
+priv fn upload_training(scene: [spatial.splat.Gaussian], data: Dataset, o: Options)
+    needs { Device } fails { spatial.storage.Invalid } {
+    let model = Vec.with_capacity<f32>(16*scene.len)
+    for g in scene { pack_gaussian(mut model,g,g.log_scale.x) }
+    let grow = adaptive(o,scene.len)
+    let mode = if !o.detail { 1u32 } else if grow { 3u32 } else { 2u32 }
+    upload_model(model,data,mode,grow)?
+}
+
+priv fn upload_model(model: [f32], data: Dataset, mode: u32, grow: bool = false) needs { Device } fails { spatial.storage.Invalid } {
+    let limit = spatial.splat.reference_budget(data.width,data.height,data.capacity)
+    // The native adapter collects density evidence whenever there is
+    // room to grow. Keep the reference budget but skip that allocation
+    // on fixed-size runs, including those too short for a split window.
+    let cap = if grow { data.capacity } else { model.len/16 }
+    spatial.storage.require(cap <= data.capacity,"Invalid GPU training capacity")?
+    let ok = Device.load(data.width.to_u32(),data.height.to_u32(),mode,limit.to_u32(),cap.to_u32(),model)
+    spatial.storage.require(ok == 1,"Cannot allocate Metal scene")?
+}
+
+priv fn unpack(a: [f32], i: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(a[i].to_f64(),a[i+1].to_f64(),a[i+2].to_f64())
+}
+
+priv fn gaussian(model: [f32], j: u64) -> spatial.splat.Gaussian {
+    let q = spatial.splat.Rotation { w:model[j+11].to_f64(),v:unpack(model,j+8) }
+    spatial.splat.Gaussian { center:unpack(model,j),logit:model[j+3].to_f64(),
+        log_scale:unpack(model,j+4),rotation:q.unit(),rgb:unpack(model,j+12) }
+}
+
+priv fn unpack_vertices(mut model: Vec<f32>, body: [u8]) fails { spatial.storage.Invalid } {
+    for i in 0..(body.len/BYTES) {
+        let g = read_vertex(body,i*BYTES)?
+        pack_gaussian(mut model,g,g.log_scale.x)
+    }
+}
+
+priv fn decode_model(data: [u8], record: str, limit: u64) -> Vec<f32> fails { spatial.storage.Invalid } {
+    let body = checked_vertices(data,record,limit)?
+    let model = Vec.with_capacity<f32>(16*(body.len/BYTES))
+    unpack_vertices(mut model,body)?
+    move model
+}
+
+priv fn upload_surfaces(patches: [spatial.splat.Surface]) needs { Device } fails { spatial.storage.Invalid } {
+    let rows = Vec.with_capacity<f32>(8*patches.len)
+    for s in patches {
+        let a = s.anchor
+        let n = s.normal
+        for x in [a.x,a.y,a.z,s.radius,n.x,n.y,n.z,s.band] { rows.push(x.to_f32()) }
+    }
+    spatial.storage.require(Device.surfaces(rows) == 1,"Cannot allocate Metal surface constraints")?
+}
+
+priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surface]) needs { Device } fails { spatial.storage.Invalid } {
+    let n = changes.parents.len()
+    if n == 0 { return }
+    let input = Vec.filled(n*16,0.0f32)
+    spatial.storage.require(Device.gather(changes.parents,mut input) == 1,"Cannot read split parents")?
+    let ids = Vec.with_capacity<u32>(2*n)
+    let rows = Vec.with_capacity<f32>(32*n)
+    for i in 0..n {
+        let (a,b) = spatial.splat.split(gaussian(input,16*i))
+        ids.push(changes.parents[i])
+        ids.push(changes.destinations[i])
+        let base = spatial.splat.child_base(input[16*i+7].to_f64())
+        if patches.len != 0 {
+            let key = input[16*i+15]
+            spatial.storage.require(key >= 0.0 && key < patches.len.to_f32(),"Invalid Metal surface index")?
+            let patch = patches[key.to_u64()]
+            spatial.splat.constrain(mut a,patch,base)
+            spatial.splat.constrain(mut b,patch,base)
+        }
+        pack_gaussian(mut rows,a,base)
+        pack_gaussian(mut rows,b,base)
+        if patches.len != 0 {
+            rows[32*i+15] = input[16*i+15]
+            rows[32*i+31] = input[16*i+15]
+        }
+    }
+    spatial.storage.require(Device.replace(ids,rows,changes.active.to_u32()) == 1,"Cannot apply density changes")?
+}
+
+priv fn projection(p: Photo, data: Dataset) -> Vec<f32> fails { spatial.storage.Invalid } {
+    let camera = data.cameras[p.lens]
+    let r = camera.sensor_from_rig.r.mul(p.pose.r)
+    let t = camera.sensor_from_rig.apply(p.pose.t)
+    let sx = data.width.to_f64()/camera.width.to_f64()
+    let sy = data.height.to_f64()/camera.height.to_f64()
+    let params = Vec.with_capacity<f32>(31)
+    for i in 0..3u64 {
+        let v = r.row(i)
+        for x in [v.x,v.y,v.z,t.at(i)] { params.push(x.to_f32()) }
+    }
+    match camera.lens {
+        .Mei { calibration:m } => {
+            for x in [sx*m.fx,sy*m.fy,sx*m.cx,sy*m.cy,m.xi,m.max_angle.cos()] { params.push(x.to_f32()) }
+            for x in m.d { params.push(x.to_f32()) }
+        },
+        .Equidistant { f,cx,cy,max_angle } => {
+            for x in [sx*f,sy*f,sx*cx,sy*cy,-1.0,max_angle.cos()] { params.push(x.to_f32()) }
+            for _ in 0..13u64 { params.push(0.0) }
+        },
+        .Equirectangular => fail spatial.storage.Invalid { message:"Expected separate lens photographs" },
+    }
+    for x in params { spatial.storage.require(x.is_finite(),"Invalid Metal calibration or pose")? }
+    move params
+}
+
+priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: [f32])
+    -> (u64,u64) needs { Device } fails { spatial.storage.Invalid } {
+    let stats: [u32;2] = [0;2]
+    let t = p.target
+    let ok = Device.step(projection(p,data)?,t.fractional,t.words,t.bits.to_u32(),
+                         t.denominator.to_u32(),rate.to_f32(),ranges,mut rgb,mut stats)
+    spatial.storage.require(ok != -2,"Tile budget exceeded. Reduce --limit or --size.")?
+    spatial.storage.require(ok == 1,"Metal projection, raster or optimizer failed")?
+    (stats[0].to_u64(),stats[1].to_u64())
+}

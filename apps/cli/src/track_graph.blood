@@ -1,0 +1,311 @@
+namespace bsfm
+
+priv fn index_domain(rig: RigInput, report: RigReport) -> str {
+    "bsfm/rig-features/v1/${rig.width}/${rig.height}/${report.adaptive}/${report.high_detail}/${std.json.encode(rig.sensors)}"
+}
+
+// Store only regenerated lenses during this graph. Detector passes
+// receive the same scratch directory with no remaining write allowance.
+priv const RECOVERY_LIMIT: u64 = 1024*1024*1024
+
+priv struct IndexRecovery { folder: str = "", remaining: u64 = 0 }
+
+priv fn recovery_key(frame: str, sensor: u64) -> str {
+    spatial.storage.digest("bsfm/graph-recovery/v1/$frame/$sensor")
+}
+
+// The project cache stays read-only. Revalidate the decoded image and
+// mask identity on each project cache miss, even with a scratch entry.
+priv fn index_frame(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigMedia, cache: str,
+                    domain: str, adaptive: bool, i: u64, v: RigView, mut recovery: IndexRecovery)
+    -> Option<Vec<spatial.vision.Features>> needs { std.sys.Fs } {
+    let lenses: Vec<LensImage> = []
+    let result: Vec<spatial.vision.Features> = []
+    for j in 0..sensors.len() {
+        let s = sensors[j]
+        let extra = if s.lens is .Equirectangular { 64u64 } else { 0u64 }
+        if !cache.is_empty() && v.lens_feature_keys.len() == sensors.len() {
+            let key = v.lens_feature_keys[j]
+            if key.len() == 64 && std.enc.is_lower_hex(key) {
+                if load_features(cache,key,s.width+extra,s.height) is .Some(f) {
+                    result.push(move f)
+                    continue
+                }
+            }
+        }
+        if lenses.is_empty() {
+            if media.images.is_empty() || (!v.masks.is_empty() && media.masks.is_empty()) { return .None }
+            let .Ok(decoded) = load_frame(rig,media,"",i,0) else { return .None }
+            if rig_feature_key(domain,decoded,false) != v.feature_key { return .None }
+            lenses = move decoded
+        }
+        let key = if recovery.folder.is_empty() { "" } else { recovery_key(v.feature_key,j) }
+        if !key.is_empty() {
+            if load_features(recovery.folder,key,s.width+extra,s.height) is .Some(f) {
+                result.push(move f)
+                continue
+            }
+        }
+        // index_descriptors still checks ray compaction and pixel bounds.
+        let fresh = lens_features(s,lenses[j].image,lenses[j].allowed,rig.high_detail,adaptive)
+        // Encoded features have two u64 dimensions and 144 bytes per
+        // detector. The cache envelope appends a 32-byte keyed digest.
+        let size = 48+144*fresh.pixels.len()
+        if !key.is_empty() && size <= recovery.remaining && save_features(recovery.folder,key,fresh) {
+            recovery.remaining -= size
+        }
+        result.push(move fresh)
+    }
+    .Some(move result)
+}
+
+// Little-endian scratch records, ordered by section point then exposure.
+// u32 point, u16 local position, u16 frame-wide detection, two f64
+// measured pixel coordinates in the combined image, 128 descriptor bytes.
+priv fn track_index(report: RigReport, rig: RigInput, sensors: [spatial.camera.Sensor], cache: str, media: RigMedia,
+                    dest: str, start: u64, next: u64, mut recovery: IndexRecovery)
+    -> Option<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if rig_cameras(rig).is_none() { return .None }
+    let offsets: Vec<Vec<u64>> = []
+    for v in report.views {
+        if v.features > 65536 { return .None }
+        offsets.push(Vec.filled(v.features,std.u64.MAX))
+    }
+    let count: u64 = 0
+    for p in report.points { count += p.obs.len() }
+    if count > 512*1024*1024/152 { return .None }
+    let data = Vec.with_capacity<u8>(count*152)
+    let blank: [u8; 128] = [0; 128]
+    for i in 0..report.points.len() {
+        for o in report.points[i].obs {
+            offsets[o.i][o.feature] = data.len()
+            data.push_u32_le(i.to_u32())
+            data.push_u16_le(o.i.to_u16())
+            data.push_u16_le(o.feature.to_u16())
+            data.push_u64_le(o.x.to_bits())
+            data.push_u64_le(o.y.to_bits())
+            data.push_bytes(blank)
+        }
+    }
+    let domain = index_domain(rig,report)
+    let batch = std.num.min(std.tasks.Tasks.width(),std.num.max(1u64,(32*1024*1024)/(report.width*report.height)))
+    let limit = if count == 0 { next-start } else { report.views.len() }
+    let first: u64 = 0
+    let folder = recovery.folder.clone()
+    while first < limit {
+        let end = std.num.min(limit,first+batch)
+        let rows = [i for i in first..end]
+        // Disjoint allowances bound concurrent writes. Return any unused
+        // capacity to the next batch in input order.
+        let allowance = recovery.remaining/rows.len()
+        let frames = std.tasks.par_map(rows) { i =>
+            let scratch = IndexRecovery {folder:folder.clone(),remaining:allowance}
+            let features = index_frame(rig,sensors,media,cache,domain,report.adaptive,i,report.views[i],mut scratch)
+            let records: Option<FrameRecords> = if features is .Some(f) {
+                index_descriptors(f,sensors,report.views[i],offsets[i],data,!dest.is_empty() && start+i < next)
+            } else { .None }
+            (move records,allowance-scratch.remaining)
+        }
+        for frame in move frames {
+            let (row,written) = move frame
+            recovery.remaining -= written
+            let .Some(records) = row else { return .None }
+            for i in 0..(records.observations.len()/136) {
+                let offset = std.bytes.load_u64_le(records.observations,136*i)
+                data.copy_from_slice(offset+24,records.observations,136*i+8,128)
+            }
+            if !dest.is_empty() && start+first < next {
+                std.sys.Fs.write_atomic("$dest/detections-${start+first}.bin",records.raw)?
+            }
+            first += 1
+        }
+    }
+    .Some(move data)
+}
+
+// The next section owns the overlap. Raw detector rows contain two
+// little-endian f64 coordinates and a 128-byte descriptor. Observation
+// updates contain a u64 destination followed by the same descriptor.
+priv struct FrameRecords { raw: Vec<u8>, observations: Vec<u8> }
+
+// Detector arrays contain out-of-lens features. Reproduce rig_detect's
+// ray compaction before looking up a refined measurement by identity.
+priv fn index_descriptors(features: [spatial.vision.Features], sensors: [spatial.camera.Sensor],
+                          v: RigView, offsets: [u64], data: [u8], save: bool) -> Option<FrameRecords> {
+    let raw = Vec.with_capacity<u8>(if save { v.features*144 } else { 0 })
+    let observations: Vec<u8> = []
+    let next: u64 = 0
+    for j in 0..sensors.len() {
+        let s = sensors[j]
+        let pad = if s.lens is .Equirectangular { 32.0 } else { 0.0 }
+        let f = features[j]
+        let end = next+v.features_per_sensor[j]
+        for k in 0..f.pixels.len() {
+            let pixel = spatial.geometry.Pixel { x:f.pixels[k].x-pad, y:f.pixels[k].y }
+            if s.ray(pixel).is_none() { continue }
+            if next >= end { return .None }
+            let dest = offsets[next]
+            next += 1
+            if save {
+                raw.push_u64_le((pixel.x+(j*s.width).to_f64()).to_bits())
+                raw.push_u64_le(pixel.y.to_bits())
+                raw.push_bytes(f.descriptor_bytes()[k*128..(k+1)*128])
+            }
+            if dest == std.u64.MAX { continue }
+            // Patch refinement can move the detector center by three pixels.
+            let x = std.f64.from_bits(std.bytes.load_u64_le(data,dest+8))-(j*s.width).to_f64()
+            let y = std.f64.from_bits(std.bytes.load_u64_le(data,dest+16))
+            if (x-pixel.x).abs() > 3.0 || (y-pixel.y).abs() > 3.0 { return .None }
+            observations.push_u64_le(dest)
+            observations.push_bytes(f.descriptor_bytes()[k*128..(k+1)*128])
+        }
+        if next != end { return .None }
+    }
+    .Some(FrameRecords { raw:move raw, observations:move observations })
+}
+
+@derive(Copy, std.Json)
+priv struct GraphSummary {
+    candidates: u64 = 0, merged: u64 = 0, missing: u64 = 0
+    redundant: u64 = 0, conflicts: u64 = 0, rejected: u64 = 0
+}
+
+@derive(Copy)
+priv struct GraphLink { a: u64, b: u64 }
+
+@derive(Copy)
+priv struct Extension { anchor: u64, target: u64, x: f64, y: f64 }
+
+@derive(Copy, std.Json)
+priv struct ExtensionSummary {
+    candidates: u64 = 0, accepted: u64 = 0, invalid: u64 = 0, missing: u64 = 0
+    claimed: u64 = 0, conflicts: u64 = 0, rejected: u64 = 0
+}
+
+// Two (global frame, frame-wide detector) u32 LE pairs. Directed
+// extensions append the second endpoint's original f64 pixel coordinates.
+priv fn load_graph(path: str, n: u64, mut pool: VisitPool, extend: bool, guided: bool = false) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return true }
+    let size = if extend { 32u64 } else { 16u64 }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,size*(if guided { 524288u64 } else { 1048576u64 }))?
+    if data.len()%size != 0 { return false }
+    for k in 0..data.len()/size {
+        let offset = k*size
+        let i = std.bytes.load_u32_le(data,offset).to_u64()
+        let j = std.bytes.load_u32_le(data,offset+8).to_u64()
+        if (!extend && i == j) || i >= n || j >= n { return false }
+        let a = i*4294967296+std.bytes.load_u32_le(data,offset+4).to_u64()
+        let b = j*4294967296+std.bytes.load_u32_le(data,offset+12).to_u64()
+        let _ = pool.wanted.insert(a)
+        let _ = pool.wanted.insert(b)
+        if extend {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(data,offset+16))
+            let y = std.f64.from_bits(std.bytes.load_u64_le(data,offset+24))
+            let edge = Extension { anchor:a, target:b, x,y }
+            if guided { pool.guided.push(edge) }
+            else { pool.extensions.push(edge) }
+        } else { pool.links.push(GraphLink { a,b }) }
+    }
+    true
+}
+
+// Resolve edges in verified order. An accepted edge can expose the same
+// track to further visits. Never discard a measurement to make a weld fit.
+priv fn fuse_graph(edges: [GraphLink], spatial_links: u64, poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
+                   limit: f64, mut owners: Map<u64,u64>, mut held: Vec<RigPoint>, mut linked: Vec<bool>)
+    -> GraphSummary {
+    let stats = GraphSummary { candidates:edges.len() }
+    for index in 0..edges.len() {
+        let edge = edges[index]
+        let .Some(a) = owners.lookup(edge.a) else { stats.missing += 1; continue }
+        let .Some(b) = owners.lookup(edge.b) else { stats.missing += 1; continue }
+        if a == b { stats.redundant += 1; continue }
+        let keep = if held[a].obs.len() >= held[b].obs.len() { a } else { b }
+        let drop = if keep == a { b } else { a }
+        let obs = held[keep].obs.clone()
+        for o in held[drop].obs { obs.push(o) }
+        obs.sort_by { left,right => left.i.cmp(right.i) }
+        // Every observation in both owners must fit the common landmark.
+        let conflict = for i in 1..obs.len() {
+            if obs[i-1].i == obs[i].i { break true }
+        } else { false }
+        if conflict { stats.conflicts += 1; continue }
+        let seed = triple(held[keep].xyz,0)
+        let n = held[keep].obs.len()
+        let m = held[drop].obs.len()
+        // Without independent votes, protect an established multiview fit
+        // as for a single new observation. A two-view seed alone can have
+        // an arbitrarily small residual with very uncertain range.
+        let allowed = std.num.min(limit,0.20f64)
+        if index >= edges.len()-spatial_links {
+            for owner in [keep,drop] {
+                if held[owner].obs.len() < 3 { continue }
+                let bound = 0.15
+                for o in held[owner].obs { bound = std.num.max(bound,o.error_deg) }
+                allowed = std.num.min(allowed,bound)
+            }
+        }
+        if !refit_saved(seed,move obs,poses,sensors,allowed,mut held[keep],true) {
+            stats.rejected += 1
+            continue
+        }
+        for k in 0..3u64 {
+            let sum = n*held[keep].rgb[k].to_u64()+m*held[drop].rgb[k].to_u64()
+            held[keep].rgb[k] = ((sum+(n+m)/2)/(n+m)).to_u32()
+        }
+        for o in held[drop].obs {
+            let id = observation_id(o)
+            if owners.contains(id) { owners.insert(id,keep) }
+        }
+        held[drop].obs = []
+        linked[keep] = true
+        stats.merged += 1
+    }
+    stats
+}
+
+priv fn extension_observation(e: Extension, counts: [Vec<u64>], width: u64, height: u64) -> Option<RigSample> {
+    let i = e.target/4294967296
+    let feature = e.target%4294967296
+    let lenses = counts[i]
+    if !(e.x >= 0.0 && e.x < (width*lenses.len()).to_f64() && e.y >= 0.0 && e.y < height.to_f64()) { return .None }
+    let sensor = e.x.to_u64()/width
+    let offset: u64 = 0
+    for j in 0..sensor { offset += lenses[j] }
+    if feature < offset || feature >= offset+lenses[sensor] { return .None }
+    .Some(RigSample { i,feature,sensor,x:e.x,y:e.y,u:0.0,v:0.0,error_deg:0.0 })
+}
+
+// An unused detector can extend an existing track only when its ray
+// already agrees with the landmark. A failed refit leaves all owners and
+// all prior measurements intact. Thresholds are angular degrees.
+priv fn apply_extensions(edges: [Extension], counts: [Vec<u64>], poses: [spatial.geometry.Pose],
+                         sensors: [spatial.camera.Sensor], limit: f64, mut owners: Map<u64,u64>,
+                         mut held: Vec<RigPoint>, mut linked: Vec<bool>, max_prior: f64 = 0.40) -> ExtensionSummary {
+    let stats = ExtensionSummary { candidates:edges.len() }
+    for e in edges {
+        let .Some(id) = owners.lookup(e.anchor) else { stats.missing += 1; continue }
+        if owners.contains(e.target) { stats.claimed += 1; continue }
+        let .Some(o) = extension_observation(e,counts,sensors[0].width,sensors[0].height) else {
+            stats.invalid += 1
+            continue
+        }
+        let bound = 0.15
+        let conflict = for old in held[id].obs {
+            if old.i == o.i { break true }
+            bound = std.num.max(bound,old.error_deg)
+        } else { false }
+        if conflict { stats.conflicts += 1; continue }
+        let xyz = triple(held[id].xyz,0)
+        let prior = visit_residual([o],xyz,poses,sensors) ?? std.f64.INFINITY
+        if prior > max_prior || !extend_track(mut held[id],[o],poses,sensors,std.num.min(limit,bound),true) {
+            stats.rejected += 1
+            continue
+        }
+        owners.insert(e.target,id)
+        linked[id] = true
+        stats.accepted += 1
+    }
+    stats
+}

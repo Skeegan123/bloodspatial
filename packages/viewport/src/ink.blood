@@ -1,0 +1,189 @@
+namespace spatial.viewport
+
+// Antialiased strokes and fills. A shape first collects its largest coverage per
+// pixel, then blends once, so joints and crossings keep an even translucency.
+struct Ink { width: u64, height: u64, mask: Vec<u8>, touched: Vec<u32> }
+
+@derive(Copy)
+struct Spot { x: f64, y: f64 }
+fn Screen.spot(p: Screen) -> Spot { Spot { x:p.x, y:p.y } }
+
+fn Ink.resize(mut k: Ink, width: u64, height: u64) {
+    if k.width == width && k.height == height { return }
+    k.width = width
+    k.height = height
+    k.mask = Vec.filled(width*height,0u8)
+    k.touched.clear()
+}
+
+@inline
+fn Ink.mark(mut k: Ink, i: u64, coverage: f64) {
+    if !(coverage > 0.0) { return }
+    let v = (std.num.min(coverage,1.0)*255.0+0.5).to_u8()
+    let old = k.mask[i]
+    if v <= old { return }
+    if old == 0 { k.touched.push(i.to_u32()) }
+    k.mask[i] = v
+}
+
+fn blend(under: u32, color: u32, a: u32) -> u32 {
+    let out: u32 = 0xff000000
+    for shift in [0u32,8u32,16u32] {
+        let s = (color >> shift) & 255
+        let d = (under >> shift) & 255
+        out = out | (((s*a+d*(255-a)+127)/255) << shift)
+    }
+    out
+}
+
+/// Alpha comes from the high byte of the color.
+fn Ink.flush(mut k: Ink, mut pixels: [u32], color: u32) {
+    let alpha = color >> 24
+    for n in 0..k.touched.len() {
+        let i = k.touched[n].to_u64()
+        let a = (k.mask[i].to_u32()*alpha+127)/255
+        pixels[i] = blend(pixels[i],color,a)
+        k.mask[i] = 0
+    }
+    k.touched.clear()
+}
+
+// Pixel indices whose centers may lie in [lo, hi], clipped to [0, n).
+@derive(Copy)
+struct Cells { from: u64, to: u64 }
+fn cells(lo: f64, hi: f64, n: u64) -> Cells {
+    let size = n.to_f64()
+    if !(hi > 0.0 && lo < size) { return Cells { from:0, to:0 } }
+    Cells { from:std.num.max(lo,0.0).to_u64(), to:std.num.min(hi+1.0,size).to_u64() }
+}
+
+// Clip parameters of a segment to the view plus a margin, or none outside it.
+fn clip(a: Spot, b: Spot, width: f64, height: f64, margin: f64) -> Option<Range> {
+    if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) { return .None }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let from: [f64;2] = [a.x,a.y]
+    let step: [f64;2] = [b.x-a.x,b.y-a.y]
+    let size: [f64;2] = [width,height]
+    for k in 0..2u64 {
+        if step[k] == 0.0 {
+            if from[k] < 0.0-margin || from[k] > size[k]+margin { return .None }
+            continue
+        }
+        let u = (0.0-margin-from[k])/step[k]
+        let w = (size[k]+margin-from[k])/step[k]
+        lo = std.num.max(lo,std.num.min(u,w))
+        hi = std.num.min(hi,std.num.max(u,w))
+    }
+    if lo <= hi { .Some(Range { lo, hi }) } else { .None }
+}
+
+fn along(a: Spot, b: Spot, t: f64) -> Spot { Spot { x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t } }
+
+fn Ink.line(mut k: Ink, a: Spot, b: Spot, thick: f64, round: bool) {
+    let r = thick/2.0+0.5
+    let .Some(cut) = clip(a,b,k.width.to_f64(),k.height.to_f64(),r+1.0) else { return }
+    let p = along(a,b,cut.lo)
+    let q = along(a,b,cut.hi)
+    let dx = q.x-p.x
+    let dy = q.y-p.y
+    let length = (dx*dx+dy*dy).sqrt()
+    if !(length > 1e-9) {
+        if round { k.disc(a,thick/2.0) }
+        return
+    }
+    let ux = dx/length
+    let uy = dy/length
+    // Walk the longer axis and visit only the pixels close to the stroke.
+    let steep = dy.abs() > dx.abs()
+    let major = if steep { p.y } else { p.x }
+    let minor = if steep { p.x } else { p.y }
+    let run = if steep { dy } else { dx }
+    let slope = if steep { dx/dy } else { dy/dx }
+    let reach = r*1.4143
+    let us = cells(std.num.min(major,major+run)-r,std.num.max(major,major+run)+r,if steep { k.height } else { k.width })
+    for u in us.from..us.to {
+        let at = u.to_f64()+0.5
+        let t = std.num.clamp((at-major)/run,0.0,1.0)
+        let mid = minor+t*run*slope
+        let vs = cells(mid-reach,mid+reach,if steep { k.width } else { k.height })
+        for w in vs.from..vs.to {
+            let x = if steep { w } else { u }
+            let y = if steep { u } else { w }
+            let ex = x.to_f64()+0.5-p.x
+            let ey = y.to_f64()+0.5-p.y
+            let s = ex*ux+ey*uy
+            let side = (ex*uy-ey*ux).abs()
+            let cover: f64 = 0.0
+            if round {
+                let over = std.num.max(0.0,std.num.max(0.0-s,s-length))
+                cover = r-(side*side+over*over).sqrt()
+            } else {
+                cover = std.num.min(r-side,std.num.min(s,length-s)+0.5)
+            }
+            k.mark(y*k.width+x,cover)
+        }
+    }
+}
+
+/// Returns the dash phase at b, so a pattern continues around path corners.
+fn Ink.dashes(mut k: Ink, a: Spot, b: Spot, thick: f64, on: f64, off: f64, phase: f64) -> f64 {
+    let length = ((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y)).sqrt()
+    if !(length > 0.0 && length.is_finite()) { return phase }
+    let period = on+off
+    let next = (phase+length)%period
+    let .Some(cut) = clip(a,b,k.width.to_f64(),k.height.to_f64(),thick+1.0) else { return next }
+    let s = cut.lo*length
+    let stop = cut.hi*length
+    s -= (phase+s)%period
+    while s < stop {
+        let from = std.num.max(s,cut.lo*length)
+        let to = std.num.min(s+on,stop)
+        if to > from { k.line(along(a,b,from/length),along(a,b,to/length),thick,false) }
+        s += period
+    }
+    next
+}
+
+fn Ink.disc(mut k: Ink, c: Spot, radius: f64) { k.ring(c,radius/2.0,radius) }
+
+/// Annulus of the given center-line radius and thickness.
+fn Ink.ring(mut k: Ink, c: Spot, radius: f64, thick: f64) {
+    if !(c.x.is_finite() && c.y.is_finite()) { return }
+    let r = radius+thick/2.0+0.5
+    let inner = radius-thick/2.0
+    let ys = cells(c.y-r,c.y+r,k.height)
+    let xs = cells(c.x-r,c.x+r,k.width)
+    for y in ys.from..ys.to {
+        for x in xs.from..xs.to {
+            let dx = x.to_f64()+0.5-c.x
+            let dy = y.to_f64()+0.5-c.y
+            let d = (dx*dx+dy*dy).sqrt()
+            let cover = r-d
+            if inner > 0.0 { cover = std.num.min(cover,d-inner+0.5) }
+            k.mark(y*k.width+x,cover)
+        }
+    }
+}
+
+fn Ink.triangle(mut k: Ink, a: Spot, b: Spot, c: Spot) {
+    let area = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+    if !(area.abs() > 0.01 && area.is_finite()) { return }
+    let sign: f64 = if area > 0.0 { 1.0 } else { -1.0 }
+    let from: [Spot;3] = [a,b,c]
+    let to: [Spot;3] = [b,c,a]
+    let ys = cells(std.num.min(a.y,std.num.min(b.y,c.y))-1.0,std.num.max(a.y,std.num.max(b.y,c.y))+1.0,k.height)
+    let xs = cells(std.num.min(a.x,std.num.min(b.x,c.x))-1.0,std.num.max(a.x,std.num.max(b.x,c.x))+1.0,k.width)
+    for y in ys.from..ys.to {
+        for x in xs.from..xs.to {
+            let cover: f64 = 1.0
+            for e in 0..3u64 {
+                let ex = to[e].x-from[e].x
+                let ey = to[e].y-from[e].y
+                let d = (ex*(y.to_f64()+0.5-from[e].y)-ey*(x.to_f64()+0.5-from[e].x))/(ex*ex+ey*ey).sqrt()
+                cover = std.num.min(cover,sign*d+0.5)
+            }
+            k.mark(y*k.width+x,cover)
+        }
+    }
+}

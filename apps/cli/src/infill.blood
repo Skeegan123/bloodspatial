@@ -1,0 +1,194 @@
+namespace bsfm
+
+priv const INFILL_USAGE: str = "Usage: bsfm infill PREPARED REJECTED.json NEW_SELECTION.json [--prefix N] [--targeted [--after REJECTED.json]...]"
+
+@derive(std.Json)
+priv struct InfillSection {
+    start: u64 = 0, count: u64 = 0, accepted: bool, wide: bool = false, missing: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct InfillCut { cut: u64, crossing3: u64 }
+
+@derive(std.Json)
+priv struct Rejection {
+    status: str, count: u64, source: Option<str> = .None, source_frames: Option<Vec<u64>> = .None
+    sections: Vec<InfillSection>, retries: Vec<InfillSection> = [], pairs: Vec<WalkPair> = []
+    failed_overlap: Option<FailedJoin> = .None, failed_fusion: bool = false, weak_cuts: Vec<InfillCut> = []
+}
+
+priv struct Sampling { selected: Vec<u64> = [], grid: Vec<u64> = [] }
+
+priv fn rejected_range(start: u64, count: u64, n: u64) fails { spatial.storage.Invalid } {
+    x5_require(start < n && count >= 2 && count <= n-start,"Invalid rejected section range")?
+}
+
+priv fn check_selection(r: Rejection, source: str, frames: [u64], retry: bool) fails { spatial.storage.Invalid } {
+    x5_require(r.status == "rejected" && r.count == frames.len(),"Expected rejected diagnostics for this selection")?
+    if r.source is .Some(s) { x5_require(s == source,"Recording identity mismatch")? }
+    if r.source_frames is .Some(ids) { x5_require(ids == frames,"Exposure indices do not match")? }
+    if retry { x5_require(r.source.is_some() && r.source_frames.is_some(),"Retry requires source and exposure identities")? }
+}
+
+// First-attempt candidates indicate where to measure next. Never count them
+// as geometric support. A retry can use any unused sample of the same grid.
+priv fn plan_infill(r: Rejection, source: str, frames: [u64], count: u64, targeted: bool) -> Sampling
+    fails { spatial.storage.Invalid } {
+    check_selection(r,source,frames,false)?
+    x5_require(count >= 2 && count <= frames.len() && !r.pairs.is_empty(),"Expected a valid prefix and attempted pairs from --all-sections")?
+    let weak = Vec.filled(frames.len(),targeted)
+    for s in r.sections {
+        rejected_range(s.start,s.count,r.count)?
+        if !s.accepted { for j in s.start..s.start+s.count-1 { weak[j] = true } }
+    }
+    if r.failed_overlap is .Some(s) {
+        rejected_range(s.start,s.count,r.count)?
+        for j in s.start..s.start+s.count-1 { weak[j] = true }
+    }
+    let direct = Vec.filled(count,0u64)
+    let across = Vec.filled(count,0u64)
+    for p in r.pairs {
+        x5_require(p.a < p.b && p.b < r.count,"Invalid attempted pair")?
+        if p.a >= count { continue }
+        let n = p.first_candidates ?? p.candidates
+        if p.b == p.a+1 { direct[p.a] = n }
+        if p.b == p.a+2 { across[p.a] = n }
+    }
+    let result = Sampling { selected:[frames[0]] }
+    for i in 0..count-1 {
+        let a = frames[i]
+        let b = frames[i+1]
+        if weak[i] {
+            let d = direct[i]
+            let before = if i > 0 { across[i-1] } else { 0u64 }
+            let other = std.num.max(before,across[i])
+            let parts = if d >= 1600 && other >= 500 { 1u64 }
+                else if d >= 800 && other >= 180 { 2u64 }
+                else if d >= 300 && other >= 60 { 3u64 }
+                else if d >= 100 { 4u64 } else { 6u64 }
+            let n = std.num.min(parts,b-a)
+            for j in 1..n {
+                let t = a+j*((b-a)/n)+(j*((b-a)%n)+n/2)/n
+                if targeted {
+                    result.grid.push(t)
+                    if d >= 400 && other >= 120 { continue }
+                    if n == 6 {
+                        if j != 2 && j != 4 { continue }
+                    } else if j != (n+(if across[i] < before { 1u64 } else { 0u64 }))/2 { continue }
+                }
+                result.selected.push(t)
+            }
+        }
+        result.selected.push(b)
+    }
+    move result
+}
+
+priv fn mark_boundaries(mut cuts: [bool], s: InfillSection) fails { spatial.storage.Invalid } {
+    if s.accepted { return }
+    rejected_range(s.start,s.count,cuts.len())?
+    let missing = Set.new<u64>()
+    for i in s.missing {
+        x5_require(i >= s.start && i < s.start+s.count,"Missing position lies outside section")?
+        let _ = missing.insert(i)
+    }
+    for i in s.start..s.start+s.count-1 {
+        if missing.contains(i) != missing.contains(i+1) { cuts[i] = true }
+    }
+}
+
+priv fn expand_sampling(r: Rejection, source: str, ids: [u64], grid: [u64]) -> Vec<u64>
+    fails { spatial.storage.Invalid } {
+    check_selection(r,source,ids,true)?
+    let n = ids.len()
+    let cuts = Vec.filled(n,false)
+    for s in r.sections { mark_boundaries(mut cuts,s)? }
+    if r.failed_overlap is .Some(o) {
+        rejected_range(o.start,o.count,n)?
+        for s in r.retries {
+            if s.wide && !s.missing.is_empty() && s.missing.len() <= s.count/20 { mark_boundaries(mut cuts,s)? }
+        }
+        let inside = for c in r.weak_cuts { if o.start < c.cut && c.cut < o.start+o.count { break true } } else { false }
+        if !inside { for i in o.start..o.start+o.count-1 { cuts[i] = true } }
+    }
+    let result = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    for i in ids { result.push(i); let _ = seen.insert(i) }
+    for c in r.weak_cuts {
+        let k = c.cut
+        let limit = if r.failed_fusion { 100u64 } else { 20u64 }
+        x5_require(k > 0 && k < n && c.crossing3 < limit,"Invalid support cut")?
+        if r.failed_fusion {
+            for i in k.saturating_sub(5)..std.num.min(n-1,k+4) { cuts[i] = true }
+            continue
+        }
+        let a = ids[k-1]
+        let b = ids[k]
+        let first = lower_frame(grid,a+1)
+        let end = lower_frame(grid,b)
+        if first == end { continue }
+        if c.crossing3 < 10 {
+            if seen.insert(grid[first]) { result.push(grid[first]) }
+            if seen.insert(grid[end-1]) { result.push(grid[end-1]) }
+        } else {
+            let best = grid[first]
+            let cost = b-a
+            for x in grid[first..end] {
+                let dist = std.num.max(x-a,b-x)
+                if dist < cost { best = x; cost = dist }
+            }
+            if seen.insert(best) { result.push(best) }
+        }
+    }
+    for i in 0..n-1 {
+        if !cuts[i] { continue }
+        let start = ids[i.saturating_sub(1)]
+        let end = ids[std.num.min(n-1,i+2)]
+        for x in grid[lower_frame(grid,start)..lower_frame(grid,end)] {
+            if seen.insert(x) { result.push(x) }
+        }
+    }
+    x5_require(result.len() > n,"No unused subdivisions at the rejected boundaries")?
+    result.sort()
+    move result
+}
+
+priv fn rejection(path: str) -> Rejection needs { std.sys.Fs }
+    fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    std.json.decode_bytes<Rejection>(x5_bytes(spatial.storage.absolute(path)?)?)?
+}
+
+priv fn infill(args: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    x5_require(args.len() >= 3,INFILL_USAGE)?
+    let dir = spatial.storage.absolute(args[0])?
+    let (source,frames) = spatial.storage.prepared_clock_ids(x5_read("$dir/rig.json")?,x5_bytes("$dir/source-frames.json")?)?
+    let n = frames.len()
+    let targeted = false
+    let prefix = false
+    let after = Vec.new<str>()
+    let i = 3u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--targeted" && !targeted { targeted = true; continue }
+        x5_require(i < args.len(),INFILL_USAGE)?
+        if key == "--prefix" && !prefix { n = spatial_number(args[i])?; prefix = true }
+        else if key == "--after" { after.push(args[i].clone()) }
+        else { fail spatial.storage.Invalid { message:INFILL_USAGE } }
+        i += 1
+    }
+    x5_require(targeted || after.is_empty(),"Use --after with --targeted")?
+    let first = rejection(args[1])?
+    if first.source.is_none() { std.sys.Stdio.eprintln("Older diagnostics lack a recording identity. Check the input selection.") }
+    let plan = plan_infill(first,source,frames,n,targeted)?
+    for path in after { plan.selected = expand_sampling(rejection(path)?,source,plan.selected,plan.grid)? }
+    let path = spatial.storage.absolute(args[2])?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600)?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,std.json.encode(plan.selected))?
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Stdio.eprintln("$n originals + ${plan.selected.len()-n} intermediate exposures")
+}

@@ -1,0 +1,101 @@
+namespace bsfm
+
+// A batch bounds full-resolution decodes. Only working images and track
+// patches survive it. All report rows are collected in source order.
+priv struct Photo { image: image.Image, patch: spatial.sfm.TrackImage, key: str }
+priv struct PhotoFeatures { value: spatial.vision.Features, reused: bool = false, failed: bool = false }
+
+priv fn read_photo(dir: str, name: str, w: u32, h: u32) -> Result<Photo,FrameError>
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+    let im = image.decode(bytes, image.Caps.default())?
+    if im.w != 2*w || im.h != 2*h {
+        return .Err(FrameError { code: 2, message: "Calibration dimensions do not match $name." })
+    }
+    let small = image.resize(im, w, h)?
+    let gray = luminance(small)
+    let mask_path = "$dir/masks/$name"
+    let mask: Vec<u8> = []
+    let mask_bytes: Vec<u8> = []
+    if std.sys.Fs.exists(mask_path)? {
+        mask_bytes = std.sys.Fs.read(mask_path)?
+        let src = image.decode(mask_bytes, image.Caps.default())?
+        if src.w != 2*w || src.h != 2*h {
+            return .Err(FrameError { code: 2, message: "Mask dimensions do not match $name." })
+        }
+        mask = luminance(image.resize(src, w, h)?)
+        for value in mut mask { value = if value >= 128 { 255 } else { 0 } }
+    }
+    let key = feature_key(bytes, mask_bytes, w.to_u64(), h.to_u64())
+    .Ok(Photo { image: move small, patch: spatial.sfm.TrackImage { gray: move gray, mask: move mask }, key: move key })
+}
+
+priv fn load_photo(dir: str, name: str, width: u32, height: u32) -> Result<Photo,FrameError> needs { std.sys.Fs } {
+    read_photo(dir,name,width,height) catch {
+        std.sys.IoError { path, .. } => .Err(FrameError { code: 1, message: "Could not read $path. Check paths and permissions." }),
+        image.Error.Malformed => .Err(FrameError { code: 1, message: "Malformed image $name or its mask." }),
+        image.Error.Unsupported => .Err(FrameError { code: 1, message: "Unsupported image format for $name or its mask." }),
+        image.Error.PixelLimit { w, h } => .Err(FrameError { code: 1, message: "Image dimensions exceed the pixel limit ($w × $h)." }),
+    }
+}
+
+priv fn photo_features(cache: str, photo: Photo) -> PhotoFeatures needs { std.sys.Fs } {
+    let w = photo.image.w.to_u64()
+    let h = photo.image.h.to_u64()
+    if !cache.is_empty() {
+        if load_features(cache,photo.key,w,h) is .Some(hit) { return PhotoFeatures { value: move hit, reused: true } }
+    }
+    let fresh = spatial.vision.extract(photo.patch.gray,w,h,photo.patch.mask)
+    let failed = !cache.is_empty() && !save_features(cache,photo.key,fresh)
+    PhotoFeatures { value: move fresh, failed }
+}
+
+priv struct PhotoPair {
+    a: u64, b: u64, seed: u64, key: str
+    stats: MatchStats = MatchStats {}, cached: bool = false, failed: bool = false
+    candidates: Vec<spatial.vision.Link> = [], fit: Option<CachedPair> = .None
+}
+
+priv fn search_photo_pair(cache: str, features: [spatial.vision.Features], sources: [SourceKey],
+                          a: u64, b: u64, k: spatial.camera.Pinhole, root_seed: u64, backend: u32)
+    -> PhotoPair needs { std.sys.Fs, NativeMatcher } {
+    // Inserting a frame can renumber indices. Use stable names for RANSAC.
+    let seed = std.hash.xxh64(sources[b].name, std.hash.xxh64(sources[a].name, root_seed))
+    let job = PhotoPair { a, b, seed, key: pair_key(sources[a],sources[b],k,seed) }
+    if !cache.is_empty() {
+        job.fit = load_pair(cache,job.key,a,b,features[a].pixels.len(),features[b].pixels.len())
+        if job.fit is .Some(_) { job.cached = true; return move job }
+    }
+    job.candidates = match_descriptors(features[a],features[b],backend,mut job.stats)
+    move job
+}
+
+priv fn verify_photo_pair(features: [spatial.vision.Features], a: u64, b: u64,
+                          k: spatial.camera.Pinhole, seed: u64, links: [spatial.vision.Link]) -> CachedPair {
+    let rays = Vec.with_capacity<spatial.sfm.Correspondence>(links.len())
+    for link in links {
+        rays.push(spatial.sfm.Correspondence {
+            a: k.normalized(features[a].pixels[link.a]),
+            b: k.normalized(features[b].pixels[link.b])
+        })
+    }
+    let pair = PairReport { a, b, candidates: links.len() }
+    let accepted: Vec<spatial.vision.Link> = []
+    if spatial.sfm.estimate_pair(rays, 1.5/k.fx, seed) is .Some(fit) {
+        for id in fit.inliers { accepted.push(links[id]) }
+        pair.valid = true
+        pair.inliers = accepted.len()
+        pair.parallax_deg = fit.parallax*57.29577951308232
+        pair.r = rows(fit.pose.r)
+        pair.t = coords(fit.pose.t)
+    }
+    CachedPair { pair: move pair, links: move accepted }
+}
+
+priv fn verify_photo_job(mut job: PhotoPair, features: [spatial.vision.Features], k: spatial.camera.Pinhole, cache: str)
+    needs { std.sys.Fs } {
+    if job.cached { return }
+    let fit = verify_photo_pair(features,job.a,job.b,k,job.seed,job.candidates)
+    job.failed = !cache.is_empty() && !save_pair(cache,job.key,fit.pair,fit.links)
+    job.fit = .Some(move fit)
+}

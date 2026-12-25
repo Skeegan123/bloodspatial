@@ -1,0 +1,104 @@
+namespace spatial.walk
+
+@derive(Copy)
+priv struct TrackGrowth { pair: TrackPair, cost: f64, strong: bool }
+
+priv fn track_grow(t: TrackSet, points: [TrackPoint]) -> Vec<TrackGrowth> needs {std.tasks.Tasks} {
+    let cells = [TrackTreeCell {index:i,point:points[i].xyz} for i in 0..points.len()]
+    let tree = track_tree(move cells)
+    let starts = [i*4096 for i in 0..((points.len()+4095)/4096)]
+    let chunks = std.tasks.par_map_dynamic(starts,1) { start =>
+        let batch: Vec<TrackGrowth> = []
+        let near = TrackNear {limit:32,radius:0.0}
+        for i in start..std.num.min(start+4096,points.len()) {
+            let a = points[i]
+            if a.error >= 0.006 { continue }
+            let radius = (a.distance*0.16).min(0.65)
+            near.radius = radius*radius
+            near.count = 0
+            track_query(tree,0,a.xyz,mut near)
+            for k in 0..near.count {
+                let j = near.ids[k]
+                let b = points[j]
+                if t.hits[t.spans[i].end-1].slot >= t.hits[t.spans[j].start].slot ||
+                   t.spans[i].frame+5 > t.spans[j].frame || b.error >= 0.006 { continue }
+                let similarity = track_dot(t.descriptors[i*128..],t.descriptors[j*128..])
+                if similarity <= 0.875 { continue }
+                let .Some(w) = track_precision(a,b,spatial.geometry.identity()) else { continue }
+                let d = a.xyz.sub(b.xyz)
+                let error = d.dot(w.apply(d)).max(0.0).sqrt()*180.0/std.f64.PI
+                if error < 0.22 {
+                    batch.push(TrackGrowth {pair:TrackPair {a:i,b:j},cost:error-(0.8*similarity).to_f64(),
+                                             strong:similarity > 0.92 && error < 0.20})
+                }
+            }
+        }
+        move batch
+    }
+    let links: Vec<TrackGrowth> = []
+    for part in move chunks { links.append_move(move part) }
+    links.sort_by { a,b => a.cost.cmp(b.cost) }
+    move links
+}
+
+priv fn track_vote(mut row: Map<u64,u64>, key: u64, value: u64) {
+    let previous = row.lookup(key) ?? 0u64
+    row.insert(key,previous+value)
+}
+
+priv fn track_vote_window(mut votes: [Map<u64,u64>], a: u64, b: u64) {
+    let left = a/4
+    let right = b/4
+    for i in left.saturating_sub(1)..std.num.min(left+2,votes.len()) {
+        for j in right.saturating_sub(1)..std.num.min(right+2,votes.len()) {
+            let weight = 1u64 << (2-track_gap(i,left)-track_gap(j,right))
+            track_vote(mut votes[i],j,weight)
+            track_vote(mut votes[j],i,weight)
+        }
+    }
+}
+
+priv fn track_peer_windows(votes: [Map<u64,u64>], n: u64) -> Vec<Vec<u64>> {
+    let windows: Vec<Vec<u64>> = []
+    for i in 0..votes.len() {
+        let row = votes[i]
+        let keys: Vec<u64> = []
+        for j in row.keys_view() {
+            if track_gap(i,j) > 1 && (row.lookup(j) ?? 0u64) >= 12 { keys.push(j) }
+        }
+        keys.sort_by { a,b => (row.lookup(b) ?? 0u64).cmp(row.lookup(a) ?? 0u64) }
+        let slots: Vec<u64> = []
+        for j in keys[..std.num.min(48u64,keys.len())] {
+            for k in (4*j)..std.num.min(4*j+4,n) { slots.push(k) }
+        }
+        for _ in (4*i)..std.num.min(4*i+4,n) { windows.push(slots.clone()) }
+    }
+    move windows
+}
+
+priv fn track_peers(t: TrackSet, consensus: [TrackLink], growth: [TrackGrowth], n: u64) -> Vec<Vec<u64>> {
+    let votes = [Map.new<u64,u64>() for _ in 0..((n+3)/4)]
+    let seen = Set.new<u64>()
+    for edge in growth {
+        let e = edge.pair
+        if edge.strong && seen.insert((e.a<<32)|e.b) {
+            track_vote_window(mut votes,t.spans[e.a].frame,t.spans[e.b].frame)
+        }
+    }
+    for e in consensus {
+        if seen.insert((e.a<<32)|e.b) { track_vote_window(mut votes,t.spans[e.a].frame,t.spans[e.b].frame) }
+    }
+    track_peer_windows(votes,n)
+}
+
+priv fn track_extra_peers(t: TrackSet, mut peers: [Vec<u64>]) {
+    let n = peers.len()
+    let votes = [Map.new<u64,u64>() for _ in 0..((n+3)/4)]
+    for span in t.spans {
+        let a = t.hits[span.start].slot
+        let b = t.hits[span.end-1].slot
+        if span.end-span.start >= 3 && b-a > 12 { track_vote_window(mut votes,a,b) }
+    }
+    let more = track_peer_windows(votes,n)
+    for i in 0..n { peers[i].append_copy(more[i]) }
+}

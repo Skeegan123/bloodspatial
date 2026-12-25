@@ -1,0 +1,151 @@
+namespace bsfm
+
+priv struct ReturnKey { key: Keyframe, rays: Vec<spatial.geometry.Ray>, hit: bool }
+
+// The same descriptor prefix as ordinary revisit search. A cache miss
+// re-extracts only the proposed frame, checking it against the snapshot.
+priv fn return_channels(input: RigInput, sensors: [spatial.camera.Sensor], dir: str, cache: str, domain: str,
+                        index: u64, view: RigView, mut hit: bool) -> Option<Vec<Channel>> needs { std.sys.Fs } {
+    let channels: Vec<Channel> = []
+    if !cache.is_empty() && view.lens_feature_keys.len() == sensors.len() {
+        for i in 0..sensors.len() {
+            let key = view.lens_feature_keys[i]
+            if key.len() != 64 || !std.enc.is_lower_hex(key) { break }
+            let w = input.width+(if sensors[i].lens is .Equirectangular { 64u64 } else { 0u64 })
+            let .Some(f) = load_features(cache,key,w,input.height) else { break }
+            channels.push(Channel { features: spatial.vision.feature_prefix(f,1600), indices:[] })
+        }
+        if channels.len() == sensors.len() { hit = true; return .Some(move channels) }
+    }
+    let media = RigMedia { images: dir.clone(), masks: "$dir/masks" }
+    let .Ok(lenses) = load_frame(input,media,"",index,0) else { return .None }
+    let f = frame_features(sensors,lenses,input.high_detail,(input.adaptive ?? false),cache,domain)
+    if f.key != view.feature_key { return .None }
+    let k = keyframe(index,f.channels)
+    .Some(move k.channels)
+}
+
+priv fn return_key(input: RigInput, sensors: [spatial.camera.Sensor], dir: str, cache: str, domain: str,
+                   index: u64, view: RigView) -> Option<ReturnKey> needs { std.sys.Fs } {
+    let hit = false
+    let .Some(channels) = return_channels(input,sensors,dir,cache,domain,index,view,mut hit) else { return .None }
+    let rays: Vec<spatial.geometry.Ray> = []
+    let pose = saved_pose(view)
+    let rt = pose.r.transpose()
+    for i in 0..sensors.len() {
+        let pad = if sensors[i].lens is .Equirectangular { 32.0 } else { 0.0 }
+        let indices: Vec<u64> = []
+        for p in channels[i].features.pixels {
+            let pixel = spatial.geometry.Pixel { x:p.x-pad,y:p.y }
+            if sensors[i].ray(pixel) is .Some(ray) {
+                indices.push(rays.len())
+                rays.push(spatial.geometry.Ray { origin:rt.apply(ray.origin.sub(pose.t)),direction:rt.apply(ray.direction) })
+            } else { indices.push(std.u64.MAX) }
+        }
+        channels[i].indices = move indices
+    }
+    .Some(ReturnKey { key:Keyframe { index, channels:move channels }, rays:move rays, hit })
+}
+
+// Reuse the local alignment to propose distant views that returned to
+// the same space. There is no global matching or pose solve here.
+priv fn return_candidates(parts: Components, initial: spatial.sfm.RigAlignment, end: u64, window: u64)
+    -> Vec<spatial.vision.Link> {
+    let left = [saved_pose(v).center() for v in parts.left.views]
+    let right = [initial.point(saved_pose(v).center()) for v in parts.right.views]
+    let list: Vec<spatial.vision.Link> = []
+    let path: Vec<f64> = Vec.filled(left.len(),0.0)
+    for i in 1..left.len() { path[i] = path[i-1]+left[i].sub(left[i-1]).norm() }
+    let length = path[left.len()-1]+right[0].sub(left[left.len()-1]).norm()
+    for j in 0..right.len() {
+        if j > 0 { length += right[j].sub(right[j-1]).norm() }
+        let b = j+end
+        if b%4 != 2 { continue }
+        let closest = b
+        for _ in 0..2u64 {
+            let best = std.f64.INFINITY
+            let id = b
+            for i in 0..left.len() {
+                if i%4 != 2 || b-i < 16 || b-i <= window ||
+                   (closest != b && std.num.max(i,closest)-std.num.min(i,closest) < 12) { continue }
+                let d = left[i].sub(right[j]).norm()
+                if d < best && 2.0*d < length-path[i] { best = d; id = i }
+            }
+            if id == b { break }
+            list.push(spatial.vision.Link { a:id,b })
+            closest = id
+        }
+    }
+    move list
+}
+
+priv fn return_alignment(parts: Components, input: RigInput, sensors: [spatial.camera.Sensor], dir: str,
+                         cache: str, domain: str, window: u64, move initial: spatial.sfm.RigAlignment,
+                         src: [spatial.geometry.Pose], dst: [spatial.geometry.Pose],
+                         mut rows: Vec<RigPairRow>, mut info: RepairReport, backend: u32, mut extra: MatchStats)
+    -> Option<spatial.sfm.RigAlignment>
+    needs { std.sys.Fs, std.tasks.Tasks, NativeMatcher } {
+    let n = input.frames.len()
+    if n <= 64 || !input.revisits { return .Some(move initial) }
+    let end = n-parts.right.views.len()
+    let proposals = return_candidates(parts,initial,end,window)
+    if proposals.len() < 2 { return .Some(move initial) }
+    let lookup = Vec.filled(n,std.u64.MAX)
+    let ids: Vec<u64> = []
+    for pair in proposals {
+        for id in [pair.a,pair.b] {
+            if lookup[id] == std.u64.MAX { lookup[id] = ids.len(); ids.push(id) }
+        }
+    }
+    let keys: Vec<ReturnKey> = []
+    let batch = std.num.max(1u64,16777216/(input.width*input.height*sensors.len()))
+    while keys.len() < ids.len() {
+        let group = ids.view_of()[keys.len()..std.num.min(ids.len(),keys.len()+batch)]
+        let loaded = std.tasks.par_map(group) { i =>
+            if i < end { return_key(input,sensors,dir,cache,domain,i,parts.left.views[i]) }
+            else { return_key(input,sensors,dir,cache,domain,i,parts.right.views[i-end]) }
+        }
+        for item in move loaded {
+            let .Some(key) = move item else { return .None }
+            if key.hit { info.return_cache_hits += 1 }
+            keys.push(move key)
+        }
+    }
+    info.return_frames = keys.len()
+    let pairs = std.tasks.par_map_dynamic(proposals,1) { p =>
+        revisit_pair(keys[lookup[p.a]].key,keys[lookup[p.b]].key,backend)
+    }
+    let matches: Vec<spatial.sfm.ReturnMatch> = []
+    let counts: Vec<u64> = []
+    for row in pairs {
+        add_stats(mut extra,row.stats)
+        let pair = row.pair
+        let center = saved_pose(parts.right.views[pair.b-end]).center()
+        let i = lookup[pair.a]
+        let j = lookup[pair.b]
+        let first = matches.len()
+        for l in pair.links {
+            let left = keys[i].rays[l.a]
+            let right = keys[j].rays[l.b]
+            let v = initial.rotation.apply(right.direction)
+            let t = initial.point(center).add(initial.rotation.apply(right.origin.sub(center))).sub(left.origin)
+            let normal = left.direction.cross(v)
+            let p = t.cross(left.direction)
+            let q = t.cross(v)
+            if p.dot(normal) <= 0.0 || q.dot(normal) <= 0.0 ||
+               t.dot(normal).abs() > 0.08*(p.dot(p)+q.dot(q)).sqrt() { continue }
+            matches.push(spatial.sfm.ReturnMatch {left,right,center,pair:counts.len()})
+        }
+        let count = matches.len()-first
+        if count < 12 || 3*count < pair.links.len() { matches.truncate(first) }
+        counts.push(matches.len()-first)
+        rows.push(RigPairRow { a:pair.a,b:pair.b,candidates:pair.links.len() })
+    }
+    info.return_pairs = rows.len()
+    info.return_matches = matches.len()
+    if spatial.sfm.refine_return(initial,matches,counts,src,dst) is .Some(fit) {
+        info.return_adjusted = true
+        return .Some(move fit)
+    }
+    .Some(move initial)
+}

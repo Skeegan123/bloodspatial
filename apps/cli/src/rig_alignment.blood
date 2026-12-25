@@ -1,0 +1,206 @@
+namespace bsfm
+
+// Sampling after registration keeps the workspace proportional to the
+// observations used, rather than retaining a video of grayscale images.
+priv struct Patches { offsets: Vec<u64>, pixels: Vec<u8> }
+
+priv fn frame_checksum(lenses: [LensImage]) -> u64 {
+    let h: u64 = 0
+    for lens in lenses {
+        h = std.hash.xxh64(lens.image.pixels,h)
+        h = std.hash.xxh64(lens.allowed,h)
+    }
+    h
+}
+
+priv fn read_patches(input: RigInput, media: RigMedia, i: u64, expected: u64,
+                     samples: [Detection], ids: [u64]) -> Result<Patches, FrameError>
+    needs { std.sys.Fs } {
+    let patches = Patches { offsets: Vec.filled(samples.len(), std.u64.MAX), pixels: Vec.with_capacity(ids.len()*289) }
+    if ids.is_empty() { return .Ok(move patches) }
+    let lenses = load_frame(input,media,"",i,0)?
+    if frame_checksum(lenses) != expected {
+        return .Err(FrameError { code: 2, message: "Image or mask changed during reconstruction at frame $i." })
+    }
+    let w = input.width
+    let h = input.height
+    let gray = [luminance(l.image) for l in lenses]
+    for id in ids {
+        let m = samples[id]
+        let x = m.pixel.x.to_u64()
+        let y = m.pixel.y.to_u64()
+        // A 17x17 cutout holds the interpolated 9x9 patch and the full
+        // three-pixel correction. Each possible center must be unmasked.
+        if x < 8 || y < 8 || x+8 >= w || y+8 >= h { continue }
+        let mask = lenses[m.sensor].allowed
+        if !mask.is_empty() {
+            let clear = true
+            for v in (y-3)..=(y+3) {
+                for u in (x-3)..=(x+3) {
+                    if mask[v*w+u] < 128 { clear = false }
+                }
+            }
+            if !clear { continue }
+        }
+        patches.offsets[id] = patches.pixels.len()
+        for v in (y-8)..=(y+8) {
+            let start = v*w+x-8
+            patches.pixels.push_bytes(gray[m.sensor][start..start+17])
+        }
+    }
+    .Ok(move patches)
+}
+
+// Every feature belongs to at most one track. Align it when its last
+// frame arrives, then retire any frames no unfinished track depends on.
+// Thus peak patch storage follows the spans of the actual tracks.
+priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64], sensors: [spatial.camera.Sensor],
+                  frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack], mut samples: Vec<Vec<Detection>>,
+                  mut rays: Vec<Vec<spatial.geometry.Ray>>) -> Result<u64, FrameError>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let wanted: Vec<Vec<u64>> = []
+    let ready: Vec<Vec<u64>> = []
+    // Local slopes come from tracks with independent depth evidence.
+    // Group them by frame so only one frame's index is live per worker.
+    let anchors: Vec<Vec<spatial.vision.Link>> = []
+    let last = [i for i in 0..samples.len()]
+    for _ in samples {
+        wanted.push([])
+        ready.push([])
+        anchors.push([])
+    }
+    for t in 0..tracks.len() {
+        let obs = tracks[t].obs
+        if obs.len() < 2 { continue }
+        let end = obs[obs.len()-1].a
+        ready[end].push(t)
+        for o in obs {
+            wanted[o.a].push(o.b)
+            if obs.len() >= 3 { anchors[o.a].push(spatial.vision.Link { a:o.b, b:t }) }
+            last[o.a] = std.num.max(last[o.a],end)
+        }
+    }
+    let patches: Vec<Patches> = []
+    let aligned: u64 = 0
+    while patches.len() < samples.len() {
+        let end = std.num.min(samples.len(),patches.len()+batch)
+        let ids = [i for i in patches.len()..end]
+        let group = std.tasks.par_map(ids) { i => read_patches(input,media,i,checksums[i],samples[i],wanted[i]) }
+        for result in move group { patches.push(result?) }
+        let adjusted = std.tasks.par_map_dynamic(ids,1) { i =>
+            align_tracks(frames,tracks,ready[i],sensors,patches,samples,i,anchors[i])
+        }
+        for updates in adjusted {
+            aligned += updates.len()
+            for u in updates {
+                samples[u.frame][u.id].pixel = u.pixel
+                samples[u.frame][u.id].precision = u.precision
+                // The common reference inherits the strongest successful fit.
+                samples[u.ref.a][u.ref.b].precision = std.num.max(samples[u.ref.a][u.ref.b].precision,u.precision)
+                rays[u.frame][u.id] = u.ray
+            }
+        }
+        for i in 0..end {
+            if last[i] >= ids[0] && last[i] < end { patches[i] = Patches { offsets: [], pixels: [] } }
+        }
+    }
+    .Ok(aligned)
+}
+
+priv struct Adjustment {
+    ref: spatial.vision.Link, frame: u64, id: u64, pixel: spatial.geometry.Pixel, ray: spatial.geometry.Ray, precision: u8
+}
+
+priv fn patch_center(p: spatial.geometry.Pixel) -> spatial.geometry.Pixel {
+    spatial.geometry.Pixel { x: 8.0+(p.x-p.x.floor()), y: 8.0+(p.y-p.y.floor()) }
+}
+
+priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack], ready: [u64], sensors: [spatial.camera.Sensor],
+                     patches: [Patches], samples: [Vec<Detection>], index: u64,
+                     anchors: [spatial.vision.Link]) -> Vec<Adjustment> {
+    let updates: Vec<Adjustment> = []
+    if ready.is_empty() { return [] }
+    // A 32 px radius is about two patch widths. Assign both the query
+    // and the support points in the final frame of the query track.
+    // No pixel in this frame has been adjusted by a previous batch.
+    let radius = 32.0
+    let columns = (sensors[0].width.to_f64()/radius).to_u64()+1
+    let rows = (sensors[0].height.to_f64()/radius).to_u64()+1
+    let heads = Vec.filled(columns*rows*sensors.len(),std.u64.MAX)
+    let next = Vec.filled(anchors.len(),std.u64.MAX)
+    for k in 0..anchors.len() {
+        let i = anchors.len()-1-k
+        let m = samples[index][anchors[i].a]
+        let col = (m.pixel.x/radius).to_u64()
+        let row = (m.pixel.y/radius).to_u64()
+        let cell = (rows*m.sensor+row)*columns+col
+        next[i] = heads[cell]
+        heads[cell] = i
+    }
+    let near: Vec<spatial.geometry.V3> = []
+    for id in ready {
+        let track = tracks[id]
+        // Prefer a reliable reference near the middle of the track.
+        // An endpoint can overcome the temporal penalty with a 0.5 px
+        // improvement in reprojection error.
+        let mid = track.obs.len()/2
+        let ref = track.obs[mid]
+        let best = std.f64.INFINITY
+        for j in 0..track.obs.len() {
+            let o = track.obs[j]
+            let offset = patches[o.a].offsets[o.b]
+            if offset == std.u64.MAX { continue }
+            let m = samples[o.a][o.b]
+            let dist = (j.to_f64()-mid.to_f64())/track.obs.len().to_f64()
+            let .Some(q) = sensors[m.sensor].project(frames[o.a].pose.apply(track.xyz)) else { continue }
+            let u = q.x-m.pixel.x
+            let v = q.y-m.pixel.y
+            let score = u*u+v*v+dist*dist
+            if score < best {
+                best = score
+                ref = o
+            }
+        }
+        let source = samples[ref.a][ref.b]
+        let a = patches[ref.a].offsets[ref.b]
+        if a == std.u64.MAX { continue }
+        let p = patch_center(source.pixel)
+        let end = samples[index][track.obs[track.obs.len()-1].b]
+        let col = (end.pixel.x/radius).to_u64()
+        let row = (end.pixel.y/radius).to_u64()
+        let left = if col > 0 { col-1 } else { 0u64 }
+        let top = if row > 0 { row-1 } else { 0u64 }
+        near.clear()
+        for y in top..std.num.min(row+2,rows) {
+            for x in left..std.num.min(col+2,columns) {
+                let i = heads[(rows*end.sensor+y)*columns+x]
+                while i != std.u64.MAX {
+                    let l = anchors[i]
+                    i = next[i]
+                    if l.b == id { continue }
+                    let other = samples[index][l.a].pixel
+                    let u = other.x-end.pixel.x
+                    let v = other.y-end.pixel.y
+                    if u*u+v*v <= radius*radius { near.push(tracks[l.b].xyz) }
+                }
+            }
+        }
+        let start = spatial.sfm.patch_reference_near(sensors[source.sensor],frames[ref.a].pose,track.xyz,near)
+        for o in track.obs {
+            if o.a == ref.a { continue }
+            let m = samples[o.a][o.b]
+            let b = patches[o.a].offsets[o.b]
+            if source.sensor != m.sensor || b == std.u64.MAX { continue }
+            let q = patch_center(m.pixel)
+            let warp = if start is .Some(reference) {
+                reference.map_from(sensors[m.sensor],frames[o.a].pose)
+            } else { spatial.vision.PatchMap {} }
+            let .Some((t, precision)) = spatial.vision.align_weighted(patches[ref.a].pixels[a..a+289],
+                patches[o.a].pixels[b..b+289],17,17,p,q,warp) else { continue }
+            let pixel = spatial.geometry.Pixel { x: m.pixel.x+(t.x-q.x), y: m.pixel.y+(t.y-q.y) }
+            let .Some(ray) = sensors[m.sensor].ray(pixel) else { continue }
+            updates.push(Adjustment { ref, frame: o.a, id: o.b, pixel, ray, precision })
+        }
+    }
+    move updates
+}

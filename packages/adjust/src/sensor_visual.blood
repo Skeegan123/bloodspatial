@@ -1,0 +1,173 @@
+namespace spatial.adjust
+
+@derive(Copy)
+priv struct SensorTrack {
+    point: spatial.geometry.V3
+    errors: [f64; 3]
+    valid: bool
+}
+
+// A point is observable if lambda_min(H) > 0.0006. Test the leading
+// principal minors of H - 0.0006 I before applying numerical damping.
+priv fn sensor_observable(h: spatial.geometry.M3) -> bool {
+    let m = h.sub(spatial.geometry.identity().scale(0.0006))
+    m.x.x > 0.0 && m.x.x*m.y.y > m.x.y*m.y.x && m.x.dot(m.y.cross(m.z)) > 0.0
+}
+
+priv fn sensor_triangulate(frames: [RigFrame], rows: Measurements, start: u64)
+        -> SensorTrack fails { SensorFailure } {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let origins = [zero; 3]
+    let rays = [zero; 3]
+    let h = spatial.geometry.M3 { x:zero,y:zero,z:zero }
+    let b = zero
+    for i in 0..3u64 {
+        let k = start+i
+        let frame = frames[rows.slots[k]]
+        origins[i] = frame.c.add(frame.q.apply(rows.origins[k]))
+        rays[i] = frame.q.apply(rows.rays[k])
+        let p = bearing_projector(rays[i])
+        h = h.add(p)
+        b = b.add(p.apply(origins[i]))
+    }
+    let .Some(inv) = h.add(spatial.geometry.identity().scale(1e-10)).inverse() else {
+        fail SensorFailure { reason:"Singular triangulation" }
+    }
+    let point = inv.apply(b)
+    let valid = sensor_observable(h)
+    let errors: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let delta = point.sub(origins[i])
+        let depth = delta.norm()
+        sensor_require(depth > 0.0 && depth.is_finite(),"Invalid triangulation depth")?
+        valid = valid && depth > 0.05
+        let chord = delta.scale(1.0/depth).sub(rays[i]).norm()
+        errors[i] = 2.0*(0.5*chord).min(1.0).asin()/SENSOR_RAD
+    }
+    SensorTrack { point,errors,valid }
+}
+
+priv struct SensorSample {
+    fit: Vec<u64> = []
+    hold: Vec<u64> = []
+    before: Vec<f64> = []
+}
+
+priv fn sensor_sample(mut state: SensorState, rows: Measurements,
+                      mut report: SensorReport) -> SensorSample fails { SensorFailure } {
+    let n = state.frames.len()
+    let size = rows.slots.len()
+    sensor_require(size > 0,"No three-view tracks")?
+    sensor_require(size%3 == 0 && rows.valid(n),"Invalid sampled exposure")?
+    report.sampled_tracks = size/3
+    let coverage = Vec.filled(n,0u64)
+    let sample = SensorSample {}
+    for i in 0..report.sampled_tracks {
+        let start = 3*i
+        sensor_require(rows.slots[start] < rows.slots[start+1] && rows.slots[start+1] < rows.slots[start+2],
+                       "Invalid sampled exposure")?
+        let track = sensor_triangulate(state.frames,rows,start)?
+        if !track.valid || track.errors[0].max(track.errors[1]).max(track.errors[2]) >= 0.6 { continue }
+        report.triangulated += 1
+        for k in 0..3u64 { coverage[rows.slots[start+k]] += 1 }
+        // Split by the original sample order, before support filtering.
+        if i%7 == 0 {
+            sample.hold.push(start)
+            for error in track.errors { sample.before.push(error) }
+        } else {
+            sample.fit.push(start)
+            state.points.push(track.point)
+        }
+    }
+    for count in coverage { if count >= 3 { report.covered += 1 } }
+    sensor_require(report.triangulated >= 3*n && 5*report.triangulated >= 3*report.sampled_tracks
+                   && 10*report.covered >= 9*n,"Inadequate visual support")?
+    sensor_require(sample.hold.len() >= 10 && !sample.fit.is_empty(),"Too little validation support")?
+    report.landmarks = sample.fit.len()
+    report.observations = 3*sample.fit.len()
+    report.held_out = sample.hold.len()
+    move sample
+}
+
+// For each point store Hpp^-1 gp and Hpp^-1 Hpc for back substitution.
+// Each 3-vector column corresponds to one coordinate of one of three rigs.
+priv struct SensorBack {
+    bias: spatial.geometry.V3
+    columns: [spatial.geometry.V3; 18]
+}
+
+priv struct SensorAssembly {
+    linearize: bool
+    normal: RigNormal
+    back: Vec<SensorBack> = []
+}
+
+priv fn sensor_assembly(size: u64) -> SensorAssembly {
+    SensorAssembly { linearize:size > 0, normal:rig_normal(size) }
+}
+
+// Express the body-frame residual in the current world axes. The lens
+// offset is constant in rig coordinates, so the rotational term contains
+// the vector from the rig center, not from the lens.
+priv fn sensor_camera_columns(p: spatial.geometry.M3, v: spatial.geometry.V3) -> [spatial.geometry.V3; 6] {
+    let a = p.scale(-1.0)
+    let b = p.mul(spatial.geometry.skew(v)).transpose()
+    [a.x,a.y,a.z,b.x,b.y,b.z]
+}
+
+priv fn sensor_visual(state: SensorState, rows: Measurements, fit: [u64],
+                      mut eval: SensorAssembly) -> f64 fails { SensorFailure } {
+    let loss = 0.0
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    for track in 0..fit.len() {
+        let start = fit[track]
+        let h = spatial.geometry.identity().scale(1e-8)
+        let gradient = zero
+        let cross = [zero; 18]
+        let indices: [u64; 18] = [0; 18]
+        for i in 0..3u64 {
+            let k = start+i
+            let slot = rows.slots[k]
+            let frame = state.frames[slot]
+            let v = state.points[track].sub(frame.c)
+            let delta = v.sub(frame.q.apply(rows.origins[k]))
+            let depth = delta.norm()
+            sensor_require(depth > 0.0 && depth.is_finite(),"Invalid landmark depth")?
+            let unit = delta.scale(1.0/depth)
+            let error = unit.sub(frame.q.apply(rows.rays[k]))
+            let (cost,w) = sensor_robust(error,0.09*SENSOR_RAD)
+            loss += cost
+            if !eval.linearize { continue }
+            let p = bearing_projector(unit).scale(w/depth)
+            let residual = error.scale(w)
+            h = h.add(p.mul(p))
+            gradient = gradient.add(p.apply(residual))
+            if slot == 0 { continue }
+            let camera = sensor_camera_columns(p,v)
+            let base = 7*slot-6
+            for j in 0..6u64 {
+                let row = base+j
+                indices[6*i+j] = row
+                cross[6*i+j] = p.apply(camera[j])
+                eval.normal.rhs[row] -= camera[j].dot(residual)
+                for t in 0..=j { add_entry(mut eval.normal,row,base+t,camera[j].dot(camera[t])) }
+            }
+        }
+        if !eval.linearize { continue }
+        let .Some(inv) = h.inverse() else { fail SensorFailure { reason:"Singular point block" } }
+        let back = SensorBack { bias:inv.apply(gradient),columns:[zero; 18] }
+        // Gain 0 is the first reduced column and has no visual terms.
+        // Thus zero is a safe sentinel for the fixed first pose.
+        for j in 0..18u64 {
+            let row = indices[j]
+            if row == 0 { continue }
+            back.columns[j] = inv.apply(cross[j])
+            eval.normal.rhs[row] += cross[j].dot(back.bias)
+            for t in 0..=j {
+                if indices[t] != 0 { add_entry(mut eval.normal,row,indices[t],-cross[j].dot(back.columns[t])) }
+            }
+        }
+        eval.back.push(move back)
+    }
+    loss
+}

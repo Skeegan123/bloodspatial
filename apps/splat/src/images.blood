@@ -1,0 +1,298 @@
+namespace bsplat
+
+@derive(std.Json)
+priv struct Calibration {
+    model: str, r: Vec<f64> = [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0], t: Vec<f64> = [0.0,0.0,0.0]
+    fx: f64 = 0.0, fy: f64 = 0.0, xi: f64 = -1.0, d: Vec<f64> = []
+    f: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0, max_angle_deg: f64 = 0.0
+}
+
+priv fn camera(c: Calibration, w: u64, h: u64) -> spatial.camera.Sensor fails { spatial.storage.Invalid } {
+    let max_angle = c.max_angle_deg*std.f64.PI/180.0
+    let lens: spatial.camera.Lens = if c.model == "mei" && c.d.len() == 13 {
+        let d: [f64;13] = [0.0;13]
+        for i in 0..13u64 { d[i] = c.d[i] }
+        .Mei { calibration:spatial.camera.Mei { fx:c.fx,fy:c.fy,cx:c.cx,cy:c.cy,xi:c.xi,max_angle,d } }
+    } else if c.model == "equidistant" {
+        .Equidistant { f:c.f,cx:c.cx,cy:c.cy,max_angle }
+    } else { fail spatial.storage.Invalid { message:"Expected 13-term Mei or equidistant sensors" } }
+    let result = spatial.camera.Sensor { width:w,height:h,lens:move lens,sensor_from_rig:spatial.storage.archive_pose(c.r,c.t)? }
+    spatial.storage.require(result.valid(),"Invalid camera calibration")?
+    move result
+}
+
+priv fn calibrated(sensor: spatial.camera.Sensor, w: u64, h: u64) -> Vec<u8> {
+    let field = Vec.filled(w*h,0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let p = spatial.geometry.Pixel { x:(x.to_f64()+0.5)*sensor.width.to_f64()/w.to_f64(),
+                                             y:(y.to_f64()+0.5)*sensor.height.to_f64()/h.to_f64() }
+            if sensor.ray(p).is_some() { field[y*w+x] = 255 }
+        }
+    }
+    move field
+}
+
+// Exact box area. X intersections use units of 1/w source pixel, Y of
+// 1/h. Any positive overlap with a rejected source pixel vetoes the bin.
+priv fn downsample(im: image.Image, mask: [u8], field: [u8], w: u64, h: u64) -> (Vec<f32>,u64) {
+    let sw = im.w.to_u64()
+    let sh = im.h.to_u64()
+    let target = Vec.filled(4*w*h,0.0f32)
+    let valid: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let index = y*w+x
+            if field[index] == 0 { continue }
+            let keep = true
+            let rgb: [u64;3] = [0;3]
+            for v in (y*sh/h)..(((y+1)*sh+h-1)/h) {
+                let dy = std.num.min((v+1)*h,(y+1)*sh)-std.num.max(v*h,y*sh)
+                for u in (x*sw/w)..(((x+1)*sw+w-1)/w) {
+                    let k = v*sw+u
+                    if (mask.len > 0 && mask[k] < 128) || im.pixels[4*k+3] != 255 { keep = false }
+                    let dx = std.num.min((u+1)*w,(x+1)*sw)-std.num.max(u*w,x*sw)
+                    for c in 0..3u64 { rgb[c] += im.pixels[4*k+c].to_u64()*dx*dy }
+                }
+            }
+            if !keep { continue }
+            for c in 0..3u64 { target[4*index+c] = (rgb[c].to_f64()/(255*sw*sh).to_f64()).to_f32() }
+            target[4*index+3] = 1.0
+            valid += 1
+        }
+    }
+    (move target,valid)
+}
+
+// Two header words per 32 bins give the number of preceding valid
+// bins and a validity mask. Only valid RGB triples occupy payload bits.
+// Every allowed width keeps a triple within two adjacent 32-bit words.
+priv struct Target {
+    words: Vec<u32> = [], bits: u64 = 0, denominator: u64 = 0, fractional: Vec<f32> = []
+}
+
+priv fn precision(sw: u64, sh: u64, w: u64, h: u64) -> u64 {
+    if sw%w != 0 || sh%h != 0 { return 0 }
+    let n = sw/w*(sh/h)
+    if n == 1 { 8 } else if n <= 4 { 10 } else if n <= 16 { 12 } else if n <= 256 { 16 } else { 0 }
+}
+
+priv fn compact(im: image.Image, mask: [u8], field: [u8], w: u64, h: u64) -> (Target,u64) {
+    let sw = im.w.to_u64()
+    let sh = im.h.to_u64()
+    let dx = sw/w
+    let dy = sh/h
+    let bits = precision(sw,sh,w,h)
+    if bits == 0 {
+        let (raw,n) = downsample(im,mask,field,w,h)
+        return (Target { fractional:move raw },n)
+    }
+    let headers = 2*((w*h+31)/32)
+    let words = Vec.with_capacity<u32>(headers+(3*bits*w*h+31)/32+1)
+    for _ in 0..headers { words.push(0) }
+    let buf = 0u64
+    let pending = 0u64
+    let valid = 0u64
+    for y in 0..h {
+        for x in 0..w {
+            let index = y*w+x
+            let base = 2*(index/32)
+            if index%32 == 0 { words[base] = valid.to_u32() }
+            if field[index] == 0 { continue }
+            let rgb: [u32;3] = [0;3]
+            let keep = true
+            for v in 0..dy {
+                let first = (y*dy+v)*sw+x*dx
+                for k in first..(first+dx) {
+                    if (mask.len > 0 && mask[k] < 128) || im.pixels[4*k+3] != 255 { keep = false; break }
+                    rgb[0] += im.pixels[4*k].to_u32()
+                    rgb[1] += im.pixels[4*k+1].to_u32()
+                    rgb[2] += im.pixels[4*k+2].to_u32()
+                }
+                if !keep { break }
+            }
+            if !keep { continue }
+            words[base+1] |= 1u32 << (index%32).to_u32()
+            let a = rgb[0].to_u64() | (rgb[1].to_u64() << bits) | (rgb[2].to_u64() << (2*bits))
+            buf |= a << pending
+            pending += 3*bits
+            while pending >= 32 {
+                words.push((buf&0xffffffff).to_u32())
+                buf >>= 32
+                pending -= 32
+            }
+            valid += 1
+        }
+    }
+    if pending > 0 { words.push(buf.to_u32()) }
+    words.push(0)
+    (Target { words:move words,bits,denominator:dx*dy*255 },valid)
+}
+
+priv fn expand(t: Target, n: u64) -> Vec<f32> {
+    if t.bits == 0 { return t.fractional.clone() }
+    let pixels = Vec.filled(n*4,0.0f32)
+    let mask = (1u64 << t.bits)-1
+    let headers = 2*((n+31)/32)
+    let offset = 0u64
+    for i in 0..n {
+        if t.words[2*(i/32)+1] & (1u32 << (i%32).to_u32()) == 0 { continue }
+        let at = headers+offset/32
+        let block = t.words[at].to_u64() | (t.words[at+1].to_u64()<<32)
+        let rgb = block >> (offset%32)
+        for c in 0..3u64 {
+            pixels[4*i+c] = (((rgb >> (c*t.bits))&mask).to_f64()/t.denominator.to_f64()).to_f32()
+        }
+        pixels[4*i+3] = 1.0
+        offset += 3*t.bits
+    }
+    move pixels
+}
+
+priv struct Photo {
+    nearest: Vec<Measurement> = []
+    rays: Vec<Ray> = [], range_counts: RangeCounts = RangeCounts {}
+    slot: u64, lens: u64, pose: spatial.geometry.Pose
+    target: Target = Target {}, valid: u64 = 0, stored: Option<Stored> = .None
+}
+
+priv struct Dataset {
+    cameras: Vec<spatial.camera.Sensor>, width: u64, height: u64
+    photos: Vec<Photo>, train: Vec<u64>, eval: Vec<u64>, schedule: Vec<u64>
+    capacity: u64, cache_limit: u64, spill_bytes: u64 = 0, may_spill: bool
+    estimate: u64, export_bytes: u64, cache_bytes: u64 = 0, batch: u64
+}
+
+priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, registered: bool,
+                    sw: u64, sh: u64, field: [u8], w: u64, h: u64) -> (Target,u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let raw = spatial.storage.read_file(std.path.join(images,sample.name),spatial.storage.IMAGE_LIMIT)?
+    spatial.storage.require(spatial.storage.digest(raw) == sample.hash,"Changed photo: ${sample.name}")?
+    if !registered { return (Target {},0) }
+    let im = image.decode(raw,image.Caps { max_pixels:sw*sh }) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot decode photo: ${sample.name}" }
+    }
+    spatial.storage.require(im.w.to_u64() == sw && im.h.to_u64() == sh,"Wrong image dimensions")?
+    let mask: Vec<u8> = if sample.mask is .Some(key) {
+        spatial.storage.mask_pixels(spatial.storage.get_object("$root/masks",key,".png",spatial.storage.IMAGE_LIMIT)?,sw,sh)?
+    } else { [] }
+    let (target,valid) = compact(im,mask,field,w,h)
+    spatial.storage.require(valid > 0,"No valid pixels: ${sample.name}")?
+    (move target,valid)
+}
+
+// Parallel decoding is bounded by both worker count and source area.
+// Consume in archive order so completion order never changes the shuffle.
+priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>])
+    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let sw = data.cameras[0].width
+    let sh = data.cameras[0].height
+    let w = data.width
+    let h = data.height
+    let fields = [calibrated(c,w,h) for c in data.cameras]
+    let keep = Vec.filled(data.photos.len(),false)
+    for i in data.eval { keep[i] = true }
+    for i in data.schedule { keep[i] = true }
+    let first = 0u64
+    let i = 0u64
+    while first < p.samples.len() {
+        let end = std.num.min(first+data.batch,p.samples.len())
+        let batch = std.tasks.par_map(p.samples[first..end]) { sample =>
+            let result: Result<(Target,u64),str> = try {
+                .Ok(read_target(p.images,p.source.root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h)?)
+            } catch {
+                spatial.storage.Invalid { message } => .Err(move message),
+                std.sys.IoError { path,kind } => .Err("Could not access $path ($kind)"),
+            }
+            move result
+        }
+        for item in move batch {
+            match move item {
+                .Err(message) => fail spatial.storage.Invalid { message:move message },
+                .Ok(pair) => {
+                    let (target,valid) = move pair
+                    if valid == 0 { continue }
+                    data.photos[i].valid = valid
+                    if !data.photos[i].nearest.is_empty() {
+                        prepare_nearest(mut data.photos[i],target,w,h,keep[i])
+                    }
+                    if keep[i] {
+                        if !data.photos[i].rays.is_empty() {
+                            support_ranges(mut data.photos[i].rays,target,w,h)
+                        }
+                        store_target(cache,mut data,i,move target)?
+                    }
+                    i += 1
+                },
+            }
+        }
+        first = end
+    }
+    spatial.storage.require(i == data.photos.len(),"Incomplete training data")?
+}
+
+priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>], o: Options,
+             count: u64) -> Dataset needs { std.tasks.Tasks } fails { std.json.Bad, spatial.storage.Invalid } {
+    let doc = std.json.Cursor.new(p.source.header)
+    let spec = doc.field("sensors")?.decode<Vec<Calibration>>()?
+    let sw = doc.field("width")?.as_u64()?/spec.len()
+    let sh = doc.field("height")?.as_u64()?
+    let side = std.num.max(sw,sh)
+    spatial.storage.require(o.size <= side,"Choose --size at or below native resolution")?
+    let w = std.num.max(1,(sw*o.size+side/2)/side)
+    let h = std.num.max(1,(sh*o.size+side/2)/side)
+    let held: u64 = 0
+    let registered: u64 = 0
+    for sample in p.samples {
+        if poses[sample.slot].is_none() { continue }
+        registered += 1
+        if withheld(o,sample.slot) { held += 1 }
+    }
+    spatial.storage.require(held > 0 && registered > held,"Need both training and held-out positions")?
+    let batch = std.num.min(std.num.min(6u64,std.tasks.Tasks.width()),std.num.max(1u64,6291456/(sw*sh)))
+    let used = if o.action == "train" { std.num.min(registered-held,o.steps) } else { 0u64 }
+    let bits = precision(sw,sh,w,h)
+    let bytes = if bits == 0 { 16*w*h } else { 4*(2*((w*h+31)/32)+(3*bits*w*h+31)/32+1) }
+    let cache_limit = o.cache_mib*1048576
+    let cache = (used+held)*bytes
+    spatial.storage.require(cache <= o.memory_mib*1048576,"Target storage exceeds --memory-mib. Reduce --size.")?
+    let capacity = o.max_splats ?? count
+    spatial.storage.require(o.action == "render" || capacity >= count,"--max-splats below initial count. Reduce --limit.")?
+    let estimate = memory(std.num.min(cache_limit,cache)+spec.len()*w*h,w,h,capacity,sw*sh*batch)
+    if o.geometry {
+        let (_,links) = p.source.size()
+        // Only one ray vector is populated per photograph. Allow for its
+        // growth and relocation, plus current, prefetched and device grids.
+        let rays = std.num.min(links,RAYS_PER_SEED*count)
+        let ray_bytes = if o.surface { 24u64 } else { 8u64 }
+        estimate += 160*capacity+320*count+12*w*h+ray_bytes*(3*rays+8*(registered-held))
+    }
+    spatial.storage.require(estimate <= o.memory_mib*1048576,
+        "Estimated working buffers ${(estimate+1048575)/1048576} MiB exceed --memory-mib. Reduce --size, --limit or --max-splats.")?
+    let export_bytes = (count+capacity)*BYTES+held*(12*w*h+4096)+registered*1024+o.steps*192+65536
+    spatial.storage.require(export_bytes <= o.output_mib*1048576,
+        "Estimated output ${(export_bytes+1048575)/1048576} MiB exceeds --output-mib")?
+    let cameras = Vec.new<spatial.camera.Sensor>()
+    for c in spec {
+        let sensor = camera(c,sw,sh)?
+        cameras.push(move sensor)
+    }
+    let data = Dataset { cameras:move cameras,width:w,height:h,photos:[],train:[],eval:[],schedule:[],estimate,export_bytes,batch,
+                         capacity,cache_limit,may_spill:cache > cache_limit }
+    for sample in p.samples {
+        let .Some(pose) = poses[sample.slot] else { continue }
+        if withheld(o,sample.slot) { data.eval.push(data.photos.len()) }
+        else { data.train.push(data.photos.len()) }
+        data.photos.push(Photo { slot:sample.slot,lens:sample.lens,pose })
+    }
+    if o.action == "train" {
+        let order = data.train.clone()
+        let state = o.seed
+        for i in 0..o.steps {
+            let j = i % order.len()
+            if j == 0 { shuffle(mut order,mut state) }
+            data.schedule.push(order[j])
+        }
+    }
+    move data
+}

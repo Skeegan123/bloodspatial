@@ -1,0 +1,94 @@
+namespace bsfm
+
+priv fn graph_build(r: Walk, mut graph: spatial.walk.Alignment, mut input: FusionInput, times: [f64], mut stats: GraphRun)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, blas.cblas.Sys }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let index = input.clone()
+    index.visits.clear()
+    index.index_images = r.scene.images.clone()
+    index.index_masks = r.scene.masks.clone()
+    if r.job.budget > 0 {
+        index.index_cache = "${r.job.root}/cache"
+        let budget = std.num.min(RECOVERY_LIMIT,r.job.budget/4)
+        // Keep space for the track index, the previews and the overlapping
+        // detector batches. Missing capacity information disables recovery.
+        if graph_can_overlap(r.work,2*budget) { index.recovery_limit = budget }
+    }
+    let folder = "${r.work}/graph-work/index"
+    let start = std.perf.now_ns()
+    let ok = fuse_walk(r,index,"graph-work/index")?
+    stats.index_seconds = seconds(start)
+    if !ok {
+        stats.reason = "Native track index or trial fusion rejected"
+        return
+    }
+    stats.index_bytes = graph_bytes(folder)?
+    let starts = [s.start for s in r.local]
+    let counts = [s.views.len() for s in r.local]
+    let g = spatial.walk.track_connect(folder,starts,counts,r.scene,graph.poses,times)?
+    if index.recovery_limit > 0 {
+        for i in 0..r.local.len() { std.sys.Fs.remove("$folder/index-$i.bin")? }
+        stats.recovery_bytes = graph_bytes(folder)?
+        x5_require(stats.recovery_bytes <= stats.index_bytes && stats.recovery_bytes <= index.recovery_limit,
+                   "Unexpected detector recovery size")?
+        stats.index_bytes -= stats.recovery_bytes
+        index.recovery_limit = 0
+        if stats.recovery_bytes > 0 { index.recovery_folder = folder.clone() }
+    }
+    if index.recovery_folder.is_empty() { std.sys.Fs.remove_tree(folder)? }
+    defer { stats.raw = spatial.walk.track_evidence(g) }
+    if !g.accepted { return }
+    if !graph_batches(r,index,mut g,mut stats)? {
+        stats.reason = "Native track index or trial fusion rejected"
+        return
+    }
+    stats.conflict = graph_conflict(r,input.visits,g.poses)?
+    if stats.conflict.is_some() {
+        stats.reason = "Graph contradicts an earlier visit"
+        return
+    }
+    let guided = r.rig.layout == "separate" && r.rig.width == r.rig.height && r.rig.sensors.len() == 2 &&
+                 r.rig.sensors[0].model == "mei" && r.rig.sensors[1].model == "mei"
+    if g.has_peers && g.proposed < 1000000 {
+        std.sys.Stdio.eprintln("Checking additional measurements on fused tracks")
+        if !graph_revisit(r,input.visits,mut g,times,mut stats,guided)? ||
+           !graph_batches(r,index,mut g,mut stats)? {
+            stats.reason = "Native track index or trial fusion rejected"
+            return
+        }
+    }
+    // Commit links, transforms and poses together. Any veto above leaves
+    // the original fusion request in its original gauge.
+    let updated = graph_request(r,input.visits,g.poses,g.spatial_links)?
+    if guided && g.appended > 0 && g.proposed+g.appended < 1000000 {
+        updated.recheck = .Some(Recheck { images:r.scene.images.clone(),masks:r.scene.masks.clone(),
+            start:g.proposed,guided:if g.guided > 0 { "${r.work}/guided.bin" } else { "" } })
+    }
+    graph.transforms = [spatial.walk.Transform {r:s.r.clone(),t:s.t.clone(),scale:s.scale} for s in updated.sections]
+    graph.poses = g.poses.clone()
+    input = move updated
+}
+
+priv fn walk_graph(mut r: Walk, mut graph: spatial.walk.Alignment, mut input: FusionInput)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, blas.cblas.Sys }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let .Some(motion) = r.motion else { fail spatial.walk.Invalid { message:"Missing graph exposure times" } }
+    std.sys.Stdio.eprintln("Connecting measured tracks across visits")
+    let start = std.perf.now_ns()
+    let stats = GraphRun {}
+    let scratch = "${r.work}/graph-work"
+    std.sys.Fs.create_dir_mode(scratch,0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    errdefer {
+        stats.reason = "Visual graph interrupted"
+        let failed: Option<str> = try graph_report(stats,seconds(start))
+        if failed is .Some(text) { r.evidence.tracks = move text }
+    }
+    graph_build(r,mut graph,mut input,motion.times,mut stats)?
+    let total = seconds(start)
+    r.evidence.tracks = graph_report(stats,total)?
+    if !r.evidence.loops.is_empty() {
+        let loops = graph_loop_total(r.evidence.loops,total)?
+        r.evidence.loops = move loops
+    }
+}

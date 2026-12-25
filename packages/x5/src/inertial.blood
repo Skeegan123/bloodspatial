@@ -1,0 +1,106 @@
+namespace spatial.x5
+
+// Timing, sensor-to-rig mount, lever and bias are fixed priors from a separate
+// training walk. The world orientation of the first IMU sample is arbitrary.
+priv const SHUTTER_OFFSET_S: f64 = 0.00011486255576277765
+
+priv fn imu_mount() -> spatial.geometry.M3 {
+    spatial.geometry.M3 {
+        x:spatial.geometry.v(-0.000454937262,0.000454912500,0.999999793043),
+        y:spatial.geometry.v(0.999999479719,0.000913220805,0.000454521684),
+        z:spatial.geometry.v(-0.000913013848,0.999999479541,-0.000455327721)
+    }
+}
+
+priv struct Exposure {
+    time: f64
+    rotation: spatial.geometry.M3 = spatial.geometry.identity()
+    impulse: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    moment: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+}
+
+@derive(Copy)
+priv struct ImuSample { time: f64, acceleration: spatial.geometry.V3, gyro: spatial.geometry.V3 }
+
+priv struct Integrator {
+    previous: ImuSample
+    orientation: spatial.geometry.M3 = spatial.geometry.identity()
+    reached: u64 = 0
+    slot: u64 = 0
+}
+
+// Newton-Schulz polar iteration on the blend of adjacent attitudes. Each
+// increment is < 0.091 rad (three 2000 deg/s axes over < 1.5 ms), so the
+// initial orthogonality defect is < 0.0021. Three steps suffice for doubles.
+priv fn project_rotation(a: spatial.geometry.M3) -> spatial.geometry.M3 {
+    let r = a
+    for _ in 0..3 {
+        let cubic = r.mul(r.transpose()).mul(r)
+        r = spatial.geometry.M3 {
+            x:r.x.scale(1.5).sub(cubic.x.scale(0.5)),
+            y:r.y.scale(1.5).sub(cubic.y.scale(0.5)),
+            z:r.z.scale(1.5).sub(cubic.z.scale(0.5))
+        }
+    }
+    r
+}
+
+priv fn interpolate_attitude(a: spatial.geometry.M3, b: spatial.geometry.M3, t: f64) -> spatial.geometry.M3 {
+    let blend = spatial.geometry.M3 {
+        x:a.x.scale(1.0-t).add(b.x.scale(t)),
+        y:a.y.scale(1.0-t).add(b.y.scale(t)),
+        z:a.z.scale(1.0-t).add(b.z.scale(t))
+    }
+    imu_mount().mul(project_rotation(blend))
+}
+
+priv fn advance(mut state: Integrator, mut exposures: [Exposure], current: ImuSample) fails { Invalid } {
+    let previous = state.previous
+    let dt = current.time-previous.time
+    require(dt > 0.0005 && dt < 0.0015, "Discontinuous X5 IMU clock")?
+    // World-to-sensor attitude takes a negative body-rate increment on the left.
+    let before = state.orientation
+    let increment = previous.gyro.add(current.gyro).scale(-0.5*dt)
+    let after = spatial.geometry.exp_rotation(increment).mul(before)
+    while state.reached < exposures.len() && exposures[state.reached].time <= current.time {
+        let alpha = (exposures[state.reached].time-previous.time)/dt
+        exposures[state.reached].rotation = interpolate_attitude(before,after,alpha)
+        state.reached += 1
+    }
+    let mid = 0.5*(current.time+previous.time)
+    while state.slot < exposures.len() && exposures[state.slot].time <= mid { state.slot += 1 }
+    if state.slot > 0 && state.slot < exposures.len() {
+        let a = before.transpose().apply(previous.acceleration)
+        let b = after.transpose().apply(current.acceleration)
+        let impulse = a.add(b).scale(0.5*dt)
+        let i = state.slot
+        exposures[i].impulse = exposures[i].impulse.add(impulse)
+        exposures[i].moment = exposures[i].moment.add(impulse.scale(mid))
+    }
+    state.orientation = after
+    state.previous = current
+}
+
+// Prefix integrals of specific force and time-weighted specific force permit
+// arbitrary changes to the selected frames without reading the IMU again.
+priv fn accumulate_moments(mut exposures: [Exposure]) {
+    for i in 1..exposures.len() {
+        exposures[i].impulse = exposures[i].impulse.add(exposures[i-1].impulse)
+        exposures[i].moment = exposures[i].moment.add(exposures[i-1].moment)
+    }
+}
+
+priv fn rising_integral(a: Exposure, b: Exposure) -> spatial.geometry.V3 {
+    let impulse = b.impulse.sub(a.impulse)
+    b.moment.sub(a.moment).sub(impulse.scale(a.time)).scale(1.0/(b.time-a.time))
+}
+
+// The triangular support of a difference of mean velocities on unequal
+// intervals rises on [a,b] and falls on [b,c]. Return m/s² in the middle rig.
+priv fn triangular_force(a: Exposure, b: Exposure, c: Exposure) -> spatial.geometry.V3 {
+    let rising = rising_integral(a,b)
+    let falling = c.impulse.sub(b.impulse).sub(rising_integral(b,c))
+    let mean = rising.add(falling).scale(2.0/(c.time-a.time))
+    let bias = spatial.geometry.v(-0.088281284171,-0.022381449018,0.086976514658)
+    b.rotation.apply(mean).sub(bias)
+}

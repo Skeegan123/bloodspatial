@@ -1,0 +1,189 @@
+namespace spatial.walk
+
+priv fn track_extension_rows(mut batch: TrackBatch, started: u64) -> TrackExtension {
+    track_quota(mut batch.links,1000000,true)
+    let report = TrackExtension {predictions:batch.predictions,matched:batch.matched,proposed:batch.links.len(),
+                                 occupied:batch.votes.len()}
+    for row in batch.links { if track_gap(row.anchor.slot,row.target.slot) > 12 { report.remote += 1 } }
+    report.seconds = track_seconds(started)
+    move report
+}
+
+priv fn track_write_key(mut raw: Vec<u8>, h: TrackHit) {
+    raw.push_u32_le(h.slot.to_u32())
+    raw.push_u32_le(h.feature.to_u32())
+}
+
+priv fn track_write_extra(mut raw: Vec<u8>, extra: [TrackProposal]) {
+    for p in extra {
+        track_write_key(mut raw,p.anchor)
+        track_write_key(mut raw,p.target)
+        raw.push_u64_le(p.x.to_bits())
+        raw.push_u64_le(p.y.to_bits())
+    }
+}
+
+// Distinct target exposures or reverse confirmation must corroborate an
+// occupied measurement before we propose merging two disjoint fragments.
+priv fn track_repeated(t: TrackSet, votes: [TrackPair]) -> Vec<u64> {
+    let counts = Map.new<u64,u64>()
+    for row in votes {
+        let (i,j) = if t.spans[row.a].frame < t.spans[row.b].frame { (row.a,row.b) } else { (row.b,row.a) }
+        let a = t.spans[i]
+        let b = t.spans[j]
+        if b.frame >= a.frame+5 && t.hits[a.end-1].slot < t.hits[b.start].slot {
+            track_vote(mut counts,(i<<32)|j,1)
+        }
+    }
+    let keys: Vec<u64> = []
+    for key in counts.keys_view() { if (counts.lookup(key) ?? 0u64) >= 2 { keys.push(key) } }
+    keys.sort_u64()
+    keys.sort_by { a,b => (counts.lookup(b) ?? 0u64).cmp(counts.lookup(a) ?? 0u64) }
+    move keys
+}
+
+priv fn track_write_first(mut g: TrackGraph, folder: str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let keys = track_repeated(g.local,g.pass.output.votes)
+    g.report.extension.repeated = keys.len()
+    for e in g.consensus { keys.push((e.a<<32)|e.b) }
+    let split = keys.len()
+    for e in g.growth { keys.push((e.pair.a<<32)|e.pair.b) }
+    let seen = Set.new<u64>()
+    let raw = Vec.with_capacity<u8>(16*std.num.min(1000000u64,keys.len()))
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key) { continue }
+        if g.report.proposed >= 1000000 { g.report.truncated += 1; continue }
+        let a = key>>32
+        let b = key&4294967295
+        track_record(mut g.blocks,g.local,a,b,2)
+        track_write_key(mut raw,g.local.hits[track_mid(g.local.spans[a])])
+        track_write_key(mut raw,g.local.hits[track_mid(g.local.spans[b])])
+        if i >= split { g.spatial_links += 1 }
+        g.report.proposed += 1
+    }
+    std.sys.Fs.write_atomic("$folder/links.bin",raw)?
+    raw.clear()
+    track_write_extra(mut raw,g.pass.output.links)
+    std.sys.Fs.write_atomic("$folder/extensions.bin",raw)?
+    g.report.spatial_links = g.spatial_links
+    g.report.blocks = track_blocks_report(g)
+    g.proposed = g.report.extension.proposed
+}
+
+priv fn track_write_revisit(mut g: TrackGraph, folder: str) needs {std.sys.Fs} fails {Invalid,std.sys.IoError} {
+    let path = "$folder/extensions.bin"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,32000000)?.into_vec()
+    require(raw.len() == 32*g.proposed,"First-pass extensions changed")?
+    let room = 1000000-g.proposed
+    g.appended = std.num.min(room,g.pass.output.links.len())
+    g.revisit.appended = g.appended
+    if g.appended == 0 { return }
+    track_write_extra(mut raw,g.pass.output.links[..g.appended])
+    std.sys.Fs.write_atomic(path,raw)?
+    if !g.pass.guided || g.appended == room { return }
+    let tried = Set.new<u64>()
+    for i in 0..(raw.len()/32) {
+        let slot = std.bytes.load_u32_le(raw,32*i+8).to_u64()
+        let feature = std.bytes.load_u32_le(raw,32*i+12).to_u64()
+        let _ = tried.insert((slot<<32)|feature)
+    }
+    let rows: Vec<TrackProposal> = []
+    for p in g.pass.output.guided {
+        if !tried.contains((p.target.slot<<32)|p.target.feature) { rows.push(p) }
+    }
+    track_quota(mut rows,524288,true)
+    if !rows.is_empty() {
+        raw.clear()
+        track_write_extra(mut raw,rows)
+        std.sys.Fs.write_atomic("$folder/guided.bin",raw)?
+    }
+    g.guided = rows.len()
+    g.revisit.guided = g.guided
+}
+
+/// Write evidence in stable exposure order for ties, independently of
+/// detector worker scheduling. Earlier proposals always have precedence.
+pub fn track_finish(mut g: TrackGraph, folder: str)
+    needs {std.sys.Fs} fails {std.sys.IoError,Invalid} {
+    require(g.accepted && !g.finish && g.pass.next == g.poses.len(),"Incomplete detector pass")?
+    if g.pass.revisit {
+        g.revisit = track_extension_rows(mut g.pass.output,g.pass_start)
+        track_write_revisit(mut g,folder)?
+        g.revisit.total_seconds = track_seconds(g.pass_start)
+    } else {
+        g.report.extension = track_extension_rows(mut g.pass.output,g.pass_start)
+        track_write_first(mut g,folder)?
+        g.report.seconds = track_seconds(g.started)
+    }
+    g.finish = true
+    g.pass = TrackProjection {}
+    g.points = []
+    g.fused = TrackSet {}
+    g.blocks = Map.new<u64,TrackBlockCount>()
+    g.growth = []
+    g.consensus = []
+}
+
+priv fn track_fit_fields(mut w: std.json.Writer, fit: spatial.adjust.GraphReport) {
+    w.field("accepted",fit.accepted)
+    if !fit.reason.is_empty() { w.field("reason",fit.reason) }
+    w.field("tracks",fit.tracks)
+    w.field("rejected",fit.rejected)
+    w.field("remote",fit.remote)
+    w.field("local",fit.local)
+    w.field("held_out",fit.held_out)
+    w.field("observations",fit.observations)
+    w.field("before_deg",fit.before_deg)
+    w.field("after_deg",fit.after_deg)
+    w.field("steps",fit.steps)
+    w.field("pivot_fallbacks",fit.pivot_fallbacks)
+    w.field("peak_fill",fit.peak_fill)
+    w.field("max_residual",fit.max_residual)
+    w.field("max_shift",fit.max_shift)
+    w.field("max_turn_deg",fit.max_turn_deg)
+    w.field("max_change",fit.max_change)
+    w.field("rotation_deg",fit.rotation_deg)
+    w.field("scale_range",fit.scale_range)
+    w.field("update_deg",fit.update_deg)
+    w.field("update_fraction",fit.update_fraction)
+}
+
+/// Diagnostic evidence by median exposure pair, including rejected fits.
+/// Callers record external index recovery, fusion and consistency checks.
+pub fn track_evidence(g: TrackGraph) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("accepted",g.accepted)
+    if !g.accepted { w.field("reason",g.report.bundle.reason) }
+    w.field("local_tracks",g.report.local_tracks)
+    w.field("duplicate_owners",g.report.duplicate_owners)
+    w.field("search",g.report.search)
+    w.field("geometry",g.report.geometry)
+    w.key("bundle")
+    w.begin_object()
+    track_fit_fields(mut w,g.report.bundle)
+    w.field("seconds",g.bundle_seconds)
+    w.end_object()
+    if g.accepted {
+        w.field("growth_seconds",g.report.growth_seconds)
+        w.field("extension",g.report.extension)
+        w.field("proposed",g.report.proposed)
+        w.field("spatial_links",g.report.spatial_links)
+        w.field("truncated",g.report.truncated)
+    }
+    w.field("blocks",g.report.blocks)
+    w.field("seconds",g.report.seconds)
+    if g.refit {
+        w.key("refinement")
+        w.begin_object()
+        track_fit_fields(mut w,g.refinement)
+        w.field("eligible_local",g.eligible_local)
+        w.field("eligible_remote",g.eligible_remote)
+        w.field("adjustment_seconds",g.refit_seconds)
+        w.end_object()
+    }
+    if g.revisited { w.field("revisit",g.revisit) }
+    w.end_object()
+    w.finish()
+}

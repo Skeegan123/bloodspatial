@@ -1,0 +1,235 @@
+namespace spatial.sfm
+
+/// Measured bearing associated with a feature of a retained mapping key.
+@derive(Copy)
+pub struct FlowObservation {
+    pub feature: u64, pub ray: spatial.geometry.Ray
+}
+
+pub struct FlowFit {
+    pub accepted: Vec<u64>
+    pub pose: spatial.geometry.Pose, pub support: u64, pub held: u64, pub confirmed: u64
+}
+
+/// Select only mapped observations for differential tracking.
+pub fn SlamMap.supported(s: SlamMap, anchor: u64) -> Vec<bool> {
+    let .Some(k) = slam_slot(s,anchor) else { return [] }
+    [p.is_some() for p in s.keys[k].points]
+}
+
+/// Localize one intermediate image in the existing gauge without changing
+/// the map. A withheld quarter must agree before refining on all inliers.
+pub fn SlamMap.locate(s: SlamMap, anchor: u64, links: [FlowObservation], initial: spatial.geometry.Pose,
+                      width: f64) -> Option<FlowFit> {
+    if s.lost || !s.preview || s.last.is_none() || links.len < 24 || !(width > 0.0 && width < 0.2) { return .None }
+    let key = s.keys[slam_slot(s,anchor)?]
+    let seen = Set.new<u64>()
+    let training = Vec.new<RigTie>()
+    let held = Vec.new<RigTie>()
+    for l in links {
+        if l.feature >= key.points.len() || !seen.insert(l.feature) { return .None }
+        let .Some(p) = key.points[l.feature] else { continue }
+        let ray = l.ray
+        if !(ray.origin.norm().is_finite() && (ray.direction.norm()-1.0).abs() < 1e-6) { return .None }
+        let (x,y) = tangent_rows(ray.direction)
+        let tie = RigTie { xyz:p.xyz,ray,x,y }
+        if (training.len()+held.len())%4 == 0 { held.push(tie) } else { training.push(tie) }
+    }
+    if held.len() < 8 || training.len() < 22 { return .None }
+    let scale = s.units ?? 1.0
+    let seed = spatial.geometry.Pose { r:initial.r,t:initial.t.add(initial.r.apply(s.origin)).scale(scale) }
+    let pose = refine_rig_pose(seed,training,width*0.45)?
+    let confirmed = slam_inliers(pose,held,width)
+    if confirmed < 8 || 2*confirmed < held.len() { return .None }
+    let withheld = held.len()
+    training.append_move(move held)
+    let refined = refine_rig_pose(pose,training,width*0.32)?
+    let support = slam_inliers(refined,training,width)
+    if support < 24 || 2*support < training.len() { return .None }
+    // Outliers may not vote again as the same landmark at the next
+    // exposure. The original counts above include all attempted matches.
+    let accepted = Vec.new<u64>()
+    for i in 0..links.len {
+        let l = links[i]
+        let .Some(p) = key.points[l.feature] else { continue }
+        if ray_error(l.ray,refined.apply(p.xyz)) < width { accepted.push(i) }
+    }
+    .Some(FlowFit { accepted:move accepted,pose:reported_pose(s,refined),
+                    support,held:withheld,confirmed })
+}
+
+// Keep the visual hypothesis if the gyro change is incompatible with
+// its strongest reference. New landmarks are triangulated only afterwards.
+priv fn constrain_attitude(s: SlamMap, frame: SlamKey, matches: [RigPair], target: spatial.geometry.M3,
+                           width: f64, mut step: SlamStep) -> spatial.geometry.Pose {
+    for pair in matches {
+        if step.reference != .Some(pair.a) { continue }
+        let .Some(k) = slam_slot(s,pair.a) else { break }
+        let ties = slam_ties(s.keys[k],frame,pair)
+        let .Some(p) = refine_rig_attitude(frame.pose,ties,width*0.35,.Some(target)) else { break }
+        let count = slam_inliers(p,ties,width)
+        if count < 24 || 10*count < 9*step.inliers { break }
+        step.gyro_used = true
+        step.inliers = count
+        return p
+    }
+    frame.pose
+}
+
+// During a fast turn, the strongest single key may still contain many
+// stale, two-view depths. Build a separate hypothesis from landmarks
+// that match the same incoming detection from at least two recent keys.
+// No pose enters the map until it predicts withheld bearings and has
+// enough distinct inliers in two contributing references.
+priv fn temporal_consensus(s: SlamMap, frame: SlamKey, matches: [RigPair], width: f64,
+                           turn: Option<spatial.geometry.M3>, mut step: SlamStep) -> bool {
+    let .Some(last) = s.last else { return false }
+    let votes = Vec.filled(frame.rays.len(),0u64)
+    let landmarks = Vec.filled(frame.rays.len(),Option<Mapped>.None)
+    let recent = Vec.new<u64>()
+    for j in 0..matches.len() {
+        let pair = matches[j]
+        let .Some(k) = slam_slot(s,pair.a) else { return false }
+        if k+3 < s.keys.len() || frame.index-pair.a > 5 { continue }
+        recent.push(j)
+        for l in pair.links {
+            let .Some(p) = s.keys[k].points[l.a] else { continue }
+            if landmarks[l.b] is .Some(old) {
+                if old.id != p.id { votes[l.b] = 0; continue }
+            } else { landmarks[l.b] = .Some(p) }
+            votes[l.b] += 1
+        }
+    }
+    if recent.len() < 2 { return false }
+    let ids = Set.new<u64>()
+    let fit = Vec.new<RigTie>()
+    let check = Vec.new<RigTie>()
+    for i in 0..votes.len() {
+        if votes[i] < 2 { continue }
+        let .Some(p) = landmarks[i] else { continue }
+        if !ids.insert(p.id) { continue }
+        let ray = frame.rays[i]
+        let (x,y) = tangent_rows(ray.direction)
+        let tie = RigTie { xyz:p.xyz,ray,x,y }
+        if ids.len()%4 == 1 { check.push(tie) } else { fit.push(tie) }
+    }
+    if check.len() < 10 { return false }
+    let seed = last
+    if turn is .Some(r) { seed.r = r.mul(last.r); seed.t = r.apply(last.t) }
+    let .Some(p) = refine_rig_pose(seed,fit,width*0.45) else { return false }
+    let held = slam_inliers(p,check,width)
+    if held < 10 || held*2 < check.len() { return false }
+    let count = check.len()
+    fit.append_move(move check)
+    let .Some(q) = refine_rig_pose(p,fit,width*0.35) else { return false }
+    let support = slam_inliers(q,fit,width)
+    if support < 32 || support*2 < fit.len() { return false }
+    if turn.is_some() && spatial.geometry.log_rotation(q.r.mul(seed.r.transpose())).norm() > 0.018 { return false }
+    let verified = 0u64
+    for j in recent {
+        let pair = matches[j]
+        let .Some(k) = slam_slot(s,pair.a) else { return false }
+        let n = slam_inliers(q,slam_ties(s.keys[k],frame,pair),width)
+        if n < 16 { continue }
+        step.tests[j].reason = "pose support"
+        step.tests[j].inliers = n
+        verified += 1
+        if n > step.inliers { step.inliers = n; step.reference = .Some(pair.a) }
+    }
+    if verified < 2 { return false }
+    step.held = count
+    step.confirmed = held
+    step.pose = .Some(q)
+    true
+}
+
+/// Set metres per reported unit at a keyframe after independent metric
+/// observations. Correcting the lever requires the original optical rays,
+/// so the map must pass the same retriangulation gate as a visual scale fit.
+pub fn SlamMap.condition_units(mut s: SlamMap, scale: f64, width: f64) -> bool {
+    if !s.preview || s.lost || s.last.is_none() || s.keys.is_empty() ||
+       s.keys[s.keys.len()-1].index+1 != s.next || !(scale > 0.0 && scale.is_finite() && width > 0.0 && width < 0.2) {
+        return false
+    }
+    let change = scale/(s.units ?? 1.0)
+    if !(change > 0.01 && change < 100.0) || change.ln().abs() < 0.15 { return false }
+    if !rescale_keys(mut s,change,width) { return false }
+    s.units = .Some(scale)
+    true
+}
+
+
+// The working map uses x_local = units * (x_reported - origin).
+// A translation of this working frame cannot change any viewing ray.
+priv fn reported_pose(s: SlamMap, p: spatial.geometry.Pose) -> spatial.geometry.Pose {
+    spatial.geometry.Pose { r:p.r,t:p.t.scale(1.0/(s.units ?? 1.0)).sub(p.r.apply(s.origin)) }
+}
+
+priv fn center_map(mut s: SlamMap, threshold: f64) {
+    let .Some(last) = s.last else { return }
+    let shift = last.center()
+    if shift.norm() <= threshold { return }
+    for key in mut s.keys {
+        key.pose.t = key.pose.t.add(key.pose.r.apply(shift))
+        for i in 0..key.points.len() {
+            let .Some(point) = key.points[i] else { continue }
+            point.xyz = point.xyz.sub(shift)
+            point.other.origin = point.other.origin.sub(shift)
+            key.points[i] = .Some(point)
+        }
+    }
+    s.origin = s.origin.add(shift.scale(1.0/(s.units ?? 1.0)))
+    s.last = .Some(spatial.geometry.Pose { r:last.r,t:last.t.add(last.r.apply(shift)) })
+}
+
+/// Stable landmark identifiers in this map only. They survive retention
+/// of a later key or a metric retriangulation, never a fresh bootstrap.
+pub fn SlamMap.landmarks(s: SlamMap, anchor: u64) -> Vec<Option<u64>> {
+    let .Some(k) = slam_slot(s,anchor) else { return [] }
+    let ids = Vec.new<Option<u64>>()
+    for point in s.keys[k].points {
+        if point is .Some(p) { ids.push(.Some(p.id)) } else { ids.push(.None) }
+    }
+    move ids
+}
+
+/// Recheck the final mapping pose against original, unmodified landmarks.
+/// This measures agreement with the earlier flow fit, not another holdout.
+pub fn SlamMap.flow_support(s: SlamMap, anchor: u64, links: [FlowObservation], pose: spatial.geometry.Pose,
+                            width: f64) -> u64 {
+    let .Some(k) = slam_slot(s,anchor) else { return 0 }
+    let key = s.keys[k]
+    let fit = spatial.geometry.Pose { r:pose.r,t:pose.t.add(pose.r.apply(s.origin)).scale(s.units ?? 1.0) }
+    let seen = Set.new<u64>()
+    let ties = Vec.new<RigTie>()
+    for l in links {
+        if l.feature >= key.points.len() || !seen.insert(l.feature) { return 0 }
+        let .Some(p) = key.points[l.feature] else { continue }
+        let (x,y) = tangent_rows(l.ray.direction)
+        ties.push(RigTie { xyz:p.xyz,ray:l.ray,x,y })
+    }
+    slam_inliers(fit,ties,width)
+}
+
+// Test a local descriptor hypothesis on separate bearings before joint
+// depth refinement. The pose initializer and all matching inputs for
+// this check exclude the withheld features. Retain the original full fit
+// for mapping only if both poses predict enough withheld measurements.
+priv fn check_local(key: SlamKey, frame: SlamKey, pair: RigPair, last: spatial.geometry.Pose,
+                    selected: spatial.geometry.Pose, width: f64, mut step: SlamStep) -> bool {
+    let train = RigPair { a:pair.a,b:pair.b,links:[] }
+    let held = RigPair { a:pair.a,b:pair.b,links:[] }
+    let n = 0u64
+    for l in pair.links {
+        if key.points[l.a].is_none() { continue }
+        if n%4 == (n/4)%4 { held.links.push(l) } else { train.links.push(l) }
+        n += 1
+    }
+    let ties = slam_ties(key,frame,held)
+    step.held = ties.len()
+    if step.held < 6 { return false }
+    let (check,_) = slam_propose(key,frame,train,last,false,width)
+    let .Some(pose) = check else { return false }
+    step.confirmed = std.num.min(slam_inliers(pose,ties,width),slam_inliers(selected,ties,width))
+    step.confirmed >= 6 && 3*step.confirmed >= step.held
+}

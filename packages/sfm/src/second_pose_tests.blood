@@ -1,0 +1,367 @@
+namespace spatial.sfm
+
+priv const CARRIED_WIDTH: f64 = 0.02
+
+// Both lenses see walls and, near the turn axis, ceiling and floor marks.
+priv fn wide_fixture(x: f64, yaw: f64) -> Vec<spatial.geometry.Ray> {
+    let c = yaw.cos()
+    let s = yaw.sin()
+    let rays: Vec<spatial.geometry.Ray> = []
+    for i in 0..192u64 {
+        let sign = if i%2 == 0 { 1.0 } else { -1.0 }
+        let origin = spatial.geometry.v(0.0,0.0,0.04*sign)
+        let u = (i%13).to_f64()*0.34-2.2-x
+        let y = (i%17).to_f64()*0.2-1.6
+        let z = sign*(2.1+(i%7).to_f64()*0.6)
+        if wide_axial(i) {
+            u = 0.45+(i%5).to_f64()*0.18-0.36-x
+            y = if (i/2)%4 < 2 { 2.6 } else { -2.4 }
+            z = sign*(0.2+(i%7).to_f64()*0.08)
+        }
+        let p = spatial.geometry.v(c*u-s*z,y,s*u+c*z).sub(origin)
+        rays.push(spatial.geometry.Ray { origin,direction:p.scale(1.0/p.norm()) })
+    }
+    move rays
+}
+
+priv fn wide_axial(i: u64) -> bool { (i/2)%10 >= 8 }
+priv fn wide_carried(i: u64) -> bool { (i/2)%10 < 4 }
+
+// A static scene and an object fixed to the rig, which repeats its previous
+// bearings. Marks near the turn axis barely move and can fit either motion,
+// so each motion holds a majority. All three groups cover both lenses.
+priv fn carried_fixture() -> Vec<spatial.geometry.Ray> {
+    let rays = wide_fixture(0.47,0.15)
+    let before = wide_fixture(0.45,0.1)
+    for i in 0..rays.len() { if wide_carried(i) { rays[i] = before[i] } }
+    move rays
+}
+
+priv fn wide_links(a: u64, b: u64, keep: [bool]) -> RigPair {
+    let links = [spatial.vision.Link { a:i,b:i } for i in 0..192u64 if keep[i]]
+    RigPair { a,b,links:move links }
+}
+
+priv fn carried_map() -> SlamMap needs { std.tasks.Tasks } {
+    let all = Vec.filled(192,true)
+    let map = SlamMap.preview(0)
+    let _ = map.observe(wide_fixture(0.0,0.0),[],CARRIED_WIDTH)
+    let _ = map.observe(wide_fixture(0.45,0.1),[wide_links(0,1,all)],CARRIED_WIDTH)
+    move map
+}
+
+priv fn yaw_turn(angle: f64) -> spatial.geometry.M3 {
+    spatial.geometry.exp_rotation(spatial.geometry.v(0.0,angle,0.0))
+}
+
+// Try the second hypothesis directly, so that each refusal has one cause.
+priv fn direct_trial(map: SlamMap, rays: [spatial.geometry.Ray], pairs: [RigPair], turn: f64)
+    -> (Option<spatial.geometry.Pose>,SecondTrial) needs { std.tasks.Tasks } {
+    let trial = SecondTrial { source_reason:"test",source_error_deg:0.0,source_inliers:0 }
+    let .Some(last) = map.last else { return (.None,move trial) }
+    let frame = SlamKey { index:2,pose:last,rays:rays.to_vec(),points:Vec.filled(rays.len,Option<Mapped>.None) }
+    let step = SlamStep { index:2,state:"",reason:"" }
+    for pair in pairs { step.tests.push(SlamTest { key:pair.a,candidates:pair.links.len(),reason:"" }) }
+    let data = second_ties(map,frame,pairs)
+    let pose = second_pose(map,frame,data,yaw_turn(turn).mul(last.r),last,CARRIED_WIDTH,mut trial,mut step)
+    (move pose,move trial)
+}
+
+test "a carried object cannot hide a verified static pose from the measured turn" {
+    provide { std.tasks.PoolTasks } {
+        let all = Vec.filled(192,true)
+        let map = carried_map()
+        let pairs = [wide_links(1,2,all),wide_links(0,2,all)]
+        // Without a measured turn the usual vote follows the carried object.
+        let blind = map.clone()
+        let .Some(plain) = blind.observe(carried_fixture(),pairs,CARRIED_WIDTH) else { assert false; return }
+        let .Some(wrong) = plain.pose else { assert false; return }
+        assert spatial.geometry.log_rotation(wrong.r.mul(yaw_turn(-0.15).transpose())).norm() > 0.03
+        // The measured turn is off by 0.01. The images still set the pose.
+        let .Some(step) = map.observe_turn(carried_fixture(),pairs,CARRIED_WIDTH,.Some(yaw_turn(-0.04))) else { assert false; return }
+        let .Some(trial) = step.second else { assert false; return }
+        let .Some(pose) = step.pose else { assert false; return }
+        assert step.state == "tracked" && step.reason == "verified second pose" && !step.gyro_used
+        assert trial.accepted && trial.source_error_deg > 1.44 && trial.references == 2
+        assert trial.held >= 40 && 2*trial.confirmed >= trial.held && 2*trial.support >= trial.landmarks
+        assert trial.primary >= 8 && trial.secondary >= 8
+        assert spatial.geometry.log_rotation(pose.r.mul(yaw_turn(-0.15).transpose())).norm() < 0.002
+        assert pose.center().sub(spatial.geometry.v(0.47,0.0,0.0)).norm() < 0.01
+        // Carried detections may not enter the map as static landmarks.
+        for t in step.tests { for l in t.links { assert !wide_carried(l.b) } }
+    }
+}
+
+test "a second pose never replaces images that contradict the measured turn" {
+    provide { std.tasks.PoolTasks } {
+        let all = Vec.filled(192,true)
+        let map = carried_map()
+        let pairs = [wide_links(1,2,all),wide_links(0,2,all)]
+        let .Some(step) = map.observe_turn(wide_fixture(0.47,0.15),pairs,CARRIED_WIDTH,.Some(yaw_turn(0.1))) else { assert false; return }
+        assert step.pose.is_none() && step.state == "lost" && step.reason == "turn disagrees with visual pose"
+        let .Some(trial) = step.second else { assert false; return }
+        assert !trial.accepted && step.tests[0].links.is_empty() && map.keys_in_use() == [0u64,1]
+        // An ordinary verified pose does not try a second one.
+        let good = carried_map()
+        let .Some(usual) = good.observe_turn(wide_fixture(0.47,0.15),pairs,CARRIED_WIDTH,.Some(yaw_turn(-0.05))) else { assert false; return }
+        assert usual.pose.is_some() && usual.second.is_none()
+    }
+}
+
+test "a second pose requires withheld bearings, both lenses and two keys" {
+    provide { std.tasks.PoolTasks } {
+        let all = Vec.filled(192,true)
+        let map = carried_map()
+        let rays = carried_fixture()
+        let pairs = [wide_links(1,2,all),wide_links(0,2,all)]
+        let (good,full) = direct_trial(map,rays,pairs,-0.05)
+        assert good.is_some() && full.accepted && full.landmarks > 160
+        // A biased turn is only a starting point, never part of the result.
+        let (free,near) = direct_trial(map,rays,pairs,-0.04)
+        let .Some(p) = free else { assert false; return }
+        assert spatial.geometry.log_rotation(p.r.mul(yaw_turn(-0.15).transpose())).norm() < 0.002
+        assert (near.error_deg ?? 0.0) > 0.5
+        let (one,single) = direct_trial(map,rays,[wide_links(1,2,all)],-0.05)
+        assert one.is_none() && single.reason == "second pose lacks independent keys"
+        let front = [i%2 == 0 for i in 0..192u64]
+        let (lens,side) = direct_trial(map,rays,[wide_links(1,2,front),wide_links(0,2,front)],-0.05)
+        assert lens.is_none() && side.reason == "second pose lacks two-lens support" && side.support >= 32
+        let few = [i < 30 for i in 0..192u64]
+        let (thin,small) = direct_trial(map,rays,[wide_links(1,2,few),wide_links(0,2,few)],-0.05)
+        assert thin.is_none() && small.reason == "too few shared landmarks"
+        // Corrupt withheld landmarks only. Training still finds the pose.
+        let bent = wide_fixture(0.47,0.15)
+        let other = wide_fixture(0.9,0.6)
+        let slot = 0u64
+        for i in 0..192u64 {
+            if map.keys[1].points[i].is_none() { continue }
+            if slot%4 == (slot/4)%4 { bent[i] = other[i] }
+            slot += 1
+        }
+        let (none,held) = direct_trial(map,bent,pairs,-0.05)
+        assert none.is_none() && held.trained >= 100 && held.reason == "withheld bearings disagree"
+        // Shuffled matches have no consistent motion.
+        let mixed = [wide_links(1,2,all),wide_links(0,2,all)]
+        for p in mut mixed { for i in 0..p.links.len() { p.links[i].b = (p.links[i].a*37+11)%192 } }
+        let (noise,random) = direct_trial(map,rays,mixed,-0.05)
+        assert noise.is_none() && !random.accepted && random.trained < 48
+    }
+}
+
+test "translation from a fixed turn needs separated bearings" {
+    let r = yaw_turn(-0.05)
+    let shift = spatial.geometry.v(0.2,-0.1,0.3)
+    let ties = Vec.new<RigTie>()
+    for p in [spatial.geometry.v(1.0,0.4,2.0),spatial.geometry.v(1.02,0.41,2.0),spatial.geometry.v(-2.0,0.3,1.0)] {
+        let origin = spatial.geometry.v(0.0,0.0,0.04)
+        let d = r.apply(p).add(shift).sub(origin)
+        let direction = d.scale(1.0/d.norm())
+        let (x,y) = tangent_rows(direction)
+        ties.push(RigTie { xyz:p,ray:spatial.geometry.Ray { origin,direction },x,y })
+    }
+    assert second_shift(r,ties[0],ties[1]).is_none() && second_shift(r,ties[0],ties[0]).is_none()
+    let .Some(t) = second_shift(r,ties[0],ties[2]) else { assert false; return }
+    assert t.sub(shift).norm() < 1e-9
+}
+
+// Two fixed keys look at known, separated points. The true incoming
+// world-to-rig pose is identity, with both physical lens origins intact.
+priv fn second_points(count: u64) -> (SlamMap,SlamKey,Vec<RigPair>,SlamStep) {
+    let id = spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)}
+    let rays = wide_fixture(0.0,0.0)
+    rays.truncate(count)
+    let map = SlamMap.preview(2)
+    for k in 0..2u64 {
+        let p = spatial.geometry.Pose {r:id.r,t:spatial.geometry.v(0.25*(2-k).to_f64(),0.0,0.0)}
+        let key = SlamKey {index:k,pose:p,rays:[],points:[]}
+        for i in 0..rays.len() {
+            let ray = rays[i]
+            let xyz = ray.origin.add(ray.direction.scale(2.0+0.2*(i%7).to_f64()))
+            let d = p.apply(xyz).sub(ray.origin)
+            key.rays.push(spatial.geometry.Ray {origin:ray.origin,direction:d.scale(1.0/d.norm())})
+            key.points.push(.Some(Mapped {id:i,xyz,other:ray}))
+        }
+        map.keys.push(move key)
+    }
+    map.last = .Some(map.keys[1].pose)
+    let frame = SlamKey {index:2,pose:id,rays:move rays,points:Vec.filled(count,Option<Mapped>.None)}
+    let pairs = [RigPair {a:k,b:2,links:[spatial.vision.Link {a:i,b:i} for i in 0..count]} for k in [1u64,0]]
+    let step = SlamStep {index:2,state:"tracked",reason:"original",reference:.Some(0),pose:.Some(id),
+                         held:19,confirmed:16,inliers:43,adjusted:9,visual_support:40,gyro_error_deg:.Some(2.4)}
+    for pair in pairs {
+        step.tests.push(SlamTest {key:pair.a,candidates:count,ties:57,inliers:43,reason:"original"})
+    }
+    (move map,move frame,move pairs,move step)
+}
+
+priv fn second_fixture() -> (SlamMap,SlamKey,Vec<RigPair>,SlamStep) { second_points(64) }
+
+priv fn second_test_trial(data: SecondEvidence) -> SecondTrial {
+    SecondTrial {source_reason:"original",source_error_deg:2.4,source_inliers:40,
+                 landmarks:data.ties.len(),held:data.check.len(),confirmed:data.check.len()}
+}
+
+// A bearing near the edge of the gate. A small lateral translation drops
+// just that bearing while leaving the orientation exactly unchanged.
+priv fn second_boundary(mut frame: SlamKey, i: u64) -> spatial.geometry.Pose {
+    let d = frame.rays[i].direction
+    let x = spatial.geometry.v(0.0,1.0,0.0).cross(d)
+    let tangent = x.scale(1.0/x.norm())
+    frame.rays[i].direction = d.scale(0.019f64.cos()).sub(tangent.scale(0.019f64.sin()))
+    spatial.geometry.Pose {r:frame.pose.r,t:tangent.scale(0.012)}
+}
+
+test "Second pose excludes every ambiguous landmark and detection in either key order" {
+    let (map,frame,pairs,_) = second_fixture()
+    // Landmark 5 reaches 0 and 1, with 0 also claimed by 2. Landmark
+    // 6 independently reaches 4 and 5. Only the shared 9 to 3 survives.
+    pairs[0].links = [spatial.vision.Link {a:5,b:0},spatial.vision.Link {a:6,b:4},spatial.vision.Link {a:9,b:3}]
+    pairs[1].links = [spatial.vision.Link {a:2,b:0},spatial.vision.Link {a:5,b:1},
+                      spatial.vision.Link {a:6,b:5},spatial.vision.Link {a:9,b:3}]
+    for _ in 0..2u64 {
+        let data = second_ties(map,frame,pairs)
+        assert data.ties.len() == 1 && data.pairs.len() == 2
+        for p in data.pairs { assert p.links.len() == 1 && p.links[0].a == 9 && p.links[0].b == 3 }
+        pairs.reverse()
+    }
+}
+
+test "Rejected joint second pose preserves the original evidence and reports the final turn" {
+    provide { std.tasks.PoolTasks } {
+        let (map,frame,pairs,step) = second_fixture()
+        let data = second_ties(map,frame,pairs)
+        let trial = second_test_trial(data)
+        // Joint fitting follows the exact measured rays back to identity.
+        // The input is within 0.016 radians of the target, identity is not.
+        let q = spatial.geometry.Pose {r:yaw_turn(0.008),t:frame.pose.t}
+        let p = finish_second(map,frame,data,yaw_turn(0.024),CARRIED_WIDTH,q,mut trial,mut step)
+        assert p.is_none() && !trial.accepted && trial.reason == "turn disagrees after refinement"
+        assert (trial.error_deg ?? 0.0) > 1.2 && trial.confirmed == 16 && trial.support == 64
+        assert step.reference == .Some(0) && step.inliers == 43 && step.visual_support == 40
+        assert step.held == 19 && step.confirmed == 16 && step.adjusted == 9 && step.gyro_error_deg == .Some(2.4)
+        for t in step.tests { assert t.reason == "original" && t.inliers == 43 && t.ties == 57 }
+    }
+}
+
+test "Second pose recounts the selected pose and keeps the weaker verified support" {
+    let (map,frame,pairs,step) = second_fixture()
+    let fit = second_boundary(mut frame,0)
+    let data = second_ties(map,frame,pairs)
+    let trial = second_test_trial(data)
+    let target = frame.pose.r
+    assert verify_second(map,frame,data,target,CARRIED_WIDTH,frame.pose,false,mut trial,mut step)
+    assert verify_second(map,frame,data,target,CARRIED_WIDTH,fit,true,mut trial,mut step)
+    assert trial.confirmed == 15 && trial.primary == 31 && trial.secondary == 32 && trial.support == 63
+    assert trial.references == 2 && step.reference == .Some(1) && step.inliers == 63 && step.visual_support == 63
+    for t in step.tests { assert t.reason == "pose support" && t.inliers == 63 }
+    // A gain after refinement does not increase independent support.
+    assert verify_second(map,frame,data,target,CARRIED_WIDTH,fit,false,mut trial,mut step)
+    assert verify_second(map,frame,data,target,CARRIED_WIDTH,frame.pose,true,mut trial,mut step)
+    assert step.inliers == 64 && step.visual_support == 63 && step.confirmed == 15 && trial.confirmed == 16
+}
+
+test "An unchanged turn cannot hide the loss of withheld, pooled, lens or key evidence" {
+    for gate in 0..5u64 {
+        let (map,frame,pairs,step) = second_fixture()
+        let fit = second_boundary(mut frame,if gate == 0 { 0u64 } else { 1u64 })
+        if gate == 0 {
+            // Six held bearings are already wrong. Losing one more leaves nine.
+            for i in [5u64,10,15,16,21,26] { frame.rays[i].direction = frame.rays[i].direction.scale(-1.0) }
+        } else if gate == 1 {
+            for i in 22..64u64 {
+                if i%4 != (i/4)%4 { frame.rays[i].direction = frame.rays[i].direction.scale(-1.0) }
+            }
+        } else if gate == 2 {
+            for pair in mut pairs { pair.links.retain { l => l.b < 16 || l.b%2 == 0 } }
+        } else if gate == 3 {
+            pairs[1].links.truncate(16)
+        } else {
+            pairs[0].links.truncate(24)
+            pairs[1].links.retain { l => l.b >= 24 && l.b < 47 }
+        }
+        let data = second_ties(map,frame,pairs)
+        let trial = second_test_trial(data)
+        let target = frame.pose.r
+        assert verify_second(map,frame,data,target,CARRIED_WIDTH,frame.pose,false,mut trial,mut step)
+        assert !verify_second(map,frame,data,target,CARRIED_WIDTH,fit,true,mut trial,mut step)
+        assert trial.error_deg == .Some(0.0)
+        if gate == 0 { assert trial.confirmed == 9 && trial.support == 57 }
+        else if gate == 1 { assert trial.support == 31 && trial.confirmed == 16 }
+        else if gate == 2 { assert trial.secondary == 7 && trial.support == 39 }
+        else if gate == 3 { assert trial.references == 1 && trial.support == 63 }
+        else { assert trial.references == 2 && trial.support == 46 }
+    }
+}
+
+// q is already on the absolute held floor. Most measured bearings agree
+// with a slightly translated pose. Joint fitting can lose a single held
+// landmark without violating slam_refine's 90 percent subset rule.
+test "Second pose rolls back when actual joint fitting loses one withheld bearing" {
+    provide { std.tasks.PoolTasks } {
+        let (map,frame,pairs,step) = second_fixture()
+        let moved = second_boundary(mut frame,0)
+        for i in 1..frame.rays.len() {
+            let .Some(point) = map.keys[0].points[i] else { assert false; return }
+            let v = moved.apply(point.xyz).sub(frame.rays[i].origin)
+            frame.rays[i].direction = v.scale(1.0/v.norm())
+        }
+        for i in [5u64,10,15,16,21,26] { frame.rays[i].direction = frame.rays[i].direction.scale(-1.0) }
+        let data = second_ties(map,frame,pairs)
+        let trial = second_test_trial(data)
+        trial.confirmed = slam_inliers(frame.pose,data.check,CARRIED_WIDTH)
+        assert trial.confirmed == 10
+        let p = finish_second(map,frame,data,frame.pose.r,CARRIED_WIDTH,frame.pose,mut trial,mut step)
+        assert p.is_none() && !trial.accepted && trial.reason == "withheld bearings disagree after refinement"
+        assert trial.confirmed == 9 && trial.support == 57 && trial.references == 2
+        assert trial.primary == 28 && trial.secondary == 29 && (trial.error_deg ?? 2.0) < 1.0
+        assert step.reference == .Some(0) && step.inliers == 43 && step.visual_support == 40
+        assert step.held == 19 && step.confirmed == 16 && step.adjusted == 9 && step.gyro_error_deg == .Some(2.4)
+        for t in step.tests { assert t.reason == "original" && t.inliers == 43 && t.ties == 57 }
+    }
+}
+
+test "Second pose also requires half of larger held and pooled sets after refinement" {
+    for held in [true,false] {
+        let (map,frame,pairs,step) = second_points(96)
+        let fit = second_boundary(mut frame,if held { 0u64 } else { 1u64 })
+        let start = if held { 48u64 } else { 32u64 }
+        for i in start..96u64 {
+            if (i%4 == (i/4)%4) == held { frame.rays[i].direction = frame.rays[i].direction.scale(-1.0) }
+        }
+        let data = second_ties(map,frame,pairs)
+        let trial = second_test_trial(data)
+        let r = frame.pose.r
+        assert verify_second(map,frame,data,r,CARRIED_WIDTH,frame.pose,false,mut trial,mut step)
+        assert !verify_second(map,frame,data,r,CARRIED_WIDTH,fit,true,mut trial,mut step)
+        if held {
+            assert trial.held == 24 && trial.confirmed == 11 && trial.support == 83
+            assert trial.reason == "withheld bearings disagree after refinement"
+        } else {
+            assert trial.landmarks == 96 && trial.confirmed == 24 && trial.support == 47
+            assert trial.reason == "second pose lost support after refinement"
+        }
+    }
+}
+
+test "Updating per-key counts preserves the three-quarter map extension rule" {
+    for n in [24u64,28] {
+        let (map,frame,pairs,step) = second_fixture()
+        pairs[1].links.truncate(n)
+        let fit = second_boundary(mut frame,0)
+        // Seven bearings sit just inside the limit before translation.
+        for i in 1..7u64 {
+            let d = frame.rays[i].direction
+            let v = fit.t.sub(d.scale(fit.t.dot(d)))
+            frame.rays[i].direction = d.scale(0.0199f64.cos()).sub(v.scale(0.0199f64.sin()/v.norm()))
+        }
+        let data = second_ties(map,frame,pairs)
+        let trial = second_test_trial(data)
+        let r = frame.pose.r
+        assert verify_second(map,frame,data,r,CARRIED_WIDTH,frame.pose,false,mut trial,mut step)
+        assert step.tests[1].inliers == n
+        let ok = verify_second(map,frame,data,r,CARRIED_WIDTH,fit,true,mut trial,mut step)
+        assert step.tests[1].inliers == n-7 && trial.support == 57
+        if n == 24 { assert !ok && trial.references == 1 }
+        else { assert ok && trial.references == 2 }
+    }
+}

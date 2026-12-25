@@ -1,0 +1,113 @@
+namespace spatial.vision
+
+/// One descriptor for each valid world ray in physical rig order.
+/// Directions gate the descriptor search only. No translation, depth or
+/// epipolar pose is estimated here.
+pub struct BearingIndex {
+    priv descriptors: Features
+    priv rays: Vec<spatial.geometry.V3> = []
+    priv buckets: Vec<Vec<u64>> = []
+}
+
+pub fn BearingIndex.new() -> BearingIndex {
+    let cells = Vec.new<Vec<u64>>()
+    for _ in 0..343u64 { cells.push([]) }
+    BearingIndex { descriptors:Features { pixels:[],width:0,height:0,descriptors:[],norm2:[] },buckets:move cells }
+}
+
+// Five cells per axis, with an empty layer outside [-1,1]. Two rays
+// at most 0.4 apart in chord length lie at most one cell apart per axis.
+priv fn bearing_cell(d: spatial.geometry.V3) -> u64 {
+    let x = std.num.clamp(2.5*(1.0+d.x),0.0,4.0).to_u64()
+    let y = std.num.clamp(2.5*(1.0+d.y),0.0,4.0).to_u64()
+    let z = std.num.clamp(2.5*(1.0+d.z),0.0,4.0).to_u64()
+    57+x+7*y+49*z
+}
+
+// Bilinear resampling of the 4×4 detector grid, with the same clockwise
+// rotation applied to the cyclic gradient histogram. Invalid border cells
+// contribute zero. The pixel index never changes.
+priv fn align_bearing(mut out: Features, f: Features, k: u64, angle: f64) {
+    let c = angle.cos()
+    let s = angle.sin()
+    let shift = 8.0+angle*(4.0/std.f64.PI)
+    let whole = shift.to_u64()
+    let mix = shift-whole.to_f64()
+    let source = f.descriptors[128*k..128*k+128]
+    let row: [f64; 128] = [0.0;128]
+    for j in 0..16u64 {
+        let x = (j%4).to_f64()-1.5
+        let y = (j/4).to_f64()-1.5
+        let u = 2.5+c*x+s*y
+        let v = 2.5-s*x+c*y
+        let a = u.to_u64()
+        let b = v.to_u64()
+        for dy in 0..2u64 {
+            if b+dy == 0 || b+dy > 4 { continue }
+            let wy = 1.0-(v-(b+dy).to_f64()).abs()
+            for dx in 0..2u64 {
+                if a+dx == 0 || a+dx > 4 { continue }
+                let weight = wy*(1.0-(u-(a+dx).to_f64()).abs())
+                let base = ((b+dy-1)*4+a+dx-1)*8
+                for h in 0..8u64 {
+                    let value = source[base+h].to_f64()*weight
+                    row[8*j+(h+whole)%8] += value*(1.0-mix)
+                    row[8*j+(h+whole+1)%8] += value*mix
+                }
+            }
+        }
+    }
+    let energy = 0.0
+    for x in row { energy += x*x }
+    let gain = if energy > 0.0 { 255.0/energy.sqrt() } else { 0.0 }
+    let length = 0u32
+    for x in row {
+        let q = (gain*x+0.5).to_u8()
+        out.descriptors.push(q)
+        length += q.to_u32()*q.to_u32()
+    }
+    out.norm2.push(length)
+    out.pixels.push(f.pixels[k])
+}
+
+/// Add a calibrated detection with a clockwise pixel rotation in radians.
+/// An invalid detector row fails without advancing the rig's ray index.
+pub fn BearingIndex.insert(mut a: BearingIndex, f: Features, k: u64, d: spatial.geometry.V3, angle: f64) -> bool {
+    if k >= f.norm2.len() || k >= f.pixels.len() || !((d.norm()-1.0).abs() < 1e-5 && angle.abs() <= std.f64.PI) { return false }
+    align_bearing(mut a.descriptors,f,k,angle)
+    a.buckets[bearing_cell(d)].push(a.rays.len())
+    a.rays.push(d)
+    true
+}
+
+/// Search both lenses jointly in a common orientation. Require mutual
+/// nearest neighbors and a distinct runner-up on each side, just as in
+/// match_features. Pixels that see either pole need no special wrap rule.
+pub fn bearing_links(a: BearingIndex, b: BearingIndex) -> Vec<Link> {
+    let forward = Vec.filled(a.rays.len(),Neighbor {})
+    let reverse = Vec.filled(b.rays.len(),Neighbor {})
+    for i in 0..a.rays.len() {
+        let d = a.rays[i]
+        let base = bearing_cell(d)-57
+        for z in 0..3u64 {
+            for y in 0..3u64 {
+                for x in 0..3u64 {
+                    for j in b.buckets[base+49*z+7*y+x] {
+                        if d.dot(b.rays[j]) <= 0.92 { continue }
+                        let value = distance(a.descriptors,i,b.descriptors,j)
+                        offer(mut forward[i],j,value)
+                        offer(mut reverse[j],i,value)
+                    }
+                }
+            }
+        }
+    }
+    // Normalized rows have length about 255. A dissimilar nearest
+    // neighbor should not win by being alone in a low-texture sector.
+    let links = mutual(forward,reverse)
+    let out = Vec.new<Link>()
+    for l in links {
+        if forward[l.a].distance < 16256 { out.push(l) }
+    }
+    move out
+}

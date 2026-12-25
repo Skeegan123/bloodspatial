@@ -1,0 +1,105 @@
+namespace spatial.sfm
+
+// An attitude maps the inertial reference into the rig. Only relative
+// rotations of consecutive measured frames enter the visual bundle.
+@derive(Copy)
+priv struct GyroFactor { a: u64, b: u64, rotation: spatial.geometry.M3 }
+
+priv fn gyro_factors(frames: [Frame], tracks: [RigTrack], rotations: [spatial.geometry.M3]) -> Vec<GyroFactor> {
+    if rotations.is_empty() || rotations.len() != frames.len() { return [] }
+    // Active tracks are also used by camera_rows. Requiring the pair to
+    // co-occur leaves its sparse factorization pattern valid and prevents
+    // the gyro from creating a connection across a visual disconnect.
+    let support = Vec.filled(frames.len(),0u64)
+    for track in tracks {
+        for j in 1..track.obs.len() {
+            let b = track.obs[j].a
+            if track.obs[j-1].a+1 == b { support[b] += 1 }
+        }
+    }
+    let result: Vec<GyroFactor> = []
+    let checked: u64 = 0
+    let limit = 1.0+2.0*(std.f64.PI/180.0).cos()
+    for b in 1..frames.len() {
+        let a = b-1
+        if support[b] < 8 || !frames[a].registered || !frames[b].registered { continue }
+        checked += 1
+        let rotation = rotations[b].mul(rotations[a].transpose())
+        let p = rotation.mul(frames[a].pose.r)
+        let q = frames[b].pose.r
+        if p.x.dot(q.x)+p.y.dot(q.y)+p.z.dot(q.z) > limit {
+            result.push(GyroFactor { a,b,rotation })
+        }
+    }
+    // Repeated disagreement indicates a bad clock or sensor convention.
+    if 5*result.len() < 4*checked { return [] }
+    move result
+}
+
+// Squared chord distance, equal to angle² to second order. A gyro step
+// has twice the noise allowance of one aligned bearing. Huber clipping
+// at 0.2 degrees bounds the effect of a mistimed exposure.
+priv const GYRO_WEIGHT: f64 = 0.25
+priv fn gyro_limit() -> f64 { 0.2*std.f64.PI/180.0 }
+
+priv fn gyro_distance(a: spatial.geometry.M3, b: spatial.geometry.M3) -> f64 {
+    let x = a.x.sub(b.x)
+    let y = a.y.sub(b.y)
+    let z = a.z.sub(b.z)
+    (0.5*(x.dot(x)+y.dot(y)+z.dot(z))).sqrt()
+}
+
+priv fn gyro_cost(frames: [Frame], factors: [GyroFactor]) -> f64 {
+    let limit = gyro_limit()
+    let sum = 0.0
+    for f in factors {
+        let d = gyro_distance(f.rotation.mul(frames[f.a].pose.r),frames[f.b].pose.r)
+        sum += if d <= limit { d*d } else { limit*(2.0*d-limit) }
+    }
+    GYRO_WEIGHT*sum
+}
+
+// For left pose increments, P = G R_a and Q = R_b change by
+// (G w_a) × P and w_b × Q columnwise. For E = P Qᵀ the off-diagonal
+// normal block H_ba for ||Q-P||²/2 is (E - trace(E) I) G / 2.
+// No point or translation terms change, so add these after elimination.
+priv fn add_gyro(mut h: [f64], mut rhs: [f64], frames: [Frame], slots: [u64],
+                 factors: [GyroFactor], lambda: f64) {
+    let n = rhs.len()
+    for f in factors {
+        let a = slots[f.a]
+        let b = slots[f.b]
+        let g = f.rotation
+        let p = g.mul(frames[f.a].pose.r)
+        let q = frames[f.b].pose.r
+        let d = gyro_distance(p,q)
+        let w = GYRO_WEIGHT*(if d > gyro_limit() { gyro_limit()/d } else { 1.0 })
+        let e = p.mul(q.transpose())
+        let trace = e.x.x+e.y.y+e.z.z
+        let v = spatial.geometry.v(e.z.y-e.y.z,e.x.z-e.z.x,e.y.x-e.x.y).scale(0.5*w)
+        let u = g.transpose().apply(v)
+        let va = [u.x,u.y,u.z]
+        let vb = [v.x,v.y,v.z]
+        let rows = [e.x,e.y,e.z]
+        let directions = [g.x,g.y,g.z]
+        for j in 0..3u64 {
+            if a != std.u64.MAX {
+                let k = 6*a+j
+                rhs[k] -= va[j]
+                h[k*n+k] += w*(1.0+lambda)
+            }
+            if b != std.u64.MAX {
+                let k = 6*b+j
+                rhs[k] += vb[j]
+                h[k*n+k] += w*(1.0+lambda)
+            }
+            if a == std.u64.MAX || b == std.u64.MAX { continue }
+            let product = g.transpose().apply(rows[j]).sub(directions[j].scale(trace))
+            let cross = [product.x,product.y,product.z]
+            for k in 0..3u64 {
+                h[(6*b+j)*n+6*a+k] += 0.5*w*cross[k]
+                h[(6*a+k)*n+6*b+j] += 0.5*w*cross[k]
+            }
+        }
+    }
+}
