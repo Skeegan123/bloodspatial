@@ -161,6 +161,42 @@ Two optional native executables inspect saved results without Python. `bmap PROJ
 writes the pair and support map as JSON, or as an offline page with `--html FILE`.
 `bpack RUN [--masks DIR]` packs a run for viewing. No benchmark depends on them.
 
+### Check a section repair
+
+On macOS or Linux, choose a new output directory inside a reserved
+experiment. The command generates a clocked room with 269 positions.
+To repeat with the same images, add `--scene "$study/repair/render"`
+and choose a different output directory.
+
+~~~sh
+python3 benchmarks/check_section_repair.py "$study/repair" --binary bin/bsfm --threads 8 --failures
+~~~
+
+The starting capture omits six paired exposures. The replay edits one
+lens, inserts the missing exposures and checks `spatial solve --plan`
+before fitting. It compares the incremental and fresh results from the
+same edited parent, including camera values, pairs, landmark shard hashes,
+timestamps, lens IDs and mask bindings. Cache lookup keys are optional
+in a fresh result. The comparison checks the resulting feature digests.
+
+`comparison.json` records elapsed time per command, peak process RSS,
+sampled scratch bytes, the reuse decision and held-out agreement with
+the renderer. Rendering and independent scoring are outside those timers.
+Center RMS is a percentage of the path span after similarity alignment.
+Local support counts three-view tracks with a measured step of at most
+12 slots. `insertion_support` counts tracks with a step between an inserted
+slot and an inherited slot on either side. A track that skips the entire
+edit can support a cut without supporting the repair. The check also
+scores each new camera against the renderer after alignment on the
+original training split. `minimum` is the lowest support on either side
+of an inserted slot and `weakest` identifies that slot.
+
+`--failures` uses separate copies for a wrong interval, a wrong interval
+with genuine endpoints and a worker that exits during a landmark write.
+Each case checks that the manifest stays unchanged, scratch is clean and
+the prior revision still verifies. Another copy checks that a later
+mask edit on an inserted camera retains its support checks.
+
 ## Run
 
 Use Python 3.10+ on Linux or macOS with NumPy and Pillow. On Linux, install GNU
