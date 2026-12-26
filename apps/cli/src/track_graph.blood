@@ -1,7 +1,7 @@
 namespace bsfm
 
 priv fn index_domain(rig: RigInput, report: RigReport) -> str {
-    "bsfm/rig-features/v1/${rig.width}/${rig.height}/${report.adaptive}/${report.high_detail}/${std.json.encode(rig.sensors)}"
+    rig_domain(rig.width,rig.height,report.adaptive,report.high_detail,rig.sensors)
 }
 
 // Store only regenerated lenses during this graph. Detector passes
@@ -12,6 +12,14 @@ priv struct IndexRecovery { folder: str = "", remaining: u64 = 0 }
 
 priv fn recovery_key(frame: str, sensor: u64) -> str {
     spatial.storage.digest("bsfm/graph-recovery/v1/$frame/$sensor")
+}
+
+priv fn index_images(rig: RigInput, media: RigMedia, domain: str, i: u64, v: RigView)
+    -> Option<Vec<LensImage>> needs { std.sys.Fs } {
+    if media.images.is_empty() || (!v.masks.is_empty() && media.masks.is_empty()) { return .None }
+    let .Ok(decoded) = load_frame(rig,media,"",i,0) else { return .None }
+    if rig_feature_key(domain,decoded,false) != v.feature_key { return .None }
+    .Some(move decoded)
 }
 
 // The project cache stays read-only. Revalidate the decoded image and
@@ -34,9 +42,7 @@ priv fn index_frame(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigM
             }
         }
         if lenses.is_empty() {
-            if media.images.is_empty() || (!v.masks.is_empty() && media.masks.is_empty()) { return .None }
-            let .Ok(decoded) = load_frame(rig,media,"",i,0) else { return .None }
-            if rig_feature_key(domain,decoded,false) != v.feature_key { return .None }
+            let .Some(decoded) = index_images(rig,media,domain,i,v) else { return .None }
             lenses = move decoded
         }
         let key = if recovery.folder.is_empty() { "" } else { recovery_key(v.feature_key,j) }
@@ -46,7 +52,7 @@ priv fn index_frame(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigM
                 continue
             }
         }
-        // index_descriptors still checks ray compaction and pixel bounds.
+        // index_lens still checks ray compaction and pixel bounds.
         let fresh = lens_features(s,lenses[j].image,lenses[j].allowed,rig.high_detail,adaptive)
         // Encoded features have two u64 dimensions and 144 bytes per
         // detector. The cache envelope appends a 32-byte keyed digest.
@@ -59,6 +65,25 @@ priv fn index_frame(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigM
     .Some(move result)
 }
 
+priv fn detector_layout(v: RigView, count: u64) -> bool {
+    if v.features > 65536 || v.features_per_sensor.len() != count { return false }
+    let remaining = v.features
+    for n in v.features_per_sensor {
+        if n > remaining { return false }
+        remaining -= n
+    }
+    remaining == 0
+}
+
+priv fn detector_rows(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigMedia, cache: str, domain: str,
+                      adaptive: bool, slot: u64, v: RigView, folder: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if slot >= rig.frames.len() || rig.frames[slot].name != v.name || !detector_layout(v,sensors.len) { return .None }
+    let recovery = IndexRecovery { folder:folder.clone() }
+    let offsets = Vec.filled(v.features,std.u64.MAX)
+    let records = index_records(rig,sensors,media,cache,domain,adaptive,slot,v,offsets,[],true,mut recovery)?
+    .Some(move records.raw)
+}
+
 // Little-endian scratch records, ordered by section point then exposure.
 // u32 point, u16 local position, u16 frame-wide detection, two f64
 // measured pixel coordinates in the combined image, 128 descriptor bytes.
@@ -68,7 +93,7 @@ priv fn track_index(report: RigReport, rig: RigInput, sensors: [spatial.camera.S
     if rig_cameras(rig).is_none() { return .None }
     let offsets: Vec<Vec<u64>> = []
     for v in report.views {
-        if v.features > 65536 { return .None }
+        if !detector_layout(v,sensors.len()) { return .None }
         offsets.push(Vec.filled(v.features,std.u64.MAX))
     }
     let count: u64 = 0
@@ -100,10 +125,8 @@ priv fn track_index(report: RigReport, rig: RigInput, sensors: [spatial.camera.S
         let allowance = recovery.remaining/rows.len()
         let frames = std.tasks.par_map(rows) { i =>
             let scratch = IndexRecovery {folder:folder.clone(),remaining:allowance}
-            let features = index_frame(rig,sensors,media,cache,domain,report.adaptive,i,report.views[i],mut scratch)
-            let records: Option<FrameRecords> = if features is .Some(f) {
-                index_descriptors(f,sensors,report.views[i],offsets[i],data,!dest.is_empty() && start+i < next)
-            } else { .None }
+            let records = index_records(rig,sensors,media,cache,domain,report.adaptive,i,report.views[i],
+                                        offsets[i],data,!dest.is_empty() && start+i < next,mut scratch)
             (move records,allowance-scratch.remaining)
         }
         for frame in move frames {
@@ -130,38 +153,53 @@ priv struct FrameRecords { raw: Vec<u8>, observations: Vec<u8> }
 
 // Detector arrays contain out-of-lens features. Reproduce rig_detect's
 // ray compaction before looking up a refined measurement by identity.
-priv fn index_descriptors(features: [spatial.vision.Features], sensors: [spatial.camera.Sensor],
-                          v: RigView, offsets: [u64], data: [u8], save: bool) -> Option<FrameRecords> {
-    let raw = Vec.with_capacity<u8>(if save { v.features*144 } else { 0 })
-    let observations: Vec<u8> = []
+priv fn index_lens(s: spatial.camera.Sensor, j: u64, lens: spatial.vision.LensRows,
+                   offsets: [u64], data: [u8], save: bool, mut records: FrameRecords) -> bool {
+    let pad = if s.lens is .Equirectangular { 32.0 } else { 0.0 }
     let next: u64 = 0
-    for j in 0..sensors.len() {
-        let s = sensors[j]
-        let pad = if s.lens is .Equirectangular { 32.0 } else { 0.0 }
-        let f = features[j]
-        let end = next+v.features_per_sensor[j]
-        for k in 0..f.pixels.len() {
-            let pixel = spatial.geometry.Pixel { x:f.pixels[k].x-pad, y:f.pixels[k].y }
-            if s.ray(pixel).is_none() { continue }
-            if next >= end { return .None }
-            let dest = offsets[next]
-            next += 1
-            if save {
-                raw.push_u64_le((pixel.x+(j*s.width).to_f64()).to_bits())
-                raw.push_u64_le(pixel.y.to_bits())
-                raw.push_bytes(f.descriptor_bytes()[k*128..(k+1)*128])
-            }
-            if dest == std.u64.MAX { continue }
-            // Patch refinement can move the detector center by three pixels.
-            let x = std.f64.from_bits(std.bytes.load_u64_le(data,dest+8))-(j*s.width).to_f64()
-            let y = std.f64.from_bits(std.bytes.load_u64_le(data,dest+16))
-            if (x-pixel.x).abs() > 3.0 || (y-pixel.y).abs() > 3.0 { return .None }
-            observations.push_u64_le(dest)
-            observations.push_bytes(f.descriptor_bytes()[k*128..(k+1)*128])
+    for k in 0..lens.pixels.len() {
+        let pixel = spatial.geometry.Pixel { x:lens.pixels[k].x-pad,y:lens.pixels[k].y }
+        if s.ray(pixel).is_none() { continue }
+        if next >= offsets.len() { return false }
+        let dest = offsets[next]
+        next += 1
+        if save {
+            records.raw.push_u64_le((pixel.x+(j*s.width).to_f64()).to_bits())
+            records.raw.push_u64_le(pixel.y.to_bits())
+            lens.append_descriptor(k,mut records.raw)
         }
-        if next != end { return .None }
+        if dest == std.u64.MAX { continue }
+        // Patch refinement can move the detector center by three pixels.
+        let x = std.f64.from_bits(std.bytes.load_u64_le(data,dest+8))-(j*s.width).to_f64()
+        let y = std.f64.from_bits(std.bytes.load_u64_le(data,dest+16))
+        if (x-pixel.x).abs() > 3.0 || (y-pixel.y).abs() > 3.0 { return false }
+        records.observations.push_u64_le(dest)
+        if save { records.observations.push_bytes(records.raw[records.raw.len()-128..]) }
+        else { lens.append_descriptor(k,mut records.observations) }
     }
-    .Some(FrameRecords { raw:move raw, observations:move observations })
+    next == offsets.len()
+}
+
+priv fn index_records(rig: RigInput, sensors: [spatial.camera.Sensor], media: RigMedia, cache: str, domain: str,
+                      adaptive: bool, i: u64, v: RigView, offsets: [u64], data: [u8], save: bool, mut recovery: IndexRecovery)
+    -> Option<FrameRecords> needs { std.sys.Fs } {
+    let records = FrameRecords {raw:Vec.with_capacity<u8>(if save { v.features*144 } else { 0 }),observations:[]}
+    let lenses = if cached_index_frame(sensors,cache,v,recovery.folder) is .Some(frame) {
+        if frame.recovered && index_images(rig,media,domain,i,v).is_none() { return .None }
+        move frame.lenses
+    } else {
+        let .Some(features) = index_frame(rig,sensors,media,cache,domain,adaptive,i,v,mut recovery) else { return .None }
+        let rows = Vec.with_capacity<spatial.vision.LensRows>(sensors.len())
+        for f in move features { rows.push(spatial.vision.detector_lens(move f)) }
+        move rows
+    }
+    let first = 0u64
+    for j in 0..sensors.len() {
+        let end = first+v.features_per_sensor[j]
+        if !index_lens(sensors[j],j,lenses[j],offsets[first..end],data,save,mut records) { return .None }
+        first = end
+    }
+    .Some(move records)
 }
 
 @derive(Copy, std.Json)

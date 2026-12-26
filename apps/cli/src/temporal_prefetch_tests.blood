@@ -1,0 +1,91 @@
+namespace bsfm
+
+test "declined prefetch keeps selected colors but cannot nominate any cached masks" {
+    let plan = Selection { single_decode:true }
+    let key = spatial.storage.digest("original calibration")
+    let declined = PrefetchReport { masked:16,batches:2,discarded:"no backend",request_sha256:key.clone() }
+    prefetch_accept(mut plan,move declined,48,key)?
+    assert plan.single_decode && plan.mask_batches == 0 && plan.mask_workers == 0
+    let hash = spatial.storage.digest("pixels")
+    let short = PrefetchReport { masked:47,batches:2,receipt:hash.clone(),request_sha256:key.clone() }
+    let truncated: Option<()> = try prefetch_accept(mut plan,move short,48,key)
+    assert truncated.is_none() && plan.mask_batches == 0
+    let aborted = PrefetchReport { discarded:"aborted",receipt:hash.clone(),request_sha256:key.clone() }
+    let mixed: Option<()> = try prefetch_accept(mut plan,move aborted,48,key)
+    assert mixed.is_none() && plan.mask_batches == 0
+    let oversized = PrefetchReport { masked:48,batches:3,receipt:hash.clone(),link_bytes:PREFETCH_RANKS+1,request_sha256:key.clone() }
+    let excess: Option<()> = try prefetch_accept(mut plan,move oversized,48,key)
+    assert excess.is_none() && plan.mask_batches == 0
+    let complete = PrefetchReport { masked:48,batches:3,receipt:move hash,workers:4,request_sha256:key.clone() }
+    let changed: Option<()> = try prefetch_accept(mut plan,complete.clone(),48,spatial.storage.digest("different calibration"))
+    assert changed.is_none() && plan.mask_batches == 0
+    prefetch_accept(mut plan,move complete,48,key)?
+    assert plan.mask_batches == 3 && plan.mask_workers == 4
+}
+
+test "a continuous route with weak adjacent links prioritizes a wider search" {
+    let r = rows(spatial.geometry.identity())
+    let path = [RoutePose { frame:i,r:r.clone(),span:.Some(0) } for i in 0..17u64]
+    let section = Span { start:0,end:path.len() }
+    assert !wide_route([],section)
+    for i in 1..13u64 {
+        path[i].direct = .Some(DirectTurn { from:i-1,r:r.clone(),candidates:80,fitted:52,
+                                           held:28,confirmed:21,front:10,rear:11,parallax:0.02 })
+    }
+    assert !wide_route(path,section)
+    path[12].direct = .None
+    assert wide_route(path,section)
+    path[13].span = .Some(13)
+    assert !wide_route(path,section)
+    for i in 12..17u64 { path[i].r.clear() }
+    assert !wide_route(path,section)
+}
+
+test "prefetch spans batch boundaries without duplicating a lens pair" {
+    let seen = Set.new<u64>()
+    let n = 0u64
+    for count in [1u64,8,6,2,8,8,8,8,5] {
+        let keep = std.num.min(n,PREFETCH_REACH)
+        for row in prefetch_rows(keep,keep+count) {
+            let a = n-keep+row.a
+            let b = n-keep+row.b
+            assert a < b && b >= n && b < n+count && b-a <= PREFETCH_REACH
+            assert seen.insert(a*100+b)
+        }
+        n += count
+    }
+    for b in 0..n {
+        for a in 0..b { assert seen.contains(a*100+b) == (b-a <= PREFETCH_REACH) }
+    }
+}
+
+test "a full rank cache retains the adjacent pair across every remaining batch boundary" {
+    for keep in [PREFETCH_REACH,1u64] {
+        let rows = prefetch_rows(keep,keep+8,true)
+        assert rows.len() == 8
+        for i in 0..rows.len() {
+            assert rows[i].a == keep+i-1 && rows[i].b == keep+i
+        }
+    }
+}
+
+test "staged mask receipts require the exact retained pair even after a successful prefetch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir_mode("/stage",0o700)?
+        let job = MaskJob { dir:"/stage",mode:"x5",side:32,padding:.None }
+        let p = X5Pipeline { graph_flag:"",job,sensors:[],cache:X5Cache {} }
+        let data = spatial.storage.mask_png(32,32,Vec.filled(1024u64,255u8))
+        let changed = spatial.storage.mask_png(32,32,Vec.filled(1024u64,0u8))
+        let inputs = [PngInput { leaf:"$i.png",mask:true } for i in 0..2u64]
+        for i in 0..2u64 { std.sys.Fs.write_atomic("/stage/$i.png",data)? }
+        p.pins.insert("0.png",spatial.storage.digest(data))
+        let missing: Option<()> = try x5_digest_batch(mut p,inputs)
+        assert missing.is_none()
+        p.pins.insert("1.png",spatial.storage.digest(data))
+        x5_digest_batch(mut p,inputs)?
+        assert p.shared_bytes == 0 && p.hashes.len() == 2
+        std.sys.Fs.write_atomic("/stage/1.png",changed)?
+        let bad: Option<()> = try x5_digest_batch(mut p,inputs)
+        assert bad.is_none() && p.ready == 0
+    }
+}

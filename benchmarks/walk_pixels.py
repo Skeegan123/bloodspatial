@@ -163,23 +163,36 @@ def score(models, tracks, fps):
     return result
 
 
-def compare(project, reference, other, common):
+def _project_views(w, common):
+    h = w.archive(w.latest).header
+    rev = w.revision(w.latest)
+    spec, samples = w.spec(rev), w.capture(rev)["lenses"]
+    require(spec["width"] == spec["height"], "Raw square lenses required")
+    r, c = sensor_poses(h)
+    poses, masks = {}, {}
+    for j, (frame, pair) in enumerate(zip(spec["frames"], samples, strict=True)):
+        t = pair[0]["frame"]
+        if t in common:
+            require(len(frame.get("masks", [])) == 2, "Reference checks require both project masks")
+            for i, mask in enumerate(frame["masks"]):
+                poses[t, i] = r[2*j+i], c[2*j+i], h["sensors"][i], spec["width"]
+                masks[t, i] = w.masks/mask
+    require(len(poses) == 2*len(common), "Missing shared Blood exposure")
+    return poses, masks, source_rate(samples)
+
+
+def compare(project, reference, other, common, *, baseline=None):
+    """Score all models against one set of tracks after the caller checks shared_inputs."""
     with Project(project) as w:
-        h = w.archive(w.latest).header
-        rev = w.revision(w.latest)
-        spec, samples = w.spec(rev), w.capture(rev)["lenses"]
-        require(spec["width"] == spec["height"], "Raw square lenses required")
-        r, c = sensor_poses(h)
-        poses, masks = {}, {}
-        for j, (frame, pair) in enumerate(zip(spec["frames"], samples, strict=True)):
-            t = pair[0]["frame"]
-            if t in common:
-                require(len(frame.get("masks", [])) == 2, "Reference checks require both project masks")
-                for i, mask in enumerate(frame["masks"]):
-                    poses[t, i] = r[2*j+i], c[2*j+i], h["sensors"][i], spec["width"]
-                    masks[t, i] = w.masks/mask
+        poses, masks, fps = _project_views(w, common)
         tracks = external(reference, common, masks)
     models = {"blood": poses}
+    if baseline is not None:
+        with Project(baseline) as w:
+            old, previous, rate = _project_views(w, common)
+            require(rate == fps and all(previous[k].name == masks[k].name for k in masks),
+                    "Baseline masks or clock rate differ")
+            models["baseline"] = old
     if other:
         models["spirula"] = external(other, common)
-    return score(models, tracks, source_rate(samples))
+    return score(models, tracks, fps)

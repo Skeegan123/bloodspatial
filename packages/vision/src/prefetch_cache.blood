@@ -1,0 +1,143 @@
+namespace spatial.vision
+
+// BF62 in the high word of an impossible legacy width. The original
+// dimensions and pixel bits precede 96 bytes per row and a corrections tail.
+priv const PREFETCH_TAG: u32 = 0x32364642
+priv const BIN_LOW: u64 = 0x3f3f3f3f3f3f3f3f
+priv const BIN_HIGH: u64 = 0xc0c0c0c0c0c0c0c0
+
+/// Lossless, prefetch-only representation. Keep small files out of the
+/// link eviction class and fall back to the ordinary encoding for dense rows.
+pub fn encode_prefetch(f: Features) -> Vec<u8> {
+    let n = f.pixels.len()
+    if n < 512 || n > 12300 || f.descriptors.len() != 128*n { return encode_features(f) }
+    let bytes = Vec.with_capacity<u8>(56+129*n)
+    bytes.push_u32_le(n.to_u32())
+    bytes.push_u32_le(PREFETCH_TAG)
+    feature_header(f,mut bytes)
+    let start = bytes.len()
+    bytes.resize_u8(start+96*n,0)
+    for i in 0..n {
+        let row = f.descriptors[128*i..128*i+128]
+        let used = 0u64
+        for k in 0..4u64 {
+            let a = std.bytes.load_u64_le(row,32*k)
+            let b = std.bytes.load_u64_le(row,32*k+8)
+            let c = std.bytes.load_u64_le(row,32*k+16)
+            let d = std.bytes.load_u64_le(row,32*k+24)
+            used |= a | b | c | d
+            // Distribute the fourth word's low six bits over the other three.
+            let at = start+96*i+24*k
+            std.bytes.store_u64_le_slice(mut bytes,at,   (a & BIN_LOW) | ((d & 0x0303030303030303) << 6))
+            std.bytes.store_u64_le_slice(mut bytes,at+8, (b & BIN_LOW) | ((d & 0x0c0c0c0c0c0c0c0c) << 4))
+            std.bytes.store_u64_le_slice(mut bytes,at+16,(c & BIN_LOW) | ((d & 0x3030303030303030) << 2))
+        }
+        // One count followed by ascending codes 2*bin + (bit-6).
+        // A rounded square-root bin >= 64 costs at least 63.5² of 255².
+        // A bin with both high bits set costs more than twice that.
+        let slot = bytes.len()
+        bytes.push(0)
+        if (used & BIN_HIGH) == 0 { continue }
+        for k in 0..16u64 {
+            let mask = std.bytes.load_u64_le(row,8*k) & BIN_HIGH
+            while mask != 0 {
+                if bytes.len()-slot > 16 { return encode_features(f) }
+                let bit = mask.trailing_zeros()
+                bytes.push((16*k+2*(bit/8)+bit%2).to_u8())
+                mask = mask & (mask-1)
+            }
+        }
+        let count = bytes.len()-slot-1
+        bytes[slot] = count.to_u8()
+    }
+    move bytes
+}
+
+/// Validated cache rows or fresh detector output. Graph indexing only
+/// expands observed rows, after ray compaction has established their IDs.
+pub struct LensRows {
+    pub pixels: Vec<spatial.geometry.Pixel>
+    priv bytes: Vec<u8>, priv start: u64, priv fixes: Vec<u32> = []
+}
+
+pub fn detector_lens(move f: Features) -> LensRows {
+    LensRows { pixels:move f.pixels, bytes:move f.descriptors, start:0 }
+}
+
+/// Validate every correction before exposing even a subset of the rows.
+/// The enclosing cache reader bounds the file and checks its key and digest.
+pub fn decode_lens_rows(move bytes: Vec<u8>, width: u64, height: u64) -> Option<LensRows> {
+    if bytes.len() < 16 || bytes.len() > 16+12300*144 { return .None }
+    if std.bytes.load_u32_le(bytes,4) != PREFETCH_TAG {
+        let .Some(pixels) = decode_feature_pixels(bytes,width,height) else { return .None }
+        let start = 16+16*pixels.len()
+        return .Some(LensRows { pixels:move pixels, bytes:move bytes, start })
+    }
+    let n = std.bytes.load_u32_le(bytes,0).to_u64()
+    if n < 512 || n > 12300 || bytes.len() < 24+113*n || bytes.len() > 24+129*n { return .None }
+    let start = 24+16*n
+    let .Some(pixels) = feature_pixels(bytes[8..start],width,height,n) else { return .None }
+    let tail = start+96*n
+    let fixes = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        if tail >= bytes.len() { return .None }
+        let count = bytes[tail].to_u64()
+        let end = tail+1+count
+        if count > 16 || end > bytes.len() { return .None }
+        for j in 0..count {
+            if j > 0 && bytes[tail+j] >= bytes[tail+j+1] { return .None }
+        }
+        fixes.push(tail.to_u32())
+        tail = end
+    }
+    if tail != bytes.len() { return .None }
+    .Some(LensRows { pixels:move pixels, bytes:move bytes, start, fixes:move fixes })
+}
+
+@inline(always)
+priv fn expand_bins(lens: LensRows, i: u64, mut out: [u8]) {
+    let at = lens.start+96*i
+    let row = lens.bytes[at..at+96]
+    for k in 0..4u64 {
+        let a = std.bytes.load_u64_le(row,24*k)
+        let b = std.bytes.load_u64_le(row,24*k+8)
+        let c = std.bytes.load_u64_le(row,24*k+16)
+        let d = ((a & BIN_HIGH) >> 6) | ((b & BIN_HIGH) >> 4) | ((c & BIN_HIGH) >> 2)
+        std.bytes.store_u64_le_slice(mut out,32*k,a & BIN_LOW)
+        std.bytes.store_u64_le_slice(mut out,32*k+8,b & BIN_LOW)
+        std.bytes.store_u64_le_slice(mut out,32*k+16,c & BIN_LOW)
+        std.bytes.store_u64_le_slice(mut out,32*k+24,d)
+    }
+    let slot = lens.fixes[i].to_u64()
+    let end = slot+1+lens.bytes[slot].to_u64()
+    for code in lens.bytes[slot+1..end] {
+        let j = code.to_u64()/2
+        let bit = if (code & 1u8) == 0 { 64u8 } else { 128u8 }
+        out[j] |= bit
+    }
+}
+
+/// Append exactly one descriptor in detector order.
+pub fn LensRows.append_descriptor(lens: LensRows, i: u64, mut out: Vec<u8>) {
+    if lens.fixes.is_empty() {
+        let at = lens.start+128*i
+        out.push_bytes(lens.bytes[at..at+128])
+        return
+    }
+    let at = out.len()
+    out.resize_u8(at+128,0)
+    expand_bins(lens,i,mut out[at..at+128])
+}
+
+/// Matchers need every row and norm. Expand directly into the final array.
+pub fn decode_lens_features(move bytes: Vec<u8>, width: u64, height: u64) -> Option<Features> {
+    if bytes.len() > 16+12300*144 { return .None }
+    if bytes.len() < 8 || std.bytes.load_u32_le(bytes,4) != PREFETCH_TAG {
+        return decode_features(bytes,width,height)
+    }
+    let .Some(lens) = decode_lens_rows(move bytes,width,height) else { return .None }
+    let n = lens.pixels.len()
+    let descriptors = Vec.filled(n*128,0u8)
+    for i in 0..n { expand_bins(lens,i,mut descriptors[128*i..128*i+128]) }
+    .Some(matcher_features(width,height,move lens.pixels,move descriptors))
+}

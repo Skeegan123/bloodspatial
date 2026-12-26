@@ -23,7 +23,7 @@ The earlier Python commands, Swift helpers, web assets and tests remain in their
 | `apps/cli/spatial.py` | `bsfm spatial` with the same project actions. See [projects](phase-6n1.md) and [long walks](phase-6n4.md). |
 | `tools/insta360.py`, `tools/long_insv.py` | `bsfm x5 inspect`, then `bsfm x5 prepare`. Choose `--every`, `--step` or `--indices` explicitly. Use `--limit 8` for a short sample. Then run `bsfm rig`, `bsfm spatial init` or `studio`. |
 | `tools/masking/prepare.py` | `bsfm mask-all RIG FRAMES NEW_DIR --mode x5 --padding 14`. The default mode is accurate. |
-| `tools/split_rig.py` | `bsfm split-rig RIG NEW_DIR --gap FIRST LAST`, with optional `--range FIRST LAST` and `--stride N`. See [gap repair](../README.md#repair-a-gap-in-a-walk). |
+| `tools/split_rig.py` | `bsfm split-rig RIG NEW_DIR --gap FIRST LAST`, with optional `--range FIRST LAST` and `--stride N`. See [gap repair](workflows.md#repair-a-gap-in-a-walk). |
 | `tools/walk_infill.py` | `bsfm infill PREPARED REJECTED.json NEW_SELECTION.json`. |
 | `apps/studio/serve.py` | `studio PROJECT` or `studio RIG FRAMES NEW_PROJECT`. No localhost port, browser launch or server process. |
 | `apps/studio/pack.py` | `bpack RUN [--masks DIR]`. A complete page replaces the earlier page atomically. |

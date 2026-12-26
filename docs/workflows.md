@@ -1,0 +1,255 @@
+# BloodSpatial workflows
+
+[Quick start](../README.md) · [Photos](#perspective-photos) · [X5 video](#longer-x5-walks) · [Panoramas](#calibrated-rigs-and-panoramas) · [Studio](#start-a-studio-project) · [Repair](#repair-a-gap-in-a-walk) · [Splats](#train-a-gaussian-splat)
+
+Run commands from the repository root. Each output path must be new.
+Use the example `runs/` paths for short trials. Keep projects you want to
+retain in a separate directory outside the checkout.
+
+## What you can do
+
+| Tool | Workflow |
+| --- | --- |
+| **Blood SfM** · `bsfm` | Estimate camera poses and a colored sparse point cloud. Work directly with [calibrated photos](#perspective-photos), [panoramas](#calibrated-rigs-and-panoramas) or the two fisheye lenses of an [Insta360 X5](#insta360-x5). |
+| **[Studio](../apps/studio/README.md)** · `studio` | Follow a 3D point back to its source photos, edit a mask and re-solve a weak section. Earlier revisions stay available. |
+| **[BloodSplat](bloodsplat.md)** · `bsplat` | Fit a Gaussian scene to a solved rig, inspect held-out views and export a Gaussian PLY. [Adaptive training](bloodsplat.md#adaptive-training) supports up to one million splats. |
+| **[Offline viewer](../apps/pack/README.md)** · `bpack` | Turn a saved reconstruction into one interactive HTML file you can open without a server. |
+| **[Match map](match-comparison.md)** · `bmap` | Inspect which images connect two parts of a walk and compare the evidence across revisions. |
+
+[Visual SLAM](slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. A single section can also [start from calibrated camera positions](slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
+
+## Build
+
+Start with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a native compiler. On macOS, install the Xcode Command Line Tools. Run these commands from the repository root. The first package fetch needs network access.
+
+```sh
+blood --version
+blood pkg fetch
+mkdir -p bin runs
+blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
+```
+
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. Studio requires macOS.
+
+## Reproduce the five-photo run
+
+The [EPFL fountain-P11 example](../datasets/README.md) downloads about 70 MB. You need Python 3 and curl for the downloader. The solver itself runs without Python. Use a fresh output directory for each run.
+
+```sh
+python3 datasets/fetch.py
+BLOOD_THREADS=8 bin/bsfm datasets/fountain-p11.json datasets/local/images runs/fountain --backend cpu
+```
+
+The result includes a colored point cloud in `runs/fountain/cloud.ply` and camera poses and observations in `runs/fountain/run.json`. Our Apple silicon run registered **5/5 cameras** and recovered **13,425 points**, including 7,890 visible in at least three views.
+
+### Explore the result
+
+For an interactive view, build the [offline viewer](../apps/pack/README.md#build). This step needs `wasm-ld` on your path or a Rust toolchain that includes it.
+
+```sh
+sh tools/build_pack.sh
+bin/bpack runs/fountain
+```
+
+Open `runs/fountain/studio.html` in a browser. Drag to orbit, Shift-drag to pan and scroll to zoom. Select a camera to see its photo. Toggle **Reprojection** to compare detections with projected points, or choose **3+ views** to hide two-view landmarks.
+
+> **Capture privacy** — The HTML embeds photographs and observations. Feature masks do not redact the original images. Keep projects, reports and exports private unless you intend to share their contents.
+
+For an independent comparison to the published camera poses, install NumPy and run `python3 tools/evaluate/score.py runs/fountain/run.json -o runs/fountain/scores.json`. The solver never reads the reference poses.
+
+### Build the other tools
+
+```sh
+blood build --release --opt 3 --lto full bsplat.main -o bin/bsplat
+blood build --release --opt 3 --lto full studio.main -o bin/studio
+blood build --release --opt 3 --lto full bmap.main -o bin/bmap
+```
+
+Build only what you need. Keep `bsfm` beside `studio` when moving the executables. The [earlier Python and web tools](phase-6n6.md#replay-the-reference) remain available for comparison.
+
+## Train a Gaussian splat
+
+Start from a solved **rig project** with its lens images available, such as the project created by the [X5 walk command](#longer-x5-walks). The five-photo example above produces a sparse run, which has a different format.
+
+```sh
+bin/bsplat train runs/new-walk/project runs/house-splat --detail --geometry
+```
+
+Inspect the held-out views in `initial/` and `final/` under the output directory. The trained model is `model.ply`. If you see haze in front of walls, try `--surface` in a new directory and compare the fine detail. See [training options and quality measurements](bloodsplat.md) for densification, memory limits and rendering.
+
+## Share a project between the CLI and Studio
+
+Keep durable projects in `$HOME/BloodSpatial/Projects` and [disposable benchmarks](../benchmarks/README.md#experiment-storage) in `$HOME/BloodSpatial/Experiments`. Choose private directories outside Git worktrees.
+
+For prepared rigs with separate lens images, the [native project CLI](phase-6n1.md) keeps masks, source clocks when available, poses and tracks together. On macOS build the solver above and the separate Studio executable. Choose a new directory. Include `--run runs/walk/result` on import if you already solved the rig. Omit the solve step in that case.
+
+~~~sh
+blood build --release --opt 3 --lto full studio.main -o bin/studio
+scene="$HOME/BloodSpatial/Projects/scene"
+bin/bsfm spatial init "$scene" runs/walk/rig.json runs/walk/frames
+bin/bsfm spatial localize "$scene"
+bin/bsfm spatial solve "$scene"
+bin/bsfm spatial verify "$scene"
+bin/bsfm spatial info "$scene" --frame 1
+bin/studio "$scene"
+~~~
+
+By default an import references the prepared images at their original location. [Localize](project-storage.md) copies and verifies the images for every capture inside the project. Run it again after inserting frames. Keep any linked original INSV for video checks and long-walk solves.
+
+The project CLI reads original INSV clocks in Blood without Python or `ffprobe`. The [native Mac viewer](phase-6n5.md) opens projects directly. Use `bpack` for a self-contained copy of a run and `bmap` to inspect match evidence across a project. Run `bin/bsfm spatial --help` for mask edits, frame insertion, verification and export.
+
+### Longer X5 walks
+
+The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Descriptor search uses Apple Accelerate on macOS and OpenBLAS on Linux.
+
+To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. With usable inertial data, `--loops` searches throughout the walk for places visited more than once. It can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
+
+~~~sh
+bin/bsfm walk /path/to/video.insv runs/new-walk --loops
+bin/bsfm spatial verify runs/new-walk/project
+bin/studio runs/new-walk/project
+~~~
+
+Run `bin/bsfm walk VIDEO.insv OUT --slam --keyframes --preview-only --track-step 4 --step 19` for a [per-exposure X5 trajectory](slam.md). The tracker uses paired grayscale images at video rate, updates its 3D map every four frames or sooner and selects full-size images on a separate grid. Inspect `OUT/keyframes.json` for paired clocks, measured poses, support, lost frames, map changes and scale estimates. Omit `--preview-only` to prepare the retained exposures and guide full-resolution reconstruction. Plain `--slam` tracks the full prepared selection and reports extra verified pairs in `slam.json`.
+
+If the walk passes through the same area again, add [`--revisits`](slam.md#check-a-return-on-an-x5-walk) to the preview command above to check for drift. This experimental preview correction requires explicit `--slam --keyframes --track-step 4`. Check `OUT/revisits.json` for the decision. For a comparison, keep the full solver's `--loops` setting the same in both runs. A long solve may also report [estimated metres per scene unit](slam.md#interpret-solved-distances) for distances between rig centers only.
+
+To keep a walk, [localize and verify the project](project-storage.md) inside the output directory before moving it. Keep any separate comparison reports you need.
+
+The walk uses CPU matching by default. Add `--backend metal` on supported Macs, or choose `auto` or `vulkan` with the appropriate driver. Use `bin/bsfm --devices` to check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
+
+To try another solve on the same recording, reuse the first walk’s prepared images and masks on the same filesystem. The command verifies the original recording and links compatible files into the new run. Keep these PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+
+~~~sh
+bin/bsfm walk /path/to/video.insv runs/repeat --loops --backend metal --reuse runs/new-walk/prepared
+~~~
+
+On a fresh Mac run with VideoToolbox, X5 masks and over 256 selected positions, ordinary walks can [start solving complete sections during extraction](phase-6b9.md). Guided walks can [mask and match the color frames during tracking](slam.md#prepare-and-solve-in-parallel) or solve complete sections while later frames are masked. Check `prefetch` and `overlap` in `measurements.json`. The [performance notes](phase-6b7.md) cover cache compatibility and memory measurements. To control preparation and solving separately, use the visual workflow below.
+
+For a fresh, sparse X5 solve, add [`--track-overlap 0.8`](slam.md#inspect-coverage-before-mapping) to `--slam --keyframes`. It checks which features persist across five exposures and fills weak stretches before mapping. On one 39,791-frame indoor walk it registered all 2,811 positions on the first attempt. Tracking and selection took 7m 06s. The rest of reconstruction and saving took 4m 24s. See the [full command, timing breakdown and accuracy checks](slam-handoff.md) for the hardware, extra frames and memory cost.
+
+~~~sh
+bin/bsfm x5 prepare /path/to/video.insv runs/prepared --every 19 --limit 2112
+bin/bsfm spatial init runs/long runs/prepared/rig.json runs/prepared/frames
+bin/bsfm spatial solve runs/long --threads 8 --all-sections
+bin/bsfm spatial poses runs/long > runs/trajectory.json
+~~~
+
+After a mask edit, repeat `bin/bsfm spatial solve runs/new-walk/project --threads 8` with the original solver and matching settings. The command inherits the walk’s exposure grid and loop search, reuses eligible sections and recomputes the global fit. Add `--fresh` for a run without cached matches or sections. Use `bin/bsfm spatial export runs/new-walk/project runs/walk-export.json` to write a native rig report.
+
+To [inspect match support or plan fewer measurements](phase-6b2.md), save the failed solve with `--all-sections` or create an offline match map from an accepted project. A long dual-lens solve can opt into `--loops` to test a visually retrieved return. Keep a baseline to compare against, as repeated rooms can be ambiguous.
+
+~~~sh
+bin/bmap runs/long -o runs/matches.json --html runs/matches.html
+~~~
+
+## Start a Studio project
+
+With both executables built and FFmpeg installed on a Mac, prepare the images in Blood and launch Studio.
+
+~~~sh
+bin/bsfm x5 prepare /path/to/video.insv runs/walk \
+  --every 16 --limit 256 --decoder videotoolbox --mask-mode x5 --mask-padding 14
+bin/studio runs/walk/rig.json runs/walk/frames runs/walk/studio
+~~~
+
+Studio opens after extraction. Choose **Run settings → Reconstruct all** to set the matching window and backend. The same panel sets the detector and CPU threads. Open **Log** for job progress and saved results. For an existing rig, skip extraction and open the same project directory on subsequent launches. Include `--run DIR` to show an external result alongside the project history.
+
+~~~sh
+bin/studio runs/walk/studio
+~~~
+
+**Progress** shows registration and support. **Quality** lists omitted exposures. Drag across the support plot to jump along the walk. Left or middle drag orbits, right or Shift-drag pans, and scrolling zooms toward the pointer. Double-click a point to center the orbit. Press **Z** for focus mode.
+
+Use **Review** to inspect weak connections and compare a cut with an earlier solution. **Pick point** follows a landmark through its supporting photos. Choose **Strict · 3+** to filter by track quality and **Export** to save the filtered points as a PLY. **Set repair range** is available for supported legacy runs. Keep the project and capture files private. Close the window when finished. The [Studio guide](../apps/studio/README.md) covers selection, mask revisions, saved sections and offline exports.
+
+## Insta360 X5
+
+Use unstitched, bare-lens originals. The [native X5 workflow](phase-6n2.md) reads calibration, motion and presentation timestamps in Blood. Inspect before decoding. Video and 72 MP photo preparation need FFmpeg. Each pair of fisheyes shares a single rig pose.
+
+~~~sh
+bin/bsfm x5 inspect /path/to/video.insv --step 19 > selection.json
+bin/bsfm x5 prepare /path/to/video.insv runs/video --every 10 --limit 8
+bin/bsfm rig runs/video/rig.json runs/video/frames runs/video/result --window 3
+~~~
+
+Use `--step N` for motion-aware sampling, `--every N` for fixed stride, or `--indices FILE` for a JSON array of display indices. `--limit N` caps the number selected. Add `--extra FILE` to insert exposures and `--reuse DIR` to share verified images. Choose a new directory for every preparation. Native preparation can cover long walks. Each standalone rig solve takes 2–256 positions.
+
+For photos, use `bin/bsfm x5 prepare /path/to/INSP-folder runs/photos --limit 8`. Pass the original directory to `bsfm rig` for 18 MP photos and `runs/photos/frames` for split 72 MP photos. Original X5 videos and synthetic INSP photos have been exercised. Camera-original stills and metric scale remain unverified.
+
+On a Mac with a compatible FFmpeg build, add `--decoder videotoolbox` to accelerate 8-bit 4:2:0 INSV import. The [FFmpeg hardware decoder](https://ffmpeg.org/ffmpeg.html#Advanced-Video-options) keeps frames on the device until sampling. Only selected images pass through [hwdownload](https://ffmpeg.org/ffmpeg-filters.html#hwdownload). Use the default `--decoder cpu` for other formats or hosts. This choice is independent of the solver's `--backend`. The importer writes extraction, masking and total preparation times in seconds to `preparation.json`.
+
+For a roughly 68-second, 60 fps walkthrough on macOS, try the following. The stride samples about 3.75 pairs per second.
+
+```sh
+bin/bsfm x5 prepare /path/to/video.insv runs/walkthrough --every 16 --limit 256 --mask-people
+bin/bsfm rig runs/walkthrough/rig.json runs/walkthrough/frames runs/walkthrough/result --window 5
+python3 tools/evaluate/rig.py runs/walkthrough/result/run.json
+bin/bpack runs/walkthrough/result --masks runs/walkthrough/frames/masks
+```
+
+Use `--mask-people` for the original accurate Apple Vision pass, or `--mask-mode x5` to check the seams too. Review the **Mask** overlay for missed people or excluded scenery. **The original photos remain visible in Studio.** Masks exclude feature centers and provide no privacy redaction. Other platforms can supply [per-lens masks](phase-4.md#rig-inputs). `--high-detail` admits weaker corners at higher runtime and memory cost. Inspect **3+ views** and **Reprojection** before trusting the extra points.
+
+On walks longer than 64 frames the default detector searches for faint corners in sparsely covered image regions. After local mapping the solver checks for return visits outside the local window and refines the camera poses using calibrated landmark observations. Pass `--local-only` to limit matching to the window. The rig manifest equivalents are `"revisits": false` to disable return searches and `"adaptive": false` to disable the extra corner search. Set `"adaptive": true` to try it on shorter rigs. High detail already searches for weak corners throughout the image.
+
+Solver commands accept `--backend auto|cpu|metal|vulkan`. Automatic selection checks Metal, then a [configured Vulkan plugin](../apps/cli/native/README.md), then CPU. Use `BLOOD_THREADS=1` with `--backend cpu` for a serial replay or `BLOOD_THREADS=8` to limit the pool to eight workers. `--raw-tracks` reproduces the old detector and unfiltered mapping output, skipping adaptive detection, revisit searches and final refinement. Its camera poses can differ from the default. You can combine it with `--high-detail`. Keep images and masks available and unchanged until refinement finishes.
+
+## Calibrated rigs and panoramas
+
+```sh
+python3 datasets/walk.py
+bin/bsfm rig datasets/local/walk/rig.json datasets/local/walk runs/walk --window 3
+bin/bpack runs/walk
+```
+
+The [manifest](phase-4.md#rig-inputs) supports equirectangular, equidistant and unified omnidirectional (Mei) sensors. Studio shows angular residuals and each sensor’s observations in the selected photo. A scale warning means most measured ranges are shorter than the rig diameter. Check the frame interval and calibration before using that result.
+
+## Repair a gap in a walk
+
+Start with a single ordered rig manifest including the frames you want to restore. Choose the gap using **one-based, inclusive** frame numbers. This example withholds frames 175–182 of a 256-frame walk. Use a new working directory.
+
+```sh
+w=runs/repair
+images=runs/walk/frames
+bin/bsfm split-rig runs/walk/rig.json "$w" --gap 175 182
+bin/bsfm rig "$w/left.json" "$images" "$w/left" --window 5 --cache "$w/cache"
+bin/bsfm rig "$w/right.json" "$images" "$w/right" --window 5 --cache "$w/cache"
+bin/bsfm repair "$w/full.json" "$images" "$w/repaired" --left "$w/left" --right "$w/right" --cache "$w/cache"
+bin/bpack "$w/repaired" --masks "$images/masks"
+```
+
+For a walk already sampled from a denser manifest, `--stride N` keeps every Nth frame outside the repair and includes **all** frames inside the gap. For example, `--stride 2 --gap 180 180` uses source positions 1, 3, …, 179 on the left and 181, 183, … on the right. It adds the skipped frame 180 between them. The tool prints the new position in `full.json` for Studio. Stride starts at the first frame of `--range` or at 1. The gap numbers always refer to the original manifest. Use the [sparse walk example](../benchmarks/replay.md#restore-a-skipped-frame) to compare the two selections.
+
+If you already have two complete Phase 5 runs, call `repair` directly. The first and last frames of the manifest must match the saved sections in order, including image names, masks and calibration. Supply a separate output directory. The cache is optional and contains private image descriptors. Omit the `bpack --masks` option for unmasked inputs.
+
+By default the local solve uses five old frames on each side of the gap and a five-frame matching window. Use `--overlap N` to change the boundary length or `--window N` to change the matching range. Keep the local solve within 64 frames and the full manifest within 256. For a weak connection, try more intermediate frames or a longer overlap in a new directory. A rejected join exits 3 without publishing a cloud or run report.
+
+Studio marks inserted frames. Click a bar in the track chart to inspect the later frame, or jump to a boundary from the labels beneath it. Counts show tracks spanning each cut, including tracks with skipped frames. The repair summary separately reports the weakest cut for tracks seen in at least three frames. See [validation and limitations](phase-5.md) before relying on a join.
+
+## Perspective photos
+
+```text
+bsfm CALIBRATION.json IMAGE_DIR NEW_RUN_DIR [--cache DIR] [--window N] [--backend auto|cpu|metal|vulkan]
+```
+
+Supply 2–64 upright, distortion-corrected photos from **one shared pinhole calibration**. Use lowercase `.png`, `.jpg` or `.jpeg` extensions. Images must have the same even dimensions, at least 64 pixels on each side. By default the solver tries every image pair. With `--window N`, match only frames up to N positions apart in filename order. A preliminary descriptor search guides local matching on images with enough overlap. Use small collections with similar orientation. It does not infer intrinsics from EXIF.
+
+```json
+{"calibration":{"width":3072,"height":2048,"fx":2759.48,"fy":2764.16,"cx":1520.69,"cy":1006.81}}
+```
+
+Use full-resolution pixel units, with the top-left pixel centered at (0.5, 0.5). The CLI halves each dimension and scales calibration accordingly. An optional full-resolution grayscale mask in `IMAGE_DIR/masks/` uses the same filename as its photo. Black excludes feature centers. The reference scorer requires one of the [pinned EPFL fixtures](../datasets/README.md). Skip it for your own scenes.
+
+For repeated perspective runs, pass the same private `--cache DIR`. Unchanged images and masks can reuse features. Unchanged pairs can reuse matches and verification when calibration and settings agree. Poses and tracks are solved again. Keep the cache separate from output and treat it as capture data.
+
+## Saved runs
+
+Choose a fresh output directory on every run. Exit codes are 0 for complete registration, 3 for partial, failed or suspect-scale reconstruction with diagnostics, 2 for invalid configuration or an unavailable backend, and 1 for an I/O, codec or device failure. Studio can open partial results.
+
+- `cloud.ply` contains the colored sparse points in arbitrary scene units.
+- `run.json` contains camera poses, pair support, per-point observations, projections, errors and stage measurements. A registered pose maps world to camera (or rig) as `R X + t` with row-major R and axes right, down, forward. Rejected views have no pose.
+- `view-N.jpg` contains the preview for zero-based view N. The report and Studio use working-resolution pixel coordinates.
+
+## Licenses and data
+
+BloodSpatial is available under the [MIT License](../LICENSE). External tools, [datasets](../datasets/README.md) and [optional model weights](../tools/masking/README.md) remain subject to their own terms.

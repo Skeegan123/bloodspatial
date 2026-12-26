@@ -131,7 +131,9 @@ test "refused, oversized, sparse and nearby returns keep the links and counts of
             let before = MatchStats {}
             let expected = slam_match(keys[0],current[i],1,mut before,true)
             let stats = MatchStats {}
-            let found = revisit_links(keys,current[i],1,mut stats)
+            let pending = Vec.new<spatial.sfm.RigPair>()
+            let found = revisit_links(keys,current[i],0,[2],1,mut pending,mut stats)
+            assert pending.is_empty()
             assert found.a == expected.a && found.b == expected.b && found.links.len() == counts[i]
             assert same_links(found.links,expected.links)
             assert stats.gpu == before.gpu && stats.fallbacks == before.fallbacks && stats.expanded == before.expanded
@@ -141,5 +143,145 @@ test "refused, oversized, sparse and nearby returns keep the links and counts of
         // The preview would skip the exchange this close. A return must not.
         let .Some(near) = preview_search(old[3..4],current[3],[2]) else { assert false; return }
         assert near.order.len() == 1
+    }
+}
+
+test "cached returns preserve retrieval order and retry only a malformed lens across four probes" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        let keys = [return_image(2,[1,2,3],[11,12,13])?,return_image(6,[11,12,13],[1,2,3])?,
+                    return_image(10,[2,3,1],[12,11,13])?,return_image(14,[1,1,2],[11,12,13])?,
+                    return_image(18,[1],[11,12,13])?,return_image(1996,[1,2,3],[11,12,13])?]
+        keys[2].key.channels[0].indices[0] = std.u64.MAX
+        let current = return_image(2000,[16001,2,8003],[13,12,11])?
+        let refs = [14u64,2,10,6]
+        let .Some(search) = revisit_search(keys,current,refs) else { assert false; return }
+        assert search.order.len() == 8 && search.jobs.len() == 64 && search.data.len() == 30*128
+        let rows = return_rows(search)
+        let adjacent = spatial.sfm.RigPair { a:0,b:0,links:[] }
+        let success = MatchStats {}
+        let found = preview_pairs(keys,current,adjacent,search,rows,mut success)
+        assert found.len() == 4 && success.gpu == 16 && success.fallbacks == 0
+        let last = rows.len()-3
+        rows[last] = 640
+        let retry = MatchStats {}
+        let repaired = preview_pairs(keys,current,adjacent,search,rows,mut retry)
+        assert repaired.len() == 4 && retry.gpu == 15 && retry.fallbacks == 1
+        let pending = Vec.new<spatial.sfm.RigPair>()
+        let stats = MatchStats {}
+        for i in 0..4u64 {
+            let slot = revisit_slot(keys,refs[i])
+            let cpu = MatchStats {}
+            let expected = slam_match(keys[slot],current,0,mut cpu,true)
+            let actual = revisit_links(keys,current,slot,refs[i..],1,mut pending,mut stats)
+            assert actual.a == refs[i] && actual.b == 2000 && found[i].a == refs[i]
+            assert same_links(actual.links,expected.links) && same_links(found[i].links,expected.links)
+            assert same_links(repaired[i].links,expected.links)
+            assert pending.len() == 3-i && stats.gpu+stats.fallbacks == 16
+        }
+        // A miss, a sparse key and a close return cannot consume the next slot.
+        for id in [99u64,18,1996] {
+            let .Some(prefix) = revisit_search(keys,current,[14,id,6]) else { assert false; return }
+            assert prefix.order.len() == 2 && prefix.jobs.len() == 16
+            assert revisit_search(keys,current,[id,6]).is_none()
+        }
+    }
+}
+
+test "a sparse query warms the return cache but only the first passing pair occupies each exposure" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        std.sys.Fs.create_dir("/returns")?
+        let v = spatial.geometry.v(0.0,1.0,0.0)
+        let sensors = [spatial.camera.Sensor {
+            width:PREVIEW_SIDE,height:PREVIEW_SIDE,lens:.Equidistant { f:100.0,cx:192.0,cy:192.0,max_angle:1.5 },
+            sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.exp_rotation(v.scale(lens.to_f64()*std.f64.PI)),
+                                                  t:spatial.geometry.v(0.0,0.0,-0.04) }
+        } for lens in 0..2u64]
+        let origin = spatial.geometry.Pose { r:spatial.geometry.identity(),t:v.scale(0.0) }
+        let poses = Vec.filled(1001,origin)
+        poses[32].t = v.scale(10.0)
+        let r = spatial.geometry.exp_rotation(v.scale(-0.1))
+        let cap = RevisitCapture { dir:"/returns",seconds:[i.to_f64()/16.0 for i in 0..1001u64] }
+        for i in [0u64,4,8,12,992,996,1000] {
+            // World to rig, in metres. Project exact correspondences onto
+            // opposite fisheyes after a 45 cm translation and a small turn.
+            if i > 992 { poses[i] = spatial.geometry.Pose { r,t:r.apply(spatial.geometry.v(-0.45,0.0,0.0)) } }
+            let n = if i == 992 { 3u64 } else { 48u64 }
+            let image = return_image(i,[k for k in 0..n],[48+k for k in 0..n])?
+            for lens in 0..2u64 {
+                let sign = if lens == 0 { 1.0 } else { -1.0 }
+                for k in 0..n {
+                    let j = 2*k+lens
+                    let p = spatial.geometry.v((j%13).to_f64()*0.34-2.2,(j%17).to_f64()*0.2-1.6,
+                                               sign*(2.1+(j%7).to_f64()*0.6))
+                    let .Some(pixel) = sensors[lens].project(poses[i].apply(p)) else { assert false; return }
+                    image.key.channels[lens].features.pixels[k] = pixel
+                }
+            }
+            revisit_capture(mut cap,i,100+i,PreviewPair { image:move image,rays:[],split:0 })?
+        }
+        let cpu = revisit_fixture()
+        let samples = revisit_samples(cap.dir,cap,100,mut cpu)?
+        assert samples.len() == 7 && cpu.verified_bytes == cap.bytes
+        let a = revisit_matches(samples,sensors,poses,cap.seconds,100,v,0,mut cpu)?
+        assert a.len() == 2 && cpu.probes == 6 && cpu.sparse == 4 && cpu.original == 2
+        assert a[0].a == 0 && a[0].b == 996 && a[1].a == 4 && a[1].b == 1000
+        assert cpu.gpu_pairs == 0 && cpu.gpu_fallbacks == 0
+        let metal = revisit_fixture()
+        let b = revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut metal)?
+        assert b.len() == 2 && std.json.encode(metal.witnesses) == std.json.encode(cpu.witnesses)
+        assert metal.probes == cpu.probes && metal.sparse == cpu.sparse && metal.original == cpu.original
+        // Four cold probes, then four and three cached pairs. The two
+        // accepted queries each consume only the first result.
+        assert metal.gpu_pairs+metal.gpu_fallbacks == 44 && !metal.exhausted
+        let limited = revisit_fixture()
+        limited.probes = REVISIT_PROBES-5
+        let prefix = revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut limited)?
+        assert prefix.len() == 1 && limited.exhausted && limited.probes == REVISIT_PROBES
+        assert limited.gpu_pairs+limited.gpu_fallbacks == 20
+        let invalid = return_lens([1,2,3],0)?
+        invalid.features.pixels[0].x = PREVIEW_SIDE.to_f64()
+        let bytes = spatial.vision.encode_features(invalid.features)
+        std.sys.Fs.write_atomic("/returns/104-0.bin",bytes)?
+        let stale = revisit_fixture()
+        let bad: Option<Vec<spatial.adjust.ReturnLine>> = try revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut stale)
+        assert bad.is_none() && stale.probes == 1
+        // Even with a matching digest and no eligible samples the archive
+        // pass must reject a pixel at the exclusive right edge.
+        cap.records[1].hashes[0] = spatial.storage.digest(bytes)
+        let unused: Option<Vec<RevisitSample>> = try revisit_samples(cap.dir,cap,1200,mut stale)
+        assert unused.is_none()
+    }
+}
+
+test "a bad unused return cannot force a CPU retry before the first witness is checked" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        let keys = [return_image(2,[1,2,3],[11,12,13])?,return_image(6,[11,12,13,14],[1,2,3,4,5])?]
+        let current = return_image(2000,[1,2,3],[11,12,13])?
+        let .Some(both) = revisit_search(keys,current,[2,6]) else { assert false; return }
+        let .Some(second) = revisit_search(keys,current,[6]) else { assert false; return }
+        let cut = both.words-second.words
+        let adjacent = spatial.sfm.RigPair { a:0,b:0,links:[] }
+        let cpu = MatchStats {}
+        let a = slam_match(keys[0],current,0,mut cpu,true)
+        let b = slam_match(keys[1],current,0,mut cpu,true)
+        // Corrupt first the ordinary order, then the final reverse row
+        // of the exchange. Neither can leave half of the second pair.
+        for bad in [cut,both.words-3] {
+            let rows = return_rows(both)
+            rows[bad] = 640
+            let stats = MatchStats {}
+            let prefix = preview_pairs(keys,current,adjacent,both,rows,mut stats,true)
+            assert prefix.len() == 1 && prefix[0].a == 2 && same_links(prefix[0].links,a.links)
+            assert stats.gpu >= 4 && stats.gpu < 8 && stats.fallbacks == 0
+            // With no witness the next probe is required. A persistent
+            // malformed row must repair exactly one lens and be reported.
+            let needed = MatchStats {}
+            let next = preview_pairs(keys,current,adjacent,second,rows[cut..],mut needed,true)
+            assert next.len() == 1 && next[0].a == 6 && same_links(next[0].links,b.links)
+            assert needed.gpu == 3 && needed.fallbacks == 1
+        }
+        let refused = MatchStats {}
+        let retry = preview_pairs(keys,current,adjacent,both,[],mut refused,true)
+        assert retry.len() == 2 && refused.gpu == 0 && refused.fallbacks == 8
     }
 }

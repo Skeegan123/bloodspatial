@@ -4,10 +4,10 @@ priv fn safe_plan(plan: [Span], n: u64, overlap: u64) -> bool {
     if plan.is_empty() || plan[0].start != 0 || plan[plan.len()-1].end != n { return false }
     for i in 0..plan.len() {
         let w = plan[i]
-        if w.end <= w.start+1 || w.end > n || w.end-w.start > 256 { return false }
+        if w.end > n || w.start >= w.end || w.end-w.start < 2 || w.end-w.start > 256 { return false }
         if i > 0 {
             let last = plan[i-1]
-            if last.start >= w.start || w.start+overlap > last.end || last.end >= w.end { return false }
+            if last.start >= w.start || w.start > last.end || last.end-w.start < overlap || last.end >= w.end { return false }
         }
     }
     true
@@ -43,7 +43,7 @@ priv fn retained_plan(data: str, source: str, ids: [u64]) -> Vec<Span> fails { s
     for j in 1..ids.len() { x5_require(ids[j] > ids[j-1],"Retained windows require ordered exposure numbers")? }
     let frames = p.source_frames
     x5_require(p.status == "rejected" && !source.is_empty() && source == p.source && frames.len() == p.count &&
-               p.count > 256 && frames[0] == ids[0] && frames[p.count-1] == ids[ids.len()-1],
+               p.count > 256 && ids.len() >= p.count && frames[0] == ids[0] && frames[p.count-1] == ids[ids.len()-1],
                "Expected rejected long-walk evidence from the same capture")?
     let index: Vec<u64> = []
     for i in 0..frames.len() {
@@ -119,21 +119,73 @@ priv const RETRY_RADIUS: u64 = 3
 priv const RETRY_CORE: u64 = 1
 priv const RETRY_PARTS: u64 = 3
 
+priv fn retry_parts(gap: u64, j: u64, k: u64) -> u64 {
+    std.num.min(gap,if j+RETRY_CORE >= k && j <= k+RETRY_CORE { RETRY_PARTS } else { 2u64 })
+}
+
+priv fn retry_samples(frames: [u64], k: u64, visit: u64 -> ()) {
+    let lo = if k > RETRY_RADIUS { k-RETRY_RADIUS } else { 1u64 }
+    for j in lo..std.num.min(frames.len,k+RETRY_RADIUS+1) {
+        let a = frames[j-1]
+        let gap = frames[j]-a
+        let parts = retry_parts(gap,j,k)
+        for x in 1..parts { visit(a+rounded_ratio(gap*x,parts)) }
+    }
+}
+
 priv fn retry_neighbors(frames: [u64], cuts: [bool], mut seen: Set<u64>, mut added: Vec<u64>) {
-    let n = frames.len
-    for k in 1..n {
+    for k in 1..frames.len {
         if !cuts[k] { continue }
-        let lo = if k > RETRY_RADIUS { k-RETRY_RADIUS } else { 1u64 }
-        for j in lo..std.num.min(n,k+RETRY_RADIUS+1) {
-            let a = frames[j-1]
-            let gap = frames[j]-a
-            let parts = std.num.min(gap,if j+RETRY_CORE >= k && j <= k+RETRY_CORE { RETRY_PARTS } else { 2u64 })
-            for x in 1..parts {
-                let value = a+rounded_ratio(gap*x,parts)
-                if seen.insert(value) { added.push(value) }
-            }
+        retry_samples(frames,k) { value =>
+            if seen.insert(value) { added.push(value) }
         }
     }
+}
+
+priv fn join_boundary(plan: [Span], join: FailedJoin, n: u64) -> Option<u64> {
+    if join.count < 2 || join.start >= n || join.count > n-join.start { return .None }
+    let end = join.start+join.count
+    for i in 1..plan.len {
+        if plan[i].start == join.start && plan[i-1].end == end { return .Some(i) }
+    }
+    .None
+}
+
+priv fn join_retry_pair(plan: [Span], e: Evidence, join: FailedJoin, n: u64) -> Option<u64> {
+    if !e.weak_fused.is_empty() || plan.len != e.sections.len() { return .None }
+    let right = join_boundary(plan,join,n)?
+    for i in (right-1)..(right+1) {
+        let part = e.sections[i]
+        if !part.accepted || part.suspect_scale || part.registered != part.count || !part.missing.is_empty() ||
+           part.start != plan[i].start || part.count != plan[i].end-plan[i].start { return .None }
+    }
+    .Some(right)
+}
+
+// A dense burst can exhaust every exposure around a weak cut. Only an
+// unused exposure strictly inside the overlap can repair the shared span.
+priv fn samples_join(frames: [u64], cut: u64, start: u64, end: u64, excluded: Set<u64>) -> bool {
+    let reaches = false
+    retry_samples(frames,cut) { f =>
+        if frames[start] < f && f < frames[end-1] && !excluded.contains(f) { reaches = true }
+    }
+    reaches
+}
+
+// Cut k spans slots k-1 and k. A cut outside the shared views can still
+// request a new exposure inside them. Only count this pair's own requests
+// after rounding and exclusions, even if a third section shares the gap.
+priv fn reaches_join(plan: [Span], e: Evidence, join: FailedJoin, frames: [u64], excluded: Set<u64>) -> bool {
+    let .Some(right) = join_retry_pair(plan,e,join,frames.len) else { return false }
+    let end = join.start+join.count
+    for w in e.weak_cuts {
+        if w.crossing3 >= 20 { continue }
+        let before = w.section == right-1 && plan[right-1].start < w.cut && w.cut <= join.start
+        let after = w.section == right && end <= w.cut && w.cut < plan[right].end
+        if !before && !after { continue }
+        if samples_join(frames,w.cut,join.start,end,excluded) { return true }
+    }
+    false
 }
 
 // A failed join can contain distinct weak cuts on opposite sides. Where
@@ -142,18 +194,8 @@ priv fn retry_neighbors(frames: [u64], cuts: [bool], mut seen: Set<u64>, mut add
 // first-pass insertions. A synthetic whole-overlap retry supplies no proof.
 priv fn join_retry_extras(plan: [Span], e: Evidence, frames: [u64], added: [u64], mut seen: Set<u64>) -> Vec<u64> {
     let .Some(join) = e.failed_overlap else { return [] }
-    if !e.weak_fused.is_empty() || join.count < 2 || join.start >= frames.len ||
-       join.count > frames.len-join.start { return [] }
+    let .Some(right) = join_retry_pair(plan,e,join,frames.len) else { return [] }
     let end = join.start+join.count
-    let right = for i in 1..plan.len {
-        if plan[i].start == join.start && plan[i-1].end == end { break i }
-    } else { plan.len }
-    if right == plan.len { return [] }
-    for i in (right-1)..(right+1) {
-        let part = e.sections[i]
-        if !part.accepted || part.suspect_scale || part.registered != part.count || !part.missing.is_empty() ||
-           part.start != plan[i].start || part.count != plan[i].end-plan[i].start { return [] }
-    }
     let sides = Vec.filled(join.count,0u8)
     for w in e.weak_cuts {
         if w.crossing3 >= 20 || w.cut <= join.start || w.cut >= end { continue }
@@ -203,12 +245,36 @@ priv fn join_retry_extras(plan: [Span], e: Evidence, frames: [u64], added: [u64]
     move extra
 }
 
+// Validate all slots against the original sections before a duplicate
+// trim changes their boundaries or a diagnostic indexes the cuts array.
+priv fn valid_retry_evidence(plan: [Span], e: Evidence, frames: [u64]) -> bool {
+    if plan.len != e.sections.len() || !safe_plan(plan,frames.len,8) { return false }
+    for i in 1..frames.len { if frames[i] <= frames[i-1] { return false } }
+    for i in 0..plan.len {
+        let w = plan[i]
+        let s = e.sections[i]
+        if s.start != w.start || s.count != w.end-w.start { return false }
+        for k in s.missing { if k < w.start || k >= w.end { return false } }
+    }
+    for k in e.weak_fused { if k == 0 || k >= frames.len { return false } }
+    for w in e.weak_cuts {
+        if w.section >= plan.len || w.cut <= plan[w.section].start || w.cut >= plan[w.section].end { return false }
+    }
+    if e.failed_overlap is .Some(join) {
+        if join_boundary(plan,join,frames.len).is_none() { return false }
+    }
+    true
+}
+
 priv fn expand_walk(mut plan: [Span], e: Evidence, frames: [u64], excluded: [spatial.storage.Omission],
-                    strict: bool, attempt: u64, mut row: Attempt, guided: bool = false) fails { spatial.storage.Invalid } {
-    x5_require(plan.len() == e.sections.len() && safe_plan(plan,frames.len(),8),"Incomplete retry evidence")?
+                    strict: bool, attempt: u64, mut row: Attempt, guided: bool = false, retries: u64 = 1)
+    fails { spatial.storage.Invalid } {
+    x5_require(valid_retry_evidence(plan,e,frames),"Invalid retry evidence")?
     let n = frames.len()
     let cuts = Vec.filled(n,false)
     let isolated = collect_missing(mut plan,e.sections,frames,strict,mut cuts,mut row.trimmed_duplicates)
+    let seen = Set.new<u64>()
+    for o in excluded { let _ = seen.insert(o.frame) }
     if !e.weak_fused.is_empty() {
         for k in e.weak_fused { cuts[k] = true }
     } else {
@@ -216,12 +282,18 @@ priv fn expand_walk(mut plan: [Span], e: Evidence, frames: [u64], excluded: [spa
         if e.failed_overlap is .Some(join) {
             let lo = join.start+1
             let hi = join.start+join.count
-            let weak = for k in lo..hi { if cuts[k] { break true } } else { false }
-            if !weak { for k in lo..hi { cuts[k] = true } }
+            let weak = for k in lo..hi {
+                if cuts[k] && samples_join(frames,k,join.start,hi,seen) { break true }
+            } else { false }
+            // Reserve another round for a full retry if the measured cuts
+            // alone do not repair this join on the first guided attempt.
+            let defer_fill = guided && attempt == 0 && retries > 1 && !e.failed_fusion &&
+                             isolated.is_empty() && row.trimmed_duplicates.is_empty()
+            if !weak && !(defer_fill && reaches_join(plan,e,join,frames,seen)) {
+                for k in lo..hi { cuts[k] = true }
+            }
         }
     }
-    let seen = Set.new<u64>()
-    for o in excluded { let _ = seen.insert(o.frame) }
     let next = 0u64
     for i in isolated {
         if i < next { continue }

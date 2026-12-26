@@ -93,13 +93,26 @@ priv fn patch_partner(p: RigPoint, b: RigSample, poses: [spatial.geometry.Pose],
     .Some((a,warp))
 }
 
+// The same integer rounding as luminance. A revisit needs only 289
+// samples per site. Validate the complete rig before reading any sites.
+@overflow(wrap)
+priv fn revisit_luma(mut dest: Vec<u8>, rgba: [u8], width: u64, x: u64, y: u64) {
+    for row in (y-8)..=(y+8) {
+        let start = 4*(row*width+x-8)
+        for k in 0..17u64 {
+            let i = start+4*k
+            let v = 77*rgba[i].to_u32()+150*rgba[i+1].to_u32()+29*rgba[i+2].to_u32()
+            dest.push(((v+128)/256).to_u8())
+        }
+    }
+}
+
 priv fn revisit_patches(source: PatchSource, i: u64, obs: [PatchSite]) -> Option<Patches> needs { std.sys.Fs } {
     let patches = Patches { offsets: Vec.filled(obs.len(),std.u64.MAX), pixels: Vec.with_capacity(obs.len()*289) }
     if obs.is_empty() { return .Some(move patches) }
     let .Ok(lenses) = load_frame(source.input,source.media,"",i,0) else { return .None }
     if rig_feature_key(source.domain,lenses,false) != source.keys[i] { return .None }
     let w = source.input.width
-    let gray = [luminance(l.image) for l in lenses]
     for j in 0..obs.len() {
         let s = obs[j].sensor
         let p = obs[j].pixel
@@ -115,10 +128,7 @@ priv fn revisit_patches(source: PatchSource, i: u64, obs: [PatchSite]) -> Option
             if blocked { continue }
         }
         patches.offsets[j] = patches.pixels.len()
-        for v in (y-8)..=(y+8) {
-            let start = v*w+x-8
-            patches.pixels.push_bytes(gray[s][start..start+17])
-        }
+        revisit_luma(mut patches.pixels,lenses[s].image.pixels,w,x,y)
     }
     .Some(move patches)
 }
@@ -190,17 +200,28 @@ priv fn measure_unclaimed(source: PatchSource, pool: VisitPool, poses: [spatial.
     seen = Set.new<u64>()
     summary.selected = pairs.len()
     if pairs.is_empty() { return .Some([]) }
-    let patches: Vec<Patches> = []
-    // Fusion already owns the complete set of live landmarks. Bound
-    // simultaneous decodes to four 1 MP rigs or one larger rig.
-    let batch = std.num.min(std.tasks.Tasks.width(),std.num.max(1u64,(4*1024*1024)/(w*source.input.height)))
-    while patches.len() < n {
-        let ids = [i for i in patches.len()..std.num.min(n,patches.len()+batch)]
-        let blocks = std.tasks.par_map(ids) { i => revisit_patches(source,i,queries[i]) }
+    // Skip empty stations before batching. On an eight-thread X5 job
+    // keep at most eight pairs of 1 MP lenses in flight. The wider
+    // queue retains only small patch results, never decoded images.
+    let patches = [Patches { offsets:[],pixels:[] } for _ in 0..n]
+    let active: Vec<u64> = []
+    for i in 0..n {
+        if !queries[i].is_empty() { active.push(i) }
+    }
+    let threads = std.tasks.Tasks.width()
+    let lanes = std.num.clamp((8u64*1024*1024)/(w*source.input.height),1u64,8u64)
+    let batch = if threads <= lanes { 4*threads } else { lanes }
+    let begin = 0u64
+    while begin < active.len() {
+        let end = std.num.min(active.len(),begin+batch)
+        let ids = [active[j] for j in begin..end]
+        let blocks = std.tasks.par_map_dynamic(ids,1) { i => revisit_patches(source,i,queries[i]) }
         for block in move blocks {
-            let .Some(data) = block else { return .None }
-            queries[patches.len()] = []
-            patches.push(move data)
+            let .Some(data) = move block else { return .None }
+            let i = active[begin]
+            queries[i] = []
+            patches[i] = move data
+            begin += 1
         }
     }
     let clear: Vec<u64> = []

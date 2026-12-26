@@ -1,0 +1,74 @@
+namespace bsfm
+
+// Eight distinct histograms, repeated in every spatial cell. The second
+// lens shifts all peaks from even to odd bins, defeating upright matching.
+priv fn roll_lens(shift: u64) -> Channel fails { spatial.storage.Invalid } {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(64)
+    bytes.push_u64_le(64)
+    for i in 0..8u64 {
+        bytes.push_u64_le(i.to_f64().to_bits())
+        bytes.push_u64_le(0)
+    }
+    for i in 0..8u64 {
+        let peak = (2*i+shift)%8
+        for k in 0..128u64 {
+            if i < 4 { bytes.push(if k%8 == peak { 64u8 } else { 0u8 }) }
+            else { bytes.push(if k%8 == peak || k%8 == (peak+2)%8 { 45u8 } else { 0u8 }) }
+        }
+    }
+    let .Some(features) = spatial.vision.decode_features(bytes.view_of(),64,64) else {
+        fail spatial.storage.Invalid { message:"Invalid roll fixture" }
+    }
+    Channel { features:move features,indices:[i for i in 0..8u64] }
+}
+
+test "roll cache keeps proposals distinct from supplied upright rankings and repairs a damaged entry" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        std.sys.Fs.create_dir("cache")?
+        let views = [RigView { name:"$i",images:[],masks:[],features:8,features_per_sensor:[8],
+                               observations_per_sensor:[],lens_feature_keys:["$i"] } for i in 0..2u64]
+        let left = [roll_lens(0)?]
+        let right = [roll_lens(1)?]
+        let key = lens_links_key("0","1",true)
+        let base = lens_links_key("0","1")
+        let upright = rig_candidates("cache",views,0,1,left,right,0)
+        assert upright.pair.links.is_empty() && read_entry("cache",key,32).is_none()
+        let cold = rig_candidates("cache",views,0,1,left,right,0,true)
+        assert cold.hits == 1 && cold.roll_hits == 0 && cold.failures == 0 && cold.pair.links.len() == 8
+        assert cold.roll_requests == 1
+        let warm = rig_candidates("cache",views,0,1,left,right,0,true)
+        assert warm.hits == 1 && warm.roll_hits == 1 && same_links(warm.pair.links,cold.pair.links)
+        assert warm.roll_requests == 1
+        assert rig_candidates("cache",views,0,1,left,right,0).pair.links.is_empty()
+
+        // Replacing the file with a valid empty upright entry must miss.
+        std.sys.Fs.write("cache/$key.bin",std.sys.Fs.read("cache/$base.bin")?)?
+        let repaired = rig_candidates("cache",views,0,1,left,right,0,true)
+        assert repaired.roll_hits == 0 && repaired.failures == 0 && same_links(repaired.pair.links,cold.pair.links)
+        let supplied = [spatial.vision.Link { a:i,b:7-i } for i in 0..8u64]
+        assert write_links("cache",base,supplied)
+        let tie = rig_candidates("cache",views,0,1,left,right,0,true)
+        assert tie.roll_hits == 1 && same_links(tie.pair.links,supplied)
+    }
+}
+
+test "roll cache bounds indices, remembers a negative search and tolerates failed writes" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        std.sys.Fs.create_dir("cache")?
+        let views = [RigView { name:"$i",images:[],masks:[],features:8,features_per_sensor:[8],
+                               observations_per_sensor:[],lens_feature_keys:["same"] } for i in 0..2u64]
+        let lens = [roll_lens(0)?]
+        let key = lens_links_key("same","same",true)
+        assert write_links("cache",key,[spatial.vision.Link { a:0,b:8 }])
+        let cold = rig_candidates("cache",views,0,1,lens,lens,0,true)
+        assert cold.hits == 0 && cold.roll_hits == 0 && cold.pair.links.len() == 8
+        let .Some(empty) = read_links("cache",key,8,8) else { assert false; return }
+        assert empty.is_empty()
+        let warm = rig_candidates("cache",views,0,1,lens,lens,0,true)
+        assert warm.hits == 1 && warm.roll_hits == 1 && same_links(warm.pair.links,cold.pair.links)
+        std.sys.Fs.write("blocked",b"file")?
+        let blocked = rig_candidates("blocked",views,0,1,lens,lens,0,true)
+        assert blocked.failures == 2 && same_links(blocked.pair.links,cold.pair.links)
+    }
+}

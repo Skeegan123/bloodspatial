@@ -211,9 +211,7 @@ priv fn track_proposal(t: TrackSet, d: TrackDetector, slot: u64, hit: TrackMatch
                    x:xy.x,y:xy.y,score}
 }
 
-priv fn track_frame(g: TrackGraph, t: TrackSet, folder: str, slot: u64) -> TrackBatch
-    needs {std.sys.Fs} fails {std.sys.IoError,Invalid} {
-    let raw = std.sys.Fs.read_regular_bounded_nofollow("$folder/detections-$slot.bin",65536*144)?
+priv fn track_frame(g: TrackGraph, t: TrackSet, raw: [u8], slot: u64) -> TrackBatch fails {Invalid} {
     let d = track_detections(g.scene,t,g.pass.visible[slot],slot,raw)?
     let ids = track_sources(g,t,slot)
     let batch = TrackBatch {predictions:ids.len()}
@@ -236,23 +234,67 @@ priv fn track_frame(g: TrackGraph, t: TrackSet, folder: str, slot: u64) -> Track
     move batch
 }
 
-priv fn track_parallel(g: TrackGraph, t: TrackSet, folder: str, start: u64, end: u64) -> Vec<TrackBatch>
-    needs {std.sys.Fs,std.tasks.Tasks} fails {Invalid} {
-    let slots = [i for i in start..end]
-    let work: Vec<Result<TrackBatch,str>> = std.tasks.par_map_dynamic(slots,1) { slot =>
-        try { .Ok(track_frame(g,t,folder,slot)?) } catch {
-            std.sys.IoError { path,.. } => .Err("Unreadable detector file $path"),
-            Invalid { message } => .Err("Detector position $slot $message"),
-        }
+/// A measured frame of detector proposals. A worker may finish out of
+/// order. Only a complete, ordered range can advance the graph.
+priv struct DetectorMatches {
+    slot: u64, revisit: bool, refined: bool, batch: TrackBatch
+}
+
+/// Read little-endian (x:f64, y:f64, descriptor:[u8;128]) rows of one
+/// position in the current pass. No result borrows the source bytes.
+priv fn match_detectors(g: TrackGraph, slot: u64, raw: [u8]) -> DetectorMatches fails { Invalid } {
+    require(g.accepted && !g.finish && slot >= g.pass.next && slot < g.poses.len(),
+            "Unexpected detector position")?
+    let batch = if g.pass.revisit { track_frame(g,g.fused,raw,slot)? }
+                else { track_frame(g,g.local,raw,slot)? }
+    DetectorMatches {slot,revisit:g.pass.revisit,refined:g.pass.refined,batch:move batch}
+}
+
+/// Append a contiguous range, checking every row before changing the graph.
+priv fn append_detectors(mut g: TrackGraph, move rows: Vec<DetectorMatches>) fails { Invalid } {
+    require(g.accepted && !g.finish && !rows.is_empty() && g.pass.next <= g.poses.len() &&
+            rows.len() <= g.poses.len()-g.pass.next,"Unexpected detector batch")?
+    for i in 0..rows.len() {
+        let row = rows[i]
+        require(row.slot == g.pass.next+i && row.revisit == g.pass.revisit && row.refined == g.pass.refined,
+                "Missing or repeated detector positions")?
     }
-    let output: Vec<TrackBatch> = []
+    for row in move rows {
+        let batch = move row.batch
+        g.pass.output.predictions += batch.predictions
+        g.pass.output.matched += batch.matched
+        g.pass.output.links.append_move(move batch.links)
+        g.pass.output.guided.append_move(move batch.guided)
+        g.pass.output.votes.append_move(move batch.votes)
+        g.pass.next += 1
+    }
+}
+
+priv fn finish_detectors(mut g: TrackGraph, move work: Vec<Result<DetectorMatches,str>>) fails { Invalid } {
+    let results = Vec.new<DetectorMatches>()
     for part in move work {
         match move part {
             .Err(message) => fail Invalid {message:move message},
-            .Ok(row) => output.push(move row),
+            .Ok(row) => results.push(move row),
         }
     }
-    move output
+    append_detectors(mut g,move results)?
+}
+
+/// Consume consecutive detector frames in memory, starting at the next
+/// position. Each frame is a sequence of little-endian x:f64, y:f64 and
+/// 128 descriptor bytes. Only publish matches after the whole batch passes.
+pub fn track_rows(mut g: TrackGraph, start: u64, rows: [Vec<u8>])
+    needs {std.tasks.Tasks} fails {Invalid} {
+    require(g.accepted && !g.finish && start == g.pass.next && start < g.poses.len() &&
+            rows.len > 0 && rows.len <= g.poses.len()-start,"Missing or repeated detector positions")?
+    let slots = [i for i in start..start+rows.len]
+    let work: Vec<Result<DetectorMatches,str>> = std.tasks.par_map_dynamic(slots,1) { slot =>
+        try { .Ok(match_detectors(g,slot,rows[slot-start])?) } catch {
+            Invalid { message } => .Err("Detector position $slot $message"),
+        }
+    }
+    finish_detectors(mut g,move work)?
 }
 
 /// Consume a contiguous detector batch. No returned value borrows the
@@ -261,14 +303,15 @@ pub fn track_batch(mut g: TrackGraph, folder: str, start: u64, end: u64)
     needs {std.sys.Fs,std.tasks.Tasks} fails {Invalid} {
     require(g.accepted && !g.finish && start == g.pass.next && start < end && end <= g.poses.len(),
             "Missing or repeated detector positions")?
-    let results = if g.pass.revisit { track_parallel(g,g.fused,folder,start,end)? }
-                  else { track_parallel(g,g.local,folder,start,end)? }
-    for batch in move results {
-        g.pass.output.predictions += batch.predictions
-        g.pass.output.matched += batch.matched
-        g.pass.output.links.append_move(move batch.links)
-        g.pass.output.guided.append_move(move batch.guided)
-        g.pass.output.votes.append_move(move batch.votes)
+    let slots = [i for i in start..end]
+    let work: Vec<Result<DetectorMatches,str>> = std.tasks.par_map_dynamic(slots,1) { slot =>
+        try {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("$folder/detections-$slot.bin",65536*144)?
+            .Ok(match_detectors(g,slot,raw)?)
+        } catch {
+            std.sys.IoError { path,.. } => .Err("Unreadable detector file $path"),
+            Invalid { message } => .Err("Detector position $slot $message"),
+        }
     }
-    g.pass.next = end
+    finish_detectors(mut g,move work)?
 }

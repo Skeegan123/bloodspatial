@@ -21,6 +21,7 @@ priv struct RigInput {
     walk_swap_after: u64 = 0
     walk_rotations: Vec<Vec<f64>> = []
     walk_gyro_ba: bool = false
+    walk_patch_retry: bool = false
     revisits: bool = true, adaptive: Option<bool> = .None
     raw_tracks: bool = false, high_detail: bool = false, threshold_deg: f64 = 0.5, layout: str = "separate"
 }
@@ -97,7 +98,7 @@ priv struct Channel { features: spatial.vision.Features, indices: Vec<u64> }
 // The original feature number remains stable across mask repair, cache
 // reuse and any compaction of the solver's working set. The entire rig
 // preview is limited to 65535x65535 and each sensor to 12300 corners.
-priv struct Detection { sensor: u64, pixel: spatial.geometry.Pixel, feature: u32, rgb: [u8; 3], precision: u8 = 0 }
+priv struct Detection { sensor: u64, pixel: spatial.geometry.Pixel, feature: u32, rgb: [u8; 3], precision: u8 = 0, recovered: bool = false }
 
 priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [u8],
                       high_detail: bool, adaptive: bool) -> spatial.vision.Features {
@@ -153,19 +154,11 @@ priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [
 }
 
 priv fn rig_detect(sensor: spatial.camera.Sensor, im: image.Image, id: u64, allowed: [u8], high_detail: bool, adaptive: bool,
-                   cache: str, key: str, mut hits: u64, mut failures: u64,
+                   cache: str, key: str, mut hits: u64, mut failures: u64, mut written: u64,
                    mut rays: Vec<spatial.geometry.Ray>, mut detections: Vec<Detection>) -> Channel needs { std.sys.Fs } {
     let w = sensor.width
     let pad: u64 = if sensor.lens is .Equirectangular { 32 } else { 0 }
-    let saved: Option<spatial.vision.Features> = if cache.is_empty() { .None } else { load_features(cache,key,w+2*pad,sensor.height) }
-    let features = if saved is .Some(f) {
-        hits += 1
-        move f
-    } else {
-        let fresh = lens_features(sensor,im,allowed,high_detail,adaptive)
-        if !cache.is_empty() && !save_features(cache,key,fresh) { failures += 1 }
-        move fresh
-    }
+    let features = cached_lens(sensor,im,allowed,high_detail,adaptive,cache,key,mut hits,mut failures,mut written)
     let indices = Vec.filled(features.pixels.len(), std.u64.MAX)
     for j in 0..indices.len() {
         let p = features.pixels[j]
@@ -206,7 +199,7 @@ priv struct FrameError { code: u8, message: str }
 priv struct RigMedia { images: str, masks: str }
 priv struct LensImage { image: image.Image, allowed: Vec<u8> }
 priv struct FrameFeatures {
-    key: str, lens_keys: Vec<str>, hits: u64, failures: u64
+    key: str, lens_keys: Vec<str>, hits: u64, failures: u64, written: u64 = 0
     bearings: Vec<spatial.geometry.Ray>, obs: Vec<Detection>, checksum: u64, channels: Vec<Channel>, counts: Vec<u64>
 }
 
@@ -284,6 +277,7 @@ priv fn frame_features(sensors: [spatial.camera.Sensor], lenses: [LensImage], hi
                        cache: str, domain: str) -> FrameFeatures needs { std.sys.Fs } {
     let key = rig_feature_key(domain,lenses,false)
     let lens_keys: Vec<str> = []
+    let written = 0u64
     let hits: u64 = 0
     let failures: u64 = 0
     let obs: Vec<Detection> = []
@@ -294,11 +288,11 @@ priv fn frame_features(sensors: [spatial.camera.Sensor], lenses: [LensImage], hi
         let previous = bearings.len()
         let lens_key = if cache.is_empty() { "" } else { rig_feature_key("$domain/lens/$j",lenses[j..j+1],true) }
         channels.push(rig_detect(sensors[j], lenses[j].image, j, lenses[j].allowed, high_detail, adaptive,
-                                 cache, lens_key, mut hits, mut failures, mut bearings, mut obs))
+                                 cache, lens_key, mut hits, mut failures, mut written, mut bearings, mut obs))
         if !cache.is_empty() { lens_keys.push(move lens_key) }
         counts.push(bearings.len()-previous)
     }
-    FrameFeatures { key: move key, lens_keys: move lens_keys, hits, failures, checksum: frame_checksum(lenses),
+    FrameFeatures { key: move key, lens_keys: move lens_keys, hits, failures, written, checksum: frame_checksum(lenses),
                     obs: move obs, bearings: move bearings, channels: move channels, counts: move counts }
 }
 
@@ -359,7 +353,8 @@ priv fn compact_frame(i: u64, mut rays: Vec<spatial.geometry.Ray>, mut samples: 
 }
 
 priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: str, options: RepairOptions,
-                device: Matcher, profiling: bool, project_masks: str, slam_links: str, slam_route: str) -> u8
+                device: Matcher, profiling: bool, project_masks: str, slam_links: str, slam_route: str,
+                inline_check: bool = false) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, std.json.Bad } {
     let backend = device.id
     let raw = std.sys.Fs.read(config)?
@@ -441,7 +436,7 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         backend_requested: device.requested.clone(), backend: backend_name(backend), backend_ms: device.ms,
         threads: std.tasks.Tasks.width(), adaptive: !input.high_detail && !input.raw_tracks && (input.adaptive ?? (input.frames.len() > 64)),
         raw_tracks: input.raw_tracks, high_detail: input.high_detail, threshold_deg: input.threshold_deg, pair_window: window }
-    let domain = "bsfm/rig-features/v1/$w/$h/${report.adaptive}/${report.high_detail}/${std.json.encode(input.sensors)}"
+    let domain = rig_domain(w,h,report.adaptive,report.high_detail,input.sensors)
     let channels: Vec<Vec<Channel>> = []
     let rays: Vec<Vec<spatial.geometry.Ray>> = []
     let samples: Vec<Vec<Detection>> = []
@@ -463,14 +458,21 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     }
     let priors = Vec.new<spatial.sfm.RoutePrior>()
     let guidance = RouteUse { sha256:"",frames:[] }
+    let verify_turns: Vec<spatial.geometry.M3> = []
     if !slam_route.is_empty() {
         if project_masks.is_empty() || repairing || !slam_links.is_empty() { return 2 }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(slam_route,1048576)?
         let route = std.json.decode_bytes<Vec<RoutePose>>(bytes)?
+        let .Some(checks) = checked_turns(route) else { return 2 }
+        if !checks.is_empty() && !rotations.is_empty() { return 2 }
+        verify_turns = move checks
         if !route_inputs(route,input.frames,mut priors,mut guidance) {
             std.sys.Stdio.eprintln("Mismatched SLAM route.")
             return 2
         }
+        // Match the section request exactly, including older rotation-only
+        // JSON that omitted optional fields and external number spellings.
+        guidance.sha256 = spatial.storage.digest(bytes)
     }
     let constraints: Vec<SlamEdge> = []
     if !slam_links.is_empty() {
@@ -526,6 +528,7 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
             report.lens_features_reused += f.hits
             if f.hits == sensors.len() { report.features_reused += 1 }
             report.cache_write_failures += f.failures
+            report.cache_written_bytes += f.written
             report.views.push(RigView { feature_key: move f.key, lens_feature_keys: move f.lens_keys,
                 name: frame.name.clone(), images: frame.images.clone(), masks: frame.masks.clone(),
                 features: count, features_per_sensor: move f.counts, observations_per_sensor: Vec.filled(sensors.len(), 0) })
@@ -556,27 +559,52 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         }
         if base == 0 { std.sys.Stdio.eprintln("Progress match 0/$expected_pairs") }
         let pairs = Vec.with_capacity<spatial.sfm.RigPair>(rows.len())
+        // Revisit jobs have all their rays ready. Verify each match while
+        // other workers wait on Metal's three slots. Collect in input order
+        // and retire the original candidate buffers before the next job.
+        let fused = inline_check && backend == 1 && report.threads >= 4 && priors.is_empty() && !profiling
+        let fused_edges: Vec<spatial.sfm.Edge> = []
+        let fused_gyro = 0u64
+        let seed = report.seed
         let found_pairs = std.tasks.par_map_dynamic(rows, 1) { p =>
-            rig_candidates(cache,report.views,p.a,p.b,channels[p.a-base],channels[p.b-base],backend,
-                           input.walk_roll && p.b-p.a <= 3, p.a < input.walk_swap_after && p.b >= input.walk_swap_after)
+            let found = rig_candidates(cache,report.views,p.a,p.b,channels[p.a-base],channels[p.b-base],backend,
+                                       input.walk_roll && p.b-p.a <= 3, p.a < input.walk_swap_after && p.b >= input.walk_swap_after)
+            let count = found.pair.links.len()
+            let (checked,retry) = if fused {
+                spatial.sfm.verify_rig_assisted_pair(rays,found.pair,threshold,seed,rotations)
+            } else { (Option<spatial.sfm.Edge>.None,false) }
+            if fused { found.pair.links = [] }
+            (move found,count,move checked,retry)
         }
-        for result in move found_pairs {
+        for item in move found_pairs {
+            let (result,count,checked,retry) = move item
             report.lens_pairs_reused += result.hits
-            if result.hits == sensors.len() { report.pairs_reused += 1 }
+            report.roll_requests += result.roll_requests
+            report.roll_reused += result.roll_hits
+            if result.hits == sensors.len() && result.roll_hits == result.roll_requests { report.pairs_reused += 1 }
             report.gpu_pairs += result.stats.gpu
             report.gpu_expanded += result.stats.expanded
             report.gpu_fallbacks += result.stats.fallbacks
             if !allow_fallbacks(device.requested,result.stats.fallbacks) { return 1 }
             report.cache_write_failures += result.failures
-            report.pairs.push(RigPairRow { a: result.pair.a, b: result.pair.b, candidates: result.pair.links.len() })
-            pairs.push(move result.pair)
+            report.cache_written_bytes += result.written
+            report.pairs.push(RigPairRow { a: result.pair.a, b: result.pair.b, candidates: count })
+            if fused {
+                if checked is .Some(edge) {
+                    fused_edges.push(move edge)
+                    if retry { fused_gyro += 1 }
+                }
+            } else { pairs.push(move result.pair) }
         }
         let done = report.pairs.len()
-        report.match_ms += elapsed(matching)
+        if fused { report.match_verify_ms += elapsed(matching) }
+        else { report.match_ms += elapsed(matching) }
         profile_stage(profiling,"match",limit)
         std.sys.Stdio.eprintln("Progress match $done/$expected_pairs")
         let start = std.perf.now_ns()
-        let (verified,assisted) = if priors.is_empty() {
+        let (verified,assisted) = if fused {
+            (move fused_edges,fused_gyro)
+        } else if priors.is_empty() {
             spatial.sfm.verify_rig_assisted(rays,pairs,threshold,report.seed,rotations)
         } else {
             let fit = spatial.sfm.verify_from_spans(rays,pairs,threshold,report.seed,rotations,priors)
@@ -591,7 +619,7 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         // pairs. A rejected pair has zero inliers. Legacy rows and later
         // revisit searches don't have this measurement.
         let j: u64 = 0
-        for i in (done-pairs.len())..done {
+        for i in (done-rows.len())..done {
             let row = report.pairs[i]
             let count: u64 = 0
             if j < verified.len() && verified[j].a == row.a && verified[j].b == row.b {
@@ -631,7 +659,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     }
     std.sys.Stdio.eprintln("Progress mapping 0/$n")
     let start = std.perf.now_ns()
-    let fit = spatial.sfm.map_rig(rays,move edges,threshold) { event => progress(event,profiling) }
+    let turns = if verify_turns.is_empty() { rotations[0..] } else { verify_turns[0..] }
+    let fit = spatial.sfm.map_rig_from_route(rays,move edges,threshold,priors,turns,mut guidance.initialization) { event =>
+        progress(event,profiling)
+    }
     report.map_ms = elapsed(start)
     profile_stage(profiling,"map",n)
     std.sys.Stdio.eprintln("Progress mapping $n/$n")
@@ -640,13 +671,15 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     let extra = MatchStats {}
     if !report.raw_tracks {
         let patch_batch = std.num.min(report.threads, std.num.max(1u64, (16*1024*1024)/(width*h)))
-        let result = align_rig(input,media,patch_batch,checksums,sensors,fit.frames,fit.tracks,mut samples,mut rays)
+        let deferred = Vec.new<Adjustment>()
+        let result = align_rig(input,media,patch_batch,checksums,sensors,fit.frames,fit.tracks,mut samples,mut rays,mut deferred)
         match move result {
             .Ok(count) => { report.aligned = count },
             .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
         }
         profile_stage(profiling,"align",n)
-        let robust_width = spatial.sfm.landmark_limit(report.threshold_deg)*std.f64.PI/360.0
+        let limit_deg = spatial.sfm.landmark_limit(report.threshold_deg)
+        let robust_width = limit_deg*std.f64.PI/360.0
         let revisits = find_revisits(fit.frames,keys,mut report,backend,mut extra)
         keys.clear()
         profile_stage(profiling,"revisit",n)
@@ -656,6 +689,8 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         let stats = spatial.sfm.refine_with_gyro(mut fit,rays,precision,robust_width,revisits,rotations) { event =>
             progress(event,profiling)
         }
+        report.recovered = recover_patches(deferred,mut fit,sensors,mut samples,mut rays,limit_deg)
+        report.aligned += report.recovered
         report.pose_tracks = stats.tracks
         report.gyro_factors = stats.gyro_factors
         profile_stage(profiling,"polish",n)
@@ -695,7 +730,7 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     report.refine_ms = elapsed(refine)
     profile_stage(profiling,"measure",n)
     std.sys.Stdio.eprintln("Progress export 0/1")
-    publish_rig(out,mut report,if priors.is_empty() { "" } else { std.json.encode(guidance) })?
+    publish_rig(out,mut report,if priors.is_empty() { "" } else { std.json.encode(guidance) },inline_check)?
     profile_stage(profiling,"publish",n)
     std.sys.Stdio.eprintln("Progress export 1/1")
     if report.repair is .Some(info) {

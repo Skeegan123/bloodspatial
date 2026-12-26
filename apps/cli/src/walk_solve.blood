@@ -14,7 +14,10 @@ priv fn child_command(binary: str, move args: Vec<str>, threads: u64) -> std.sys
 
 priv fn walk_child(cmd: std.sys.Command) -> u64 needs { std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, spatial.storage.Invalid } {
-    let result = spatial.storage.solver_output(cmd)?
+    walk_exit(spatial.storage.solver_output(cmd)?)?
+}
+
+priv fn walk_exit(result: std.sys.BytesOutput) -> u64 fails { spatial.storage.Invalid } {
     x5_require(!result.truncated,"Excessive native solver diagnostics")?
     if result.status == .Code(3) { return 3 }
     if result.status != .Code(0) {
@@ -24,11 +27,59 @@ priv fn walk_child(cmd: std.sys.Command) -> u64 needs { std.sys.Process, std.sys
     0
 }
 
+// One serial visit search owns the checked matcher. Geometry, measurements
+// and repair options are fresh for every rig, including both confirmation halves.
+priv struct LoopSolver { backend: Option<u32> = .None }
+
+priv fn inline_loop(mut solver: LoopSolver, r: Walk, manifest: str, out: str, window: u64, cache: str)
+    -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, BackendSetup, NativeMatcher }
+    fails { spatial.storage.Invalid } {
+    // The child changes its pool width and strips profiling. Studio needs
+    // inherited progress and cancellation, and a custom solver must run as requested.
+    if std.tasks.Tasks.width() != r.options.threads || std.sys.Env.var("BSFM_STUDIO_PROGRESS") == .Some("1") {
+        return .None
+    }
+    let host: Option<str> = try std.sys.Process.self_path()
+    if host != .Some(r.job.binary.clone()) { return .None }
+    for (key,_) in std.sys.Env.vars() {
+        if key.starts_with("BLOOD_PROFILE") { return .None }
+    }
+    let requested = r.options.backend
+    let ms = 0.0
+    let backend = if solver.backend is .Some(ready) { ready } else {
+        let probe = std.perf.now_ns()
+        let .Some(id) = select_backend(requested) else { return .None }
+        ms = elapsed(probe)
+        solver.backend = .Some(id)
+        id
+    }
+    let device = Matcher { id:backend,requested:requested.clone(),ms }
+    // After entering run_rig the output may exist. Never retry it as a child.
+    let result = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        defer { std.sys.Stdio.Capture.clear_stdout(); std.sys.Stdio.Capture.clear_stderr() }
+        std.sys.Stdio.eprintln("Progress prepare 0/1")
+        std.sys.Stdio.eprintln("Matcher ${backend_name(backend)} (requested $requested)")
+        let code: u8 = run_rig(manifest,r.job.images,out,window,cache,RepairOptions {},device,false,r.scene.masks,"","",true) catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid camera configuration. Check the calibration, rig manifest or saved components."); 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not read or write $path. Check paths and permissions."); 1 },
+        }
+        let stdout = std.sys.Stdio.Capture.stdout_bytes()
+        let stderr = std.sys.Stdio.Capture.stderr_bytes()
+        let truncated = stdout.len() > 1048576 || stderr.len() > 1048576
+        std.sys.BytesOutput { status:.Code(code),stdout:move stdout,stderr:move stderr,truncated }
+    }
+    .Some(walk_exit(result)?)
+}
+
 priv fn add_reuse(mut a: Reuse, b: Reuse) {
     a.features += b.features
     a.feature_total += b.feature_total
     a.frames += b.frames
     a.matches += b.matches
+    a.roll_requests += b.roll_requests
+    a.roll_reused += b.roll_reused
     a.match_total += b.match_total
     a.pairs += b.pairs
     a.returns += b.returns
@@ -63,6 +114,7 @@ priv fn section_config(r: Walk, slots: [u64], wide: bool, optional: bool, exhaus
         if r.motion is .Some(m) {
             spec.walk_rotations = [rows(m.rotations[i]) for i in slots]
             spec.walk_gyro_ba = true
+            spec.walk_patch_retry = base.walk_patch_retry
         }
     }
     (std.json.encode(spec),budget,move gaps,roll)
@@ -74,7 +126,15 @@ priv fn walk_control(c: Candidate, slots: [u64], trial: u64) -> spatial.walk.Con
 
 priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false, optional: bool = false,
                        exhaustive: bool = false, swapped: bool = false, unguided: bool = false) -> Candidate
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let solver = LoopSolver {}
+    solve_candidate(mut solver,mut r,slots,label,wide,optional,exhaustive,swapped,unguided)?
+}
+
+priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label: str, wide: bool, optional: bool,
+                        exhaustive: bool, swapped: bool, unguided: bool = false) -> Candidate
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let start = std.perf.now_ns()
     x5_require(slots.len() >= 2 && slots.len() <= 256,"Unsupported section length")?
@@ -94,6 +154,16 @@ priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false
     let code = 0u64
     let hit = false
     let recorded = r.row.solves.len()
+    let in_process = false
+    let launched = false
+    // A hard worker error has no validated report to charge. Preserve
+    // its label and wait separately from completed and rejected fits.
+    errdefer {
+        if launched && r.row.solves.len() == recorded {
+            if exhaustive { failed_work(mut r.row.loop_work,label,seconds(start)) }
+            else { failed_work(mut r.row.section_work,label,seconds(start)) }
+        }
+    }
     let early = recorded < r.history.early.len()
     if early {
         let row = r.history.early[recorded]
@@ -102,8 +172,8 @@ priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false
     if r.history.requests.get_view(key) is .Some(prior) {
         x5_require(spatial.storage.file_hash(path)? == prior.hash,"Saved section changed during reconstruction")?
         code = prior.exit
-        hit = !early
-        if early { keep_section(r,prior,path)? }
+        hit = !early || r.history.early[recorded].reused
+        if !hit { keep_section(r,prior,path)? }
     } else if section_hit(r,key,path)? is .Some(record) {
         code = record.exit
         hit = true
@@ -125,18 +195,27 @@ priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false
             args.push("--slam-links")
             args.push(move file)
         }
-        if r.job.budget > 0 {
-            args.push("--cache")
-            args.push("${r.job.root}/cache")
+        let cache = if r.job.budget > 0 { measurement_cache(r) } else { "" }
+        let direct: Option<u64> = .None
+        launched = true
+        if exhaustive && slots.len() <= 32 && route.is_empty() && links.is_empty() && !r.history.measurements.is_empty() {
+            direct = inline_loop(mut solver,r,manifest,out,budget,cache)?
         }
-        let cmd = child_command(r.job.binary,move args,r.options.threads)
-        code = walk_child(cmd)?
+        if direct is .Some(done) { code = done; in_process = true }
+        else {
+            if r.job.budget > 0 {
+                args.push("--cache")
+                args.push(move cache)
+            }
+            let cmd = child_command(r.job.binary,move args,r.options.threads)
+            code = walk_child(cmd)?
+        }
         std.sys.Fs.link_os(std.path.OsPath.from_str("$out/run.json"),std.path.OsPath.from_str(path))?
         let entry = RequestRecord { hash:spatial.storage.file_hash(path)?,exit:code }
-        keep_section(r,entry,path)?
+        if r.history.measurements.is_empty() { keep_section(r,entry,path)? }
         r.history.requests.insert(key.clone(),move entry)
         r.pending += slots.len()
-        if r.job.budget > 0 && (!r.adaptive || r.pending >= 128) {
+        if r.job.budget > 0 && r.history.measurements.is_empty() && (!r.adaptive || r.pending >= 128) {
             let _ = spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive)?
             r.pending = 0
         }
@@ -145,16 +224,25 @@ priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false
     let header = spatial.storage.section_header(path)?
     spatial.storage.compatible_report(header,config)?
     let h = std.json.decode<RigReport>(header)?
+    if !hit && !r.history.measurements.is_empty() {
+        // Only this process and its serialized helpers can write here.
+        // Replacements conservatively count as new files. Bound overshoot
+        // to at most one worker and leave room for the next section.
+        r.history.measurement_bytes += h.cache_written_bytes
+        if r.history.measurement_bytes > PREFETCH_SCRATCH {
+            r.history.measurement_bytes = spatial.storage.trim_cache(r.history.measurements,
+                                                   PREFETCH_SCRATCH-PREFETCH_RANKS,true)?
+        }
+    }
     x5_require(h.views.len() == slots.len() && h.revisit_pairs <= h.pairs.len() && h.schema == 2 &&
                h.cache_enabled == (r.job.budget > 0) && h.pair_window == budget,"Unexpected section metadata")?
     let hits = if hit { Reuse {} } else {
         Reuse { features:h.lens_features_reused,feature_total:h.views.len()*h.sensors.len(),
+                roll_requests:h.roll_requests,roll_reused:h.roll_reused,
                 frames:h.features_reused,matches:h.lens_pairs_reused,match_total:(h.pairs.len()-h.revisit_pairs)*h.sensors.len(),
                 pairs:h.pairs_reused,returns:h.revisit_pairs,write_failures:h.cache_write_failures }
     }
-    r.peak = std.num.max(r.peak,h.peak_bytes)
-    add_reuse(mut r.row.native_reuse,hits)
-    remember_pairs(mut r.history,r.indices,slots,h.pairs)?
+    let peak = if hit { 0u64 } else { h.peak_bytes }
     let accepted = code == 0 && h.registered == slots.len() && !h.suspect_scale
     let time = if early { r.history.early[recorded].seconds } else { seconds(start) }
     let info = SectionLog {
@@ -162,17 +250,22 @@ priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false
         gaps:move gaps,roll,wide,accepted,cached_section:hit,section_key:key.clone(),seconds:time,reused:hits,
         verified_pairs:h.verified_pairs,attempted_pairs:h.pairs.len(),registered:h.registered,suspect_scale:h.suspect_scale,
         rejected_quality:h.quality_rejected_tracks,rejected_projection:h.projection_rejected_tracks,
-        peak_bytes:h.peak_bytes,p95_deg:h.p95_deg
+        peak_bytes:peak,p95_deg:h.p95_deg
     }
     for i in 0..h.views.len() {
         if !h.views[i].registered { info.missing.push(slots[i]) }
         else { let _ = spatial.storage.archive_pose(h.views[i].r,h.views[i].t)? }
     }
     x5_require(info.missing.len()+h.registered == slots.len(),"Incorrect registration count")?
-    r.row.solves.push(SolveLog { label:label.clone(),key:move key,reused:hit,exit:code,seconds:time,
+    remember_pairs(mut r.history,r.indices,slots,h.pairs)?
+    r.peak = std.num.max(r.peak,peak)
+    add_reuse(mut r.row.native_reuse,hits)
+    if exhaustive { record_work(mut r.row.loop_work,h,hit,time) }
+    else { record_work(mut r.row.section_work,h,hit,time) }
+    r.row.solves.push(SolveLog { label:label.clone(),key:move key,reused:hit,exit:code,seconds:time,in_process,
         registered:h.registered,positions:slots.len(),gyro_pairs:h.gyro_pairs,gyro_factors:h.gyro_factors })
     if !accepted && !route.is_empty() && std.json.decode<RouteHeader>(header)?.slam_route is .Some(use) {
-        if !use.seeded.is_empty() {
+        if applied_route(use) {
             info.reason = "Guided section rejected"
             r.evidence.retries.push(move info)
             return walk_candidate(mut r,slots,"$label-unguided",wide,optional,exhaustive,swapped,true)?

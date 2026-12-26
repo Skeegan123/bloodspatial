@@ -28,6 +28,8 @@ priv struct DirectTurn {
 @derive(std.Json)
 priv struct RoutePose {
     frame: u64, r: Vec<f64>, span: Option<u64> = .None, direct: Option<DirectTurn> = .None
+    metric_t: Vec<f64> = []
+    check_rotation: Vec<f64> = []
 }
 
 @derive(std.Json)
@@ -55,6 +57,8 @@ priv struct PreviewSubmap {
 
 @derive(std.Json)
 priv struct Selection {
+    prefetch: Option<PrefetchReport> = .None
+    track_overlap: Option<f64> = .None, supplement: Vec<u64> = []
     post_bootstrap_missing: u64 = 0, longest_flow_update_run: u64 = 0, peak_gyro_error_deg: Option<f64> = .None
     solver_input: str = "relative rotation only"
     scale_checks: u64 = 0, scale_windows: Vec<MotionScale> = []
@@ -83,12 +87,24 @@ priv struct RouteAttempt {
 priv struct RouteUse {
     sha256: str, frames: Vec<u64>, attempted: u64 = 0, seeded: Vec<u64> = []
     pairs: u64 = 0, direct: Vec<u64> = []
+    initialization: spatial.sfm.RouteInitialization = spatial.sfm.RouteInitialization {}
+}
+
+// Even if every pair used ordinary verification, the mapper can still
+// have used the poses. In either case an unguided retry is distinct.
+priv fn applied_route(use: RouteUse) -> bool {
+    !use.seeded.is_empty() || use.initialization.status == "accepted"
 }
 
 priv fn preview_angle(a: [f64], b: [f64]) -> f64 {
     let trace = 0.0
     for i in 0..9u64 { trace += a[i]*b[i] }
     std.num.clamp((trace-1.0)*0.5,-1.0,1.0).acos()*180.0/std.f64.PI
+}
+
+priv fn reliable_preview(v: Preview) -> bool {
+    v.state == "tracked" && v.span.is_some() && v.submap.is_some() && v.r.len() == 9 && v.inliers >= 40 &&
+        v.common >= 28 && v.inliers*8 >= v.features
 }
 
 // Omit only with direct, two-hemisphere 3D support between the views
@@ -101,8 +117,7 @@ priv fn choose_frames(mut plan: Selection, first: u64) {
     let confident = 0u64
     for i in first..n {
         let v = plan.views[i]
-        let ok = v.state == "tracked" && v.span.is_some() && v.submap.is_some() && v.r.len() == 9 && v.inliers >= 40 &&
-                 v.common >= 28 && v.inliers*8 >= v.features
+        let ok = reliable_preview(v)
         let angle: Option<f64> = if i > 0 && v.span.is_some() && v.span == plan.views[i-1].span && plan.views[i-1].r.len() == 9 && v.r.len() == 9 {
             .Some(preview_angle(plan.views[i-1].r,v.r))
         } else { Option<f64>.None }
@@ -151,6 +166,11 @@ priv fn choose_frames(mut plan: Selection, first: u64) {
 // The unguided solver handles inserted positions and uncertain poses.
 priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
     if !plan.fallback.is_empty() && plan.direct_pairs == 0 { return [] }
+    // A metric start needs a single calibrated solve. Independently
+    // adjusted windows can disagree in scale even with good reprojection.
+    let metric = ids.len <= 256 && plan.continuous && plan.spans == 1 && plan.post_bootstrap_missing == 0 &&
+        plan.submaps.len() == 1 && plan.submaps[0].scale_source == "visual-inertial" &&
+        plan.submaps[0].calibration_units_per_unit == .Some(1.0) && plan.calibration_units_per_unit == .Some(1.0)
     let rows: Vec<RoutePose> = []
     let i = 0u64
     for id in ids {
@@ -159,7 +179,10 @@ priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
         if i < plan.views.len() && plan.views[i].frame == id {
             let v = plan.views[i]
             row.span = v.span
-            if v.reliable { row.r = v.r.clone() }
+            if v.reliable {
+                row.r = v.r.clone()
+                if metric && v.submap == .Some(plan.submaps[0].anchor) && v.t.len() == 3 { row.metric_t = v.t.clone() }
+            }
             if v.direct is .Some(d) {
                 if !rows.is_empty() && rows[rows.len()-1].frame == d.from { row.direct = .Some(d.clone()) }
             }
@@ -194,11 +217,17 @@ priv fn route_status(mut run: WalkRun, status: str) needs { std.sys.Fs } fails {
     run.selection.status = status.clone()
     if status == "accepted" {
         let attempt = run.selection.attempts[run.selection.attempts.len()-1]
+        if attempt.sections.is_empty() { run.selection.solver_input = "none" }
+        let initialized = false
         for section in attempt.sections {
+            if section.initialization.offered > 0 { run.selection.solver_input = "relative rotations and metric poses" }
+            if !applied_route(section) { continue }
             run.report.seeded_pairs += section.seeded.len()
             run.report.direct_pairs += section.direct.len()
+            if section.initialization.status == "accepted" { initialized = true }
         }
-        run.selection.guidance = if run.report.seeded_pairs > 0 { "verified rotations" }
+        run.selection.guidance = if initialized { "verified poses" }
+            else if run.report.seeded_pairs > 0 { "verified rotations" }
             else if run.selection.selected.len() == run.selection.candidates { "dense fallback" }
             else { "selection only" }
         run.report.guidance = run.selection.guidance.clone()
@@ -217,6 +246,29 @@ priv fn route_usage(mut plan: Selection, i: u64, header: str) fails { std.json.B
     let h = std.json.decode<RouteHeader>(header)?
     if h.slam_route is .Some(use) { plan.attempts[i].sections.push(move use) }
     else { plan.attempts[i].unguided_sections += 1 }
+}
+
+// A short solve does not use the walker's bundle factors. Carry the
+// synchronized IMU sample only for vetoing a position initialization.
+priv fn short_checks(mut route: Vec<RoutePose>, motion: Option<spatial.adjust.Motion>) {
+    if motion is .Some(m) {
+        if m.rotations.len() == route.len() {
+            for i in 0..route.len() { route[i].check_rotation = rows(m.rotations[i]) }
+            return
+        }
+    }
+    for row in mut route { row.metric_t.clear(); row.check_rotation.clear() }
+}
+
+priv fn checked_turns(route: [RoutePose]) -> Option<Vec<spatial.geometry.M3>> {
+    let checks: Vec<spatial.geometry.M3> = []
+    for row in route {
+        if row.check_rotation.is_empty() { continue }
+        let pose = fusion_pose(row.check_rotation,[0.0,0.0,0.0])?
+        checks.push(pose.r)
+    }
+    if !checks.is_empty() && checks.len() != route.len { return .None }
+    .Some(move checks)
 }
 
 priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
@@ -244,9 +296,12 @@ priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
             let .Some(pose) = fusion_pose(row.r,[0.0,0.0,0.0]) else { return false }
             prior.r = .Some(pose.r)
         }
+        if !row.metric_t.is_empty() {
+            let .Some(pose) = fusion_pose(row.r,row.metric_t) else { return false }
+            prior.metric_t = .Some(pose.t)
+        }
         priors.push(move prior)
         log.frames.push(row.frame)
     }
-    log.sha256 = spatial.storage.digest(std.json.encode(rows))
     true
 }

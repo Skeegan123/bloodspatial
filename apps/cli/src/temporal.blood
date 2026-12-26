@@ -16,6 +16,12 @@ priv struct TemporalLens {
     image: Option<spatial.vision.FlowImage> = .None, detection: Option<PreviewLens> = .None
 }
 
+// Only a scheduled mapping exposure can decide whether it needs flow
+// after fitting descriptors. The gyro here spans one exposure interval.
+priv struct PendingFlow {
+    frame: u64, images: Vec<spatial.vision.FlowImage>, gyro: Option<spatial.geometry.M3>
+}
+
 priv fn temporal_lens(sensor: spatial.camera.Sensor, gray: [u8], detect: bool, flow: bool) -> TemporalLens {
     let lens = TemporalLens {}
     if flow { lens.image = spatial.vision.flow_image(gray,PREVIEW_SIDE,PREVIEW_SIDE) }
@@ -59,10 +65,16 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     let scheduled = i%plan.track_step == 0
     let gyro: Option<spatial.geometry.M3> = if time.rotations.is_empty() || i == 0 { .None }
         else { .Some(time.rotations[i].mul(time.rotations[i-1].transpose())) }
-    let flow = if i > 0 && plan.track_step > 1 {
+    let follow = i > 0 && plan.track_step > 1
+    let delayed = follow && scheduled && tracking.live.map_id.is_some() && tracking.flow.pose.is_some()
+    let flow = if follow && !delayed {
         flow_view(mut tracking,time.map,frame,[],images,gyro)
     } else { Preview { frame } }
-    tracking.flow.images = move images
+    let pending: Option<PendingFlow> = .None
+    if delayed {
+        tracking.flow.ready = false
+        pending = .Some(PendingFlow { frame,images:move images,gyro })
+    } else { tracking.flow.images = move images }
     let direct: Option<PreviewPair> = .None
     let view = if scheduled || flow.state == "lost" || (plan.poses > 0 && flow.state == "waiting") {
         tracking.turn = .None
@@ -77,7 +89,7 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         // A verified bridge can replace the map image with optical tracks.
         // Candidate rotations always use the original detector responses.
         if candidate { direct = .Some(pair.clone()) }
-        preview_image(mut tracking,mut time.map,frame,move lenses,move pair)?
+        preview_image(mut tracking,mut time.map,frame,move lenses,move pair,move pending)?
         let k = time.map.views.len()-1
         let mapped = time.map.views[k]
         let index = Preview { frame,submap:mapped.submap,span:mapped.span,active:mapped.active }
@@ -203,7 +215,7 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
             // A unit-stride spool or segment follows the fused RGB selector.
             if !tracking.temporal {
                 let pair = temporal_pair(tracking,plan.views.len(),mut prepared[2*j..2*j+2],x,y)
-                preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k]),move pair)?
+                preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k]),move pair,.None)?
                 let count = plan.views.len()
                 if count%PREVIEW_BATCH == 0 || count == grid.len() {
                     choose_frames(mut plan,((count-1)/PREVIEW_BATCH)*PREVIEW_BATCH)
@@ -229,16 +241,26 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
 // with one decoder, and always reap that child before reusing its directory.
 // As in RGB preview, decode_s includes work performed while the child runs.
 priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
-                       run: WalkRun, flag: str, all: [u64], stage: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+                       run: WalkRun, recipe: X5Recipe, flag: str, all: [u64], stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let scratch = spatial.storage.scratch_dir(run.dest)?
     defer { let _ = try std.sys.Fs.remove_tree(scratch) }
     let grid = run.report.selected
     // Limit speculative PNGs to sparse grids. Dense selection can discard a
     // large part of a walk and is better served by a separate color decode.
     plan.single_decode = !run.report.preview_only && run.opts.reuse.is_empty() && grid.len() <= all.len/2
+    let prefetch = plan.single_decode && plan.gyro_prediction && run.opts.decoder == "videotoolbox" &&
+                   all.len >= 2*TEMPORAL_BATCH && prefetch_enabled(run,rec)
+    if run.track_overlap > 0.0 {
+        x5_require(prefetch,
+                   "Track overlap requires 257 to 8192 sparse candidates, valid gyro and room for the preview cache")?
+    }
     if run.opts.decoder == "videotoolbox" && all.len >= 2*TEMPORAL_BATCH {
+        if prefetch {
+            prefetch_video(mut tracking,mut time,mut plan,rec,run,recipe,flag,all,stage,scratch)?
+            return
+        }
         temporal_dual(mut tracking,mut time,mut plan,rec,run,flag,all,stage,scratch)?
         return
     }
@@ -295,9 +317,9 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
 }
 
 priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording,
-                         run: WalkRun, flag: str, stage: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+                         run: WalkRun, recipe: X5Recipe, flag: str, stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let o = run.report.options
     let stop = plan.start+(o.limit ?? (rec.count-plan.start))
     let all = walk_slots(plan.start,stop,1)
@@ -318,7 +340,7 @@ priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spa
             first = end
         }
     } else {
-        temporal_video(mut tracking,mut time,mut plan,rec,run,flag,all,stage)?
+        temporal_video(mut tracking,mut time,mut plan,rec,run,recipe,flag,all,stage)?
     }
     x5_require(time.grid == grid.len(),"Incomplete extraction grid")?
     if !tracking.temporal { return }

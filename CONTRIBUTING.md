@@ -42,7 +42,7 @@ independent measurements. The room and video are generated locally. No private
 capture, EPFL download or GPU is required.
 
 Run focused tests while iterating. Build and exercise any other entry point you
-change using the [build instructions](README.md#build-the-other-tools). For geometry
+change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry
 or performance changes, use the [benchmark guide](benchmarks/README.md).
 Include failed attempts and rejected views. Check the same inputs before and
 after, record the settings, and report both quality and cost. Run full captures

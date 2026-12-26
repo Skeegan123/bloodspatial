@@ -21,7 +21,7 @@ pub fn walk_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.Io
     move fd
 }
 
-pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions) -> WalkJob
+pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions, expected_solver: str = "") -> WalkJob
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
     check_options(o)?
     let p = open_project(root)?
@@ -30,7 +30,7 @@ pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions) -> WalkJob
     let spec = solver_input(s,capture_ids(s.capture)?,o.detector,false)?
     let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
     let binary = absolute(o.binary)?
-    let hash = file_hash(binary)?
+    let hash = solver_hash(binary,expected_solver)?
     if budget > 0 { ensure_dir("$root/cache")? }
     check_dir("$root/masks")?
     ensure_dir("$root/scratch")?
@@ -38,17 +38,27 @@ pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions) -> WalkJob
               original:move p.original,constraints:move s.constraints }
 }
 
-pub fn solve_short(job: WalkJob, o: SolveOptions) -> str
+/// Tracking alone publishes a trajectory without entering either solver.
+pub fn check_tracking(job: WalkJob)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p = open_project(job.root)?
+    require(p.original == job.original,"Project changed during tracking")?
+    require(checked_images(job.root,job.capture,job.constraints,.Images)? == job.images,
+            "Image directory changed during tracking")?
+}
+
+pub fn solve_short(job: WalkJob, o: SolveOptions, original: Option<std.sys.Stat> = .None) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.json.Bad, Invalid } {
     let p = open_project(job.root)?
     require(p.original == job.original,"Project changed during solve")?
-    solve(p,snapshot(p,job.id)?,o)?
+    solve(p,snapshot(p,job.id)?,o,original,job.hash)?
 }
 
 /// Only complete, revalidated sections reach this boundary. Each fusion
 /// file is consumed independently so the full cloud never needs to fit in RAM.
-pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, lineage: str) -> str
+pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, lineage: str,
+                   original: Option<std.sys.Stat> = .None) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let p = open_project(job.root)?
     require(p.original == job.original,"Project changed during reconstruction")?
@@ -59,6 +69,7 @@ pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, line
     let h = archive_rig(header,ids)?
     require(count >= 2 && count <= ids.len() && h.registered == .Set(ids.len()) && !h.suspect_scale &&
             !h.raw_tracks,"Invalid fused model")?
+    let bridges = omission_bridges(p,s,header)?
     let totals = track_totals(h)?
     let w = BlockWriter {}
     let objects = "${job.root}/objects"
@@ -70,16 +81,19 @@ pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, line
             if points.is_empty() { break }
             for point in points {
                 check_landmark(h,mut totals,point)?
+                if bridges.pending > 0 { count_bridge_tracks(mut bridges,point) }
                 write_record(mut w,objects,h.sensors.len(),point)?
             }
         }
     }
+    require(bridges.pending == 0,"Not enough measured tracks across an omission")?
     flush_block(mut w,objects)?
     require(totals.points > 0 && totals.points == std.json.Cursor.new(lineage).field("points")?.as_u64()?,
             "Different fused landmark count")?
     let key = finish_archive(job.root,move header,h,ids,move totals,move w.chunks)?
     require(checked_images(p.root,s.capture,s.constraints,.Full)? == job.images,"Image directory changed during solve")?
     require(file_hash(job.binary)? == job.hash,"Solver changed during reconstruction")?
+    check_video_stamp(s.capture,original)?
     let rev = next_revision(p,"rig",.Some(job.id),s.rev.capture,s.rev.constraints)
     rev.solution = .Some(move key)
     append(p,rev,lineage)?
@@ -132,6 +146,91 @@ pub fn omit(root: str, parent: u64, omitted: [Omission]) -> str
     w.end_array()
     w.end_object()
     append(p,rev,w.finish())?
+}
+
+// A source frame can be the left neighbor of only one gap. Its right
+// neighbor can be in any rig slot, including an earlier one.
+priv struct OmissionBridges {
+    right: Vec<u64> = [], support: Vec<u64> = [], pending: u64 = 0
+}
+
+// Count actual tracks, independently of the totals in the pair table.
+// Validated tracks have one observation per rig slot in ascending order.
+priv fn count_bridge_tracks(mut bridges: OmissionBridges, point: Landmark) {
+    for o in point.obs {
+        let b = bridges.right[o.i]
+        if b == std.u64.MAX { continue }
+        for other in point.obs {
+            if other.i < b { continue }
+            if other.i == b {
+                bridges.support[o.i] += 1
+                if bridges.support[o.i] == 20 {
+                    bridges.right[o.i] = std.u64.MAX
+                    bridges.pending -= 1
+                }
+            }
+            break
+        }
+    }
+}
+
+// An interrupted walk can have an omit revision but no solved ancestor.
+// Check the selected parent chain even for a retry that now fits one rig.
+// Old Python revisions may record only the absolute frame and a reason.
+priv fn omission_bridges(p: Project, s: Snapshot, header: str) -> OmissionBridges
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let omitted = Set.new<u64>()
+    let id = s.rev.id
+    while id > 0 {
+        let (text,rev) = revision(p,id)?
+        if rev.kind == "omit" {
+            let rows = std.json.Cursor.new(text).field("omitted")?
+            while rows.next_elem()? is .Some(row) { let _ = omitted.insert(row.field("frame")?.as_u64()?) }
+        }
+        let .Some(parent) = rev.parent else { fail Invalid { message:"Missing omission ancestry" } }
+        id = parent
+    }
+    if omitted.is_empty() { return OmissionBridges {} }
+
+    // Insertions can move either neighbor or restore the omitted exposure.
+    // Map source order back to the actual slots of this particular solve.
+    let rows = std.json.Cursor.new(s.capture).field("lenses")?.decode<Vec<Vec<LensSample>>>()?
+    let n = rows.len()
+    let slots = Map.new<u64,u64>()
+    for i in 0..n {
+        let .Some(frame) = rows[i][0].frame else { fail Invalid { message:"Missing source frame after omission" } }
+        let _ = omitted.remove(frame)
+        slots.insert(frame,i)
+    }
+    if omitted.is_empty() { return OmissionBridges {} }
+    require(slots.len() == n,"Duplicate source frames after omission")?
+    let frames = slots.keys()
+    frames.sort()
+    let missing = omitted.items()
+    missing.sort()
+    let needed = Set.new<u64>()
+    let bridges = OmissionBridges { right:Vec.filled(n,std.u64.MAX),support:Vec.filled(n,0u64) }
+    let k = 0u64
+    for frame in missing {
+        while k < n && frames[k] < frame { k += 1 }
+        require(k > 0 && k < n,"Omission outside measured range")?
+        let .Some(a) = slots.lookup(frames[k-1]) else { fail Invalid { message:"Missing left neighbor" } }
+        let .Some(b) = slots.lookup(frames[k]) else { fail Invalid { message:"Missing right neighbor" } }
+        // archive_rig already checked that all slot indices fit in 32 bits.
+        if needed.insert(std.num.min(a,b)*n+std.num.max(a,b)) {
+            bridges.right[a] = b
+            bridges.pending += 1
+        }
+    }
+    let pairs = std.json.Cursor.new(header).field("pairs")?
+    while pairs.next_elem()? is .Some(pair) {
+        let a = pair.field("a")?.as_u64()?
+        let b = pair.field("b")?.as_u64()?
+        let key = a*n+b
+        if needed.contains(key) && pair.field("shared_tracks")?.as_u64()? >= 20 { let _ = needed.remove(key) }
+    }
+    require(needed.is_empty(),"Omission lacks a directly supported bridge")?
+    move bridges
 }
 
 /// Return the nearest ancestor's accepted sampling contract. An edit can

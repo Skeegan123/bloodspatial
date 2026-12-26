@@ -40,15 +40,62 @@ priv fn preparation_report(opts: X5Options, plan: X5Plan, p: X5Pipeline, table: 
     w.finish()
 }
 
-priv struct PreparedPrefix { dir: str = "", mask_ms: f64 = 0.0, workers: u64 = 0, batches: u64 = 0 }
+priv struct PreparedPrefix {
+    supplement: Vec<u64> = [], request_sha256: str = ""
+    dir: str = "", mask_ms: f64 = 0.0, workers: u64 = 0, batches: u64 = 0, receipt: str = ""
+}
 
-priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat, staged: PreparedPrefix = PreparedPrefix {}) -> str
+priv struct PreparedProof {
+    rig_sha256: str = "", lenses: str = "", hashes: Map<str,str> = Map.new<str,str>()
+}
+
+// The preview worker pins only the original grid. Decode and mask the
+// extra subset into the same directory, then verify the combined receipt
+// in exposure order at both preparation and import.
+priv fn prepare_supplement(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let extra = plan.clone()
+    extra.indices = [id for id in ids]
+    let fill = X5Pipeline { graph_flag:p.graph_flag.clone(),job:p.job.clone(),sensors:p.sensors.clone(),cache:X5Cache {} }
+    x5_batches(mut fill,opts,extra)?
+    x5_require(fill.masked == ids.len && fill.hashes.len() == 4*ids.len,"Incomplete supplemental masks")?
+    for key in fill.hashes.keys_view() {
+        x5_require(!p.pins.contains(key),"Unexpected supplemental image on candidate grid")?
+        let .Some(hash) = fill.hashes.lookup(key) else {
+            fail spatial.storage.Invalid { message:"Missing supplemental image" }
+        }
+        p.pins.insert(key.clone(),move hash)
+    }
+    p.mask_ms += fill.mask_ms
+    p.decode_ms += fill.decode_ms
+    p.hash_ms += fill.hash_ms
+    p.overlap_ms += fill.overlap_ms
+    p.retries += fill.retries
+    p.batches += fill.batches
+    p.workers = std.num.max(p.workers,fill.workers)
+}
+
+priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid, spatial.x5.Invalid, std.json.Bad } {
+    let unused = PreparedProof {}
+    prepare_staged(opts,root,original,PreparedPrefix {},mut unused)?
+}
+
+priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, staged: PreparedPrefix,
+                       mut proof: PreparedProof) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, spatial.x5.Invalid, std.json.Bad } {
     let started = std.perf.now_ns()
     let plan = x5_plan(opts)?
     if plan.motion == "null" { std.sys.Stdio.eprintln("Preparing visual frames only. IMU: ${plan.imu_status}") }
     let (recipe,graph_flag) = x5_recipe(opts,original)?
+    if !staged.receipt.is_empty() {
+        x5_require(!staged.dir.is_empty() && opts.reuse.is_empty() && std.sys.Fs.stat(opts.source)? == original,
+                   "Unexpected or replaced staged source")?
+        check_prefetch_request("${staged.dir}/prefetch",staged.request_sha256,plan,recipe)?
+    }
     let dir = "$root/frames"
     spatial.storage.ensure_dir(dir)?
     let masked = !opts.mode.is_empty()
@@ -68,10 +115,19 @@ priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat, staged
     std.sys.Fs.write_atomic("$root/motion.json",motion)?
     if !staged.dir.is_empty() {
         x5_require(opts.reuse.is_empty(),"Conflicting staged images")?
-        // A temporal preview stages candidate photos only. Mask the
-        // retained subset after selection and leave rejected photos in scratch.
+        // Only move retained exposures. A background worker may also have
+        // masked them. Validate its complete receipt before trusting any pair.
         p.staged_masks = masked && staged.batches != 0
+        if !staged.receipt.is_empty() {
+            let data = x5_bytes("${staged.dir}/prefetch/hashes.json")?
+            x5_require(p.staged_masks && spatial.storage.digest(data.view_of()) == staged.receipt,
+                       "Staged mask receipt changed")?
+            p.pins = std.json.decode_bytes<Map<str,str>>(data)?
+            x5_require(p.pins.len()+4*staged.supplement.len() >= 4*plan.indices.len(),"Incomplete staged mask receipt")?
+        }
+        let next = 0u64
         for id in plan.indices {
+            if next < staged.supplement.len() && id == staged.supplement[next] { next += 1; continue }
             let name = spatial.storage.video_name(id)
             for lens in 0..2u64 {
                 let leaf = "$name-$lens.png"
@@ -83,6 +139,11 @@ priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat, staged
         p.workers = staged.workers
         p.batches = staged.batches
         if p.staged_masks { p.masked = plan.indices.len() }
+        if !staged.supplement.is_empty() {
+            x5_require(next == staged.supplement.len() && !p.pins.is_empty() && opts.early.is_none(),
+                       "Unexpected supplemental exposures")?
+            prepare_supplement(mut p,opts,plan,staged.supplement)?
+        }
         if opts.early is .Some(job) {
             x5_require(!job.route.is_empty() && !p.staged_masks && opts.mode == "x5" && plan.indices.len() > 256,
                        "Expected unmasked temporal images for early guidance")?
@@ -103,7 +164,12 @@ priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat, staged
     x5_require(table.len() <= spatial.storage.META_LIMIT,"PNG table exceeds project metadata limits")?
     std.sys.Fs.write_atomic("$root/png-manifest.json",table)?
     std.sys.Fs.write_atomic("$root/rig.json",spec)?
+    proof.rig_sha256 = spatial.storage.digest(spec)
     let report = preparation_report(opts,plan,p,table,started)
     std.sys.Fs.write_atomic("$root/preparation.json",report)?
+    // An ordinary decode and every retry need the same import proof
+    // as a prefetched selection. Only retain the selected PNG identities.
+    proof.lenses = move plan.samples.lenses
+    proof.hashes = move p.hashes
     move report
 }

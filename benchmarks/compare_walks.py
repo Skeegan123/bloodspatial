@@ -1,5 +1,6 @@
 """Compare trajectories on exact X5 source frames, without giving either solver a reference."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -28,6 +29,39 @@ def blood_poses(project):
     return poses
 
 
+def project_inputs(path):
+    """Read exposure identities and effective mask digests from a verified project."""
+    with Project(path) as w:
+        rev = w.revision(w.latest)
+        capture, spec = w.capture(rev), w.spec(rev)
+        h = w.archive(w.latest).header
+    rows = capture["lenses"]
+    source_rate(rows)
+    data = {}
+    for row, frame, view in zip(rows, spec["frames"], h["views"], strict=True):
+        require(len(row) == len(frame["images"]) == 2 and view.get("feature_key")
+                and [s["sensor"] for s in row] == [0, 1]
+                and [s["image"] for s in row] == frame["images"]
+                and len(frame.get("masks", [])) in (0, 2),
+                "Expected measured dual-lens frames")
+        data[row[0]["frame"]] = (row, [capture["hashes"][n] for n in frame["images"]],
+                                 frame.get("masks", []), view["feature_key"])
+    require(len(data) == len(rows), "Repeated exposure")
+    return (h["sensors"], h["width"], h["height"]), data
+
+
+def shared_inputs(project, baseline):
+    """Verify the common exposures before scoring two different keyframe selections."""
+    current, a = project_inputs(project)
+    original, b = project_inputs(baseline)
+    require(current == original, "Camera calibration or resolution changed")
+    shared = a.keys() & b.keys()
+    require(shared, "No shared source frames")
+    for frame in sorted(shared):
+        require(a[frame] == b[frame], f"Lens clocks, pixels, masks or feature keys changed at frame {frame}")
+    return dict(shared=len(shared), only_project=len(a)-len(shared), only_baseline=len(b)-len(shared))
+
+
 def spirula_poses(path):
     cells = {}
     def visit(key, camera, pose, data):
@@ -54,6 +88,16 @@ def fit(x, y):
     return q, scale, b-scale*(a @ q)
 
 
+def pose_arrays(model, frames):
+    """Stack finite centers and proper world-to-lens rotations in the requested order."""
+    x, r = (np.stack(column) for column in zip(*(model[t] for t in frames)))
+    require(x.shape == (len(frames), 3) and np.isfinite(x).all()
+            and r.shape == (len(frames), 3, 3) and np.isfinite(r).all()
+            and np.allclose(r @ r.transpose(0, 2, 1), np.eye(3), atol=1e-5, rtol=0)
+            and (np.linalg.det(r) > 0).all(), "Invalid camera center or world-to-lens rotation")
+    return x, r
+
+
 def agreement(models, reference, step):
     eligible = {t for t in reference if t % step == 0}
     frames = sorted(eligible.intersection(*models.values()))
@@ -61,15 +105,12 @@ def agreement(models, reference, step):
     fit_rows = np.arange(len(frames)) % 2 == 0
     quarter = max(3, len(frames)//4)
 
-    def arrays(model):
-        return tuple(np.stack(column) for column in zip(*(model[t] for t in frames)))
-
-    y, target = arrays(reference)
+    y, target = pose_arrays(reference, frames)
     span = max(cdist(y[i:i+128], y).max() for i in range(0, len(y), 128))
-    require(span > 0, "Reference trajectory has no extent")
+    require(np.isfinite(span) and span > 0, "Reference trajectory has no extent")
     result = {}
     for name, model in models.items():
-        x, rotations = arrays(model)
+        x, rotations = pose_arrays(model, frames)
         q, s, t = fit(x[fit_rows], y[fit_rows])
         errors = np.linalg.norm((s*(x @ q)+t-y)[~fit_rows], axis=1) * (100/span)
         delta = (rotations @ q - target)[~fit_rows]
@@ -78,15 +119,20 @@ def agreement(models, reference, step):
         # A loop can bring the finish back into agreement while a detour still drifts.
         after = np.linalg.norm(s*(x[quarter:] @ q)+t-y[quarter:], axis=1) * (100/span)
         peak = int(np.argmax(after))
-        result[name] = dict(registered=len(model), missing=len(eligible.difference(model)),
+        result[name] = dict(registered=len(model), eligible_registered=len(eligible.intersection(model)),
+                            missing=len(eligible.difference(model)),
                             center_rms_percent=float(np.sqrt(np.mean(errors**2))),
                             center_median_percent=float(np.median(errors)),
+                            rotation_median_degrees=float(np.median(angle)),
                             rotation_p95_degrees=float(np.percentile(angle, 95)),
                             last_quarter_rms_percent=float(np.sqrt(np.mean(after[-quarter:]**2))),
                             worst_after_first_quarter=dict(frame=int(frames[quarter+peak]),
                                                            percent=float(after[peak])))
+    split = [[int(t) for t in frames[offset::2]] for offset in (0, 1)]
+    encoded = json.dumps(split, separators=(",", ":")).encode()
     return dict(reference_positions=len(reference), eligible=len(eligible), common=len(frames),
-                source_range=[frames[0], frames[-1]], held_out=len(frames)//2, models=result)
+                split_sha256=hashlib.sha256(encoded).hexdigest(),
+                source_range=[int(frames[0]), int(frames[-1])], held_out=len(frames)//2, models=result)
 
 
 def main():
@@ -94,6 +140,8 @@ def main():
     cli.add_argument("project", type=Path)
     cli.add_argument("reference", type=Path, help="Spirula output or zip with numeric source frame names")
     cli.add_argument("--other", type=Path, help="Score a second Spirula reconstruction on the same anchors")
+    cli.add_argument("--baseline-project", type=Path,
+                     help="Compare another Blood project on identical shared measurements and reference frames")
     cli.add_argument("--step", type=int, default=1, help="Restrict source indices to multiples of this step")
     cli.add_argument("--reference-pixels", action="store_true",
                      help="Score reference tracks on raw, uncropped X5 lenses from the same video")
@@ -101,14 +149,20 @@ def main():
     if args.step < 1:
         cli.error("Step must be positive")
     models = {"blood": blood_poses(args.project)}
+    if args.baseline_project:
+        models["baseline"] = blood_poses(args.baseline_project)
+        inputs = shared_inputs(args.project, args.baseline_project)
     if args.other:
         models["spirula"] = spirula_poses(args.other)
     reference = spirula_poses(args.reference)
     result = agreement(models, reference, args.step)
+    if args.baseline_project:
+        result["blood_inputs"] = inputs
     if args.reference_pixels:
         from walk_pixels import compare
         common = {t for t in reference if not t % args.step}.intersection(*models.values())
-        result["reference_pixels"] = compare(args.project, args.reference, args.other, common)
+        result["reference_pixels"] = compare(args.project, args.reference, args.other, common,
+                                             baseline=args.baseline_project)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 

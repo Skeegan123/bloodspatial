@@ -1,5 +1,44 @@
 namespace bsfm
 
+test "fusion reports a weak interior cut without counting remote gaps" {
+    let delta = Vec.filled(16u64,0i64)
+    count_local_step(mut delta,0,12)
+    count_local_step(mut delta,12,15)
+    count_local_step(mut delta,0,13)
+    count_local_step(mut delta,0,2)
+    count_local_step(mut delta,3,15)
+    let floor = fusion_floor(delta)
+    assert floor.cut == 3 && floor.support == 1
+    let empty = fusion_floor([0i64,0,0])
+    assert empty.cut == 1 && empty.support == 0
+    let good = FusionSummary { visit_tracks:1,local_floor:.Some(FusionFloor { cut:1,support:20 }) }
+    let weak = FusionSummary { visit_tracks:1,local_floor:.Some(floor) }
+    assert !graph_supported(good,weak) && graph_supported(weak,good)
+    weak.visit_tracks = 0
+    assert graph_supported(good,weak)
+}
+
+test "graph report retains the support veto even when the weakest cut improves" {
+    let before = FusionSummary { observations:1000,tracks3:200,visit_tracks:20,
+        local_floor:.Some(FusionFloor {cut:7,support:63}),
+        visits:[VisitSummary {accepted:true,support:20}] }
+    let after = FusionSummary { observations:1001,tracks3:201,visit_tracks:21,
+        local_floor:.Some(FusionFloor {cut:7,support:64}),
+        visits:[VisitSummary {accepted:false,support:19}] }
+    assert !graph_supported(before,after)
+    let s = GraphRun { preview_bytes:.Some(123),refined_bytes:.Some(124),
+        refinement_reason:"Fused support declined",
+        preview_fusion:.Some(move before),refined_fusion:.Some(move after) }
+    let text = graph_report(s,0.0)?
+    let refinement = std.json.Cursor.new(text).field("refinement")?
+    let a = refinement.field("preview_fusion")?.decode<FusionSummary>()?
+    let b = refinement.field("refined_fusion")?.decode<FusionSummary>()?
+    assert !graph_supported(a,b) && a.visits[0].accepted && !b.visits[0].accepted
+    b.visits[0].accepted = true
+    b.visits[0].support = 20
+    assert graph_supported(a,b)
+}
+
 // Two six-frame sections have four common cameras. The second world
 // is half the scale of the first. The physical lens offset is unchanged.
 priv fn fusion_fixture(start: u64, sensor: spatial.camera.Sensor, poses: [spatial.geometry.Pose]) -> RigReport {
@@ -163,9 +202,99 @@ test "a scaled section shares each detector once and a weak geometric join stays
         let points = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
         assert points[0].obs.len() == 4 && points[0].obs[3].i == 7
         assert (points[22].xyz[0]-1.32).abs() < 1e-8 && (points[22].xyz[2]-3.0).abs() < 1e-8
+        // The independent last track may only be added after both sections
+        // and the graph have fixed the poses. It cannot change the join.
+        right.recovered_tail = 1
+        right.recovered = 1
+        std.sys.write_text("right",std.json.encode(right))?
+        let local = spatial.walk.section_points("right")?
+        assert local.len() == 22
+        assert run_fusion("plan","preview")? == 0
+        let preview = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("preview/summary.json")?)?
+        assert preview.points == 22 && preview.tracks3 == 22 && preview.joins[0].support == 20
+        plan.include_recovered = true
+        std.sys.write_text("plan",std.json.encode(plan))?
+        assert run_fusion("plan","final")? == 0
+        let published = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("final/summary.json")?)?
+        assert published.recovered_candidates == 1 && published.recovered_added == 1
+        assert published.points == 23 && published.input_points == 45 && published.joins[0].support == 20
+        assert std.sys.Fs.read("out/points-1.json")? == std.sys.Fs.read("final/points-1.json")?
+        right.recovered_tail = 2
+        std.sys.write_text("right",std.json.encode(right))?
+        assert run_fusion("plan","mismatch")? == 2
+        right.recovered_tail = 1
         right.points[0].obs[2].x += 20.0
         std.sys.write_text("right",std.json.encode(right))?
         assert run_fusion("plan","bad")? == 3
         assert !std.sys.Fs.exists("bad/summary.json")?
+    }
+}
+
+test "a recovered landmark cannot take an earlier observation or displace another addition" {
+    let pool = RecoveryPool {}
+    let summary = FusionSummary { recovered_candidates:3 }
+    for feature in [0u64,1,1] {
+        let obs = [RigSample { i,feature,sensor:0,x:0.5,y:0.5,u:0.5,v:0.5,error_deg:0.0 } for i in 0..3u64]
+        for o in obs { let _ = pool.wanted.insert(observation_id(o)) }
+        pool.points.push(RigPoint { xyz:[0.0,0.0,5.0],rgb:[4,5,6],obs:move obs })
+    }
+    let original = Vec.new<RigPoint>()
+    original.push(pool.points[0].clone())
+    publish_recovered(mut pool,mut original,false,mut summary)
+    assert original.len() == 1 && summary.recovered_added == 0
+    let last = Vec.new<RigPoint>()
+    publish_recovered(mut pool,mut last,true,mut summary)
+    assert last.len() == 1 && last[0].obs[0].feature == 1
+    assert summary.recovered_added == 1 && summary.rejected == 2
+}
+
+test "ordered fusion preserves RGB and observation identities across a rejected chunk boundary" {
+    provide { std.tasks.PoolTasks } {
+        let id = spatial.geometry.identity()
+        let poses = [spatial.geometry.Pose { r:id,t:spatial.geometry.v(-0.2*i.to_f64(),0.0,0.0) } for i in 0..8u64]
+        let sensor = spatial.camera.Sensor { width:256,height:256,
+            lens:.Equidistant { f:100.0,cx:128.0,cy:128.0,max_angle:std.f64.PI/2.0 },
+            sensor_from_rig:spatial.geometry.Pose { r:id,t:spatial.geometry.v(-0.03,0.0,0.0) } }
+        let base = fusion_fixture(0,sensor,poses)
+        let incoming = Vec.with_capacity<RigPoint>(2051)
+        for i in 0..2051u64 {
+            let p = base.points[0].clone()
+            for o in mut p.obs { o.feature = i }
+            p.rgb[0] = (i%256).to_u32()
+            if i == 2047 { p.obs[0].x = -1.0 }
+            incoming.push(move p)
+        }
+        let transform = spatial.sfm.RigAlignment { rotation:id,shift:spatial.geometry.v(0.0,0.0,0.0),
+            scale:1.0,max_angle_deg:0.0,max_center_over_span:0.0 }
+        let pending: Vec<RigPoint> = []
+        let summary = FusionSummary {}
+        let join = FusionJoin {start:0,end:0,cut:0}
+        assert fuse_landmarks(move incoming,transform,poses,[sensor],0.5,mut pending,mut join,mut summary)
+        assert pending.len() == 2050 && summary.input_points == 2051 && summary.rejected == 1
+        for i in 0..pending.len() {
+            let k = if i < 2047 { i } else { i+1 }
+            assert pending[i].rgb[0] == (k%256).to_u32() && pending[i].obs[0].feature == k
+            assert pending[i].xyz == pending[0].xyz
+        }
+    }
+}
+
+test "a recovered track cannot break an overlap retry tie" {
+    provide { std.sys.MemFs } {
+        let id = spatial.geometry.identity()
+        let poses = [spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.2*i.to_f64(),0.0,0.0) } for i in 0..8u64]
+        let sensor = spatial.camera.Sensor { width:256, height:256,
+            lens:.Equidistant { f:100.0, cx:128.0, cy:128.0, max_angle:std.f64.PI/2.0 },
+            sensor_from_rig:spatial.geometry.Pose { r:id, t:spatial.geometry.v(-0.03,0.0,0.0) } }
+        let report = fusion_fixture(2,sensor,poses)
+        report.recovered = 1
+        report.recovered_tail = 1
+        std.sys.Fs.create_dir("tied")?
+        publish_rig("tied",mut report,"",true)?
+        let h = std.json.decode<RigReport>(spatial.storage.section_header("tied/run.json")?)?
+        assert h.views[5].observations_per_sensor == [23u64] && h.views[0].observations_per_sensor == [22u64]
+        let part = spatial.walk.Section { start:2,path:"tied/run.json",views:[saved_pose(v) for v in h.views] }
+        assert h.recovered_by_view == [0u64,0,0,1,1,1]
+        assert min_support(part,5,1)? == 22 && min_support(part,0,1)? == 22
     }
 }

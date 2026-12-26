@@ -12,6 +12,7 @@ priv struct FusionPose { r: Vec<f64>, t: Vec<f64> }
 priv struct FusionInput {
     rig: str, sections: Vec<FusionSection>, poses: Vec<FusionPose>
     visits: Vec<FusionVisit> = []
+    include_recovered: bool = false
     index_cache: str = "", index_images: str = "", index_masks: str = ""
     detection_section: Option<u64> = .None
     recovery_limit: u64 = 0, recovery_folder: str = ""
@@ -25,9 +26,24 @@ priv struct FusionJoin {
     start: u64, end: u64, cut: u64, support: u64 = 0, extended: u64 = 0
 }
 
+@derive(Copy, std.Json)
+priv struct FusionFloor { cut: u64, support: u64 }
+
+priv fn fusion_floor(delta: [i64]) -> FusionFloor {
+    let result = FusionFloor { cut:0,support:std.u64.MAX }
+    let total = 0i64
+    for k in 1..delta.len {
+        total += delta[k-1]
+        if total.to_u64() < result.support { result = FusionFloor { cut:k,support:total.to_u64() } }
+    }
+    result
+}
+
 @derive(std.Json)
 priv struct FusionSummary {
+    local_floor: Option<FusionFloor> = .None
     points: u64 = 0, observations: u64 = 0, tracks3: u64 = 0, input_points: u64 = 0
+    recovered_candidates: u64 = 0, recovered_added: u64 = 0
     rejected: u64 = 0, conflicts: u64 = 0, merged: u64 = 0, joins: Vec<FusionJoin> = []
     visits: Vec<VisitSummary> = [], visit_tracks: u64 = 0, visit_observations: u64 = 0
     graph: GraphSummary = GraphSummary {}
@@ -85,11 +101,46 @@ priv fn fusion_valid(report: RigReport, rig: RigInput, previous: [RigView]) -> b
     true
 }
 
+// The owner table is fixed before a section is joined. Independent fits
+// only read it. Conflicts and extensions still resolve in input order.
+priv struct FusionTrial {
+    owner: u64 = std.u64.MAX, conflict: bool = false
+    extra: Vec<RigSample> = [], fitted: Option<RigPoint> = .None
+}
+
+priv fn fusion_trial(point: RigPoint, transform: spatial.sfm.RigAlignment,
+                     poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
+                     join: FusionJoin, owners: Map<u64,u64>) -> FusionTrial {
+    let trial = FusionTrial {}
+    let extra = Vec.with_capacity<RigSample>(point.obs.len())
+    for o in point.obs {
+        let sample = o
+        sample.i += join.start
+        if sample.i < join.end && owners.lookup(observation_id(sample)) is .Some(index) {
+            if trial.owner != std.u64.MAX && trial.owner != index { trial.conflict = true }
+            trial.owner = index
+        } else { extra.push(sample) }
+    }
+    if trial.owner != std.u64.MAX {
+        trial.extra = move extra
+        return move trial
+    }
+    // Scale the scene while keeping the physical lens offset fixed.
+    let first = extra[0]
+    let offset = poses[first.i].r.transpose().apply(sensors[first.sensor].sensor_from_rig.center())
+    let initial = transform.point(triple(point.xyz,0)).add(offset.scale(1.0-transform.scale))
+    let fitted = RigPoint { xyz:[],rgb:[],obs:[] }
+    if refit_saved(initial,move extra,poses,sensors,limit,mut fitted,true) {
+        trial.fitted = .Some(move fitted)
+    }
+    move trial
+}
+
 // The sliding window retains only landmarks with a detection visible to
 // the next section. Deferred return candidates never affect join checks.
 priv fn fuse_landmarks(move incoming: Vec<RigPoint>, transform: spatial.sfm.RigAlignment,
                        poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
-                       mut pending: Vec<RigPoint>, mut join: FusionJoin, mut summary: FusionSummary) -> bool {
+                       mut pending: Vec<RigPoint>, mut join: FusionJoin, mut summary: FusionSummary) -> bool needs { std.tasks.Tasks } {
     let owners: Map<u64,u64> = Map.new()
     for i in 0..pending.len() {
         for o in pending[i].obs {
@@ -99,28 +150,34 @@ priv fn fuse_landmarks(move incoming: Vec<RigPoint>, transform: spatial.sfm.RigA
     let used = Vec.filled(pending.len(),false)
     let linked = Vec.filled(pending.len(),false)
     summary.input_points += incoming.len()
-    for point in move incoming {
-        let owner = std.u64.MAX
-        let conflict = false
-        let extra: Vec<RigSample> = []
-        for o in point.obs {
-            let sample = o
-            sample.i += join.start
-            if sample.i < join.end && owners.lookup(observation_id(sample)) is .Some(index) {
-                if owner != std.u64.MAX && owner != index { conflict = true }
-                owner = index
-            } else { extra.push(sample) }
+    // Keep at most 2,048 additional fits live. Discard input observations
+    // as each ordered result is consumed, including across batch boundaries.
+    let k = 0u64
+    while k < incoming.len() {
+        let end = std.num.min(incoming.len(),k+2048)
+        let slots = [i for i in k..end]
+        let frame = join
+        let trials = std.tasks.par_map_dynamic(slots,32) { i =>
+            fusion_trial(incoming[i],transform,poses,sensors,limit,frame,owners)
         }
-        if owner != std.u64.MAX {
-            // Never weld two older tracks via a split/ambiguous match. An
-            // extension must fit every new ray and all existing observations.
-            if conflict || used[owner] {
+        for trial in move trials {
+            let point = std.mem.replace(mut incoming[k],RigPoint {xyz:[],rgb:[],obs:[]})
+            k += 1
+            let owner = trial.owner
+            if owner == std.u64.MAX {
+                let .Some(p) = move trial.fitted else { summary.rejected += 1; continue }
+                p.rgb = move point.rgb
+                pending.push(move p)
+                continue
+            }
+            // Never weld two older tracks via a split or ambiguous match.
+            if trial.conflict || used[owner] {
                 summary.conflicts += 1
                 summary.rejected += 1
                 continue
             }
             let spans = pending[owner].obs[0].i < join.cut && point.obs[point.obs.len()-1].i+join.start >= join.cut
-            if !extend_track(mut pending[owner],extra,poses,sensors,limit) {
+            if !extend_track(mut pending[owner],trial.extra,poses,sensors,limit) {
                 summary.rejected += 1
                 continue
             }
@@ -128,18 +185,9 @@ priv fn fuse_landmarks(move incoming: Vec<RigPoint>, transform: spatial.sfm.RigA
             summary.merged += 1
             if spans && pending[owner].obs.len() >= 3 {
                 linked[owner] = true
-                if !extra.is_empty() { join.extended += 1 }
+                if !trial.extra.is_empty() { join.extended += 1 }
             }
-            continue
         }
-        // The physical lens baseline must not be scaled along with the
-        // scene. Correct the initial guess and refit with fixed rig offsets.
-        let first = extra[0]
-        let offset = poses[first.i].r.transpose().apply(sensors[first.sensor].sensor_from_rig.center())
-        let initial = transform.point(triple(point.xyz,0)).add(offset.scale(1.0-transform.scale))
-        if refit_saved(initial,move extra,poses,sensors,limit,mut point,true) {
-            pending.push(move point)
-        } else { summary.rejected += 1 }
     }
     if join.start == 0 { return true }
     let left = spatial.sfm.BearingSpread.new()
@@ -162,10 +210,61 @@ priv fn fuse_landmarks(move incoming: Vec<RigPoint>, transform: spatial.sfm.RigA
     shared.count >= 20 && !spatial.sfm.isolated_support(shared,left,right)
 }
 
+// A proposal cannot claim an observation from a previous shard. Such
+// shards end strictly before this section. Reserve only proposal keys
+// and check them against the final owners as each shard is written.
+priv struct RecoveryPool {
+    points: Vec<RigPoint> = []
+    wanted: Set<u64> = Set.new(), claimed: Set<u64> = Set.new()
+    observations: u64 = 0
+}
+
+priv fn offer_recovered(mut pool: RecoveryPool, points: [RigPoint], start: u64, transform: spatial.sfm.RigAlignment,
+                        poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
+                        mut summary: FusionSummary) {
+    let empty = Map.new<u64,u64>()
+    let frame = FusionJoin { start,end:start,cut:start }
+    summary.input_points += points.len
+    summary.recovered_candidates += points.len
+    for point in points {
+        // Bound optional storage even on a long sequence with many
+        // ambiguous patches. The primary solve remains unchanged.
+        if point.obs.len() < 3 || pool.observations+point.obs.len() > 131072 { continue }
+        let trial = fusion_trial(point,transform,poses,sensors,limit,frame,empty)
+        let .Some(p) = move trial.fitted else { continue }
+        p.rgb = point.rgb.clone()
+        for obs in p.obs { let _ = pool.wanted.insert(observation_id(obs)) }
+        pool.observations += p.obs.len()
+        pool.points.push(move p)
+    }
+}
+
+priv fn publish_recovered(mut pool: RecoveryPool, mut finished: Vec<RigPoint>, last: bool, mut summary: FusionSummary) {
+    if !pool.points.is_empty() {
+        for p in finished {
+            for o in p.obs {
+                let key = observation_id(o)
+                if pool.wanted.contains(key) { let _ = pool.claimed.insert(key) }
+            }
+        }
+    }
+    if !last { return }
+    let extra = std.mem.take(mut pool.points)
+    for p in move extra {
+        let conflict = for o in p.obs { if pool.claimed.contains(observation_id(o)) { break true } } else { false }
+        if conflict { continue }
+        for o in p.obs { let _ = pool.claimed.insert(observation_id(o)) }
+        finished.push(move p)
+        summary.recovered_added += 1
+    }
+    summary.rejected += summary.recovered_candidates-summary.recovered_added
+}
+
 // Each shard owns complete tracks. Defer just the owners of detections
 // in a return to the last shard, after every section has passed its joins.
 priv fn retire_points(path: str, next: u64, mut pending: Vec<RigPoint>, mut visits: VisitPool,
-                      poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64, mut summary: FusionSummary)
+                      poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], limit: f64,
+                      mut local: [i64], mut summary: FusionSummary, mut extra: RecoveryPool)
     -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let finished: Vec<RigPoint> = []
     let all = std.mem.take(mut pending)
@@ -177,9 +276,12 @@ priv fn retire_points(path: str, next: u64, mut pending: Vec<RigPoint>, mut visi
     if next == poses.len() && (!visits.groups.is_empty() || !visits.links.is_empty() || !visits.extensions.is_empty()) {
         if !fuse_visits(mut visits,poses,sensors,limit,mut summary,mut finished) { return false }
     }
+    if summary.recovered_candidates > 0 { publish_recovered(mut extra,mut finished,next == poses.len(),mut summary) }
     for p in finished {
         summary.observations += p.obs.len()
-        if p.obs.len() >= 3 { summary.tracks3 += 1 }
+        if p.obs.len() < 3 { continue }
+        summary.tracks3 += 1
+        for k in 1..p.obs.len() { count_local_step(mut local,p.obs[k-1].i,p.obs[k].i) }
     }
     summary.points += finished.len()
     let file = std.sys.AtomicFile.create(path,0o600)?
@@ -207,6 +309,7 @@ priv fn run_fusion(config: str, out: str) -> u8
         let .Some(pose) = fusion_pose(p.r,p.t) else { return 2 }
         poses.push(pose)
     }
+    let extra = RecoveryPool {}
     let visits = VisitPool {}
     let indexing = !input.index_cache.is_empty() || !input.index_images.is_empty()
     if input.detection_section is .Some(i) {
@@ -240,6 +343,7 @@ priv fn run_fusion(config: str, out: str) -> u8
     std.sys.Fs.create_dir_mode(out,0o700)?
     let limit = spatial.sfm.landmark_limit(rig.threshold_deg)
     let summary = FusionSummary {}
+    let local = if indexing { Vec.new<i64>() } else { Vec.filled(n,0i64) }
     let pending: Vec<RigPoint> = []
     let previous: Vec<RigView> = []
     let media = RigMedia { images:move input.index_images, masks:move input.index_masks }
@@ -271,6 +375,14 @@ priv fn run_fusion(config: str, out: str) -> u8
         if !fusion_valid(report,rig,previous) || !visit_views_match(visits,report.views,start) {
             std.sys.Stdio.eprintln("Invalid or incompatible section $i at frame ${start+1}.")
             return 2
+        }
+        if report.recovered_tail > 0 {
+            if report.recovered_tail > report.points.len() || report.recovered_tail > report.recovered { return 2 }
+            let keep = report.points.len()-report.recovered_tail
+            if input.include_recovered && !indexing {
+                offer_recovered(mut extra,report.points[keep..],start,transform,poses,sensors,limit,mut summary)
+            }
+            report.points.truncate(keep)
         }
         if indexing {
             if !dest.is_empty() { report.points.clear() }
@@ -307,7 +419,7 @@ priv fn run_fusion(config: str, out: str) -> u8
                 return 3
             }
             if i > 0 { summary.joins.push(join) }
-            if !retire_points("$out/points-$i.json",next,mut pending,mut visits,poses,sensors,limit,mut summary)? {
+            if !retire_points("$out/points-$i.json",next,mut pending,mut visits,poses,sensors,limit,mut local,mut summary,mut extra)? {
                 std.sys.Stdio.eprintln("A revisit image or mask could not be verified.")
                 return 2
             }
@@ -319,6 +431,9 @@ priv fn run_fusion(config: str, out: str) -> u8
             position += 1
         }
     }
-    if !indexing { std.sys.Fs.write_atomic("$out/summary.json",std.json.encode(summary))? }
+    if !indexing {
+        summary.local_floor = .Some(fusion_floor(local))
+        std.sys.Fs.write_atomic("$out/summary.json",std.json.encode(summary))?
+    }
     0
 }

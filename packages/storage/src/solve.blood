@@ -105,15 +105,27 @@ priv fn invoke(r: Solver, options: SolveOptions, spec: str, name: str) -> bool
 }
 
 @derive(std.Json)
+priv struct SolverRoute { sha256: str }
+
+@derive(std.Json)
 priv struct SolverReport {
-    slam_route: Option<std.json.Value> = .None
+    slam_route: Option<SolverRoute> = .None
     registered: u64, suspect_scale: bool, pair_window: u64, cache_enabled: bool
     backend: str, seed: u64, features_reused: u64, pairs_reused: u64
     lens_features_reused: u64, lens_pairs_reused: u64, cache_write_failures: u64
     revisit_pairs: u64 = 0, pairs: Vec<ArchivePair>
 }
 
-priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retry: bool) -> str
+// Preserve diagnostics from a discarded child separately from the saved model.
+priv fn discarded_route(path: str, request: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let header = section_header(path)?
+    let route = std.json.Cursor.new(header).field("slam_route")?
+    if route.field("sha256")?.as_str()? != digest(request) { return "" }
+    archive_json(route)?
+}
+
+priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retry: bool, discarded: Option<str>) -> str
     fails { std.json.Bad, Invalid } {
     let h = std.json.decode<SolverReport>(a.header)?
     require(a.count > 0 && h.registered == a.positions && !h.suspect_scale && h.pair_window == o.window &&
@@ -127,9 +139,15 @@ priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retr
     w.field("threads",o.threads)
     w.field("detector",o.detector)
     if o.force_revisits { w.field("loops",true) }
+    // Only the parent knows whether it launched an unguided retry.
+    // A missing receipt on the first solve cannot establish a fallback.
+    require(h.slam_route.is_some() == (!o.slam_route.is_empty() && discarded.is_none()),"Unexpected SLAM route receipt")?
     if !o.slam_route.is_empty() {
-        w.field("slam_route_sha256",digest(o.slam_route))
-        w.field("route_fallback",h.slam_route.is_none())
+        let key = digest(o.slam_route)
+        if h.slam_route is .Some(route) { require(route.sha256 == key,"SLAM route changed during solve")? }
+        w.field("slam_route_sha256",key)
+        w.field("route_fallback",discarded.is_some())
+        if discarded is .Some(proof) && !proof.is_empty() { w.field_raw("discarded_slam_route",proof)? }
     }
     if !o.slam_links.is_empty() { w.field("slam_links_sha256",digest(o.slam_links)) }
     if retry { w.field("roll_retry",true) }
@@ -157,7 +175,16 @@ priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retr
     w.finish()
 }
 
-priv fn solve(p: Project, s: Snapshot, o: SolveOptions) -> str
+// A walk may spend minutes checking images or tracking before a child starts.
+// Do not silently adopt a rebuild at the same path while that work runs.
+priv fn solver_hash(binary: str, expected: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let actual = file_hash(binary)?
+    require(expected.is_empty() || expected == actual,"Solver changed during reconstruction")?
+    move actual
+}
+
+priv fn solve(p: Project, s: Snapshot, o: SolveOptions, original: Option<std.sys.Stat> = .None,
+              expected_solver: str = "") -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env }
     fails { std.sys.IoError, std.json.Bad, Invalid } {
     let ids = capture_ids(s.capture)?
@@ -165,7 +192,7 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions) -> str
     check_options(o)?
     let root = p.root
     let binary = absolute(o.binary)?
-    let hash = file_hash(binary)?
+    let hash = solver_hash(binary,expected_solver)?
     let images = checked_images(root,s.capture,s.constraints,.Images)?
     let spec = solver_input(s,ids,o.detector,false,o.force_revisits)?
     let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
@@ -177,7 +204,10 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions) -> str
     let runner = Solver { root:root.clone(), work:work.clone(), images, binary:binary.clone(), budget }
     let retry = !invoke(runner,o,spec,"result")?
     let path = "$work/result/run.json"
+    let discarded: Option<str> = .None
     if retry && !o.slam_route.is_empty() {
+        // The retry is real even when the first report lacks usable diagnostics.
+        discarded = .Some(discarded_route(path,o.slam_route) ?? "")
         retry = !invoke(runner,o,spec,"unguided")?
         path = "$work/unguided/run.json"
     }
@@ -190,9 +220,17 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions) -> str
     let key = save_archive(root,path,ids)?
     let a = open_archive(root,key,ids)?
     compatible_report(a.header,spec)?
-    let lineage = solve_lineage(a,o,hash,budget > 0,retry)?
+    let bridges = omission_bridges(p,s,a.header)?
+    for i in 0..a.chunks.len() {
+        if bridges.pending == 0 { break }
+        let block = archive_block(root,a,i)?
+        for point in block { count_bridge_tracks(mut bridges,point) }
+    }
+    require(bridges.pending == 0,"Not enough measured tracks across an omission")?
+    let lineage = solve_lineage(a,o,hash,budget > 0,retry,discarded)?
     require(checked_images(root,s.capture,s.constraints,.Images)? == runner.images,"Image directory changed during solve")?
     require(file_hash(binary)? == hash,"Solver changed during reconstruction")?
+    check_video_stamp(s.capture,original)?
     let rev = next_revision(p,"rig",.Some(s.rev.id),s.rev.capture,s.rev.constraints)
     rev.solution = .Some(move key)
     append(p,rev,lineage)?
