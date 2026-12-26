@@ -26,39 +26,40 @@ photographs from a project or HTML export.
 ## Run the checks
 
 Follow the [build instructions](docs/workflows.md#build) for x86-64 Linux or Apple
-silicon macOS. Install Python 3.13 and FFmpeg with libx264 for the independent
-tests. On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
+silicon macOS. Install Python 3.13 for the independent tests.
+On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
 memory measurements. Run these commands from the repository root.
 
 ```sh
 python3.13 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
-sh tools/ci/verify.sh
+sh tools/ci/verify.sh --unit
 ```
 
 [CI](.github/workflows/checks.yml) checks public paths and local Markdown
-links on pull requests and merges to `main`. For a Markdown-only PR, run
-`python3 tools/ci/check_docs.py`. All other PRs and every merge to `main`
-run the full verification command above on Ubuntu. It builds in a temporary folder,
-leaves `bin/bsfm` untouched and uses Python for independent measurements.
-The tests generate a room and a video locally. No private capture, EPFL
-download or GPU is required.
+links on pull requests and pushes to `main`. Markdown-only changes skip builds.
+Other changes run the command above on Ubuntu. It checks the lock, runs Blood
+checks, tests and lint, builds a development CLI and runs Python unit tests.
 
-After Linux verification, changes beyond Markdown also build the
-[Windows x86-64 CLI](docs/workflows.md#windows-x86-64) and run
-`python benchmarks/ci_windows.py bin/bsfm.exe` with the same Python dependencies.
-This checks a generated room in a path with spaces and rejection of invalid
-calibration. The full harness uses Unix file locks. The Windows smoke test
-does not cover Studio or project storage.
+Changes to Studio, native adapters, platform bindings, package manifests,
+the lockfile or CI also build the [Windows CLI](docs/workflows.md#windows-x86-64)
+and the Apple silicon CLI, BloodSplat and Studio in parallel with Linux.
+Both platforms run `bsfm --devices` without requiring a GPU. The existing
+required check named `macOS arm64` reports the combined result of the selected jobs.
 
-Outside Markdown-only PRs, changes to Studio, native adapters, platform-specific
-Blood bindings, package manifests, the lockfile or CI also build
-`bsfm`, `bsplat` and `studio` on Apple silicon and run `bsfm --devices`.
-Dispatch the workflow manually to run all three
-jobs on any branch. The device probe does not require an available GPU.
-The required `macOS arm64` check also reports Linux failures from an Ubuntu
-runner so a skipped Apple build cannot hide a failed verification.
+### Optional reconstruction checks
+
+In **Checks → Run workflow**, select **Run generated room and video reconstructions**
+to include the Linux integration suite and Windows room test. Automatic checks
+on all platforms skip reconstruction. The separate [macOS alpha workflow](docs/releases.md)
+runs only on manual dispatch.
+
+For the full local suite on Linux or macOS, install FFmpeg with libx264 and
+run `sh tools/ci/verify.sh`. It builds a release binary in a temporary directory
+and generates a room and video without downloading a dataset. On Windows, run
+`python benchmarks/ci_windows.py bin/bsfm.exe` with the Python dependencies above
+to check room geometry in a path with spaces and rejection of invalid calibration.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry

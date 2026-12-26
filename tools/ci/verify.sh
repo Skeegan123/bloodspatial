@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from any directory with Blood, Python dependencies and FFmpeg on PATH.
+# Use --unit to skip the generated room and video integration tests.
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -11,7 +11,7 @@ case "$version" in
 esac
 python3 --version
 python3 -c 'import numpy, PIL, scipy'
-if ! ffmpeg -hide_banner -encoders | grep -F ' libx264 ' >/dev/null; then
+if [ "${1:-}" != --unit ] && ! ffmpeg -hide_banner -encoders | grep -F ' libx264 ' >/dev/null; then
     echo 'The generated video tests require FFmpeg with libx264.' >&2
     exit 1
 fi
@@ -35,11 +35,19 @@ blood --frozen pkg fetch
 blood --db "$work/store" check
 blood --db "$work/store" --frozen test
 blood --db "$work/store" --frozen lint
+export PYTHONDONTWRITEBYTECODE=1
+if [ "${1:-}" = --unit ]; then
+    blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
+    cmp "$work/package.lock" package.lock
+    # NativeWalk skips when BSFM_BINARY is empty, even with a local bin/bsfm.
+    BSFM_BINARY='' python3 -m unittest discover -s benchmarks
+    exit 0
+fi
+
+# Build and test the release, even if the caller normally tests another binary.
 blood --db "$work/store" --frozen build --release --opt 3 --lto full bsfm.main -o "$work/bsfm"
 cmp "$work/package.lock" package.lock
-
-# Use the release just built, even if the caller normally tests another binary.
-BSFM_BINARY="$work/bsfm" PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/ci_smoke.py
+BSFM_BINARY="$work/bsfm" python3 benchmarks/ci_smoke.py
 
 # Release packaging can retain a tested binary in a new directory.
 if [ "$#" -eq 1 ]; then
