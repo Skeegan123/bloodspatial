@@ -7,6 +7,7 @@ priv struct PreviewLens { channel: Channel, rays: Vec<spatial.geometry.Ray> }
 priv struct PreviewPair { image: SlamImage, rays: Vec<spatial.geometry.Ray>, split: u64 }
 
 priv struct PreviewMap {
+    tables: spatial.vision.DescriptorTables = spatial.vision.descriptor_tables()
     revisits: RevisitCapture = RevisitCapture {}
     turn: Option<spatial.geometry.M3> = .None
     flow: FrameFlow = FrameFlow {}, temporal: bool = false
@@ -15,12 +16,8 @@ priv struct PreviewMap {
     sensors: Vec<spatial.camera.Sensor>, backend: u32, stats: MatchStats = MatchStats {}
 }
 
-priv fn preview_features(gray: [u8]) -> spatial.vision.Features {
-    spatial.vision.extract_prefix(gray,PREVIEW_SIDE,PREVIEW_SIDE,[],640)
-}
-
-priv fn preview_lens(sensor: spatial.camera.Sensor, gray: [u8]) -> PreviewLens {
-    preview_detected(sensor,preview_features(gray))
+priv fn preview_lens(tables: spatial.vision.DescriptorTables, sensor: spatial.camera.Sensor, gray: [u8]) -> PreviewLens {
+    preview_detected(sensor,tables.extract_prefix(gray,PREVIEW_SIDE,PREVIEW_SIDE,[],640))
 }
 
 priv fn preview_detected(sensor: spatial.camera.Sensor, move features: spatial.vision.Features) -> PreviewLens {
@@ -45,17 +42,19 @@ priv fn preview_pair(i: u64, move front: PreviewLens, move rear: PreviewLens) ->
 }
 
 priv fn preview_extract(tracking: PreviewMap, i: u64, a: [u8], b: [u8]) -> PreviewPair {
-    preview_pair(i,preview_lens(tracking.sensors[0],a),preview_lens(tracking.sensors[1],b))
+    preview_pair(i,preview_lens(tracking.tables,tracking.sensors[0],a),preview_lens(tracking.tables,tracking.sensors[1],b))
 }
 
-priv fn preview_image(mut tracking: PreviewMap, mut plan: Selection, frame: u64, move lenses: Vec<std.json.Value>,
+priv fn preview_image(mut tracking: PreviewMap, mut plan: Selection, frame: u64, move lenses: Vec<spatial.storage.LensSample>,
                       move pair: PreviewPair, move pending: Option<PendingFlow>)
     needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid } {
     let i = plan.views.len()
     let current = move pair.image
     let rays = move pair.rays
     let split = pair.split
-    let adjacent = if tracking.previous is .Some(last) {
+    // Dense selection needs an adjacent turn even if the last image was
+    // not a map key. Temporal selection measures turns on its own grid.
+    let adjacent = if !tracking.temporal && tracking.previous is .Some(last) {
         slam_match(last.image,current,tracking.backend,mut tracking.stats,false)
     } else { spatial.sfm.RigPair { a:0,b:0,links:[] } }
     let step = preview_advance(mut tracking,mut current,mut rays,mut split,adjacent,plan,move pending)?
@@ -132,7 +131,9 @@ priv fn preview_image(mut tracking: PreviewMap, mut plan: Selection, frame: u64,
             }
         }
     }
-    tracking.previous = .Some(PreviewPair { image:move current,rays:move rays,split })
+    if !tracking.temporal {
+        tracking.previous = .Some(PreviewPair { image:move current,rays:move rays,split })
+    }
     plan.views.push(move view)
 }
 
@@ -161,7 +162,7 @@ priv fn preview_ready(work: str, n: u64, side: u64) -> bool
 }
 
 priv fn track_prefix(mut tracking: PreviewMap, mut plan: Selection, work: str, ids: [u64],
-                     mut lenses: Vec<Vec<std.json.Value>>, begin: u64, end: u64)
+                     mut lenses: Vec<Vec<spatial.storage.LensSample>>, begin: u64, end: u64)
     needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     let start = std.perf.now_ns()
     let length = plan.side*plan.side
@@ -183,14 +184,13 @@ priv fn track_prefix(mut tracking: PreviewMap, mut plan: Selection, work: str, i
 priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording,
                      opts: X5Options, flag: str, ids: [u64], dir: str, seek: bool, stage: str, specs: [SensorSpec]) -> bool
     needs { std.sys.Clock, PersonVision, std.sys.Env, std.sys.Fs, std.sys.Process, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    fails { std.sys.IoError, spatial.storage.Invalid } {
     let work = spatial.storage.scratch_dir(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
     let first = plan.views.len()
     let read = 0u64
     let sent = 0u64
-    let samples = spatial.storage.exposure_data(rec,ids)?
-    let lenses = std.json.decode<Vec<Vec<std.json.Value>>>(samples.lenses)?
+    let lenses = spatial.storage.exposure_rows(rec,ids)?
     let batch = PreviewBatch { job:MaskJob { dir:stage.clone(),mode:opts.mode.clone(),side:opts.size,padding:opts.padding },
                                sensors:[s.clone() for s in specs] }
     let start = std.perf.now_ns()
@@ -259,7 +259,8 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
     true
 }
 
-priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: str) -> Selection
+priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: str,
+                         motion: Option<spatial.adjust.Motion>) -> (Selection,Option<ReturnWork>)
     needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, BackendSetup, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad, spatial.x5.Invalid } {
     let start = std.perf.now_ns()
@@ -288,7 +289,7 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
     let scratch = tracking.revisits.dir.clone()
     errdefer { if !scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(scratch) } }
     if tracking.temporal || plan.spool || plan.start > 0 {
-        temporal_preview(mut tracking,mut plan,rec,run,recipe,flag,stage)?
+        temporal_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)?
     } else {
         plan.single_decode = !run.report.preview_only && opts.reuse.is_empty()
         if !opts.reuse.is_empty() { plan.decode_fallback = "reuse preparation" }
@@ -346,13 +347,21 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
     if plan.submaps.len() > 1 { plan.tracking = "independent submaps" }
     else if plan.continuous { plan.tracking = "continuous after bootstrap" }
     else if plan.poses > 0 { plan.tracking = "interrupted" }
+    let pending: Option<ReturnWork> = .None
     if run.report.revisits {
-        // Selection and every direct image observation are final. Only a
-        // supported correction can change the metric poses used by route_for.
-        revisit_finish(run,tracking,mut plan)?
-        if !scratch.is_empty() { std.sys.Fs.remove_tree(scratch)? }
+        let work = ReturnWork { cap:move tracking.revisits,sensors:move tracking.sensors,
+                                backend,requested:o.backend.clone() }
+        // Only full-resolution prefetch completed with masks is independent
+        // of the corrected route. An early section solve needs that route.
+        if plan.mask_batches > 0 && plan.prefetch.is_some() && !work.cap.dir.is_empty() {
+            pending = .Some(move work)
+        } else {
+            let solution = revisit_solution(work,plan)?
+            revisit_finish(run.dest,work.requested,mut plan,move solution)?
+            if !scratch.is_empty() { std.sys.Fs.remove_tree(scratch)? }
+        }
         plan.preview_s = seconds(start)
     }
     plan.status = if run.report.preview_only { "preview only" } else { "selected" }
-    move plan
+    (move plan,move pending)
 }

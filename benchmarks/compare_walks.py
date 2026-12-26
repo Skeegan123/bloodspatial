@@ -112,6 +112,7 @@ def agreement(models, reference, step):
     for name, model in models.items():
         x, rotations = pose_arrays(model, frames)
         q, s, t = fit(x[fit_rows], y[fit_rows])
+        scale = float(s)
         errors = np.linalg.norm((s*(x @ q)+t-y)[~fit_rows], axis=1) * (100/span)
         delta = (rotations @ q - target)[~fit_rows]
         angle = np.degrees(2*np.arcsin(np.clip(np.linalg.norm(delta, axis=(1, 2))/np.sqrt(8), 0, 1)))
@@ -120,6 +121,7 @@ def agreement(models, reference, step):
         after = np.linalg.norm(s*(x[quarter:] @ q)+t-y[quarter:], axis=1) * (100/span)
         peak = int(np.argmax(after))
         result[name] = dict(registered=len(model), eligible_registered=len(eligible.intersection(model)),
+                            scale_to_reference=scale,
                             missing=len(eligible.difference(model)),
                             center_rms_percent=float(np.sqrt(np.mean(errors**2))),
                             center_median_percent=float(np.median(errors)),
