@@ -18,7 +18,13 @@ out=${1:-bin/bpack}
 mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.bpack.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-blood build --release --opt 3 viewer --target wasm32-unknown-unknown --emit cdylib -o "$work/viewer.wasm"
+(
+    # Keep the native build on its original compiler.
+    if [ -n "${WASM_CC:-}" ]; then
+        export BLOOD_CC="$WASM_CC"
+    fi
+    blood build --release --opt 3 viewer --target wasm32-unknown-unknown --emit cdylib -o "$work/viewer.wasm"
+)
 od -An -v -tx1 "$work/viewer.wasm" > "$work/bytes"
 sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g' "$work/bytes" > "$work/viewer.inc"
 mv "$work/viewer.inc" apps/pack/native/viewer.inc

@@ -34,8 +34,10 @@ Python environment, FFmpeg, datasets, models or recordings.
 ## Local rehearsal
 
 Run from a clean Git checkout on Apple silicon with Xcode Command Line
-Tools, a WebAssembly linker (a Rust installation supplies one), and the
+Tools, [a WebAssembly compiler and linker](../apps/pack/README.md#build), and the
 [Python and FFmpeg test prerequisites](../CONTRIBUTING.md#run-the-checks).
+If your default Clang lacks `wasm32`, export `WASM_CC` with the path to a
+compatible Clang before running the package script.
 The bootstrap unpacks Blood and its license notices into a new folder.
 
 ```sh
