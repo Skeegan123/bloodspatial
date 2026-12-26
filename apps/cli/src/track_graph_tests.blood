@@ -250,3 +250,82 @@ test "Graph recovery bounds scratch, rebuilds a damaged lens and rechecks edited
         assert spatial.vision.encode_features(rebuilt[0]) == encoded && std.sys.Fs.stat("scratch/$key.bin")?.len == 3
     }
 }
+
+test "ordered extensions honor earlier claims, new anchors and changes to the same track" {
+    provide { std.tasks.PoolTasks } {
+        let id = spatial.geometry.identity()
+        let sensor = spatial.camera.Sensor {width:256,height:256,
+            lens:.Equidistant {f:100.0,cx:128.0,cy:128.0,max_angle:std.f64.PI/2.0},
+            sensor_from_rig:spatial.geometry.Pose {r:id,t:spatial.geometry.v(0.0,0.0,0.0)}}
+        let poses = [spatial.geometry.Pose {r:id,t:spatial.geometry.v(0.45-0.3*(i%6).to_f64(),0.0,0.0)}
+                     for i in 0..68u64]
+        let xyz = spatial.geometry.v(0.0,0.0,3.0)
+        let p = RigPoint {xyz:coords(xyz),rgb:[42,43,44],obs:[]}
+        let edges: Vec<Extension> = []
+        for i in 0..6u64 {
+            let .Some(q) = sensor.project(poses[i].apply(xyz)) else { assert false; return }
+            if i < 2 {
+                p.obs.push(RigSample {i,feature:0,sensor:0,x:q.x,y:q.y,u:q.x,v:q.y,error_deg:0.0})
+            } else {
+                edges.push(Extension {anchor:0,target:i<<32,x:q.x,y:q.y})
+            }
+        }
+        // Two additions target the same original owner. A third is anchored
+        // only by the second. An out-of-order commit would drop one of them.
+        edges[2].anchor = edges[1].target
+        edges.push(edges[0])
+        let conflict = edges[0]
+        conflict.target += 1
+        // This initially fails the angular test. After the first edge
+        // commits it must instead be counted as a same-frame conflict.
+        conflict.x = 4.0
+        edges.push(conflict)
+        edges.push(Extension {anchor:1,target:3<<32,x:0.0,y:0.0})
+        edges.push(Extension {anchor:0,target:(3u64<<32)+1,x:256.0,y:0.0})
+        let owners = Map.new<u64,u64>()
+        owners.insert(0,0)
+        let counts: Vec<Vec<u64>> = [[2u64] for _ in poses]
+        // Two visits to the same pose give rays about 0.4 degrees apart.
+        // Each fits the original track alone. No joint fit can keep both
+        // within the 0.15 degree bound, so only the first may claim a ray.
+        let above = edges[0]
+        above.y += 0.35
+        let below = edges[0]
+        below.y -= 0.35
+        below.target = 8u64<<32
+        let first = fit_extension(above,p,counts,poses,[sensor.clone()],0.2,0.4)
+        let .Added {point} = move first else { assert false; return }
+        let other = fit_extension(below,p,counts,poses,[sensor.clone()],0.2,0.4)
+        let .Added {point:alone} = move other else { assert false; return }
+        assert alone.obs.len() == 3
+        let pair = owners.clone()
+        let trial: Vec<RigPoint> = [p.clone()]
+        let used: Vec<bool> = [false]
+        let both = apply_extensions([above,below],counts,poses,[sensor.clone()],0.2,mut pair,mut trial,mut used)
+        assert both.accepted == 1 && both.rejected == 1 && pair.contains(above.target) && !pair.contains(below.target)
+        assert trial[0].xyz == point.xyz && trial[0].obs.len() == 3 && trial[0].obs[2].y == above.y
+
+        let held: Vec<RigPoint> = [move p]
+        let linked: Vec<bool> = [false]
+        let stats = apply_extensions(edges,counts,poses,[sensor.clone()],0.2,mut owners,mut held,mut linked)
+        assert stats.candidates == 8 && stats.accepted == 4 && stats.claimed == 1 && stats.conflicts == 1
+        assert stats.missing == 1 && stats.invalid == 1 && stats.rejected == 0
+        assert linked[0] && held[0].rgb == [42,43,44] && held[0].obs.len() == 6
+        for i in 0..6u64 { assert held[0].obs[i].i == i && held[0].obs[i].error_deg < 1e-9 }
+
+        // Reach a long track, cross a batch boundary, then use an anchor
+        // introduced by the preceding batch. Even delayed fits must see it.
+        edges.clear()
+        for i in 6..68u64 {
+            let .Some(q) = sensor.project(poses[i].apply(xyz)) else { assert false; return }
+            edges.push(Extension {anchor:(i-1)<<32,target:i<<32,x:q.x,y:q.y})
+            if i == 65 {
+                for _ in 0..2048u64 { edges.push(edges[0]) }
+            }
+        }
+        let more = apply_extensions(edges,counts,poses,[sensor],0.2,mut owners,mut held,mut linked)
+        assert more.accepted == 62 && more.claimed == 2048 && more.candidates == more.claimed+more.accepted
+        assert held[0].obs.len() == 68
+        for i in 2..68u64 { assert owners.lookup(i<<32) == .Some(0) && held[0].obs[i].i == i }
+    }
+}

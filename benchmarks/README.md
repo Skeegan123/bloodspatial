@@ -66,6 +66,28 @@ native test cases report that they were skipped. The [video selection check](../
 uses FFmpeg with libx264 to encode two synthetic lens streams. It skips when
 that encoder is unavailable.
 
+### Ordered track extensions
+
+Use matching release builds on macOS or Linux. This replay needs Pillow and
+about 100 MiB of temporary space. Linux also needs GNU time. It builds two
+overlapping sections of a 240-position walk. Each of 16,384 three-view
+landmarks gains ten observations on the return trip. Every new observation
+after the first uses the previous addition as its anchor.
+
+~~~sh
+python3 benchmarks/check_extensions.py --baseline "$BASELINE" --binary "$CANDIDATE" --threads 8 --repeat 5
+~~~
+
+The script checks a single-worker reference against known coordinates and
+measurement IDs. It alternates the two builds and compares every output file
+with that reference. Each row measures one native fusion process from launch
+to exit, excluding input generation and scoring. The graph search and image
+patch checks need separate timing on real recordings. Use the same section
+solutions, detector rows and settings. Count graph time once inside return
+processing, then check the saved camera poses and landmark chunks.
+
+### X5 preparation
+
 To measure X5 preparation separately, use a fresh destination for each run.
 This example uses VideoToolbox and Apple Vision on macOS.
 

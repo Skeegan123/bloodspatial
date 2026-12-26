@@ -42,51 +42,81 @@ priv fn track_blocks(t: TrackSet, poses: [spatial.geometry.Pose]) -> TrackBlocks
     move result
 }
 
-// One vote per source. Its two closest vocabulary cells compete for a
-// unique winner. Local neighbors never count as evidence of a return.
-priv fn track_votes(features: [f32], b: TrackBlocks) -> Vec<Map<u64,f64>>
+priv fn track_bucket(k: u64, probes: [u64], features: [f32], b: TrackBlocks, labels: [TrackWord])
+    -> Option<Vec<TrackWinner>> needs { blas.cblas.Sys } {
+    let members: Vec<u64> = []
+    for i in probes { if labels[i].first == k { members.push(i) } }
+    if members.is_empty() { return .Some([]) }
+    if members.len() > 512 {
+        // Match the reference gallery's floating stride and fixed endpoints.
+        let step = (members.len()-1).to_f64()/511.0
+        let selected = [members[(i.to_f64()*step).floor().to_u64()] for i in 0..511u64]
+        selected.push(members[members.len()-1])
+        members = move selected
+    }
+    let target = track_gather(features,members)
+    let rows = Vec.with_capacity<TrackWinner>(probes.len())
+    let j = 0u64
+    while j < probes.len() {
+        let end = std.num.min(j+1024,probes.len())
+        let source = track_gather(features,probes[j..end])
+        let scores = Vec.filled((end-j)*members.len(),0.0f32)
+        if !track_scores(source,target,mut scores) { return .None }
+        for i in j..end {
+            let id = probes[i]
+            let block = b.block[id]
+            let hit = TrackWinner {}
+            for m in 0..members.len() {
+                let other = members[m]
+                if track_gap(block,b.block[other]) > 3 {
+                    track_score(mut hit,other,scores[(i-j)*members.len()+m])
+                }
+            }
+            rows.push(hit)
+        }
+        j = end
+    }
+    .Some(move rows)
+}
+
+// A descriptor is a probe in its two closest cells, but a gallery
+// member only in the first. Local neighbors cannot vote for a return.
+priv fn track_winners(features: [f32], b: TrackBlocks, labels: [TrackWord], count: u64) -> Vec<TrackWinner>
     needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
-    let labels = track_words(features)?
-    let buckets: Vec<Vec<u64>> = [[] for _ in 0..4096u64]
-    for i in 0..labels.len() {
+    let buckets: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for i in 0..labels.len {
         buckets[labels[i].first].push(i)
         buckets[labels[i].second].push(i)
     }
-    let results = Vec.filled(labels.len(),TrackWinner {})
-    for k in 0..buckets.len() {
-        let probes = buckets[k]
-        let members: Vec<u64> = []
-        for i in probes { if labels[i].first == k { members.push(i) } }
-        if members.is_empty() { continue }
-        if members.len() > 512 {
-            // Match the reference gallery's floating stride and fixed endpoints.
-            let step = (members.len()-1).to_f64()/511.0
-            let selected = [members[(i.to_f64()*step).floor().to_u64()] for i in 0..511u64]
-            selected.push(members[members.len()-1])
-            members = move selected
+    let results = Vec.filled(labels.len,TrackWinner {})
+    // A probe votes in two buckets. Resolve the two best within each
+    // independently, then merge in the original bucket order. Score ties
+    // keep earlier indices. Bound temporary results to a batch of buckets.
+    let first = 0u64
+    while first < buckets.len() {
+        let ids = [i for i in first..std.num.min(first+128,buckets.len())]
+        let batches = std.tasks.par_map_dynamic(ids,1) { k =>
+            track_bucket(k,buckets[k],features,b,labels)
         }
-        let target = track_gather(features,members)
-        let j = 0u64
-        while j < probes.len() {
-            let end = std.num.min(j+1024,probes.len())
-            let source = track_gather(features,probes[j..end])
-            let scores = Vec.filled((end-j)*members.len(),0.0f32)
-            require(track_scores(source,target,mut scores),"Invalid visual index dimensions")?
-            for i in j..end {
+        for batch in move batches {
+            let .Some(rows) = move batch else { fail Invalid { message:"Invalid visual index dimensions" } }
+            let probes = buckets[first]
+            for i in 0..rows.len() {
+                let hit = rows[i]
                 let id = probes[i]
-                let block = b.block[id]
-                let hit = results[id]
-                for m in 0..members.len() {
-                    let other = members[m]
-                    if track_gap(block,b.block[other]) > 3 {
-                        track_score(mut hit,other,scores[(i-j)*members.len()+m])
-                    }
-                }
-                results[id] = hit
+                track_score(mut results[id],hit.index,hit.best)
+                track_score(mut results[id],hit.runner,hit.next)
             }
-            j = end
+            first += 1
         }
     }
+    move results
+}
+
+priv fn track_votes(features: [f32], b: TrackBlocks) -> Vec<Map<u64,f64>>
+    needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
+    let labels = track_words(features)?
+    let results = track_winners(features,b,labels,track_word_count(labels.len()))?
     let votes = [Map.new<u64,f64>() for _ in 0..b.sizes.len()]
     for i in 0..results.len() {
         let hit = results[i]

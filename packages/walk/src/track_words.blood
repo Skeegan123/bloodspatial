@@ -60,20 +60,41 @@ priv fn track_score(mut hit: TrackWinner, index: u64, score: f32) {
 @derive(Copy)
 priv struct TrackWord { first: u64, second: u64 }
 
+// These finite scores come from normalized byte descriptors. Only scan
+// blocks that can beat the runner-up. Ties keep the earlier index.
+priv fn track_word_vote(row: [f32]) -> TrackWord {
+    let hit = TrackWinner {}
+    let j = 0u64
+    while j+16 <= row.len() {
+        if track_group_max(row,j) > hit.next {
+            for t in j..j+16 { track_score(mut hit,t,row[t]) }
+        }
+        j += 16
+    }
+    while j < row.len() { track_score(mut hit,j,row[j]); j += 1 }
+    TrackWord {first:hit.index,second:hit.runner}
+}
+
 priv fn track_labels(rows: [f32], centers: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
     let n = rows.len()/128
     let k = centers.len()/128
-    let starts = [i*2048 for i in 0..((n+2047)/2048)]
-    let chunks = std.tasks.par_map_dynamic(starts,1) { first =>
-        let count = std.num.min(n-first,2048u64)
-        let scores = Vec.filled(k*count,0.0f32)
-        let votes = Vec.with_capacity<TrackWord>(count)
-        if track_scores(rows[first*128..(first+count)*128],centers,mut scores) {
-            for i in 0..count {
-                let hit = TrackWinner {}
-                for j in 0..k { track_score(mut hit,j,scores[i*k+j]) }
-                votes.push(TrackWord {first:hit.index,second:hit.runner})
-            }
+    if n == 0 { return [] }
+    require(k >= 2 && k <= 4096,"Invalid visual vocabulary dimensions")?
+    // Keep the original 2,048-row SGEMM shapes, including the last short
+    // block. Reuse each score buffer and cap all active buffers at 128 MiB.
+    let blocks = (n+2047)/2048
+    let lanes = std.num.min(blocks,std.num.min(std.tasks.Tasks.width(),16384/k))
+    let jobs = [i for i in 0..lanes]
+    let chunks = std.tasks.par_map(jobs) { lane =>
+        let begin = lane*blocks/lanes
+        let end = (lane+1)*blocks/lanes
+        let scores = Vec.filled(k*std.num.min(n,2048u64),0.0f32)
+        let votes = Vec.with_capacity<TrackWord>(std.num.min(n,end*2048)-begin*2048)
+        for block in begin..end {
+            let first = block*2048
+            let count = std.num.min(n-first,2048u64)
+            if !track_scores(rows[first*128..(first+count)*128],centers,mut scores) { break }
+            for i in 0..count { votes.push(track_word_vote(scores[i*k..(i+1)*k])) }
         }
         move votes
     }
@@ -83,9 +104,11 @@ priv fn track_labels(rows: [f32], centers: [f32]) -> Vec<TrackWord> needs {std.t
     move labels
 }
 
+priv fn track_word_count(n: u64) -> u64 { std.num.clamp(n/256,2u64,4096u64) }
+
 priv fn track_words(features: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
     let n = features.len()/128
-    let k = std.num.clamp(n/256,2u64,4096u64)
+    let k = track_word_count(n)
     let centers = {
         let ids = track_sample_ids(n,std.num.min(n,k*16))
         let sample = track_gather(features,ids)
