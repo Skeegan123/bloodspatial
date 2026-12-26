@@ -1,0 +1,178 @@
+namespace bsfm
+
+test "prefetched colors reproduce both lens channels and miss after media or calibration changes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("cache")?
+        std.sys.Fs.create_dir("images")?
+        std.sys.Fs.create_dir("masks")?
+        let spec = SensorSpec { model:"equidistant",f:180.0,cx:96.0,cy:96.0,max_angle_deg:75.0 }
+        let .Some(sensor) = rig_camera(spec,192,192) else { assert false; return }
+        let sensors = [sensor.clone(),sensor.clone()]
+        let frame = Capture { name:"a",images:["first.png","last.png"],masks:["a.png","b.png"] }
+        let rig = RigInput { width:192,height:192,sensors:[spec.clone(),spec.clone()],frames:[frame.clone()] }
+        let domain = rig_domain(192,192,true,false,rig.sensors)
+        let media = RigMedia { images:"images",masks:"masks" }
+        let im = image.Image { w:192,h:192,pixels:Vec.filled(192*192*4,255u8) }
+        let white = image.png_encode(im)?
+        let rng = std.rand.seeded(47)
+        for j in 0..2u64 {
+            for i in 0..192*192u64 {
+                for c in 0..3u64 { im.pixels[4*i+c] = rng.below(256).to_u8() }
+            }
+            std.sys.Fs.write("images/${frame.images[j]}",image.png_encode(im)?)?
+            std.sys.Fs.write("masks/${frame.masks[j]}",white)?
+        }
+        let .Ok(images) = load_frame(rig,media,"",0,0) else { assert false; return }
+        let fresh = frame_features(sensors,images,false,true,"",domain)
+        let .Ok(prefetch) = prefetch_frame(rig,media,sensors,0,"cache",domain,true) else { assert false; return }
+        assert prefetch.failures == 0 && prefetch.written <= 2*PREFETCH_LENS
+        let .Some(hit) = cached_colors(rig,media,0,domain,sensors,"cache") else { assert false; return }
+        assert fresh.key == hit.key && fresh.checksum == hit.checksum && fresh.counts == hit.counts
+        assert hit.lens_keys == prefetch.keys && hit.hits == 2 && hit.written == 0
+        for j in 0..2u64 {
+            assert hit.counts[j] > 0 && hit.channels[j].indices == fresh.channels[j].indices
+            assert spatial.vision.encode_features(hit.channels[j].features) ==
+                   spatial.vision.encode_features(fresh.channels[j].features)
+        }
+        for i in 0..fresh.obs.len() {
+            let a = fresh.obs[i]
+            let b = hit.obs[i]
+            assert a.feature == b.feature && a.sensor == b.sensor && a.rgb == b.rgb
+            assert a.pixel.x == b.pixel.x && a.pixel.y == b.pixel.y
+            assert fresh.bearings[i].direction.sub(hit.bearings[i].direction).norm() == 0.0
+        }
+        assert cached_colors(rig,media,0,"changed",sensors,"cache").is_none()
+        let mask = image.png_encode(im)?
+        for name in ["masks/a.png","masks/b.png","images/first.png","images/last.png"] {
+            let old = std.sys.Fs.read(name)?
+            std.sys.Fs.write(name,if name.starts_with("masks/") { mask } else { white })?
+            assert cached_colors(rig,media,0,domain,sensors,"cache").is_none()
+            std.sys.Fs.write(name,old)?
+        }
+        let key = color_key(domain,frame)
+        let .Some(record) = read_payload("cache/$key.rgb",key,COLOR_MAX) else { assert false; return }
+        let n = record.len()
+        let expected = COLOR_HEADER+3*(prefetch.features[0].pixels.len()+prefetch.features[1].pixels.len())
+        assert n == expected && n+32 == prefetch.color_bytes && !prefetch.color_write_failed
+        for fault in 0..4u64 {
+            let bad = record.clone()
+            if fault == 0 { bad.truncate(n-1) }
+            if fault == 1 { bad.push(0) }
+            if fault == 2 { std.bytes.store_u32_le_slice(mut bad,200,12301) }
+            if fault == 3 { bad[136] = 255 }
+            assert write_payload("cache/$key.rgb",key,move bad)
+            assert cached_colors(rig,media,0,domain,sensors,"cache").is_none()
+        }
+        assert write_payload("cache/$key.rgb",key,move record)
+        std.sys.Fs.remove("cache/${prefetch.keys[1]}.bin")?
+        assert cached_colors(rig,media,0,domain,sensors,"cache").is_none()
+        let fallback = frame_features(sensors,images,false,true,"cache",domain)
+        assert fallback.hits == 1 && fallback.key == fresh.key && fallback.checksum == fresh.checksum
+        // A color-only refusal must not disable descriptor or rank writes.
+        std.sys.Fs.remove("cache/$key.rgb")?
+        std.sys.Fs.create_dir("cache/$key.rgb")?
+        std.sys.Fs.write("cache/$key.rgb/locked",b"keep")?
+        let .Ok(blocked) = prefetch_frame(rig,media,sensors,0,"cache",domain,true) else { assert false; return }
+        assert blocked.failures == 0 && blocked.color_write_failed && blocked.color_bytes == 0
+        assert blocked.written == 0 && !cached_colors(rig,media,0,domain,sensors,"cache").is_some()
+        std.sys.Fs.remove("cache/${prefetch.keys[0]}.bin")?
+        let .Ok(next) = prefetch_frame(rig,media,sensors,0,"cache",domain,false) else { assert false; return }
+        assert next.failures == 0 && !next.color_write_failed && next.written > 0 && next.color_bytes == 0
+        assert read_entry("cache",prefetch.keys[0],PREFETCH_LENS).is_some()
+    }
+}
+
+test "prefetched colors follow original detector rows across a rejected ray" {
+    let spec = SensorSpec { model:"equidistant",f:32.0,cx:32.0,cy:32.0,max_angle_deg:35.0 }
+    let .Some(sensor) = rig_camera(spec,64,64) else { assert false; return }
+    let channel = roll_lens(0)?
+    let f = move channel.features
+    f.pixels[1] = spatial.geometry.Pixel {x:32.0,y:32.0}
+    let rays = Vec.new<spatial.geometry.Ray>()
+    let detections = Vec.new<Detection>()
+    let c = calibrated_features(sensor,move f,0,[i.to_u8() for i in 0..24u64],true,mut rays,mut detections)
+    assert c.indices[0] == std.u64.MAX && c.indices[1] == 0 && rays.len() == 1
+    assert detections.len() == 1 && detections[0].rgb == [3u8,4,5]
+}
+
+test "prefetched colors yield their space before the next descriptor batch" {
+    provide { std.sys.MemFs } {
+        let key = spatial.storage.digest("sample")
+        std.sys.Fs.create_dir("cache")?
+        assert write_payload("cache/$key.rgb",key,Vec.filled(296,1u8))
+        assert write_entry("cache",key,[])
+        let state = PrefetchWindow { cache:"cache",domain:"domain",media:RigMedia {images:"",masks:""},sensors:[],backend:0 }
+        let limit = PREFETCH_SCRATCH-PREFETCH_RANKS
+        let report = PrefetchReport { feature_bytes:limit-2*PREFETCH_LENS+328,color_bytes:328 }
+        assert reserve_features(mut state,mut report,1,1)?
+        assert !state.skip_colors && report.color_bytes == 328 && std.sys.Fs.exists("cache/$key.rgb")?
+        report.link_bytes = PREFETCH_RANKS-4*PREFETCH_LINKS
+        assert reserve_features(mut state,mut report,1,1)?
+        assert state.skip_colors && report.feature_bytes == limit-2*PREFETCH_LENS && report.color_bytes == 0
+        assert report.color_reclaimed_bytes == 328
+        assert !std.sys.Fs.exists("cache/$key.rgb")? && read_entry("cache",key,0).is_some()
+        assert !reserve_features(mut state,mut report,2,1)?
+    }
+}
+
+test "a full measurement cache reclaims color samples before trimming links" {
+    provide { std.sys.MemFs } {
+        let key = spatial.storage.digest("sample")
+        std.sys.Fs.make_dir_all("trial/cache")?
+        assert write_payload("trial/cache/$key.rgb",key,Vec.filled(296,1u8))
+        assert write_entry("trial/cache",key,[])
+        let h = History {measurements:"trial",measurement_bytes:PREFETCH_SCRATCH-10,color_bytes:328}
+        assert charge_measurements(mut h,10)? == 0 && std.sys.Fs.exists("trial/cache/$key.rgb")?
+        assert charge_measurements(mut h,1)? == 328
+        assert h.color_bytes == 0 && h.measurement_bytes == PREFETCH_SCRATCH-327
+        assert !std.sys.Fs.exists("trial/cache/$key.rgb")? && read_entry("trial/cache",key,0).is_some()
+        assert charge_measurements(mut h,328)? == 0 && h.measurement_bytes == 32
+    }
+}
+
+// The middle exposure has no prefetch entry. The two cached results
+// must keep their frame IDs, descriptor identities and pair ordering.
+// Three unrelated textures cannot support a reconstruction.
+test "prefetched colors and an inserted frame match a cold 1024 rig batch" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, NativeMatcher } {
+        for dir in ["masks","images","cache"] { std.sys.Fs.create_dir(dir)? }
+        let spec = SensorSpec { model:"equidistant",f:490.0,cx:512.0,cy:512.0,max_angle_deg:90.0 }
+        let rig = RigInput {width:1024,height:1024,sensors:[spec.clone(),spec.clone()],frames:[],
+                             adaptive:.Some(true),revisits:false}
+        let im = image.Image { w:1024,h:1024,pixels:Vec.filled(1024*1024*4,255u8) }
+        let rng = std.rand.seeded(123)
+        std.sys.Fs.write("masks/pass.png",image.png_encode(im)?)?
+        for i in 0..3u64 {
+            let frame = Capture {name:"f$i",images:["a$i.png","b$i.png"],masks:["pass.png","pass.png"]}
+            for file in frame.images {
+                for y in 470..554u64 {
+                    for x in 470..554u64 {
+                        let v = rng.below(256).to_u8()
+                        for c in 0..3u64 { im.pixels[4*(y*1024+x)+c] = v }
+                    }
+                }
+                std.sys.Fs.write("images/$file",image.png_encode(im)?)?
+            }
+            rig.frames.push(move frame)
+        }
+        let .Some(sensors) = rig_cameras(rig) else { assert false; return }
+        let media = RigMedia {images:"images",masks:"masks"}
+        let domain = rig_domain(1024,1024,true,false,rig.sensors)
+        for i in [0u64,2] {
+            let .Ok(f) = prefetch_frame(rig,media,sensors,i,"cache",domain,true) else { assert false; return }
+            assert f.color_bytes > COLOR_HEADER+32
+        }
+        std.sys.Fs.write_atomic("input.json",std.json.encode(rig))?
+        let cpu = Matcher {id:0,requested:"cpu",ms:0.0}
+        for dir in ["cache","cold"] {
+            assert run_rig("input.json","images","out-$dir",2,dir,RepairOptions {},cpu,false,"masks","","")? == 3
+        }
+        let warm = std.json.decode_bytes<RigReport>(std.sys.Fs.read("out-cache/run.json")?)?
+        let cold = std.json.decode_bytes<RigReport>(std.sys.Fs.read("out-cold/run.json")?)?
+        assert warm.color_frames_reused == 2 && cold.color_frames_reused == 0
+        assert warm.lens_features_reused == 4 && cold.lens_features_reused == 0
+        assert warm.views.len() == 3 && warm.pairs.len() == 3
+        assert std.json.encode(warm.views) == std.json.encode(cold.views)
+        assert std.json.encode(warm.pairs) == std.json.encode(cold.pairs)
+    }
+}
