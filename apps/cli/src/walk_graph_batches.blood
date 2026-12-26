@@ -11,8 +11,8 @@ priv fn graph_bytes(folder: str) -> u64 needs { std.sys.Fs }
     total
 }
 
-// Blood 0.0.19 does not expose filesystem capacity. If a POSIX capacity
-// reading is unavailable, use one detector directory at a time.
+// Skip speculative storage if the available space cannot be established.
+// Require twice the estimate to leave space for importing and solving.
 priv fn graph_can_overlap(path: str, size: u64) -> bool needs { std.sys.Process } {
     if !path.starts_with("/") || size == 0 { return false }
     let cmd = std.sys.command("/bin/df")
@@ -29,7 +29,8 @@ priv fn graph_can_overlap(path: str, size: u64) -> bool needs { std.sys.Process 
     free_kib >= size/512 + if size%512 == 0 { 0u64 } else { 1u64 }
 }
 
-priv fn graph_batches(r: Walk, index: FusionInput, mut g: spatial.walk.TrackGraph, mut stats: GraphRun)
+// A caller-selected solver owns both indexing and detector recovery.
+priv fn external_batches(r: Walk, index: FusionInput, mut g: spatial.walk.TrackGraph, mut stats: GraphRun)
     -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, spatial.walk.Invalid } {
     let request = index.clone()
@@ -75,6 +76,80 @@ priv fn graph_batches(r: Walk, index: FusionInput, mut g: spatial.walk.TrackGrap
             spatial.walk.track_batch(mut g,folder,a,b)?
         }
         std.sys.Fs.remove_tree(folder)?
+    }
+    spatial.walk.track_finish(mut g,r.work)?
+    true
+}
+
+priv fn detector_lanes(width: u64, height: u64, threads: u64) -> u64 {
+    let pixels = 32u64*1024*1024
+    if width == 0 || height == 0 || width > pixels/height { return 1 }
+    std.num.max(1u64,std.num.min(threads,pixels/(width*height)))
+}
+
+// Extra queued rows can hide a cold lens or a slow frame without
+// raising simultaneous image decodes. A wider host could run more than
+// the job allows, so retain the short batch there. Detector rows are
+// exactly 144 bytes per compacted feature. Keep extra storage below 32 MiB.
+priv fn detector_window(views: [RigView], lanes: u64, host: u64) -> u64 {
+    let n = std.num.min(views.len(),lanes)
+    if host != lanes || lanes < 2 { return n }
+    let remaining = 32u64*1024*1024/144
+    while n < views.len() && n < 4*lanes {
+        let features = views[n].features
+        if features > 65536 || features > remaining { break }
+        remaining -= features
+        n += 1
+    }
+    n
+}
+
+// The index pass has checked every point, overlap and feature range.
+// A cache miss can still decode both lenses and masks. Bound the batch
+// before dispatch, even when the host pool is wider than the job.
+priv fn graph_batches(r: Walk, index: FusionInput, mut g: spatial.walk.TrackGraph, mut stats: GraphRun)
+    -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let host: Option<str> = try std.sys.Process.self_path()
+    if host != .Some(r.job.binary.clone()) { return external_batches(r,index,mut g,mut stats)? }
+    let threads = std.num.min(r.options.threads,std.tasks.Tasks.width())
+    let media = RigMedia { images:index.index_images.clone(),masks:index.index_masks.clone() }
+    x5_require(g.poses.len() == r.rig.frames.len() && r.local.len() == r.reports.len() &&
+               r.evidence.sections.len() == r.local.len(),"Inconsistent detector input")?
+    for i in 0..r.local.len() {
+        let a = r.local[i].start
+        let b = if i+1 < r.local.len() { r.local[i+1].start } else { g.poses.len() }
+        let .Some(entry) = r.history.requests.get_view(r.evidence.sections[i].section_key) else {
+            fail spatial.storage.Invalid { message:"Missing indexed section" }
+        }
+        let report = r.reports[i]
+        // The section report's width includes every lens in one rig.
+        let lanes = detector_lanes(report.width,report.height,threads)
+        x5_require(a < b && b-a <= report.views.len() && spatial.storage.file_hash(r.local[i].path)? == entry.hash,
+                   "Changed section during detector pass")?
+        let domain = index_domain(r.rig,report)
+        let first = a
+        while first < b {
+            let end = first+detector_window(report.views[first-a..b-a],lanes,std.tasks.Tasks.width())
+            let slots = [slot for slot in first..end]
+            let start = std.perf.now_ns()
+            let jobs = std.tasks.par_map_dynamic(slots,1) { slot =>
+                detector_rows(r.rig,r.scene.sensors,media,index.index_cache,domain,report.adaptive,
+                              slot,report.views[slot-a],index.recovery_folder)
+            }
+            stats.detector_seconds += seconds(start)
+            let results = Vec.new<Vec<u8>>()
+            for job in move jobs {
+                let .Some(raw) = move job else {
+                    stats.reason = "Cannot recover detector measurements for section $i position ${first+results.len()}"
+                    return false
+                }
+                results.push(move raw)
+            }
+            spatial.walk.track_rows(mut g,first,results)?
+            stats.streamed_frames += end-first
+            first = end
+        }
     }
     spatial.walk.track_finish(mut g,r.work)?
     true

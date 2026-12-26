@@ -26,11 +26,18 @@ priv struct RigReport {
     high_detail: bool, adaptive: bool, pair_window: u64, seed: u64 = 3571, registered: u64 = 0, tracks3: u64 = 0, peak_bytes: u64 = 0
     cache_enabled: bool = false, features_reused: u64 = 0, pairs_reused: u64 = 0, cache_write_failures: u64 = 0
     lens_features_reused: u64 = 0, lens_pairs_reused: u64 = 0
+    // The last recovered_tail points can fill unused detections after
+    // the global fit. They never participate in estimating camera poses.
+    recovered_tail: u64 = 0
+    roll_requests: u64 = 0, roll_reused: u64 = 0
+    cache_written_bytes: u64 = 0
     threads: u64, aligned: u64 = 0, pose_tracks: u64 = 0, raw_tracks: bool = false, quality_rejected_tracks: u64 = 0, quality_rejected_obs: u64 = 0
-    patch_rejected_tracks: u64 = 0
+    patch_rejected_tracks: u64 = 0, recovered: u64 = 0
     revisit_pairs: u64 = 0, revisit_verified: u64 = 0, revisit_inliers: u64 = 0
     backend_requested: str = "cpu", backend: str = "cpu", gpu_pairs: u64 = 0
     gpu_revisit_pairs: u64 = 0, gpu_expanded: u64 = 0, gpu_fallbacks: u64 = 0
+    // Fused matching and geometric verification share a single wall interval.
+    match_verify_ms: f64 = 0.0
     backend_ms: f64 = 0.0, verify_ms: f64 = 0.0, verified_pairs: u64 = 0
     gyro_pairs: u64 = 0, gyro_factors: u64 = 0
     // Counts after solving. A track needs two observable sensor projections.
@@ -67,11 +74,13 @@ priv fn measure_rig(move solution: spatial.sfm.RigSolution, sensors: [spatial.ca
     let near: u64 = 0
     let visible: u64 = 0
     let origins: Vec<spatial.geometry.V3> = []
+    let recovered: Vec<RigPoint> = []
     report.points.reserve(solution.tracks.len())
     for track in move solution.tracks {
         let obs = Vec.with_capacity<RigSample>(track.obs.len())
         origins.clear()
         let aligned: u64 = 0
+        let retry = false
         let worst = 0.0
         let projected: u64 = 0
         let rgb: Vec<u32> = [0,0,0]
@@ -96,6 +105,7 @@ priv fn measure_rig(move solution: spatial.sfm.RigSolution, sensors: [spatial.ca
                 origins.push(pose.r.transpose().apply(ray.origin.sub(pose.t)))
                 worst = std.num.max(worst, angle)
             }
+            if m.recovered { retry = true }
             if m.precision != 0 { aligned += 1 }
             let offset = (m.sensor*sensor.width).to_f64()
             obs.push(RigSample { i, feature: m.feature.to_u64(), sensor: m.sensor, x: offset+m.pixel.x, y: m.pixel.y,
@@ -121,13 +131,17 @@ priv fn measure_rig(move solution: spatial.sfm.RigSolution, sensors: [spatial.ca
         }
         report.quality_rejected_obs += projected-obs.len()
         for c in 0..3u64 { rgb[c] = rgb[c]/obs.len().to_u32() }
-        report.points.push(RigPoint { xyz: coords(track.xyz), rgb: move rgb, obs: move obs })
+        let point = RigPoint { xyz:coords(track.xyz),rgb:move rgb,obs:move obs }
+        if retry { recovered.push(move point) } else { report.points.push(move point) }
     }
+    report.recovered_tail = recovered.len()
+    for point in move recovered { report.points.push(move point) }
     report.suspect_scale = near*2 > visible
 }
 
 // Recount from the final associations, including any replaced boundary tracks.
-priv fn publish_rig(out: str, mut report: RigReport, route: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn publish_rig(out: str, mut report: RigReport, route: str, inline_check: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = report.views.len()
     let overlap = Vec.filled(n*n, 0u64)
     let errors: Vec<f64> = []
@@ -142,6 +156,7 @@ priv fn publish_rig(out: str, mut report: RigReport, route: str) needs { std.sys
             }
         }
         if point.obs.len() >= 3 { report.tracks3 += 1 }
+        if inline_check { continue }
         let v = triple(point.xyz,0)
         let rgb = point.rgb
         ply.push("${v.x} ${v.y} ${v.z} ${rgb[0]} ${rgb[1]} ${rgb[2]}\n")
@@ -152,8 +167,12 @@ priv fn publish_rig(out: str, mut report: RigReport, route: str) needs { std.sys
         report.median_deg = .Some(std.perf.stats.median_sorted(errors))
         report.p95_deg = .Some(std.perf.stats.quantile_sorted(errors, 0.95))
     }
-    std.sys.write_text("$out/cloud.ply", ply)?
-    report.peak_bytes = std.perf.peak_rss_bytes() ?? 0
+    // An in-process loop check only consumes run.json. Its memory belongs
+    // to the parent process and has no independent section high-water mark.
+    if !inline_check {
+        std.sys.write_text("$out/cloud.ply", ply)?
+        report.peak_bytes = std.perf.peak_rss_bytes() ?? 0
+    }
     write_rig_report("$out/run.json",mut report,route)?
 }
 

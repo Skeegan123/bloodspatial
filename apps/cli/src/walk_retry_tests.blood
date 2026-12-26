@@ -1,5 +1,63 @@
 namespace bsfm
 
+test "detector streams respect the requested worker count and the image budget" {
+    assert detector_lanes(2048,1024,8) == 8
+    assert detector_lanes(4096,2048,16) == 4
+    assert detector_lanes(7680,3840,8) == 1
+    assert detector_lanes(8192,8192,8) == 1
+    assert detector_lanes(1024,1024,1) == 1
+}
+
+test "detector queues keep the decode cap and bound the extra live descriptor rows" {
+    let rows = [RigView { name:"$i",images:[],masks:[],features:16384,
+                features_per_sensor:[8192,8192],observations_per_sensor:[0,0] } for i in 0..40u64]
+    assert detector_window(rows,8,12) == 8
+    assert detector_window(rows,4,8) == 4
+    assert detector_window(rows,1,1) == 1
+    assert detector_window(rows,8,8) == 22
+    assert detector_window(rows,2,2) == 8
+    assert detector_window(rows[33..],8,8) == 7
+    rows[8].features = 65537
+    assert detector_window(rows,8,8) == 8
+}
+
+test "retry work excludes the original mapping cost of a cached section" {
+    let h = RigReport { layout:"separate",width:256,height:256,sensors:[],threshold_deg:0.2,
+                        high_detail:false,adaptive:true,pair_window:5,threads:4,
+                        match_ms:250.0,match_verify_ms:62.5,map_ms:500.0,refine_ms:125.0,gpu_fallbacks:2,gpu_pairs:4,cache_written_bytes:1234 }
+    let work = SolveWork {}
+    record_work(mut work,h,false,1.0)
+    record_work(mut work,h,true,0.25)
+    assert work.fresh == 1 && work.reused == 1 && work.worker_s == 1.0
+    assert work.map_s == 0.5 && work.match_s == 0.25 && work.refine_s == 0.125
+    let row = Attempt { positions:300,revision:1 }
+    record_work(mut row.section_work,h,true,0.25)
+    worker_totals(mut h,row)
+    assert h.match_verify_ms == 0.0
+    assert h.map_ms == 0.0 && h.gpu_pairs == 0 && h.gpu_fallbacks == 0 && h.cache_written_bytes == 0
+    row.loop_work = move work
+    row.native_reuse.roll_reused = 5
+    row.native_reuse.roll_requests = 7
+    worker_totals(mut h,row)
+    assert h.match_verify_ms == 62.5
+    assert h.map_ms == 500.0 && h.gpu_pairs == 4 && h.gpu_fallbacks == 2 && h.cache_written_bytes == 1234
+    assert h.roll_reused == 5 && h.roll_requests == 7
+    failed_work(mut row.loop_work,"loop-2",0.375)
+    assert row.loop_work.failed == 1 && row.loop_work.failed_label == "loop-2"
+    assert row.loop_work.failed_s == 0.375 && row.loop_work.fresh == 1 && row.loop_work.worker_s == 1.0
+}
+
+test "a pose-only start can request an independent retry after a failed join" {
+    let use = RouteUse { sha256:"",frames:[0,8] }
+    assert !applied_route(use)
+    use.initialization.status = "accepted"
+    assert applied_route(use)
+    use.initialization.status = "weak metric scale"
+    assert !applied_route(use)
+    use.seeded.push(0)
+    assert applied_route(use)
+}
+
 test "A single gap remains mandatory in strict mode and recovery splits oversized windows" {
     let ids = [i*19 for i in 0..289u64]
     let plan = windows(ids.len())
@@ -49,10 +107,11 @@ priv fn failed_join_fixture(plan: [Span], left: u64, right: u64) -> Evidence {
     move e
 }
 
-priv fn retry_selection(plan: [Span], e: Evidence, ids: [u64], guided: bool, excluded: [spatial.storage.Omission]) -> Vec<u64> {
+priv fn retry_selection(plan: [Span], e: Evidence, ids: [u64], guided: bool, excluded: [spatial.storage.Omission],
+                        attempt: u64 = 0, retries: u64 = 2) -> Vec<u64> {
     let spans = [w for w in plan]
     let row = Attempt { revision:0,positions:ids.len }
-    expand_walk(mut spans,e,ids,excluded,true,0,mut row,guided) catch { _ => { assert false; return [] } }
+    expand_walk(mut spans,e,ids,excluded,true,attempt,mut row,guided,retries) catch { _ => { assert false; return [] } }
     assert row.omitted.is_empty() && row.trimmed_duplicates.is_empty()
     move row.added
 }
@@ -128,4 +187,125 @@ test "a third section can veto extra join work and exactly 256 positions still f
     let triple = [plan[0],Span { start:144,end:216 },Span { start:150,end:n }]
     let guarded = failed_join_fixture(triple,162,158)
     assert retry_selection(triple,guarded,longer,true,[]) == base
+}
+
+test "a run of weak cuts just outside a join adds exposures to both sections without splitting either" {
+    let ids = [19*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let start = plan[1].start
+    let end = plan[0].end
+    for left in [true,false] {
+        let e = failed_join_fixture(plan,start,end)
+        e.weak_cuts.clear()
+        for d in 1..=(2*RETRY_RADIUS) {
+            e.weak_cuts.push(WeakCut { section:if left { 0 } else { 1 },
+                cut:if left { start-d } else { end+d },crossing3:0 })
+        }
+        let full = retry_selection(plan,e,ids,false,[])
+        let focused = retry_selection(plan,e,ids,true,[])
+        assert full.len() == 172 && focused.len() == 28
+        assert retry_selection(plan,e,ids,true,[],0,1) == full
+        assert retry_selection(plan,e,ids,true,[],1,3) == full
+        e.failed_overlap = .None
+        assert retry_selection(plan,e,ids,true,[]) == focused
+        let frames = ids.clone()
+        for f in focused {
+            assert full.contains(f) && !ids.contains(f)
+            frames.push(f)
+        }
+        frames.sort()
+        let next = remap(plan,ids,frames)?
+        assert next.len() == plan.len() && safe_plan(next,frames.len(),end-start)
+        assert next[0].end > end && next[1].end-next[1].start > plan[1].end-start
+    }
+}
+
+test "deferring the whole overlap requires an available exposure strictly inside it" {
+    let ids = [24*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let start = plan[1].start
+    let end = plan[0].end
+    let e = failed_join_fixture(plan,start+1-RETRY_RADIUS,end+RETRY_RADIUS)
+    let a = ids[start]
+    let excluded = [spatial.storage.Omission { frame:a+12,slot:start,left:a,right:ids[start+1],attempt:0,reason:"Excluded" }]
+    let focused = retry_selection(plan,e,ids,true,[])
+    assert focused.contains(a+12) && !focused.contains(a+8)
+    let blocked = retry_selection(plan,e,ids,true,excluded)
+    assert !blocked.contains(a+12) && blocked.contains(a+8) && blocked == retry_selection(plan,e,ids,false,excluded)
+    ids[start+1] = a+1
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+}
+
+test "exhausted weak cuts inside a failed join cannot suppress a usable retry" {
+    let ids = Vec.new<u64>()
+    for i in 0..329u64 {
+        ids.push(8*i)
+        if i == 156 { for j in 1..8u64 { ids.push(8*i+j) } }
+    }
+    let plan = windows(ids.len())
+    let e = failed_join_fixture(plan,160,161)
+    let fallback = e.clone()
+    fallback.weak_cuts.clear()
+    let full = retry_selection(plan,fallback,ids,false,[])
+    assert !full.is_empty() && full.contains(ids[149]+3)
+    assert retry_selection(plan,e,ids,true,[],0,1) == full
+    assert retry_selection(plan,e,ids,true,[],0,2) == full
+    // One available subdivision restores the ordinary local policy.
+    ids[164] += 1
+    assert retry_selection(plan,e,ids,true,[]) == [ids[163]+1]
+    let prior = spatial.storage.Omission { frame:ids[163]+1,slot:164,left:ids[163],right:ids[164],
+                                         attempt:0,reason:"Previously excluded" }
+    let blocked = retry_selection(plan,e,ids,true,[prior.clone()])
+    assert !blocked.contains(prior.frame) && blocked == retry_selection(plan,fallback,ids,false,[prior])
+}
+
+test "distant or untrusted cuts cannot suppress a full join retry" {
+    let ids = [24*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let start = plan[1].start
+    let end = plan[0].end
+    let e = failed_join_fixture(plan,start-RETRY_RADIUS,end+RETRY_RADIUS)
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    e.weak_cuts[0].cut = start
+    e.weak_cuts[0].crossing3 = 20
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    e.weak_cuts[0].crossing3 = 19
+    assert retry_selection(plan,e,ids,true,[]).len() < retry_selection(plan,e,ids,false,[]).len()
+    e.sections[0].suspect_scale = true
+    assert retry_selection(plan,e,ids,true,[]) == retry_selection(plan,e,ids,false,[])
+    let triple = [plan[0],Span { start:start,end:end+48 },Span { start:end-8,end:ids.len() }]
+    let other = failed_join_fixture(triple,start-RETRY_RADIUS,end)
+    other.weak_cuts[1].section = 2
+    assert retry_selection(triple,other,ids,true,[]) == retry_selection(triple,other,ids,false,[])
+
+    // Only the third section supplies thirds. The affected pair's sole
+    // shared request is a midpoint, which is no longer available.
+    other.weak_cuts.push(WeakCut { section:1,cut:end-1+RETRY_RADIUS,crossing3:3 })
+    let a = ids[end-2]
+    let prior = [spatial.storage.Omission { frame:a+12,slot:end-1,left:a,right:ids[end-1],attempt:0,reason:"Excluded" }]
+    assert retry_selection(triple,other,ids,true,prior) == retry_selection(triple,other,ids,false,prior)
+}
+
+test "reject malformed retry slots and shifted overlaps before trimming or indexing" {
+    let ids = [19*i for i in 0..336u64]
+    let plan = windows(ids.len())
+    let e = failed_join_fixture(plan,160,161)
+    assert valid_retry_evidence(plan,e,ids)
+    let row = Attempt { positions:ids.len(),revision:0 }
+    e.weak_cuts[0].cut = std.u64.MAX
+    let bad: Option<()> = try expand_walk(mut plan,e,ids,[],true,0,mut row,true)
+    assert bad.is_none() && row.added.is_empty() && row.trimmed_duplicates.is_empty()
+    e.weak_cuts[0].cut = 160
+    e.weak_fused = [ids.len()]
+    assert !valid_retry_evidence(plan,e,ids)
+    e.weak_fused.clear()
+    e.sections[0].missing = [std.u64.MAX]
+    assert !valid_retry_evidence(plan,e,ids)
+    e.sections[0].missing.clear()
+    e.failed_overlap = .Some(FailedJoin { start:plan[1].start+1,count:48 })
+    assert !valid_retry_evidence(plan,e,ids)
+    e.failed_overlap = .Some(FailedJoin { start:plan[1].start,count:std.u64.MAX })
+    assert !valid_retry_evidence(plan,e,ids)
+    plan[1].start = std.u64.MAX
+    assert !safe_plan(plan,ids.len(),8)
 }

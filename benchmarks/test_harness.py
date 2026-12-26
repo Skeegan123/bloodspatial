@@ -10,11 +10,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 import compare_walks
 import external_model
@@ -39,7 +42,144 @@ THREADS = str(min(4, CPUS))
 PAIR_THREADS = str(min(2, CPUS))
 
 
+class PairedWalk(unittest.TestCase):
+    @staticmethod
+    def project(start):
+        w = MagicMock()
+        w.__enter__.return_value = w
+        w.masks = Path("masks")
+        lens = dict(model="mei", fx=100., fy=100., cx=50., cy=50., xi=0, max_angle_deg=80,
+                    d=[0]*13, r=np.eye(3).ravel().tolist(), t=[0., 0., 0.])
+        rows, frames, views, hashes = [], [], [], {}
+        for t in range(start, start+15):
+            images = [f"{t}-{side}.png" for side in (0, 1)]
+            hashes.update({image: "hash-"+image for image in images})
+            rows.append([dict(frame=t, pts=t*1001, time_base=[1, 30000], source="video", sensor=i,
+                              image=image, id=image) for i, image in enumerate(images)])
+            frames.append(dict(images=images, masks=["left.png", "right.png"]))
+            views.append(dict(registered=True, feature_key=str(t), r=lens["r"],
+                              t=[-t, -((t-1)*(t-2) % 5), 0.]))
+        w.archive.return_value.header = dict(registered=len(rows), sensors=[lens, lens],
+                                             width=200, height=100, views=views)
+        w.capture.return_value = dict(lenses=rows, hashes=hashes)
+        w.spec.return_value = dict(width=100, height=100, frames=frames)
+        return w
+
+    def test_noncoincident_lenses_use_their_midpoint_and_sensor_zero_in_either_order(self):
+        w = self.project(0)
+        h = w.archive.return_value.header
+        rig = Rotation.from_euler("xy", [.3, -.4]).as_matrix()
+        origin = np.array([4., 3., -2.])
+        offsets = np.array([[.3, .1, 0.], [.1, -.2, .4]])
+        lenses = Rotation.from_euler("zx", [[.6, .1], [2.8, -.2]]).as_matrix()
+        h["sensors"] = [dict(r=r.ravel(), t=-r @ c) for r, c in zip(lenses, offsets)]
+        h["views"][3].update(r=rig.ravel(), t=-rig @ origin)
+        with patch.object(compare_walks, "Project", return_value=w):
+            blood = compare_walks.blood_poses("synthetic")[3]
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)/"sparse"/"0"
+            directory.mkdir(parents=True)
+            with (directory/"images.bin").open("wb") as f:
+                f.write(struct.pack("<Q", 2))
+                for i in (1, 0):
+                    r = lenses[i] @ rig
+                    c = origin + rig.T @ offsets[i]
+                    q = np.roll(Rotation.from_matrix(r).as_quat(), 1)
+                    f.write(struct.pack("<I7dI", i+1, *q, *(-r @ c), i+1))
+                    f.write(f"cam{i}/000003.png".encode()+b"\0"+struct.pack("<Q", 0))
+            pc = compare_walks.spirula_poses(Path(folder))[3]
+        for center, rotation in (blood, pc):
+            np.testing.assert_allclose(center, origin+rig.T @ offsets.mean(axis=0), atol=1e-12)
+            np.testing.assert_allclose(rotation, lenses[0] @ rig, atol=1e-12)
+
+    def test_pair_rejects_a_changed_second_lens_and_shared_clock_offset(self):
+        for field in ("clock", "offset", "image", "mask", "key", "calibration"):
+            with self.subTest(field=field):
+                new, old = self.project(0), self.project(1)
+                cap, spec = new.capture.return_value, new.spec.return_value
+                header = new.archive.return_value.header
+                if field == "clock":
+                    cap["lenses"][5][1]["pts"] += 1
+                elif field == "offset":
+                    for row in cap["lenses"]:
+                        for sample in row:
+                            sample["pts"] += 1
+                elif field == "image":
+                    cap["hashes"]["5-1.png"] = "changed"
+                elif field == "mask":
+                    spec["frames"][5]["masks"][1] = "other.png"
+                elif field == "key":
+                    header["views"][5]["feature_key"] = "other"
+                else:
+                    header["sensors"][0]["fx"] += 1
+                with patch.object(compare_walks, "Project", side_effect=[new, old]), self.assertRaises(ValueError):
+                    compare_walks.shared_inputs("new", "old")
+
+    def test_pixels_use_one_reference_for_both_blood_selections(self):
+        new, old = self.project(0), self.project(1)
+        old.archive.return_value.header["views"][1]["t"][1] -= .5
+        projects = {Path("new"): new, Path("old"): old}
+        ids = np.arange(20)
+        uv = np.column_stack((.5+.01*(ids % 4), .5+.02*(ids//4)))
+        tracks = {(1, 0): (ids, uv), (2, 0): (ids, uv-[.1, 0])}
+        output = io.StringIO()
+        argv = ["compare_walks", "new", "pc", "--baseline-project", "old", "--reference-pixels"]
+        with patch.object(compare_walks, "Project", side_effect=projects.__getitem__), \
+                patch.object(walk_pixels, "Project", side_effect=projects.__getitem__), \
+                patch.object(walk_pixels, "external", return_value=tracks) as external, \
+                patch("sys.argv", argv), redirect_stdout(output):
+            reference = {**compare_walks.blood_poses(Path("old")), **compare_walks.blood_poses(Path("new"))}
+            with patch.object(compare_walks, "spirula_poses", return_value=reference):
+                compare_walks.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["blood_inputs"], dict(shared=14, only_project=1, only_baseline=1))
+        self.assertEqual([m["missing"] for m in result["models"].values()], [1, 1])
+        self.assertEqual(external.call_count, 1)
+        self.assertEqual(external.call_args.args[1], set(range(1, 15)))
+        near = result["reference_pixels"]["under_10s"]
+        self.assertLess(near["blood"]["median_deg"], 1e-8)
+        self.assertGreater(near["baseline"]["median_deg"], 1.)
+
+
 class Geometry(unittest.TestCase):
+    def test_changed_selection_uses_one_held_out_split(self):
+        reference = {i: (np.array([i, i % 3, i % 5], dtype=float), np.eye(3)) for i in np.arange(17)}
+        baseline, candidate = reference.copy(), reference.copy()
+        del baseline[0]
+        del candidate[16]
+        # Frame 2 is held out only when the common rows are selected before splitting.
+        candidate[2] = (np.array([200., 0., 0.]), np.eye(3))
+        result = compare_walks.agreement(dict(blood=candidate, baseline=baseline), reference, 1)
+        self.assertEqual((result["common"], result["held_out"]), (15, 7))
+        self.assertEqual(json.loads(json.dumps(result))["source_range"], [1, 15])
+        self.assertLess(result["models"]["baseline"]["center_rms_percent"], 1e-8)
+        self.assertGreater(result["models"]["blood"]["center_rms_percent"], 10)
+        self.assertLess(result["models"]["blood"]["rotation_median_degrees"], 1e-6)
+
+    def test_absolute_orientation_changes_even_when_relative_turns_are_identical(self):
+        q = Rotation.from_euler("z", 51, degrees=True).as_matrix()
+        bias = Rotation.from_euler("y", 7, degrees=True).as_matrix()
+        source = {i: (np.array([i, i % 2, i % 5]), Rotation.from_euler("x", .1*i).as_matrix())
+                  for i in range(16)}
+        reference = {i: (3*x @ q + [1., 2., 3.], r @ q) for i, (x, r) in source.items()}
+        # The common right factor cancels in every relative turn R_j R_i^T.
+        biased = {i: (x, r @ bias) for i, (x, r) in source.items()}
+        rows = compare_walks.agreement(dict(exact=source, biased=biased), reference, 1)["models"]
+        self.assertLess(rows["exact"]["rotation_median_degrees"], 1e-8)
+        self.assertAlmostEqual(rows["biased"]["rotation_median_degrees"], 7.)
+        self.assertLess(rows["biased"]["center_rms_percent"], 1e-8)
+
+    def test_held_out_motion_cannot_rescue_a_collinear_fit_or_an_invalid_rotation(self):
+        ref = {i: (np.array([i, i % 3, i % 5]), np.eye(3)) for i in range(16)}
+        line = {i: (np.array([i, i % 2, 0]), np.eye(3)) for i in ref}
+        with self.assertRaisesRegex(ValueError, "Insufficient motion"):
+            compare_walks.agreement(dict(blood=line), ref, 1)
+        for invalid in (np.zeros((3, 3)), np.diag([1., 1., -1.])):
+            bad = dict(ref)
+            bad[3] = (ref[3][0], invalid)
+            with self.assertRaisesRegex(ValueError, "rotation"):
+                compare_walks.agreement(dict(blood=bad), ref, 1)
+
     def test_similarity_recovers_scale_and_flags_one_moved_camera(self):
         q = np.array([[0., 1, 0], [-1, 0, 0], [0, 0, 1]])
         centers = np.array([[0., 0, 0], [2, 0, 0], [2, 1, 0], [0, 1, 3]])
@@ -574,6 +714,8 @@ class NativeWalk(unittest.TestCase):
 
     def test_walk_scorers_recover_the_exported_reference(self):
         models = dict(blood=compare_walks.blood_poses(self.project))
+        self.assertEqual(compare_walks.shared_inputs(self.project, self.project),
+                         dict(shared=len(models["blood"]), only_project=0, only_baseline=0))
         reference = compare_walks.spirula_poses(self.model)
         result = compare_walks.agreement(models, reference, 1)["models"]["blood"]
         self.assertLess(result["center_rms_percent"]+result["rotation_p95_degrees"], 1e-6)

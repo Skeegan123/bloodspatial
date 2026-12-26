@@ -2,7 +2,7 @@ namespace bsfm
 
 priv const SLAM_USAGE: str = "Usage: bsfm slam RIG.json IMAGE_DIR NEW_DIR [--track-only] [--threads N] [--backend cpu|auto|metal|vulkan]\nTrack calibrated exposures in order, then reconstruct with verified map links. See NEW_DIR/slam.json and NEW_DIR/project."
 
-priv const WALK_USAGE: str = "Usage: bsfm walk VIDEO.insv NEW_DIR [--step N] [--limit SOURCE_FRAMES] [--retries 0..10] [--strict] [--loops] [--slam [--keyframes [--track-step N] [--revisits] [--preview-only [--start N] [--spool DIR]]]]\n       [--threads N] [--backend cpu|auto|metal|vulkan] [--decoder cpu|videotoolbox]\n       [--mask none|x5] [--imu auto|off|require] [--reuse PREPARED]\nThe default extraction step is 19 source frames. Strict mode forbids omitting an isolated exposure.\n--slam tracks prepared images. Add --keyframes for a calibrated video preview before image extraction instead.\nWith --keyframes, --step sets the extraction grid and --track-step sets the mapping interval (default up to 4). Every exposure is measured. See keyframes.json.\n--revisits requests a bounded experimental correction with --slam --keyframes --track-step 4. Inspect revisits.json.\n--preview-only checks paired clocks and tracks gray previews without preparing images or solving.\nFor a segment set --start DISPLAY_INDEX --limit FRAME_COUNT. --spool uses diagnostic grayscale and clock files from frame zero."
+priv const WALK_USAGE: str = "Usage: bsfm walk VIDEO.insv NEW_DIR [--step N] [--limit SOURCE_FRAMES] [--retries 0..10] [--strict] [--loops] [--slam [--keyframes [--track-step N] [--track-overlap F] [--revisits] [--preview-only [--start N] [--spool DIR]]]]\n       [--threads N] [--backend cpu|auto|metal|vulkan] [--decoder cpu|videotoolbox]\n       [--mask none|x5] [--imu auto|off|require] [--reuse PREPARED]\nThe default extraction step is 19 source frames. Strict mode forbids omitting an isolated exposure.\n--slam tracks prepared images. Add --keyframes for a calibrated video preview before image extraction instead.\nWith --keyframes, --step sets the extraction grid and --track-step sets the mapping interval (default up to 4). Every exposure is measured. See keyframes.json.\n--track-overlap F (0 < F <= 1) checks feature coverage across five consecutive candidates and implies --strict. Requires a fresh X5 solve with gyro, X5 masks, VideoToolbox, --step >= 8 and at least four threads.\n--revisits requests a bounded experimental correction with --slam --keyframes --track-step 4. Inspect revisits.json.\n--preview-only checks paired clocks and tracks gray previews without preparing images or solving.\nFor a segment set --start DISPLAY_INDEX --limit FRAME_COUNT. --spool uses diagnostic grayscale and clock files from frame zero."
 
 priv fn walk_options(args: [str], start: u64) -> WalkRun
     needs { std.sys.Fs, std.sys.Process, std.os.Libc, BackendSetup, NativeMatcher }
@@ -20,6 +20,7 @@ priv fn walk_options(args: [str], start: u64) -> WalkRun
     let preview_only = false
     let start_source = 0u64
     let track_step = 0u64
+    let track_overlap = 0.0
     let spool = ""
     let opts = X5Options { source:source.clone(),output:"$dest/prepared",indices:"$dest/selected.json" }
     let i = 2u64
@@ -38,6 +39,12 @@ priv fn walk_options(args: [str], start: u64) -> WalkRun
         i += 1
         if key == "--step" { o.step = spatial_number(v)? }
         else if key == "--track-step" { track_step = spatial_number(v)? }
+        else if key == "--track-overlap" {
+            track_overlap = std.num.parse_f64(v) catch {
+                _ => fail spatial.storage.Invalid { message:"Invalid --track-overlap" }
+            }
+            x5_require(track_overlap > 0.0 && track_overlap <= 1.0,"Expected 0 < --track-overlap <= 1")?
+        }
         else if key == "--start" { start_source = spatial_number(v)? }
         else if key == "--spool" { spool = spatial.storage.absolute(v)? }
         else if key == "--retries" { o.retries = spatial_number(v)? }
@@ -63,20 +70,25 @@ priv fn walk_options(args: [str], start: u64) -> WalkRun
     x5_require(!revisits || (slam && keyframes && flags.contains("--track-step") && track_step == 4),
                "--revisits requires --slam --keyframes --track-step 4")?
     x5_require(!keyframes || slam,"--keyframes requires --slam")?
+    x5_require(track_overlap == 0.0 || (keyframes && !preview_only && opts.reuse.is_empty() &&
+               o.mask == "x5" && o.imu != "off" && o.decoder == "videotoolbox" && o.threads >= 4 && o.step >= 8),
+               "--track-overlap needs a fresh --slam --keyframes solve with X5 masks, gyro, VideoToolbox, step >= 8 and >= 4 threads")?
     x5_require(o.step >= 1 && o.step <= 255 && o.threads >= 1 && o.threads <= maximum && o.retries <= 10,WALK_USAGE)?
     x5_require(o.decoder == "videotoolbox" || o.decoder == "cpu",WALK_USAGE)?
     x5_require(o.imu == "auto" || o.imu == "off" || o.imu == "require",WALK_USAGE)?
     x5_require(o.mask == "x5" || o.mask == "none",WALK_USAGE)?
     x5_require(select_backend(o.backend).is_some(),"Unknown or unavailable descriptor backend")?
+    if track_overlap > 0.0 { o.strict = true }
     opts.decoder = o.decoder.clone()
     opts.imu = o.imu.clone()
     if o.mask == "x5" { opts.mode = "x5"; opts.padding = .Some(14) }
     let original = std.sys.Fs.stat(source)?
     let history = History { folder:"$dest/sections",step:o.step }
-    let report = Measurements { start,slam,keyframes,preview_only,revisits,options:move o,binary_sha256:spatial.storage.file_hash(binary)? }
+    let report = Measurements { start,slam,keyframes,preview_only,revisits,track_overlap,options:move o,
+                                binary_sha256:spatial.storage.file_hash(binary)? }
     spatial.storage.make_parents(std.path.parent(dest) ?? "")?
     std.sys.Fs.create_dir_mode(dest,0o700)?
-    WalkRun { source,spool:move spool,start_source,track_step,project:"$dest/project",dest:move dest,binary,original,opts:move opts,history,report }
+    WalkRun { source,track_overlap,spool:move spool,start_source,track_step,project:"$dest/project",dest:move dest,binary,original,opts:move opts,history,report }
 }
 
 priv fn run_walk(args: [str], command: str) -> u8
@@ -85,6 +97,10 @@ priv fn run_walk(args: [str], command: str) -> u8
     if args.is_empty() || args[0] == "--help" { std.sys.Stdio.eprintln(if command == "slam" { SLAM_USAGE } else { WALK_USAGE }); return 0 }
     try {
         if command == "walk-early" {
+            if args.len() == 2 && args[1] == "--prefetch" {
+                prefetch_worker(args[0])?
+                return 0
+            }
             x5_require(args.len() == 1,WALK_USAGE)?
             let _ = walk_early(args[0])?
             return 0

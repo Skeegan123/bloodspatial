@@ -73,36 +73,62 @@ priv fn temporal_complete(mut plan: Selection, rec: spatial.storage.Recording, r
                "Invalid preview display times")?
 }
 
-// The oldest decoder owns the next input to tracking. Do not launch a
-// third batch until its directory has been consumed and removed. decode_s
-// counts the union of outstanding intervals, including overlapping tracking
-// exactly once and excluding tracking after the last child has finished.
+// Count the verified pair of gray files and every outstanding decoder.
+// A queued slot still owns its directory until tracking consumes it.
+priv fn temporal_retire(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                        grid: [u64], all: [u64], slot: TemporalSlot, launched: u64)
+    needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    x5_require(slot.first == plan.views.len() && slot.first < slot.end && slot.end <= launched &&
+               launched <= all.len && launched-slot.first <= 3*TEMPORAL_BATCH,"Out-of-order preview batch")?
+    plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(launched-slot.first)*plan.side*plan.side)
+    temporal_track(mut tracking,mut time,mut plan,rec,grid,all[slot.first..slot.end],slot.dir,all.len)?
+    std.sys.Fs.remove_tree(slot.dir)?
+}
+
+// With prefetch, refill the two decoder slots before tracking one verified
+// batch. Validation, retries and color publication stay in display order.
+// decode_s spans the first launch through final validation, including overlap.
 priv fn temporal_dual(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
-                      run: WalkRun, flag: str, all: [u64], stage: str, scratch: str)
+                      run: WalkRun, flag: str, all: [u64], stage: str, scratch: str, prefetch: bool = false)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let grid = run.report.selected
     let decode = std.perf.now_ns()
     let slot = temporal_slot(rec,all,grid,scratch,0,0,plan.single_decode)
+    let queued: Option<TemporalSlot> = .None
     let pending = temporal_decode(rec,run.opts,flag,all[slot.first..slot.end],slot.dir,slot.seek,grid[slot.start..slot.next])?
     {
         errdefer pending.abort()
         while slot.end < all.len {
             let next = temporal_slot(rec,all,grid,scratch,slot.end,slot.next,plan.single_decode)
             let child = temporal_decode(rec,run.opts,flag,all[next.first..next.end],next.dir,next.seek,grid[next.start..next.next])?
+            {
+                errdefer child.abort()
+                if queued.take() is .Some(verified) {
+                    temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,verified,next.end)?
+                }
+            }
             // Before replacement the error guard owns the first child.
             // After replacement it owns the second, while wait consumes the first.
             let oldest = std.mem.replace(mut pending,move child)
             let result = oldest.wait()?
             temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
-            plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(next.end-slot.first)*plan.side*plan.side)
-            temporal_track(mut tracking,mut time,mut plan,rec,grid,all[slot.first..slot.end],slot.dir,all.len)?
-            std.sys.Fs.remove_tree(slot.dir)?
-            slot = move next
+            if prefetch && plan.single_decode && slot.next > slot.start {
+                std.sys.Fs.write_atomic("$stage/prefetch/ready","${slot.next}")?
+            }
+            let completed = std.mem.replace(mut slot,move next)
+            if prefetch && plan.single_decode && slot.end < all.len {
+                queued = .Some(move completed)
+            } else {
+                temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,completed,slot.end)?
+            }
         }
+        x5_require(plan.views.len() == slot.first,"Incomplete preview prefix")?
     }
     let result = pending.wait()?
     temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
+    if prefetch && plan.single_decode { std.sys.Fs.write_atomic("$stage/prefetch/ready","${slot.next}")? }
     plan.decode_s += seconds(decode)
     x5_require(!plan.single_decode || slot.next == grid.len(),"Incomplete candidate images")?
     temporal_track(mut tracking,mut time,mut plan,rec,grid,all[slot.first..slot.end],slot.dir,all.len)?

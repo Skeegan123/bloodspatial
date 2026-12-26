@@ -1,0 +1,113 @@
+namespace bsfm
+
+// Only the last twelve positions can be paired with a future exposure.
+// Reserve the worst case for each group before submitting any writes.
+priv const PREFETCH_REACH: u64 = 12
+// Temporary files are private to one video run. Leave room for ordered
+// matches. The persistent project still uses its own (smaller) budget.
+priv const PREFETCH_SCRATCH: u64 = 7168*1048576
+priv const PREFETCH_RANKS: u64 = 512*1048576
+priv const PREFETCH_LENS: u64 = 48+144*12300
+priv const PREFETCH_LINKS: u64 = 32+4*12300
+
+priv struct PrefetchWindow {
+    previous: Vec<AdjacentRanks> = [], target: f64 = 0.0, side: u64 = 0
+    full: bool = false
+    cache: str, domain: str, media: RigMedia, sensors: Vec<spatial.camera.Sensor>, backend: u32
+    frames: Vec<PrefetchFrame> = []
+}
+
+priv struct PrefetchFrame {
+    features: Vec<spatial.vision.Features> = [], keys: Vec<str> = [], failures: u64 = 0, written: u64 = 0
+}
+
+priv fn prefetch_rows(first: u64, end: u64, adjacent_only: bool = false) -> Vec<RigPairRow> {
+    let rows: Vec<RigPairRow> = []
+    let reach = if adjacent_only { 1u64 } else { PREFETCH_REACH }
+    for b in first..end {
+        let lo = if b > reach { b-reach } else { 0u64 }
+        for a in lo..b { rows.push(RigPairRow { a,b,candidates:0 }) }
+    }
+    move rows
+}
+
+priv fn prefetch_frame(rig: RigInput, media: RigMedia, sensors: [spatial.camera.Sensor],
+                       i: u64, cache: str, domain: str) -> Result<PrefetchFrame,FrameError> needs { std.sys.Fs } {
+    let lenses = match load_frame(rig,media,"",i,0) {
+        .Ok(lenses) => move lenses,
+        .Err(e) => return .Err(move e),
+    }
+    // Lens-local descriptor ranks need no 3D rays, colors or geometry.
+    // Only the final measured section constructs them, after selection.
+    let f = PrefetchFrame {}
+    for j in 0..sensors.len {
+        let key = rig_feature_key("$domain/lens/$j",lenses[j..j+1],true)
+        let hits = 0u64
+        let features = cached_lens(sensors[j],lenses[j].image,lenses[j].allowed,false,true,cache,key,
+                                   mut hits,mut f.failures,mut f.written,true)
+        f.features.push(move features)
+        f.keys.push(move key)
+    }
+    .Ok(move f)
+}
+
+priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, rig: RigInput, requested: str)
+    -> bool needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let first = 0u64
+    while first < rig.frames.len() {
+        let end = std.num.min(first+8,rig.frames.len())
+        let offset = state.frames.len()
+        let rows = prefetch_rows(offset,offset+end-first)
+        // A full or read-only cache may stop speculative writes. Coverage
+        // still needs each adjacent pair, including the last batch seam.
+        if state.full || report.link_bytes+rows.len()*4*PREFETCH_LINKS > PREFETCH_RANKS || report.write_failures > 0 {
+            state.full = true
+            if state.target == 0.0 { return true }
+            rows = prefetch_rows(offset,offset+end-first,true)
+        }
+        let cache = if state.full { "" } else { state.cache.clone() }
+        let store = !state.full && report.feature_bytes+(end-first)*2*PREFETCH_LENS <= PREFETCH_SCRATCH-PREFETCH_RANKS
+        let detect = std.perf.now_ns()
+        let found = std.tasks.par_map([i for i in first..end]) { i =>
+            prefetch_frame(rig,state.media,state.sensors,i,if store { state.cache } else { "" },state.domain)
+        }
+        for item in move found {
+            let f = match move item {
+                .Ok(f) => move f,
+                .Err(e) => fail spatial.storage.Invalid { message:move e.message },
+            }
+            report.write_failures += f.failures
+            report.feature_bytes += f.written
+            state.frames.push(move f)
+            report.frames += 1
+        }
+        report.feature_s += seconds(detect)
+        let match_start = std.perf.now_ns()
+        let results = std.tasks.par_map_dynamic(rows,1) { p =>
+            let a = state.frames[p.a]
+            let b = state.frames[p.b]
+            let row = CachedLinks { pair:spatial.sfm.RigPair { a:p.a,b:p.b,links:[] } }
+            let adjacent = AdjacentRanks {}
+            for i in 0..state.sensors.len() {
+                let links = ranked_lens(cache,a.features[i],b.features[i],a.keys[i],b.keys[i],state.backend,p.b-p.a <= 3,mut row)
+                if state.target > 0.0 && p.b == p.a+1 { adjacent.links.push(move links) }
+            }
+            (move row,move adjacent)
+        }
+        for (row,adjacent) in move results {
+            if !adjacent.links.is_empty() { record_coverage(mut report,mut state,row.pair.a,move adjacent) }
+            report.gpu_pairs += row.stats.gpu
+            report.gpu_expanded += row.stats.expanded
+            report.gpu_fallbacks += row.stats.fallbacks
+            if !allow_fallbacks(requested,row.stats.fallbacks) { return false }
+            report.write_failures += row.failures
+            report.link_bytes += row.written
+            report.pairs += 1
+        }
+        report.match_s += seconds(match_start)
+        let keep = if state.full { 4u64 } else { PREFETCH_REACH }
+        while state.frames.len() > keep { let _ = state.frames.try_remove(0) }
+        first = end
+    }
+    true
+}

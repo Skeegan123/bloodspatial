@@ -22,7 +22,24 @@ priv fn rig_feature_key(domain: str, lenses: [LensImage], lens_cache: bool) -> s
 }
 
 priv struct CachedLinks {
-    pair: spatial.sfm.RigPair, hits: u64 = 0, failures: u64 = 0, stats: MatchStats = MatchStats {}
+    roll_requests: u64 = 0
+    pair: spatial.sfm.RigPair, hits: u64 = 0, roll_hits: u64 = 0, failures: u64 = 0, written: u64 = 0, stats: MatchStats = MatchStats {}
+}
+
+priv fn lens_links_key(left: str, right: str, roll: bool = false) -> str {
+    let hash = std.hash.Blake3.new()
+    if roll { hash.update("bsfm/lens-roll/v1/$left/$right") }
+    else { hash.update("bsfm/lens-links/v1/$left/$right") }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn write_links(cache: str, key: str, links: [spatial.vision.Link]) -> bool needs { std.sys.Fs } {
+    let data = Vec.with_capacity<u8>(4*links.len()+32)
+    for l in links {
+        data.push_u16_le(l.a.to_u16())
+        data.push_u16_le(l.b.to_u16())
+    }
+    write_entry(cache,key,move data)
 }
 
 // Lens-local indices fit in u16 (at most 12,300 detections per sensor).
@@ -30,6 +47,7 @@ priv fn read_links(cache: str, key: str, na: u64, nb: u64) -> Option<Vec<spatial
     needs { std.sys.Fs } {
     let limit = std.num.min(na,nb)
     let .Some(bytes) = read_entry(cache,key,4*limit) else { return .None }
+    if bytes.is_empty() { return .Some([]) }
     if bytes.len()%4 != 0 { return .None }
     let left = Vec.filled(na,false)
     let right = Vec.filled(nb,false)
@@ -45,52 +63,82 @@ priv fn read_links(cache: str, key: str, na: u64, nb: u64) -> Option<Vec<spatial
     .Some(move links)
 }
 
-// Store ranked descriptor links before ray filtering or interleaving.
+// Keep the interior calibration and detector settings in one domain across
+// preview, mapping, loop checks and graph recovery.
+priv fn rig_domain(w: u64, h: u64, adaptive: bool, detail: bool, sensors: Vec<SensorSpec>) -> str {
+    "bsfm/rig-features/v1/$w/$h/$adaptive/$detail/${std.json.encode(sensors)}"
+}
+
+priv fn cached_lens(sensor: spatial.camera.Sensor, im: image.Image, allowed: [u8], high_detail: bool, adaptive: bool,
+                    cache: str, key: str, mut hits: u64, mut failures: u64, mut written: u64, compact: bool = false)
+    -> spatial.vision.Features needs { std.sys.Fs } {
+    if !cache.is_empty() {
+        let extra: u64 = if sensor.lens is .Equirectangular { 64 } else { 0 }
+        if load_features(cache,key,sensor.width+extra,sensor.height) is .Some(f) {
+            hits += 1
+            return move f
+        }
+    }
+    let fresh = lens_features(sensor,im,allowed,high_detail,adaptive)
+    if !cache.is_empty() {
+        let bytes = if compact { spatial.vision.encode_prefetch(fresh) } else { spatial.vision.encode_features(fresh) }
+        let size = bytes.len()+32
+        if write_entry(cache,key,move bytes) { written += size } else { failures += 1 }
+    }
+    move fresh
+}
+
+// Keep raw roll proposals, even a negative search, apart from the upright
+// rankings. The section must still decide which list wins for this pair.
+priv fn ranked_lens(cache: str, a: spatial.vision.Features, b: spatial.vision.Features, left: str, right: str,
+                    backend: u32, roll: bool, mut result: CachedLinks)
+    -> Vec<spatial.vision.Link> needs { std.sys.Fs, NativeMatcher } {
+    let na = a.pixels.len()
+    let nb = b.pixels.len()
+    let key = if cache.is_empty() { "" } else { lens_links_key(left,right) }
+    let saved = if key.is_empty() { Option<Vec<spatial.vision.Link>>.None } else { read_links(cache,key,na,nb) }
+    let ranked = if saved is .Some(found) {
+        result.hits += 1
+        move found
+    } else {
+        let links = match_descriptors(a,b,backend,mut result.stats)
+        if !key.is_empty() {
+            if write_links(cache,key,links) { result.written += 32+4*links.len() } else { result.failures += 1 }
+        }
+        move links
+    }
+    if !roll || ranked.len() >= 400 || na < 8 || nb < 8 { return move ranked }
+    result.roll_requests += 1
+    let roll_key = if cache.is_empty() { "" } else { lens_links_key(left,right,true) }
+    let previous = if roll_key.is_empty() { Option<Vec<spatial.vision.Link>>.None } else { read_links(cache,roll_key,na,nb) }
+    let extra = if previous is .Some(found) {
+        result.roll_hits += 1
+        move found
+    } else {
+        let links = spatial.vision.match_roll(a,b)
+        if !roll_key.is_empty() {
+            if write_links(cache,roll_key,links) { result.written += 32+4*links.len() } else { result.failures += 1 }
+        }
+        move links
+    }
+    if extra.len() > ranked.len() { move extra } else { move ranked }
+}
+
 // Masking a different lens can shift every flattened ray index, and an
 // insertion changes the frame positions used to seed verification.
 priv fn rig_candidates(cache: str, views: [RigView], a: u64, b: u64, left: [Channel], right: [Channel],
                        backend: u32, roll: bool = false, swap: bool = false)
     -> CachedLinks needs { std.sys.Fs, NativeMatcher } {
-    let stats = MatchStats {}
-    let hits: u64 = 0
-    let failures: u64 = 0
+    let result = CachedLinks { pair:spatial.sfm.RigPair { a,b,links:[] } }
     let ranked = Vec.with_capacity<Vec<spatial.vision.Link>>(left.len())
     for i in 0..left.len() {
         // Opposite headings exchange matching partners only. Detector
         // indices and the calibrated rays stay in the original rig order.
         let j = if swap { 1-i } else { i }
-        let key = ""
-        if !cache.is_empty() {
-            let hash = std.hash.Blake3.new()
-            hash.update("bsfm/lens-links/v1/${views[a].lens_feature_keys[i]}/${views[b].lens_feature_keys[j]}")
-            key = std.enc.hex_32(hash.finish())
-            if read_links(cache,key,left[i].indices.len(),right[j].indices.len()) is .Some(links) {
-                ranked.push(move links)
-                hits += 1
-                continue
-            }
-        }
-        let links = match_descriptors(left[i].features,right[j].features,backend,mut stats)
-        if !cache.is_empty() {
-            let data = Vec.with_capacity<u8>(4*links.len()+32)
-            for l in links {
-                data.push_u16_le(l.a.to_u16())
-                data.push_u16_le(l.b.to_u16())
-            }
-            if !write_entry(cache,key,move data) { failures += 1 }
-        }
-        ranked.push(move links)
+        let ka = if cache.is_empty() { "" } else { views[a].lens_feature_keys[i].clone() }
+        let kb = if cache.is_empty() { "" } else { views[b].lens_feature_keys[j].clone() }
+        ranked.push(ranked_lens(cache,left[i].features,right[j].features,ka,kb,backend,roll,mut result))
     }
-    // Keep the cache upright. A retry may replace a weak list for this
-    // solve only and must still pass the usual rig and track verification.
-    if roll {
-        for i in 0..left.len() {
-            if ranked[i].len() >= 400 { continue }
-            let j = if swap { 1-i } else { i }
-            let extra = spatial.vision.match_roll(left[i].features,right[j].features)
-            if extra.len() > ranked[i].len() { ranked[i] = move extra }
-        }
-    }
-    let links = interleave_links(left,right,ranked,swap)
-    CachedLinks { pair: spatial.sfm.RigPair { a,b,links:move links }, hits, failures, stats: move stats }
+    result.pair.links = interleave_links(left,right,ranked,swap)
+    move result
 }

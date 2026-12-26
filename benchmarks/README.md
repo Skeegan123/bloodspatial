@@ -145,6 +145,13 @@ With a separate reference export, `compare_walks.py --reference-pixels` also
 [predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
 Report the number of eligible landmarks, failed fits and test positions alongside the angles.
 
+To test a [change in SLAM keyframe selection](../docs/slam-handoff.md), verify both projects and run
+`python3 benchmarks/compare_walks.py "$NEW_PROJECT" "$REFERENCE" --baseline-project "$OLD_PROJECT"`.
+The reference is an independent reconstruction with numeric source frame names.
+The comparison checks calibration and the shared lens records, image and mask identities and detector keys.
+It reports how many positions occur in just one project. Both trajectories use the same alternating
+fit and test split on the exact source frames common to all three models.
+
 For [additions at fixed poses](../docs/phase-6b13.md#replay), verify both projects first.
 Use `bsfm spatial verify PROJECT`. Then run `python3 benchmarks/revisit_score.py PREVIOUS_PROJECT CURRENT_PROJECT` to compare
 detector ownership, predict the opposite visit from each side and withhold original

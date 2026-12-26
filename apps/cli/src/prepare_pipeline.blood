@@ -7,6 +7,7 @@ priv struct X5Pipeline {
     new_bytes: u64 = 0, shared_bytes: u64 = 0
     mask_ms: f64 = 0.0, hash_ms: f64 = 0.0, decode_ms: f64 = 0.0, overlap_ms: f64 = 0.0
     early_dir: str = "", staged_masks: bool = false
+    pins: Map<str,str> = Map.new<str,str>()
 }
 
 priv fn x5_png_shape(head: [u8], tail: [u8], side: u64, mask: bool) -> bool {
@@ -58,6 +59,9 @@ priv fn x5_digest_batch(mut p: X5Pipeline, inputs: [PngInput])
                 .Err(.Io { error }) => fail move error,
                 .Err(.Invalid { message }) => fail spatial.storage.Invalid { message:move message },
                 .Ok(item) => {
+                    if !p.pins.is_empty() {
+                        x5_require(p.pins.get_view(leaf) == .Some(item.hash),"Staged PNG changed at $leaf")?
+                    }
                     if p.cache.files.get_view(leaf) is .Some(expected) {
                         x5_require(item.hash == expected.hash,"Shared PNG changed at $leaf")?
                         p.shared_bytes += item.stat.len
@@ -153,28 +157,60 @@ priv fn x5_verified(mut p: X5Pipeline, opts: X5Options, rec: spatial.storage.Rec
     std.sys.Fs.remove_tree(work)?
 }
 
-priv fn x5_window(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64], pending: u64)
+priv const X5_SEEK_MIN: u64 = 64
+priv const X5_SPLIT_SPAN: u64 = 1024
+
+@derive(Copy)
+priv struct X5SeekRange { first: u64, end: u64 }
+
+// Pair similar decode spans so a short seek need not wait for a long one.
+// Masking and receipts still consume the original, ordered batch.
+priv fn x5_seek_ranges(rec: spatial.storage.Recording, ids: [u64], allow_pairs: bool) -> (Vec<X5SeekRange>,bool) {
+    let ranges = Vec.new<X5SeekRange>()
+    let stream = rec.streams[0]
+    let first = 0u64
+    let paired = allow_pairs
+    for j in 0..ids.len {
+        if j+1 < ids.len && x5_seconds(stream,ids[j+1])-x5_seconds(stream,ids[j]) <= 5.0 { continue }
+        // Leave index decodes and windows with their own midpoint split alone.
+        paired = paired && ids[first] >= X5_SEEK_MIN && ids[j]-ids[first] < X5_SPLIT_SPAN &&
+                 x5_seekable(rec,ids[first..j+1])
+        ranges.push(X5SeekRange { first,end:j+1 })
+        first = j+1
+    }
+    paired = paired && ranges.len() > 1
+    if paired {
+        ranges.sort_by { a,b =>
+            let left = ids[a.end-1]-ids[a.first]
+            let right = ids[b.end-1]-ids[b.first]
+            if left == right { a.first.cmp(b.first) } else { right.cmp(left) }
+        }
+    }
+    (move ranges,paired)
+}
+
+priv fn x5_window(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64], partner: [u64], pending: u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, PersonVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let started = std.perf.now_ns()
     let rec = plan.rec
     let seekable = x5_seekable(rec,ids)
     let last = ids[ids.len()-1]
-    let dual = seekable && opts.decoder == "videotoolbox" && last-ids[0] >= 1024
+    let dual = !partner.is_empty() || (seekable && opts.decoder == "videotoolbox" && last-ids[0] >= X5_SPLIT_SPAN)
     let split = ids.len()
-    if dual {
+    if dual && partner.is_empty() {
         split = 1
         while split < ids.len()-1 && ids[split] < (last+ids[0])/2 { split += 1 }
     }
     let work = spatial.storage.scratch_dir(p.job.dir)?
     let first = ids[0..split]
-    let seek = seekable && (dual || ids[0] >= 64)
+    let seek = seekable && (dual || ids[0] >= X5_SEEK_MIN)
     let left = x5_start(x5_decode_cmd(opts,rec,p.graph_flag,first,work,seek,dual)?)?
     {
         errdefer left.abort()
         if dual {
             let right_dir = spatial.storage.scratch_dir(p.job.dir)?
-            let second = ids[split..ids.len()]
+            let second = if partner.is_empty() { ids[split..ids.len()] } else { partner }
             let right = x5_start(x5_decode_cmd(opts,rec,p.graph_flag,second,right_dir,true,true)?)?
             {
                 errdefer right.abort()
@@ -209,14 +245,14 @@ priv fn x5_batches(mut p: X5Pipeline, opts: X5Options, plan: X5Plan)
         for id in plan.indices[start..end] {
             if !p.cache.images.contains(id) { missing.push(id) }
         }
-        // Only decode through gaps shorter than the cost of restarting a seek.
-        let stream = plan.rec.streams[0]
-        let first = 0u64
-        for j in 0..missing.len() {
-            if j+1 == missing.len() || x5_seconds(stream,missing[j+1])-x5_seconds(stream,missing[j]) > 5.0 {
-                x5_window(mut p,opts,plan,missing[first..j+1],start)?
-                first = j+1
-            }
+        let sparse = opts.decoder == "videotoolbox" && p.early_dir.is_empty() && p.cache.images.is_empty()
+        let (ranges,paired) = x5_seek_ranges(plan.rec,missing,sparse)
+        let i = 0u64
+        while i < ranges.len() {
+            let a = ranges[i]
+            let b = if paired && i+1 < ranges.len() { ranges[i+1] } else { X5SeekRange { first:0,end:0 } }
+            x5_window(mut p,opts,plan,missing[a.first..a.end],missing[b.first..b.end],start)?
+            i += if paired { 2u64 } else { 1u64 }
         }
         x5_finish(mut p,plan,start)?
         start = end

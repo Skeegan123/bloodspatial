@@ -1,0 +1,237 @@
+namespace bsfm
+
+// Inspect a five-exposure window in each lens independently. An occupied
+// quadrant has some match to either neighbor. A covered quadrant contains
+// a feature whose identity survives two transitions in both directions.
+// The ranks only schedule measurements. Geometry is verified separately.
+@derive(std.Json)
+priv struct TrackCoverage {
+    middle: u64, frame: u64 = 0, shared: u64 = 0, occupied: u64 = 0, covered: u64 = 0
+}
+
+priv struct AdjacentRanks {
+    links: Vec<Vec<spatial.vision.Link>> = []
+}
+
+priv fn coverage_cell(pixel: spatial.geometry.Pixel, side: u64) -> u64 {
+    let mid = side.to_f64()*0.5
+    let x = if pixel.x < mid { 0u64 } else { 1u64 }
+    if pixel.y < mid { x } else { x+2 }
+}
+
+priv fn cover_lens(mut row: TrackCoverage, pixels: [spatial.geometry.Pixel], side: u64,
+                   left: u64, right: u64, incoming: [spatial.vision.Link], before: [spatial.vision.Link],
+                   after: [spatial.vision.Link], outgoing: [spatial.vision.Link]) {
+    let from_left = Vec.filled(left,false)
+    let to_right = Vec.filled(right,false)
+    for link in incoming { from_left[link.b] = true }
+    for link in outgoing { to_right[link.a] = true }
+    let taken = Vec.filled(pixels.len,false)
+    let occupied = [false,false,false,false]
+    let covered = [false,false,false,false]
+    for link in before {
+        if from_left[link.a] { taken[link.b] = true }
+        occupied[coverage_cell(pixels[link.b],side)] = true
+    }
+    for link in after {
+        let cell = coverage_cell(pixels[link.a],side)
+        occupied[cell] = true
+        if taken[link.a] && to_right[link.b] {
+            taken[link.a] = false
+            covered[cell] = true
+            row.shared += 1
+        }
+    }
+    for k in 0..4u64 {
+        if occupied[k] { row.occupied += 1 }
+        if covered[k] { row.covered += 1 }
+    }
+}
+
+// With eight distinct persistent features, a dark or masked quadrant
+// alone cannot trigger extraction. Treat zero observations as no support.
+priv fn low_coverage(row: TrackCoverage, target: f64) -> bool {
+    row.shared == 0 || (row.shared < 8 && row.covered.to_f64() < target*row.occupied.to_f64())
+}
+
+priv fn record_coverage(mut report: PrefetchReport, mut state: PrefetchWindow, left: u64,
+                        move next: AdjacentRanks) {
+    if state.previous.len() == 3 {
+        let mid = left-1
+        let sample = TrackCoverage { middle:report.frames-state.frames.len()+mid }
+        for i in 0..state.sensors.len() {
+            let features = state.frames[mid].features[i]
+            cover_lens(mut sample,features.pixels,state.side,state.frames[mid-1].features[i].pixels.len(),
+                       state.frames[mid+1].features[i].pixels.len(),state.previous[0].links[i],
+                       state.previous[1].links[i],state.previous[2].links[i],next.links[i])
+        }
+        report.windows += 1
+        if low_coverage(sample,state.target) { report.weak.push(sample) }
+        let _ = state.previous.try_remove(0)
+    }
+    state.previous.push(move next)
+}
+
+// Three successive weak centers establish an interval. If two such runs
+// have overlapping five-frame windows, also protect the gaps between them.
+priv fn coverage_intervals(weak: [TrackCoverage]) -> Vec<u64> {
+    let intervals = Vec.new<u64>()
+    let last = 0u64
+    for i in 2..weak.len {
+        let a = weak[i-2].middle
+        let b = weak[i].middle
+        if b-a != 2 { continue }
+        let first = if last > 0 && a <= last+4 { last+2 } else { a }
+        for j in first..b+2 { intervals.push(j) }
+        last = b
+    }
+    move intervals
+}
+
+// Start with one midpoint per measured interval. A verified direct turn
+// already has its own held-out correspondences. Never extrapolate a pose
+// past a tracking break or overwrite a decision to omit a candidate.
+priv fn split_coverage(plan: Selection, a: u64, b: u64) -> Option<u64> {
+    if b <= a || b-a < 6 || a < plan.start || b-plan.start >= plan.views.len() { return .None }
+    let left = plan.views[a-plan.start]
+    let right = plan.views[b-plan.start]
+    if !left.keep || !right.keep || left.span.is_none() || left.span != right.span { return .None }
+    if right.direct is .Some(d) { if d.from == a { return .None } }
+    let mid = a+(b-a+1)/2
+    let v = plan.views[mid-plan.start]
+    if v.candidate || v.span != left.span || v.state != "tracked" { return .None }
+    .Some(mid)
+}
+
+// A completely broken chain needs shorter steps on both sides. If two
+// weak runs share measurements and the tracker is still uncertain on
+// re-entry, give that transition the same neighborhood as a local repair.
+// Plan both cases once on the midpoint grid. Never recurse on new images.
+priv fn coverage_bridges(plan: Selection, grid: [u64], weak: [TrackCoverage], mids: [u64]) -> Vec<u64> {
+    if mids.is_empty() { return [] }
+    let ids = plan.selected.clone()
+    for m in mids { ids.push(m) }
+    ids.sort()
+    // Each gap gets its strongest requested subdivision, once. A third
+    // and a half in the same gap can be only one exposure apart.
+    let divisions = Vec.filled(ids.len(),0u64)
+    let last = 0u64
+    for i in 2..weak.len {
+        let a = weak[i-2].middle
+        let b = weak[i].middle
+        if b-a != 2 { continue }
+        for j in i-2..i+1 {
+            let row = weak[j]
+            let idx = lower_frame(ids,row.frame)
+            if idx == 0 || idx+1 >= ids.len() || ids[idx] != row.frame { continue }
+            let v = plan.views[row.frame-plan.start]
+            if v.span.is_none() { continue }
+            // Only midpoint slots are non-candidates on this grid. A
+            // distant midpoint cannot enable refinement at this center.
+            if plan.views[ids[idx-1]-plan.start].candidate && plan.views[ids[idx+1]-plan.start].candidate { continue }
+            let reentry = j == i-2 && last > 0 && a > last+1 && a <= last+4 && !v.reliable &&
+                          plan.views[grid[last]-plan.start].span == v.span
+            if row.shared != 0 && !reentry { continue }
+            let cut = idx+1
+            let lo = std.num.max(1u64,cut.saturating_sub(RETRY_RADIUS))
+            let end = cut+RETRY_RADIUS+(if reentry { 1u64 } else { 0u64 })
+            for k in lo..std.num.min(ids.len(),end) {
+                if plan.views[ids[k-1]-plan.start].span != v.span || plan.views[ids[k]-plan.start].span != v.span { continue }
+                let gap = ids[k]-ids[k-1]
+                if !reentry && gap < 6 { continue }
+                let parts = if reentry { retry_parts(gap,k,cut) } else { 2u64 }
+                divisions[k] = std.num.max(divisions[k],parts)
+            }
+        }
+        last = b
+    }
+    let accepted = Vec.new<u64>()
+    for i in 1..ids.len() {
+        let parts = divisions[i]
+        if parts < 2 { continue }
+        let left = ids[i-1]
+        let gap = ids[i]-left
+        for x in 1..parts {
+            let id = left+rounded_ratio(gap*x,parts)
+            let k = lower_frame(grid,id)
+            if k == 0 || k == grid.len || grid[k] == id || split_coverage(plan,grid[k-1],grid[k]).is_none() { continue }
+            let v = plan.views[id-plan.start]
+            if !v.candidate && v.span == plan.views[grid[k-1]-plan.start].span && v.state == "tracked" {
+                accepted.push(id)
+            }
+        }
+    }
+    move accepted
+}
+
+// Tie the scheduling evidence to this exact augmented grid and the
+// independently verified pixel receipt. Timings are diagnostic only.
+priv fn coverage_digest(p: PrefetchReport, grid: [u64], target: f64) -> str {
+    let ids = std.json.encode([id for id in grid])
+    let weak = std.json.encode(p.weak)
+    spatial.storage.digest("${p.request_sha256}/${p.receipt}/${target.to_bits()}/${p.frames}/${p.pairs}/${p.windows}/$ids/$weak")
+}
+
+// If coverage only measured the original selection, preserve the same
+// section boundaries, patch policy and cache keys as a regular walk.
+priv fn coverage_changed(plan: Selection) -> bool { !plan.supplement.is_empty() }
+
+priv fn cover_gaps(mut plan: Selection, grid: [u64], target: f64)
+    fails { spatial.storage.Invalid } {
+    let .Some(p) = plan.prefetch else {
+        fail spatial.storage.Invalid { message:"Track overlap needs full-resolution preview matches" }
+    }
+    if !p.discarded.is_empty() { fail spatial.storage.Invalid { message:"Track coverage failed. ${p.discarded}" } }
+    x5_require(target > 0.0 && target <= 1.0 && grid.len >= 5 && p.frames == grid.len &&
+               p.windows == grid.len-4 && p.pairs >= grid.len-1 &&
+               p.coverage_hash == coverage_digest(p,grid,target),"Incomplete or changed track coverage")?
+    // The worker binds the candidate grid, but not the tracker's retained
+    // subset. Validate the absolute display IDs before subtracting start.
+    let next = 0u64
+    for k in 0..grid.len {
+        let id = grid[k]
+        x5_require((k == 0 || grid[k-1] < id) && id >= plan.start && id-plan.start < plan.views.len() &&
+                   plan.views[id-plan.start].frame == id && plan.views[id-plan.start].candidate,
+                   "Candidate grid disagrees with preview exposures")?
+        if next < plan.selected.len() && plan.selected[next] == id { next += 1 }
+    }
+    x5_require(next == plan.selected.len(),"Selected exposures are not an ordered subset of the candidate grid")?
+    let extra: Vec<u64> = []
+    let last = 1u64
+    for row in p.weak {
+        let i = row.middle
+        x5_require(i > last && i < grid.len-2 && grid[i] == row.frame &&
+                   row.covered <= row.occupied && row.occupied <= 8 && row.shared >= row.covered &&
+                   (row.shared == 0 || row.covered > 0) && low_coverage(row,target),"Invalid track coverage")?
+        last = i
+    }
+    for j in coverage_intervals(p.weak) {
+        if split_coverage(plan,grid[j-1],grid[j]) is .Some(mid) { extra.push(mid) }
+    }
+    let measured = extra.len()
+    let bridges = coverage_bridges(plan,grid,p.weak,extra)
+    extra.append_move(move bridges)
+    for frame in extra {
+        x5_require(plan.views[frame-plan.start].frame == frame,"Supplement disagrees with preview exposure")?
+    }
+    for j in 0..extra.len() {
+        let frame = extra[j]
+        let i = frame-plan.start
+        // A midpoint supplies an image even when its preview is uncertain.
+        // Never promote an isolated pose inside a rejected preview batch.
+        let right = lower_frame(grid,frame)
+        let ok = j < measured && plan.views[grid[right-1]-plan.start].reliable && plan.views[grid[right]-plan.start].reliable &&
+                 reliable_preview(plan.views[i])
+        plan.views[i].reliable = ok
+        if ok { plan.reliable_poses += 1 }
+        plan.views[i].candidate = true
+        plan.views[i].keep = true
+        plan.views[i].decision = "track overlap"
+        plan.selected.push(frame)
+    }
+    plan.selected.sort()
+    extra.sort()
+    plan.candidates += extra.len()
+    plan.track_overlap = .Some(target)
+    plan.supplement = move extra
+}

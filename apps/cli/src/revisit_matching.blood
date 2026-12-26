@@ -45,7 +45,8 @@ priv fn revisit_clock(plan: Selection, index: RevisitCapture) -> bool fails { st
 }
 
 // The manifest stays in memory. Recheck every payload on cache fill.
-// Validate all payloads, including those that will not receive a proposal.
+// Validate every header and pixel, including unused rows. Descriptor bytes
+// are unrestricted. Only the matcher needs their copies and squared norms.
 priv fn revisit_samples(dir: str, cap: RevisitCapture, start: u64, mut log: RevisitLog) -> Vec<RevisitSample>
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     let samples = Vec.new<RevisitSample>()
@@ -54,7 +55,7 @@ priv fn revisit_samples(dir: str, cap: RevisitCapture, start: u64, mut log: Revi
         for lens in 0..2u64 {
             let bytes = spatial.storage.read_file("$dir/${row.frame}-$lens.bin",REVISIT_LENS)?
             x5_require(spatial.storage.digest(bytes.view_of()) == row.hashes[lens] &&
-                       spatial.vision.decode_features(bytes.view_of(),PREVIEW_SIDE,PREVIEW_SIDE).is_some(),
+                       spatial.vision.decode_feature_pixels(bytes.view_of(),PREVIEW_SIDE,PREVIEW_SIDE).is_some(),
                        "Changed or invalid return descriptors")?
             log.verified_bytes += bytes.len()
             paths.push("$dir/${row.frame}-$lens.bin")
@@ -103,16 +104,39 @@ priv fn revisit_near(samples: [RevisitSample], j: u64, poses: [spatial.geometry.
     move near
 }
 
-// Hold the image as a list of one so the preview batch can borrow it.
 priv struct RevisitReady {
-    slot: u64, keys: Vec<SlamImage>, rays: Vec<spatial.geometry.Ray>, split: u64
+    rays: Vec<spatial.geometry.Ray>, split: u64
     bearings: spatial.vision.BearingIndex
+}
+
+// The preview packer borrows a contiguous slice of keys. Replace each key
+// and its calibrated rays together, in the original 32-entry FIFO order.
+priv struct RevisitCache {
+    keys: Vec<SlamImage> = [], ready: Vec<RevisitReady> = [], oldest: u64 = 0
+}
+
+priv fn RevisitCache.insert(mut cache: RevisitCache, move image: SlamImage, move ready: RevisitReady) -> u64 {
+    if cache.keys.len() < 32 {
+        cache.keys.push(move image)
+        cache.ready.push(move ready)
+        return cache.keys.len()-1
+    }
+    let slot = cache.oldest
+    cache.keys[slot] = move image
+    cache.ready[slot] = move ready
+    cache.oldest = (slot+1)%32
+    slot
+}
+
+priv fn revisit_slot(keys: [SlamImage], id: u64) -> u64 {
+    for p in 0..keys.len() { if keys[p].key.index == id { return p } }
+    keys.len()
 }
 
 // The image-space direction of gravity varies across a fisheye. Compute
 // its derivative at the actual bearing, not just at the optical axis.
 priv fn revisit_ready(slot: u64, samples: [RevisitSample], sensors: [spatial.camera.Sensor],
-                     poses: [spatial.geometry.Pose], up: spatial.geometry.V3) -> RevisitReady
+                     poses: [spatial.geometry.Pose], up: spatial.geometry.V3) -> (SlamImage,RevisitReady)
     needs { std.sys.Fs } fails { spatial.storage.Invalid,std.sys.IoError } {
     let sample = samples[slot]
     let pair = revisit_image(sample,sensors)?
@@ -142,33 +166,47 @@ priv fn revisit_ready(slot: u64, samples: [RevisitSample], sensors: [spatial.cam
         }
     }
     x5_require(n == pair.rays.len(),"Missing calibrated return detection")?
-    RevisitReady { slot,split:pair.split,rays:move pair.rays,keys:[move pair.image],bearings:move bearings }
+    (move pair.image,RevisitReady { split:pair.split,rays:move pair.rays,bearings:move bearings })
 }
 
-// Submit both lens orders of one pair together on Metal. A refused batch
-// retries every lens on the CPU and counts each one. Shapes outside the
-// preview budget, and the other backends, keep their separate searches.
-priv fn revisit_links(keys: [SlamImage], current: SlamImage, backend: u32, mut stats: MatchStats) -> spatial.sfm.RigPair
+// Only speculate across consecutive hits. A later miss must never read,
+// validate or evict a key if an earlier candidate already passed. Preview
+// skips lens exchange within five exposures, but a return always needs both.
+priv fn revisit_search(keys: [SlamImage], current: SlamImage, refs: [u64]) -> Option<PreviewSearch> {
+    let n = 0u64
+    for id in refs {
+        if n == 4 || id >= current.key.index || current.key.index-id <= 5 || revisit_slot(keys,id) == keys.len() { break }
+        n += 1
+    }
+    if n == 0 { return .None }
+    let batch = preview_search(keys,current,refs[..n])
+    // A sparse or oversized later key must not disable the first key's batch.
+    if n > 1 && batch.is_none() { return preview_search(keys,current,refs[..1]) }
+    move batch
+}
+
+priv fn revisit_links(keys: [SlamImage], current: SlamImage, slot: u64, refs: [u64], backend: u32,
+                     mut pending: Vec<spatial.sfm.RigPair>, mut stats: MatchStats) -> spatial.sfm.RigPair
     needs { std.sys.Fs, NativeMatcher } {
-    let batch = if backend == 1 { preview_search(keys,current,[keys[0].key.index]) } else { Option<PreviewSearch>.None }
-    if batch is .Some(search) {
-        // The preview only exchanges lenses beyond five exposures.
-        if search.order.len() == 2 {
+    if backend == 1 {
+        if pending.try_pop() is .Some(pair) { return move pair }
+        if revisit_search(keys,current,refs) is .Some(search) {
             let adjacent = spatial.sfm.RigPair { a:0,b:0,links:[] }
-            let found = search_preview(keys,current,adjacent,search,mut stats)
-            if found.try_pop() is .Some(pair) { return move pair }
+            // A malformed later pair ends the cached prefix. If needed,
+            // that pair heads a fresh batch and keeps the usual retry rule.
+            pending = search_preview(keys,current,adjacent,search,mut stats,true)
+            pending.reverse()
+            if pending.try_pop() is .Some(pair) { return move pair }
         }
     }
-    slam_match(keys[0],current,backend,mut stats,true)
+    slam_match(keys[slot],current,backend,mut stats,true)
 }
 
 // Keep the original evidence if it passes. Otherwise retain its unique
 // observations and supplement with ranked, gravity-normalized candidates.
 // Every resulting list has an independent fit/held split inside the verifier.
-priv fn revisit_measure(a: RevisitReady, b: RevisitReady, backend: u32,
-                       mut stats: MatchStats, mut log: RevisitLog) -> Option<(spatial.sfm.PreviewBaseline,u64)>
-    needs { std.sys.Fs, NativeMatcher } {
-    let pair = revisit_links(a.keys,b.keys[0],backend,mut stats)
+priv fn revisit_measure(a: RevisitReady, b: RevisitReady, move pair: spatial.sfm.RigPair,
+                       mut log: RevisitLog) -> Option<(spatial.sfm.PreviewBaseline,u64)> {
     log.probes += 1
     if pair.links.len() >= 64 {
         if spatial.sfm.preview_baseline(a.rays,b.rays,b.split,pair,0.012) is .Some(line) {
@@ -206,27 +244,28 @@ priv fn revisit_matches(samples: [RevisitSample], sensors: [spatial.camera.Senso
     let used = Vec.filled(samples.len,false)
     let lines = Vec.new<spatial.adjust.ReturnLine>()
     let stats = MatchStats {}
-    let cache = Vec.new<RevisitReady>()
-    let oldest = 0u64
+    let cache = RevisitCache {}
     for j in 0..samples.len {
         if std.perf.now_ns()-started >= REVISIT_MATCH_NS { log.exhausted = true; break }
         if log.exhausted { break }
         let near = revisit_near(samples,j,poses,times,arc,used)
         if near.is_empty() { continue }
-        let right = revisit_ready(j,samples,sensors,poses,up)?
-        for k in 0..std.num.min(4u64,near.len()) {
+        let (current,right) = revisit_ready(j,samples,sensors,poses,up)?
+        let limit = std.num.min(4u64,near.len())
+        let refs = [0u64;4]
+        for k in 0..limit { refs[k] = samples[near[k].slot].index }
+        let pending = Vec.new<spatial.sfm.RigPair>()
+        for k in 0..limit {
             if log.probes >= REVISIT_PROBES || lines.len() >= 1024 { log.exhausted = true; break }
             let i = near[k].slot
-            let slot = for p in 0..cache.len() { if cache[p].slot == i { break p } } else { cache.len() }
-            if slot == cache.len() {
-                let ready = revisit_ready(i,samples,sensors,poses,up)?
-                if cache.len() < 32 { cache.push(move ready) } else {
-                    slot = oldest
-                    cache[slot] = move ready
-                    oldest = (oldest+1)%32
-                }
+            let slot = revisit_slot(cache.keys,refs[k])
+            if slot == cache.keys.len() {
+                let (key,ready) = revisit_ready(i,samples,sensors,poses,up)?
+                slot = cache.insert(move key,move ready)
             }
-            let .Some((measurement,count)) = revisit_measure(cache[slot],right,backend,mut stats,mut log) else { continue }
+            let end = k+std.num.min(limit-k,REVISIT_PROBES-log.probes)
+            let pair = revisit_links(cache.keys,current,slot,refs[k..end],backend,mut pending,mut stats)
+            let .Some((measurement,count)) = revisit_measure(cache.ready[slot],right,move pair,mut log) else { continue }
             let a = samples[i].index
             let b = samples[j].index
             let t = measurement.turn

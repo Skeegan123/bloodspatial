@@ -1,0 +1,228 @@
+namespace bsfm
+
+// Stage measurements only. Keep the tracker, its frame choices and the
+// independently verified section geometry out of the speculative process.
+@derive(std.Json)
+priv struct PrefetchInput {
+    target: f64 = 0.0, source_sha256: str
+    grid: Vec<u64>, side: u64, sensors: Vec<SensorSpec>, padding: Option<u64>, backend: str
+}
+
+@derive(std.Json)
+priv struct PrefetchReport {
+    request_sha256: str = ""
+    windows: u64 = 0, weak: Vec<TrackCoverage> = [], coverage_hash: str = ""
+    frames: u64 = 0, masked: u64 = 0, batches: u64 = 0, workers: u64 = 0
+    pairs: u64 = 0, gpu_pairs: u64 = 0, gpu_expanded: u64 = 0, gpu_fallbacks: u64 = 0, write_failures: u64 = 0
+    feature_bytes: u64 = 0, link_bytes: u64 = 0
+    mask_s: f64 = 0.0, feature_s: f64 = 0.0, match_s: f64 = 0.0, drain_s: f64 = 0.0
+    receipt: str = "", discarded: str = ""
+}
+
+// On sparse long walks a wide section uses up to twelve neighbors. Dense
+// preview grids can discard many candidates and use different offsets.
+priv fn prefetch_enabled(run: WalkRun, rec: spatial.storage.Recording) -> bool needs { std.sys.Process } {
+    let n = run.report.selected.len()
+    if n <= 256 || n > 8192 || run.opts.mode != "x5" || run.opts.size != 1024 || run.opts.padding != .Some(14) ||
+       run.report.options.threads < 4 || run.report.options.step < 8 { return false }
+    let stream = rec.streams[0]
+    let span = x5_seconds(stream,run.report.selected[n-1])-x5_seconds(stream,run.report.selected[0])
+    // graph_can_overlap requires twice its argument free. Allow for
+    // both full-resolution PNG streams, masks, the bounded cache and
+    // two decoding batches alongside the one being tracked.
+    let per_lens = run.opts.size*run.opts.size*4+65536
+    let scratch = std.num.min(PREFETCH_SCRATCH,n*2*PREFETCH_LENS+PREFETCH_RANKS)
+    let gray = 3*TEMPORAL_BATCH*2*PREVIEW_SIDE*PREVIEW_SIDE
+    span > 0.2*(n-1).to_f64() && graph_can_overlap(run.dest,scratch+n*per_lens+gray)
+}
+
+// Keep the original recipe and the exact two-lens clocks in the request.
+// Recompute from the independently opened recording before moving any PNG.
+priv fn prefetch_source(rec: spatial.storage.Recording, grid: [u64], recipe: X5Recipe, sensors: str) -> str
+    fails { spatial.storage.Invalid } {
+    let clocks = spatial.storage.exposure_data(rec,grid)?
+    let times = spatial.storage.digest(clocks.sidecar)
+    let calibration = spatial.storage.digest(sensors)
+    let settings = spatial.storage.digest(std.json.encode(recipe))
+    spatial.storage.digest("x5-prefetch/1/${rec.count}/$times/$calibration/$settings")
+}
+
+priv fn check_prefetch_request(dir: str, expected: str, plan: X5Plan, recipe: X5Recipe)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let data = x5_bytes("$dir/input.json")?
+    x5_require(spatial.storage.digest(data.view_of()) == expected,"Changed full-resolution preview request")?
+    let input = std.json.decode_bytes<PrefetchInput>(data)?
+    x5_require(std.sys.Fs.exists("$dir/done")? && !std.sys.Fs.exists("$dir/stop")? &&
+               x5_read("$dir/ready")? == "${input.grid.len()}","Incomplete preview handoff")?
+    x5_require(input.source_sha256 == prefetch_source(plan.rec,input.grid,recipe,plan.sensors)?,
+               "Source, clocks, calibration or recipe changed after preview")?
+}
+
+priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                       run: WalkRun, recipe: X5Recipe, flag: str, all: [u64], stage: str, scratch: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    let dir = "$stage/prefetch"
+    let sensors = spatial.x5.calibration(run.source,run.opts.size)?
+    let input = PrefetchInput { grid:run.report.selected.clone(),side:run.opts.size,target:run.track_overlap,
+        source_sha256:prefetch_source(rec,run.report.selected,recipe,sensors)?,
+        sensors:std.json.decode<Vec<SensorSpec>>(sensors)?,padding:run.opts.padding,backend:run.report.options.backend.clone() }
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    std.sys.Fs.create_dir_mode("$stage/masks",0o700)?
+    let text = std.json.encode(input)
+    let expected = spatial.storage.digest(text)
+    std.sys.Fs.write_atomic("$dir/input.json",text)?
+    let fd = std.sys.Fs.open("$dir/input.json",.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+    let threads = std.num.min(run.report.options.threads,6u64)
+    let cmd = child_command(run.binary,["walk-early",stage.clone(),"--prefetch"],threads)
+    let child = x5_start(cmd)?
+    {
+        errdefer child.abort()
+        temporal_dual(mut tracking,mut time,mut plan,rec,run,flag,all,stage,scratch,true)?
+        if plan.single_decode { std.sys.Fs.write_atomic("$dir/done","")? }
+        else { std.sys.Fs.write_atomic("$dir/stop","")? }
+    }
+    let start = std.perf.now_ns()
+    let status = child.wait()?
+    if !plan.single_decode { return }
+    x5_require(status == .Code(0),"Full-resolution preview worker failed")?
+    let result = std.json.decode_bytes<PrefetchReport>(x5_bytes("$dir/result.json")?)?
+    result.drain_s = seconds(start)
+    let why = result.discarded.clone()
+    prefetch_accept(mut plan,move result,input.grid.len(),expected)?
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("Discarding speculative measurements. $why")
+        // Do not retain partially matched descriptors while the selected
+        // images are measured through the ordinary pipeline.
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.remove_tree("$stage/masks")?
+    }
+}
+
+priv fn prefetch_accept(mut plan: Selection, move result: PrefetchReport, count: u64, expected: str)
+    fails { spatial.storage.Invalid } {
+    x5_require(result.request_sha256 == expected,"Changed full-resolution preview request")?
+    if !result.discarded.is_empty() {
+        x5_require(result.receipt.is_empty(),"Unexpected discarded receipt")?
+    } else {
+        x5_require(result.masked == count && result.batches > 0 && result.batches <= count &&
+                   result.frames <= result.masked && result.pairs <= result.frames*PREFETCH_REACH &&
+                   result.feature_bytes <= PREFETCH_SCRATCH-PREFETCH_RANKS && result.link_bytes <= PREFETCH_RANKS &&
+                   spatial.storage.valid_key(result.receipt),"Incomplete full-resolution preview")?
+        plan.mask_s = result.mask_s
+        plan.mask_batches = result.batches
+        plan.mask_workers = result.workers
+    }
+    plan.prefetch = .Some(move result)
+}
+
+// Only an optional backend refusal can discard the speculative work.
+// Invalid clocks, receipts, files or partial worker exits still fail closed.
+priv fn prefetch_decline(dir: str, move result: PrefetchReport, why: str) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    result.discarded = why.clone()
+    std.sys.Fs.write_atomic("$dir/result.json",std.json.encode(result))?
+}
+
+// A single monotonic watermark is sufficient. The input lock belongs to
+// the decoding process and is released by the OS even on an early exit.
+priv fn prefetch_ready(dir: str, first: u64, count: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, spatial.storage.Invalid } {
+    while early_alive(dir)? && !std.sys.Fs.exists("$dir/stop")? {
+        let done = std.sys.Fs.exists("$dir/done")?
+        if std.sys.Fs.exists("$dir/ready")? {
+            let end = std.num.parse_u64(x5_read("$dir/ready")?) ?? 0
+            x5_require(end >= first && end <= count && end != 0 && (!done || end == count),"Invalid exposure watermark")?
+            if end > first { return std.num.min(end,first+64) }
+        }
+        x5_require(!done,"Missing final exposure watermark")?
+        std.time.sleep(std.time.millis(20))
+    }
+    first
+}
+
+priv fn prefetch_worker(stage: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+            PersonVision, BackendSetup, NativeMatcher }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let dir = "$stage/prefetch"
+    spatial.storage.check_dir(stage)?
+    spatial.storage.check_dir(dir)?
+    spatial.storage.check_dir("$stage/masks")?
+    x5_require(early_alive(dir)?,"Missing active video decoder")?
+    let bytes = x5_bytes("$dir/input.json")?
+    let request = std.json.decode_bytes<PrefetchInput>(bytes)?
+    let report = PrefetchReport { request_sha256:spatial.storage.digest(bytes.view_of()) }
+    let n = request.grid.len()
+    x5_require(spatial.storage.valid_key(request.source_sha256) && request.target >= 0.0 && request.target <= 1.0 &&
+               n > 256 && n <= 8192 && request.side == 1024 && request.sensors.len() == 2 &&
+               request.padding == .Some(14),"Unexpected full-resolution preview plan")?
+    for i in 1..n { x5_require(request.grid[i-1] < request.grid[i],"Unordered candidate exposures")? }
+    let .Some(backend) = select_backend(request.backend) else {
+        prefetch_decline(dir,move report,"Unavailable prefetch matcher")?
+        return
+    }
+    let sensors: Vec<spatial.camera.Sensor> = []
+    for spec in request.sensors {
+        let .Some(camera) = rig_camera(spec,request.side,request.side) else {
+            fail spatial.storage.Invalid { message:"Invalid prefetch calibration" }
+        }
+        sensors.push(move camera)
+    }
+    let job = MaskJob { dir:stage.clone(),side:request.side,mode:"x5",padding:request.padding }
+    let p = X5Pipeline { graph_flag:"",job:move job,sensors:request.sensors.clone(),cache:X5Cache {} }
+    let cache = "$dir/cache"
+    std.sys.Fs.create_dir_mode(cache,0o700)?
+    let state = PrefetchWindow { cache:move cache,sensors:move sensors,backend,side:request.side,target:request.target,
+        media:RigMedia { images:stage.clone(),masks:"$stage/masks" },
+        domain:rig_domain(request.side,request.side,true,false,request.sensors) }
+    let first = 0u64
+    while first < n {
+        let end = prefetch_ready(dir,first,n)?
+        if end == first { return }
+        let ids = request.grid[first..end]
+        let start = std.perf.now_ns()
+        let frames = x5_frames(ids,true)
+        let images: Vec<PngInput> = []
+        let masks: Vec<PngInput> = []
+        for frame in frames {
+            for leaf in frame.images {
+                images.push(PngInput { leaf:leaf.clone(),mask:false })
+                masks.push(PngInput { leaf:"masks/$leaf",mask:true })
+            }
+        }
+        x5_digest_batch(mut p,images)?
+        mask_batch(p.job,p.sensors,x5_frames(ids,false)) catch {
+            spatial.storage.Invalid { message } => {
+                prefetch_decline(dir,move report,message)?
+                return
+            },
+            _ => ?,
+        }
+        x5_digest_batch(mut p,masks)?
+        report.masked += ids.len
+        report.workers = std.num.max(report.workers,mask_workers(p.job,ids.len))
+        report.batches += 1
+        report.mask_s += seconds(start)
+        let rig = RigInput { width:request.side,height:request.side,sensors:request.sensors.clone(),frames:move frames }
+        if !prefetch_matches(mut state,mut report,rig,request.backend)? {
+            prefetch_decline(dir,move report,"Unavailable full-resolution match")?
+            return
+        }
+        first = end
+    }
+    let pins = std.json.encode(p.hashes)
+    x5_require(pins.len() <= spatial.storage.META_LIMIT,"Prefetch receipt too large")?
+    std.sys.Fs.write_atomic("$dir/hashes.json",pins)?
+    report.receipt = spatial.storage.digest(pins)
+    if request.target > 0.0 {
+        for row in mut report.weak {
+            x5_require(row.middle >= 2 && row.middle < n-2,"Invalid coverage index")?
+            row.frame = request.grid[row.middle]
+        }
+        report.coverage_hash = coverage_digest(report,request.grid,request.target)
+    }
+    std.sys.Fs.write_atomic("$dir/result.json",std.json.encode(report))?
+}

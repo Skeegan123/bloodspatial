@@ -56,7 +56,7 @@ priv fn read_patches(input: RigInput, media: RigMedia, i: u64, expected: u64,
 // Thus peak patch storage follows the spans of the actual tracks.
 priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64], sensors: [spatial.camera.Sensor],
                   frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack], mut samples: Vec<Vec<Detection>>,
-                  mut rays: Vec<Vec<spatial.geometry.Ray>>) -> Result<u64, FrameError>
+                  mut rays: Vec<Vec<spatial.geometry.Ray>>, mut deferred: Vec<Adjustment>) -> Result<u64, FrameError>
     needs { std.sys.Fs, std.tasks.Tasks } {
     let wanted: Vec<Vec<u64>> = []
     let ready: Vec<Vec<u64>> = []
@@ -88,11 +88,12 @@ priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64]
         let group = std.tasks.par_map(ids) { i => read_patches(input,media,i,checksums[i],samples[i],wanted[i]) }
         for result in move group { patches.push(result?) }
         let adjusted = std.tasks.par_map_dynamic(ids,1) { i =>
-            align_tracks(frames,tracks,ready[i],sensors,patches,samples,i,anchors[i])
+            align_tracks(frames,tracks,ready[i],sensors,patches,samples,i,anchors[i],input.walk_patch_retry)
         }
-        for updates in adjusted {
-            aligned += updates.len()
-            for u in updates {
+        for updates in move adjusted {
+            for u in move updates {
+                if u.retry.is_some() { deferred.push(move u); continue }
+                aligned += 1
                 samples[u.frame][u.id].pixel = u.pixel
                 samples[u.frame][u.id].precision = u.precision
                 // The common reference inherits the strongest successful fit.
@@ -109,6 +110,7 @@ priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64]
 
 priv struct Adjustment {
     ref: spatial.vision.Link, frame: u64, id: u64, pixel: spatial.geometry.Pixel, ray: spatial.geometry.Ray, precision: u8
+    retry: Option<u64> = .None
 }
 
 priv fn patch_center(p: spatial.geometry.Pixel) -> spatial.geometry.Pixel {
@@ -117,7 +119,7 @@ priv fn patch_center(p: spatial.geometry.Pixel) -> spatial.geometry.Pixel {
 
 priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack], ready: [u64], sensors: [spatial.camera.Sensor],
                      patches: [Patches], samples: [Vec<Detection>], index: u64,
-                     anchors: [spatial.vision.Link]) -> Vec<Adjustment> {
+                     anchors: [spatial.vision.Link], retry: bool) -> Vec<Adjustment> {
     let updates: Vec<Adjustment> = []
     if ready.is_empty() { return [] }
     // A 32 px radius is about two patch widths. Assign both the query
@@ -146,6 +148,10 @@ priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack]
         let mid = track.obs.len()/2
         let ref = track.obs[mid]
         let best = std.f64.INFINITY
+        let runner = std.f64.INFINITY
+        let next_ref = ref
+        let third = std.f64.INFINITY
+        let third_ref = ref
         for j in 0..track.obs.len() {
             let o = track.obs[j]
             let offset = patches[o.a].offsets[o.b]
@@ -157,14 +163,23 @@ priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack]
             let v = q.y-m.pixel.y
             let score = u*u+v*v+dist*dist
             if score < best {
+                third = runner
+                third_ref = next_ref
+                runner = best
+                next_ref = ref
                 best = score
                 ref = o
+            } else if score < runner {
+                third = runner
+                third_ref = next_ref
+                runner = score
+                next_ref = o
+            } else if score < third {
+                third = score
+                third_ref = o
             }
         }
-        let source = samples[ref.a][ref.b]
-        let a = patches[ref.a].offsets[ref.b]
-        if a == std.u64.MAX { continue }
-        let p = patch_center(source.pixel)
+        if patches[ref.a].offsets[ref.b] == std.u64.MAX { continue }
         let end = samples[index][track.obs[track.obs.len()-1].b]
         let col = (end.pixel.x/radius).to_u64()
         let row = (end.pixel.y/radius).to_u64()
@@ -185,22 +200,130 @@ priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack]
                 }
             }
         }
-        let start = spatial.sfm.patch_reference_near(sensors[source.sensor],frames[ref.a].pose,track.xyz,near)
-        for o in track.obs {
-            if o.a == ref.a { continue }
-            let m = samples[o.a][o.b]
-            let b = patches[o.a].offsets[o.b]
-            if source.sensor != m.sensor || b == std.u64.MAX { continue }
-            let q = patch_center(m.pixel)
-            let warp = if start is .Some(reference) {
-                reference.map_from(sensors[m.sensor],frames[o.a].pose)
-            } else { spatial.vision.PatchMap {} }
-            let .Some((t, precision)) = spatial.vision.align_weighted(patches[ref.a].pixels[a..a+289],
-                patches[o.a].pixels[b..b+289],17,17,p,q,warp) else { continue }
-            let pixel = spatial.geometry.Pixel { x: m.pixel.x+(t.x-q.x), y: m.pixel.y+(t.y-q.y) }
-            let .Some(ray) = sensors[m.sensor].ray(pixel) else { continue }
-            updates.push(Adjustment { ref, frame: o.a, id: o.b, pixel, ray, precision })
+        let previous = updates.len()
+        align_reference(frames,track,sensors,patches,samples,near,ref,.None,mut updates)
+        // Nearby exposures can be occluded together. Each alternate
+        // reference must have a new pair to test and explain the texture
+        // around it. Stop at the first reference with a usable alignment.
+        if retry && track.obs.len() >= 3 && updates.len() == previous && runner.is_finite() {
+            align_reference(frames,track,sensors,patches,samples,near,next_ref,.Some(id),mut updates)
+            if track.obs.len() >= 4 && updates.len() == previous && third.is_finite() {
+                align_reference(frames,track,sensors,patches,samples,near,third_ref,.Some(id),mut updates)
+            }
         }
     }
     move updates
+}
+
+priv fn align_reference(frames: [spatial.sfm.Frame], track: spatial.sfm.RigTrack, sensors: [spatial.camera.Sensor],
+                        patches: [Patches], samples: [Vec<Detection>], near: [spatial.geometry.V3],
+                        ref: spatial.vision.Link, retry: Option<u64>, mut updates: Vec<Adjustment>) {
+    let source = samples[ref.a][ref.b]
+    let a = patches[ref.a].offsets[ref.b]
+    if a == std.u64.MAX { return }
+    let p = patch_center(source.pixel)
+    let start = spatial.sfm.patch_reference_near(sensors[source.sensor],frames[ref.a].pose,track.xyz,near)
+    for o in track.obs {
+        if o.a == ref.a { continue }
+        let m = samples[o.a][o.b]
+        let b = patches[o.a].offsets[o.b]
+        if source.sensor != m.sensor || b == std.u64.MAX { continue }
+        let q = patch_center(m.pixel)
+        let warp = if start is .Some(reference) {
+            reference.map_from(sensors[m.sensor],frames[o.a].pose)
+        } else { spatial.vision.PatchMap {} }
+        let .Some((t, precision)) = spatial.vision.align_weighted(patches[ref.a].pixels[a..a+289],
+            patches[o.a].pixels[b..b+289],17,17,p,q,warp) else { continue }
+        if retry.is_some() && !spatial.vision.patch_context(patches[ref.a].pixels[a..a+289],
+                                                    patches[o.a].pixels[b..b+289],17,17,p,t,warp) { continue }
+        let pixel = spatial.geometry.Pixel { x: m.pixel.x+(t.x-q.x), y: m.pixel.y+(t.y-q.y) }
+        let .Some(ray) = sensors[m.sensor].ray(pixel) else { continue }
+        updates.push(Adjustment { ref, frame: o.a, id: o.b, pixel, ray, precision, retry })
+    }
+}
+
+priv fn world_measurement(p: spatial.geometry.Pose, ray: spatial.geometry.Ray) -> spatial.geometry.Ray {
+    let rt = p.r.transpose()
+    spatial.geometry.Ray { origin:rt.apply(ray.origin.sub(p.t)),direction:rt.apply(ray.direction) }
+}
+
+priv fn retry_angle(ray: spatial.geometry.Ray, point: spatial.geometry.V3) -> f64 {
+    let d = point.sub(ray.origin)
+    d.cross(ray.direction).norm().atan2(d.dot(ray.direction))*180.0/std.f64.PI
+}
+
+// Triangulate from the proposed pair independently of the raw track.
+// The new depth must remain close to the raw solution and predict a
+// third, unadjusted bearing without degrading it by more than 0.03°.
+priv fn confirm_retry(frames: [spatial.sfm.Frame], track: spatial.sfm.RigTrack, sensors: [spatial.camera.Sensor],
+                      samples: [Vec<Detection>], ref: spatial.vision.Link, o: spatial.vision.Link,
+                      ray: spatial.geometry.Ray, limit_deg: f64) -> Option<spatial.geometry.V3> {
+    let s = samples[ref.a][ref.b]
+    let .Some(r) = sensors[s.sensor].ray(s.pixel) else { return .None }
+    let a = world_measurement(frames[ref.a].pose,r)
+    let b = world_measurement(frames[o.a].pose,ray)
+    let sine = a.direction.cross(b.direction).norm()
+    if sine < (2.0*std.f64.PI/180.0).sin() { return .None }
+    let .Some(x) = spatial.geometry.triangulate(a,b) else { return .None }
+    let range = std.num.min(track.xyz.sub(a.origin).norm(),track.xyz.sub(b.origin).norm())
+    if x.sub(track.xyz).norm() > 0.035*range || retry_angle(a,x) > 0.09 || retry_angle(b,x) > 0.09 { return .None }
+    let confirmed = false
+    let usable = 0u64
+    let close = 0u64
+    for k in track.obs {
+        if k.a == ref.a || k.a == o.a { continue }
+        let m = samples[k.a][k.b]
+        let .Some(measured) = sensors[m.sensor].ray(m.pixel) else { continue }
+        let c = world_measurement(frames[k.a].pose,measured)
+        let err = retry_angle(c,x)
+        let previous = retry_angle(c,track.xyz)
+        // A nearby witness can confirm the pair even if it would lose a
+        // wider baseline. Preserve every usable unadjusted observation.
+        if !(err <= limit_deg) || sensors[m.sensor].project(frames[k.a].pose.apply(x)).is_none() {
+            if previous <= limit_deg && sensors[m.sensor].project(frames[k.a].pose.apply(track.xyz)).is_some() {
+                return .None
+            }
+            continue
+        }
+        usable += 1
+        if err > 0.12 { continue }
+        close += 1
+        if confirmed || !(err <= previous+0.03) { continue }
+        // The raw fit includes both endpoints. A repeated detector match
+        // can already have biased it. Require depth without either endpoint,
+        // using the same minimum sine as the rig polish for the extra rays.
+        if a.direction.cross(c.direction).norm() < 0.01 || b.direction.cross(c.direction).norm() < 0.01 { continue }
+        let .Some(ac) = spatial.geometry.triangulate(a,c) else { continue }
+        let .Some(bc) = spatial.geometry.triangulate(b,c) else { continue }
+        let tolerance = 0.035*std.num.min(range,x.sub(c.origin).norm())
+        if ac.sub(x).norm() <= tolerance && bc.sub(x).norm() <= tolerance { confirmed = true }
+    }
+    // A narrow pair can shift in depth by several percent from a
+    // subpixel correction. Below the two-view parallax floor require
+    // at least half of the other bearings to support the prediction.
+    if !confirmed || (sine < (5.0*std.f64.PI/180.0).sin() && close*2 < usable) { return .None }
+    .Some(x)
+}
+
+// Each retry belongs to a track with no earlier alignment. Keep it out
+// of the pose fit and accept at most one corroborated pair per track.
+priv fn recover_patches(updates: [Adjustment], mut fit: spatial.sfm.RigSolution, sensors: [spatial.camera.Sensor],
+                        mut samples: Vec<Vec<Detection>>, mut rays: Vec<Vec<spatial.geometry.Ray>>,
+                        limit_deg: f64 = 0.25) -> u64 {
+    let count = 0u64
+    for u in updates {
+        let .Some(id) = u.retry else { continue }
+        if samples[u.ref.a][u.ref.b].precision != 0 { continue }
+        let link = spatial.vision.Link { a:u.frame,b:u.id }
+        let .Some(x) = confirm_retry(fit.frames,fit.tracks[id],sensors,samples,u.ref,link,u.ray,limit_deg) else { continue }
+        fit.tracks[id].xyz = x
+        samples[u.frame][u.id].pixel = u.pixel
+        samples[u.frame][u.id].precision = u.precision
+        samples[u.ref.a][u.ref.b].precision = u.precision
+        samples[u.ref.a][u.ref.b].recovered = true
+        samples[u.frame][u.id].recovered = true
+        rays[u.frame][u.id] = u.ray
+        count += 1
+    }
+    count
 }

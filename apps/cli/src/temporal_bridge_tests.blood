@@ -22,3 +22,95 @@ test "a bridge cannot replace a contradictory or accepted second pose or run a s
     fit.second = .Some(move trial)
     assert !bridge_fit(previous,fit)
 }
+
+test "temporal scheduled flow uses the old map only for an eligible bridge and advances both images" {
+    provide { std.sys.MemFs, NativeMatcher, std.tasks.PoolTasks } {
+        let rear = spatial.geometry.M3 { x:spatial.geometry.v(-1.0,0.0,0.0),
+            y:spatial.geometry.v(0.0,1.0,0.0),z:spatial.geometry.v(0.0,0.0,-1.0) }
+        let sensors = [spatial.camera.Sensor { width:PREVIEW_SIDE,height:PREVIEW_SIDE,
+            lens:.Equidistant { f:150.0,cx:192.0,cy:192.0,max_angle:1.5 },
+            sensor_from_rig:spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,-0.04) }
+        } for r in [spatial.geometry.identity(),rear]]
+        let tracker = PreviewMap { live:new_preview(0),sensors:move sensors,temporal:true,backend:0 }
+        let rays = repeated_room(0.45)
+        let links = [spatial.vision.Link { a:i,b:i } for i in 0..96u64]
+        let _ = tracker.live.tracker.observe(repeated_room(0.0),[],0.012)
+        let .Some(seed) = tracker.live.tracker.observe(rays.clone(),
+            [spatial.sfm.RigPair { a:0,b:1,links:move links }],0.012) else { assert false; return }
+        assert seed.state == "bootstrap" && seed.inliers >= 72
+        tracker.live.map_id = .Some(0)
+        let image = SlamImage { key:Keyframe { index:1,channels:[] },features:[],hash:"" }
+        let rng = std.rand.seeded(401)
+        let n = PREVIEW_SIDE*PREVIEW_SIDE
+        let next = Vec.new<spatial.vision.FlowImage>()
+        for lens in 0..2u64 {
+            let gray = [rng.below(256).to_u8() for _ in 0..n]
+            let .Some(texture) = spatial.vision.flow_image(gray,PREVIEW_SIDE,PREVIEW_SIDE) else { assert false; return }
+            let indices = [lens*48+i for i in 0..48u64]
+            let pixels = Vec.new<spatial.geometry.Pixel>()
+            for i in indices {
+                let ray = rays[i]
+                let .Some(p) = tracker.sensors[lens].project(ray.origin.add(ray.direction)) else { assert false; return }
+                pixels.push(p)
+            }
+            let .Some(features) = spatial.vision.describe_flow(texture,pixels) else { assert false; return }
+            image.key.channels.push(Channel { features:move features,indices:move indices })
+            tracker.flow.images.push(move texture)
+            // Leave the measured patches intact. Only the new exposure
+            // has a blank corner, even when descriptors win immediately.
+            for y in 0..48u64 { for x in 0..48u64 { gray[y*PREVIEW_SIDE+x] = 0 } }
+            let .Some(changed) = spatial.vision.flow_image(gray,PREVIEW_SIDE,PREVIEW_SIDE) else { assert false; return }
+            next.push(move changed)
+        }
+        reset_flow(mut tracker.flow,tracker.live.tracker,seed,image,rays)
+        let first = image.clone()
+        first.key.index = 0
+        tracker.live.keys = [move first,image.clone()]
+        tracker.previous = .Some(PreviewPair { image:move image,rays:move rays,split:48 })
+        let history = preview_fixture(2)
+        history.submaps.push(PreviewSubmap { anchor:400,bootstrap:408,poses:1 })
+        let black = Vec.filled(n,0u8)
+        let .Some(flat) = spatial.vision.flow_image(black,PREVIEW_SIDE,PREVIEW_SIDE) else { assert false; return }
+        let empty = preview_extract(tracker,2,black,black)
+        let gyro = Option<spatial.geometry.M3>.Some(spatial.geometry.identity())
+        // A strong fit, a missing descriptor fit with measured flow, and
+        // a complete blackout. A lost descriptor map cannot locate flow.
+        for mode in 0..3u64 {
+            let eager = tracker.clone()
+            let delayed = tracker.clone()
+            let expected = history.clone()
+            let actual = history.clone()
+            let .Some(full) = tracker.previous.clone() else { assert false; return }
+            full.image.key.index = 2
+            let pair = if mode == 0 { move full } else { empty.clone() }
+            let images = if mode == 2 { Vec.filled(2,flat.clone()) } else { next.clone() }
+            let _ = flow_view(mut eager,expected,416,[],images,gyro)
+            assert eager.flow.ready == (mode != 2)
+            eager.flow.images = images.clone()
+            preview_image(mut eager,mut expected,416,[],pair.clone(),.None)?
+            let pending = PendingFlow { frame:416,images:move images,gyro }
+            preview_image(mut delayed,mut actual,416,[],move pair,.Some(move pending))?
+            assert std.json.encode(expected.views) == std.json.encode(actual.views)
+            assert std.json.encode(expected.submaps) == std.json.encode(actual.submaps)
+            assert delayed.live.tracker.keys_in_use() == eager.live.tracker.keys_in_use()
+            assert delayed.flow.points.len() == eager.flow.points.len()
+            let v = actual.views[2]
+            if mode == 0 {
+                assert v.state == "tracked" && v.inliers >= 72 && v.bridge.is_none()
+                assert eager.flow.measured >= 72 && delayed.flow.measured == 0
+            } else if mode == 1 {
+                assert v.reason == "verified flow update" && v.bridge.is_some() && v.confirmed >= 8
+            } else {
+                assert v.state == "lost" && v.r.is_empty() && v.bridge.is_none()
+                assert delayed.prior.len() == 1 && delayed.live.map_id.is_none()
+            }
+            for lens in 0..2u64 {
+                let p = spatial.geometry.Pixel { x:190.5,y:193.5 }
+                assert spatial.vision.follow(tracker.flow.images[lens],delayed.flow.images[lens],p,p).is_some() == (mode != 2)
+                let edge = spatial.geometry.Pixel { x:20.5,y:20.5 }
+                assert spatial.vision.follow(tracker.flow.images[lens],tracker.flow.images[lens],edge,edge).is_some()
+                assert spatial.vision.follow(tracker.flow.images[lens],delayed.flow.images[lens],edge,edge).is_none()
+            }
+        }
+    }
+}

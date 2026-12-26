@@ -1,0 +1,227 @@
+namespace bsfm
+
+test "coverage needs the same central feature for four steps in the same lens" {
+    let row = TrackCoverage { middle:2 }
+    let pixels = [spatial.geometry.Pixel { x:10.0,y:10.0 },spatial.geometry.Pixel { x:10.5,y:10.5 },
+                  spatial.geometry.Pixel { x:50.0,y:50.0 },spatial.geometry.Pixel { x:51.0,y:48.0 }]
+    let left = [spatial.vision.Link { a:1,b:0 },spatial.vision.Link { a:0,b:2 }]
+    let right = [spatial.vision.Link { a:1,b:0 },spatial.vision.Link { a:2,b:3 },spatial.vision.Link { a:3,b:1 }]
+    let incoming = [spatial.vision.Link { a:7,b:0 }]
+    let outgoing = [spatial.vision.Link { a:3,b:6 }]
+    cover_lens(mut row,pixels,100,2,4,incoming,left,right,outgoing)
+    assert row.shared == 1 && row.occupied == 3 && row.covered == 1
+    cover_lens(mut row,pixels,100,2,4,incoming,left,right,[])
+    assert row.shared == 1 && row.occupied == 6 && row.covered == 1
+    assert low_coverage(row,0.8)
+    let edge = TrackCoverage { middle:2,shared:5,covered:4,occupied:5 }
+    assert !low_coverage(edge,0.8) && low_coverage(edge,0.81)
+    edge.shared = 8
+    assert !low_coverage(edge,0.99)
+}
+
+test "persistent weak windows share gaps without extending to isolated failures" {
+    let w = [TrackCoverage { middle:i } for i in [2u64,4,6,7,8,12,13,14,20,21,22,23,30]]
+    assert coverage_intervals(w) == [6u64,7,8,9,10,11,12,13,14,15,20,21,22,23,24]
+    assert coverage_intervals([]).is_empty()
+    assert coverage_intervals(w[0..2]).is_empty()
+}
+
+priv fn coverage_fixture() -> Selection {
+    let plan = Selection { start:80,candidates:7,selected:[80,99,118,137,156,175,194] }
+    for i in 80..195u64 {
+        let on = plan.selected.contains(i)
+        plan.views.push(Preview { frame:i,submap:.Some(80),span:.Some(80),state:"tracked",
+                                  candidate:on,keep:on,reliable:on,features:180,inliers:98,common:52,
+                                  r:rows(spatial.geometry.identity()) })
+    }
+    let weak = [TrackCoverage { middle:k,frame:plan.selected[k],occupied:8,covered:3,shared:3 } for k in 2..5u64]
+    plan.reliable_poses = plan.selected.len()
+    let p = PrefetchReport { frames:7,windows:3,pairs:6,weak:move weak,write_failures:1 }
+    p.coverage_hash = coverage_digest(p,plan.selected,0.8)
+    plan.prefetch = .Some(move p)
+    move plan
+}
+
+test "measuring complete coverage preserves ordinary section and patch behavior" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let p = PrefetchReport { frames:7,windows:3,pairs:6 }
+    p.coverage_hash = coverage_digest(p,grid,0.8)
+    plan.prefetch = .Some(move p)
+    cover_gaps(mut plan,grid,0.8)?
+    assert plan.track_overlap == .Some(0.8) && plan.selected == grid && !coverage_changed(plan)
+}
+
+test "adjacent weak windows share one midpoint and leave verified turns alone" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    plan.views[95].direct = .Some(DirectTurn { from:156,r:rows(spatial.geometry.identity()),candidates:76,
+                                               fitted:47,held:20,confirmed:19,front:12,rear:7,parallax:0.02 })
+    cover_gaps(mut plan,grid,0.8)?
+    assert coverage_changed(plan) && plan.supplement == [109u64,128,147]
+    assert plan.selected.len() == 10 && plan.selected[2] == 109 && plan.selected[3] == 118
+    assert plan.views[29].reliable && plan.views[29].candidate && plan.views[29].keep
+    assert !plan.views[86].candidate && plan.reliable_poses == 10
+}
+
+test "an empty five-view chain gets a bounded bridge without borrowing precise poses" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let .Some(p) = move plan.prefetch else { assert false; return }
+    p.weak[1].shared = 0
+    p.weak[1].covered = 0
+    p.coverage_hash = coverage_digest(p,grid,0.8)
+    plan.prefetch = .Some(move p)
+    plan.views[123-80].state = "lost"
+    cover_gaps(mut plan,grid,0.8)?
+    assert plan.supplement == [109u64,113,128,132,142,147,151,161,166]
+    assert plan.reliable_poses == 11 && plan.views[113-80].keep && !plan.views[113-80].reliable
+    for i in 1..plan.selected.len() { assert plan.selected[i] > plan.selected[i-1] }
+}
+
+test "reentry can use local infill only across overlapping runs with an uncertain starting pose" {
+    let plan = Selection { selected:[i*18 for i in 0..15u64] }
+    for i in 0..253u64 {
+        let on = i%18 == 0
+        plan.views.push(Preview { frame:i,span:.Some(0),state:"tracked",candidate:on,keep:on,reliable:on })
+    }
+    let grid = plan.selected.clone()
+    let weak = [TrackCoverage { middle:k,frame:grid[k],occupied:8,covered:3,shared:5 } for k in [2u64,3,4,8,9,10]]
+    let mids = [k*18-9 for k in coverage_intervals(weak)]
+    assert coverage_bridges(plan,grid,weak,mids).is_empty()
+    plan.views[144].reliable = false
+    let added = coverage_bridges(plan,grid,weak,mids)
+    assert added.len() == 10 && added.contains(147) && added.contains(150)
+    assert coverage_bridges(plan,grid,weak[3..],mids).is_empty()
+    weak[3].shared = 0
+    weak[3].covered = 0
+    assert coverage_bridges(plan,grid,weak,mids) == added
+}
+
+test "a distant midpoint cannot activate a protected neighborhood or cross a tracking break" {
+    let plan = Selection { selected:[i*18 for i in 0..15u64] }
+    for i in 0..253u64 {
+        let on = i%18 == 0
+        plan.views.push(Preview { frame:i,span:.Some(0),state:"tracked",candidate:on,keep:on,reliable:on })
+    }
+    let grid = plan.selected.clone()
+    let weak = [TrackCoverage { middle:k,frame:grid[k],occupied:8,covered:3,shared:5 } for k in [2u64,3,4,10,11,12]]
+    weak[2].shared = 0
+    weak[2].covered = 0
+    for k in 2..6u64 {
+        plan.views[grid[k]].direct = .Some(DirectTurn { from:grid[k-1],r:rows(spatial.geometry.identity()),
+            candidates:76,fitted:47,held:20,confirmed:19,front:12,rear:7,parallax:0.02 })
+    }
+    assert coverage_bridges(plan,grid,weak,[171u64,189,207,225]).is_empty()
+    for k in 2..6u64 { plan.views[grid[k]].direct = .None }
+    for k in 90..253u64 { plan.views[k].span = .Some(90) }
+    assert coverage_bridges(plan,grid,weak[0..3],[27u64,45,63]) == [49u64,58,67]
+}
+
+test "supplemental images do not override a failed batch confidence check" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    for v in mut plan.views { v.reliable = false }
+    plan.reliable_poses = 0
+    plan.fallback = "insufficient visual support"
+    cover_gaps(mut plan,grid,0.8)?
+    assert plan.supplement.len() == 4 && plan.selected.len() == 11
+    assert plan.reliable_poses == 0 && route_for(plan,plan.selected).is_empty()
+}
+
+test "track coverage refuses an incomplete grid and never bridges a lost tracker" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let bad: Option<()> = try cover_gaps(mut plan,grid[0..6],0.8)
+    assert bad.is_none() && plan.supplement.is_empty() && plan.selected.len() == 7
+    let shifted: Option<()> = try cover_gaps(mut plan,[80,99,118,137,156,175,195],0.8)
+    let changed: Option<()> = try cover_gaps(mut plan,grid,0.9)
+    assert shifted.is_none() && changed.is_none() && plan.supplement.is_empty() && plan.selected.len() == 7
+    plan.views[38].span = .None
+    plan.views[67].state = "lost"
+    plan.views[95].keep = false
+    cover_gaps(mut plan,grid,0.8)?
+    assert !coverage_changed(plan) && plan.supplement.is_empty() && plan.selected.len() == 7
+}
+
+test "a positive track count must cover a quadrant even with a matching diagnostic digest" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let .Some(p) = move plan.prefetch else { assert false; return }
+    p.weak[1].covered = 0
+    p.coverage_hash = coverage_digest(p,grid,0.8)
+    plan.prefetch = .Some(move p)
+    let bad: Option<()> = try cover_gaps(mut plan,grid,0.8)
+    assert bad.is_none() && plan.selected == grid && plan.supplement.is_empty()
+}
+
+test "coverage checks absolute preview IDs before indexing or promoting any supplement" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let .Some(p) = move plan.prefetch else { assert false; return }
+    p.weak[0].shared = 0
+    p.weak[0].covered = 0
+    p.coverage_hash = coverage_digest(p,grid,0.8)
+    plan.prefetch = .Some(move p)
+    plan.selected[0] = plan.start-1
+    let outside: Option<()> = try cover_gaps(mut plan,grid,0.8)
+    assert outside.is_none() && plan.supplement.is_empty()
+    plan.selected[0] = grid[0]
+    plan.views[137-80].frame += 1
+    let shifted: Option<()> = try cover_gaps(mut plan,grid,0.8)
+    assert shifted.is_none() && plan.selected == grid
+    plan.views[137-80].frame = 137
+    plan.views[166-80].frame += 1
+    let hole: Option<()> = try cover_gaps(mut plan,grid,0.8)
+    assert hole.is_none() && plan.selected == grid && !plan.views[109-80].candidate
+    assert plan.reliable_poses == grid.len() && plan.supplement.is_empty()
+}
+
+test "an irregular grid with a dropped candidate preserves every retained ID and both clocks" {
+    let grid: Vec<u64> = [184,192,193,204,217,224,242,246,257]
+    let original: Vec<u64> = [184u64,192,193,217,224,242,246,257]
+    let plan = Selection { start:181,candidates:grid.len(),selected:original.clone() }
+    let rec = spatial.storage.Recording { source:spatial.storage.digest("fixture"),count:258,streams:[
+        spatial.x5.Stream { index:0,width:3840,height:3840,num:1,den:30000,ticks:[i.to_i64()*1001 for i in 0..258u64] },
+        spatial.x5.Stream { index:1,width:3840,height:3840,num:1,den:60000,ticks:[i.to_i64()*2002 for i in 0..258u64] }
+    ] }
+    let all = walk_slots(plan.start,rec.count,1)
+    let samples = spatial.storage.exposure_data(rec,all)?
+    let lenses = std.json.decode<Vec<Vec<std.json.Value>>>(samples.lenses)?
+    for id in all {
+        plan.views.push(Preview { frame:id,candidate:grid.contains(id),keep:original.contains(id),
+            lenses:std.mem.take(mut lenses[id-plan.start]),state:"tracked",span:.Some(181) })
+    }
+    let weak = [TrackCoverage { middle:k,frame:grid[k],occupied:8,covered:1,shared:1 } for k in 2..7u64]
+    let p = PrefetchReport { frames:grid.len(),windows:5,pairs:8,weak:move weak }
+    p.coverage_hash = coverage_digest(p,grid,0.8)
+    plan.prefetch = .Some(move p)
+    cover_gaps(mut plan,grid,0.8)?
+    assert plan.supplement == [221u64,233] && !plan.selected.contains(204)
+    let retained = [id for id in plan.selected if !plan.supplement.contains(id)]
+    assert retained == original
+    let selected = spatial.storage.exposure_data(rec,plan.selected)?
+    let expected = std.json.decode<Vec<Vec<std.json.Value>>>(selected.lenses)?
+    for i in 0..plan.selected.len() {
+        assert std.json.encode(plan.views[plan.selected[i]-plan.start].lenses) == std.json.encode(expected[i])
+    }
+}
+
+test "a break at either end refines only its own neighborhood" {
+    let plan = coverage_fixture()
+    let grid = plan.selected.clone()
+    let mids = [109u64,128,147,166]
+    let weak = [TrackCoverage { middle:k,frame:grid[k],occupied:8,covered:1,shared:1 } for k in 2..5u64]
+    assert coverage_bridges(plan,grid,weak,mids).is_empty()
+    weak[2].shared = 0
+    weak[2].covered = 0
+    assert coverage_bridges(plan,grid,weak,mids) == [132u64,142,151,161,170,185]
+    plan.views[95].direct = .Some(DirectTurn { from:156,r:rows(spatial.geometry.identity()),
+        candidates:76,fitted:47,held:20,confirmed:19,front:12,rear:7,parallax:0.02 })
+    assert coverage_bridges(plan,grid,weak,mids[0..3]) == [132u64,142,151,185]
+    weak[2].shared = 1
+    weak[2].covered = 1
+    weak[0].shared = 0
+    weak[0].covered = 0
+    assert coverage_bridges(plan,grid,weak,mids[0..3]) == [90u64,104,113,123,132,142]
+}

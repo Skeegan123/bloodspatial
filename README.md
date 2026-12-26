@@ -20,7 +20,7 @@ Reconstruct a scene from overlapping photos or a 360° walk, inspect the camera 
 | **[Offline viewer](apps/pack/README.md)** · `bpack` | Turn a saved reconstruction into one interactive HTML file you can open without a server. |
 | **[Match map](docs/match-comparison.md)** · `bmap` | Inspect which images connect two parts of a walk and compare the evidence across revisions. |
 
-For long walks, [visual SLAM](docs/slam.md) can select keyframes and guide matching. The full solver then refines the camera path from image measurements. Tracking can still break on difficult turns. Check coverage before training a splat.
+[Visual SLAM](docs/slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. A single section can also [start from calibrated camera positions](docs/slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
 
 ## Build
 
@@ -128,7 +128,9 @@ To try another solve on the same recording, reuse the first walk’s prepared im
 bin/bsfm walk /path/to/video.insv runs/repeat --loops --backend metal --reuse runs/new-walk/prepared
 ~~~
 
-On a fresh Mac run with VideoToolbox, X5 masks and over 256 selected positions, ordinary walks can [start solving complete sections during extraction](docs/phase-6b9.md). Guided walks can [start solving while later sections are masked](docs/slam.md#prepare-and-solve-in-parallel). Check `overlap` in `measurements.json`. The [performance notes](docs/phase-6b7.md) cover cache compatibility and memory measurements. To control preparation and solving separately, use the visual workflow below.
+On a fresh Mac run with VideoToolbox, X5 masks and over 256 selected positions, ordinary walks can [start solving complete sections during extraction](docs/phase-6b9.md). Guided walks can [mask and match the color frames during tracking](docs/slam.md#prepare-and-solve-in-parallel) or solve complete sections while later frames are masked. Check `prefetch` and `overlap` in `measurements.json`. The [performance notes](docs/phase-6b7.md) cover cache compatibility and memory measurements. To control preparation and solving separately, use the visual workflow below.
+
+For a fresh, sparse X5 solve, add [`--track-overlap 0.8`](docs/slam.md#inspect-coverage-before-mapping) to `--slam --keyframes`. It checks which features persist across five exposures and fills weak stretches before mapping. On one 39,791-frame indoor walk it registered all 2,811 positions on the first attempt. Tracking and selection took 7m 06s. The rest of reconstruction and saving took 4m 24s. See the [full command, timing breakdown and accuracy checks](docs/slam-handoff.md) for the hardware, extra frames and memory cost.
 
 ~~~sh
 bin/bsfm x5 prepare /path/to/video.insv runs/prepared --every 19 --limit 2112

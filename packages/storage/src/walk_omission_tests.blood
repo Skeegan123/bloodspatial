@@ -1,0 +1,82 @@
+namespace spatial.storage
+
+priv fn omission_source(indices: [u64]) -> Prepared
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let rec = Recording { source:digest("fixture"),count:5,
+        streams:[spatial.x5.Stream { index:0,width:64,height:32,num:1,den:30,ticks:[0,1,2,3,4] }] }
+    let rig = r#"{"width":32,"height":32,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[]}"#
+    let frames = Vec.new<RigFrame>()
+    for i in indices {
+        let name = video_name(i)
+        let images: Vec<str> = ["$name-0.png","$name-1.png"]
+        for leaf in images { std.sys.write_text("/images/$leaf",leaf)? }
+        frames.push(RigFrame { name:move name,images:move images })
+    }
+    std.sys.write_text("/rig.json",rig.replace("[]",std.json.encode(frames)))?
+    std.sys.write_text("/source-frames.json",exposure_data(rec,indices)?.sidecar)?
+    Prepared { rig:"/rig.json",images:"/images" }
+}
+
+test "walk publication checks an unsolved legacy omission against the new neighbors on this branch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        let _ = initialize("/scene",omission_source([0,2,4])?,"",0)?
+        let p = open_project("/scene")?
+        let src = omission_source([0,4])?
+        let reduced = import_capture("/scene",CaptureInput { rig:src.rig.clone(),images:src.images.clone(),
+                                     video:"",old:"",previous:"" })?
+        let rev = next_revision(p,"omit",.Some(0),store_record("/scene",reduced.capture)?,
+                                store_record("/scene",reduced.constraints)?)
+        let _ = append(p,rev,r#"{"omitted":[{"frame":2,"reason":"unregistered"}]}"#)?
+        let _ = import_rig(open_project("/scene")?,omission_source([0,1,3,4])?,.Some(1),"")?
+        let inserted = open_project("/scene")?
+        let _ = edit_mask(inserted,snapshot(inserted,2)?,1,0,.Exclude { x:1,y:1,width:2,height:2 })?
+        let current = open_project("/scene")?
+        let edit = snapshot(current,3)?
+        let weak = r#"{"pairs":[{"a":0,"b":3,"shared_tracks":200},{"a":1,"b":2,"shared_tracks":19}]}"#
+        let bad: Option<OmissionBridges> = try omission_bridges(current,edit,weak)
+        assert bad.is_none()
+        assert omission_bridges(current,edit,weak.replace("19","20"))?.pending == 1
+        let _ = import_rig(current,omission_source([0,1,2,3,4])?,.Some(3),"")?
+        let restored = open_project("/scene")?
+        assert omission_bridges(restored,snapshot(restored,4)?,r#"{"pairs":[]}"#)?.pending == 0
+        let _ = edit_mask(restored,snapshot(restored,0)?,1,0,.Exclude { x:1,y:1,width:2,height:2 })?
+        let branch = open_project("/scene")?
+        assert omission_bridges(branch,snapshot(branch,5)?,r#"{"pairs":[]}"#)?.pending == 0
+
+        // Re-open the inserted branch. The two variants agree on per-view
+        // counts, three-view support and every cut. Only one shares 20 at (1,2).
+        std.sys.Fs.make_dir_all("/fused")?
+        std.sys.write_text("/solver","fixed")?
+        let job = walk_job("/scene",.Some(2),SolveOptions { binary:"/solver",threads:1 })?
+        let views = std.json.Cursor.new(job.spec).field("frames")?.decode<Vec<Map<str,std.json.Value>>>()?
+        for i in 0..4u64 {
+            views[i].insert("registered",std.json.decode<std.json.Value>("true")?)
+            views[i].insert("r",std.json.decode<std.json.Value>("[1,0,0,0,1,0,0,0,1]")?)
+            views[i].insert("t",std.json.decode<std.json.Value>("[$i,0,0]")?)
+            let count = if i == 2 { 20u64 } else { 21u64 }
+            views[i].insert("observations_per_sensor",std.json.decode<std.json.Value>("[$count,0]")?)
+        }
+        let header = """
+            {"schema":2,"model":"rig","layout":"separate","registered":4,"tracks3":20,"width":64,"height":32,
+             "sensors":[{"model":"mei"},{"model":"mei"}],"views":${std.json.encode(views)},
+             "pairs":[{"a":1,"b":2,"shared_tracks":20}]}
+            """
+        let points = [Landmark { xyz:[0.0,0.0,10.0],rgb:[1,2,3],obs:[
+            Observation { i,sensor:0,feature:k,x:1.0,y:1.0,u:1.0,v:1.0,error_deg:0.0 } for i in 0..4u64
+        ] } for k in 0..22u64]
+        points[19].obs.retain { o => o.i != 2 }
+        let broken = points.clone()
+        broken[20].obs.retain { o => o.i == 0 || o.i == 2 }
+        broken[21].obs.retain { o => o.i == 1 || o.i == 3 }
+        points[20].obs.retain { o => o.i == 0 || o.i == 3 }
+        points[21].obs.retain { o => o.i == 1 || o.i == 2 }
+        let lineage = r#"{"points":22}"#
+        std.sys.write_text("/fused/points-1.json","[]")?
+        std.sys.write_text("/fused/points-0.json",std.json.encode(broken))?
+        let stale: Option<str> = try save_fusion(job,header.clone(),"/fused",2,lineage)
+        assert stale.is_none() && open_project("/scene")?.original == job.original
+        std.sys.write_text("/fused/points-0.json",std.json.encode(points))?
+        let _ = save_fusion(job,move header,"/fused",2,lineage)?
+    }
+}
