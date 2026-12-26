@@ -1,0 +1,172 @@
+#version 450
+#include "scene.glsl"
+layout(local_size_x=32) in;
+layout(constant_id=0) const bool clearance=false;
+
+// Compact targets store two header words per 32 pixels. The payload has
+// 8, 10, 12 or 16 bits per component, plus one zero lookahead word.
+vec4 sampleTarget(uint i) {
+    if (s.bits==0)
+        return uintBitsToFloat(uvec4(target[4*i],target[4*i+1],target[4*i+2],target[4*i+3]));
+    uint base=2*(i/32), bit=1u<<(i%32), valid=target[base+1];
+    if ((valid&bit)==0) return vec4(0);
+    uint offset=(target[base]+bitCount(valid&(bit-1)))*3*s.bits;
+    uint at=2*((s.w*s.h+31)/32)+offset/32, shift=offset%32;
+    uint lo=target[at]>>shift, hi=target[at+1]>>shift;
+    if (shift!=0) lo|=target[at+1]<<(32-shift);
+    uint blue=s.bits==16 ? hi : (lo>>(2*s.bits)) | (hi<<(32-2*s.bits));
+    uvec3 channels=uvec3(lo,lo>>s.bits,blue)&((1u<<s.bits)-1);
+    return vec4(vec3(channels)/float(s.denominator),1);
+}
+
+struct Samples {
+    vec4 truth[2];
+    vec3 result[2], error[2];
+    float measured[2], cost[2], energy[2];
+    vec2 mass, inverseDepth;
+};
+
+// Each lane handles a pair of pixels four rows apart. The subgroup covers
+// an entire 8x8 structural window, including masked and partial tiles.
+void structure(inout Samples p) {
+    float a=p.truth[0].w, b=p.truth[1].w, n=subgroupAdd(a+b);
+    if (n<8) return;
+    vec3 u=subgroupAdd(a*p.result[0]+b*p.result[1])/n;
+    vec3 v=subgroupAdd(a*p.truth[0].xyz+b*p.truth[1].xyz)/n;
+    vec3 x0=a*(p.result[0]-u), x1=b*(p.result[1]-u);
+    vec3 y0=a*(p.truth[0].xyz-v), y1=b*(p.truth[1].xyz-v);
+    vec3 m=u*u+v*v+0.0001;
+    vec3 d=subgroupAdd(x0*x0+x1*x1+y0*y0+y1*y1)/n+0.0009;
+    vec3 l=(2*u*v+0.0001)/m;
+    vec3 contrast=(2*subgroupAdd(x0*y0+x1*y1)/n+0.0009)/d;
+    vec3 mean=(l*u-v)*contrast/m;
+    p.error[0]+=0.2*(a*mean+l*(contrast*x0-y0)/d);
+    p.error[1]+=0.2*(b*mean+l*(contrast*x1-y1)/d);
+}
+
+// Suffix differentiation only needs the composited totals and a second
+// forward traversal. Keep all lanes in the reductions until the tile ends.
+uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, inout Samples p) {
+    bool separate=clearance && s.rate>0 && s.rate<1;
+    float strength=separate ? 0.40*smoothstep(0.0,0.6,1.0-s.rate) : 0;
+    vec2 depthPrefix=vec2(0), inversePrefix=vec2(0), spread=vec2(0);
+    uint lane=gl_SubgroupInvocationID;
+    vec2 xy=vec2(tile*8+uvec2(lane%8,lane/8))+0.5;
+    vec2 penalty=vec2(0), trans=vec2(p.truth[0].w,p.truth[1].w);
+    vec3 prefix[2]=vec3[2](vec3(0),vec3(0));
+    for (uint base=first;base<end;base+=32) {
+        uint stop=min(base+32,end);
+        Ellipse own=ellipses[refs[min(base+lane,stop-1)].id];
+        uint dest=slot(own,tile);
+        // The ordering key is squared distance. Range hints are radial.
+        float depth=measured || separate ? sqrt(own.depth2) : 0;
+        Gradient g=Gradient(vec4(0),vec4(0),vec4(0));
+        for (uint j=base;j<stop;j++) {
+            if (!backward && !subgroupAny(max(trans.x,trans.y)>=0.0001)) { end=j; break; }
+            uint src=j-base;
+            vec4 centerAB=subgroupShuffle(own.centerAB,src);
+            vec4 colorC=subgroupShuffle(own.colorC,src);
+            float opacity=subgroupShuffle(own.opacity,src);
+            float range=measured || separate ? subgroupShuffle(depth,src) : 0;
+            vec4 xyA=vec4(0), bcOpacity=vec4(0);
+            vec3 color=vec3(0);
+            bool touched=false;
+            for (uint i=0;i<2;i++) {
+                if (trans[i]<0.0001) continue;
+                vec2 delta=xy+vec2(0,4*i)-centerAB.xy;
+                vec2 q=vec2(dot(centerAB.zw,delta),centerAB.w*delta.x+colorC.w*delta.y);
+                float r2=dot(delta,q);
+                if (r2>9.0) continue;
+                touched=true;
+                float alpha=opacity*exp(-0.5*r2);
+                float weight=trans[i]*alpha;
+                prefix[i]+=weight*colorC.xyz;
+                float price=0;
+                if (measured && p.measured[i]>0) {
+                    float ratio=range/p.measured[i];
+                    price=2.0*clamp((0.95-ratio)/0.15,0.0,1.0);
+                    if (s.surface!=0) price+=0.12*clamp((ratio-1.10)/0.20,0.0,1.0);
+                }
+                float violation=max(0.0,price-0.6);
+                if (separate) {
+                    // The same ordered pair loss as spatial.splat.paint.
+                    if (!backward) spread[i]+=weight*max(0.0,1-trans[i]-depthPrefix[i]/range);
+                    depthPrefix[i]+=weight*range;
+                    inversePrefix[i]+=weight/range;
+                    if (backward)
+                        price+=strength*clamp(p.mass[i]-depthPrefix[i]/range-range*(p.inverseDepth[i]-inversePrefix[i]),0,1);
+                }
+                penalty[i]+=weight*price;
+                if (backward) {
+                    if (s.collect!=0) {
+                        float vote=p.energy[i];
+                        if (s.surface!=0 && violation>0 && r2<=4 && weight>=0.005)
+                            vote-=0.5*violation;
+                        xyA.w+=weight*vote;
+                        bcOpacity.w=max(bcOpacity.w,weight);
+                    }
+                    float v=alpha*dot(p.error[i],trans[i]*colorC.xyz-(p.result[i]-prefix[i])/(1-alpha));
+                    if (s.geometry!=0) v+=alpha*(trans[i]*price-(p.cost[i]-penalty[i])/(1-alpha));
+                    if (clearance) v+=alpha*0.35*violation;
+                    xyA.xyz+=v*vec3(q,0.5*q.x*q.x);
+                    bcOpacity.xyz+=v*vec3(q.x*q.y,0.5*q.y*q.y,1-opacity);
+                    color+=weight*p.error[i];
+                }
+                trans[i]*=1-alpha;
+            }
+            if (backward && subgroupAny(touched)) {
+                vec3 a=subgroupAdd(xyA.xyz), b=subgroupAdd(bcOpacity.xyz), c=subgroupAdd(color);
+                float residual=s.collect!=0 ? subgroupAdd(xyA.w) : 0;
+                float peak=s.collect!=0 ? subgroupMax(bcOpacity.w) : 0;
+                if (lane==src) g=Gradient(vec4(a,residual),vec4(b,peak),vec4(c,0));
+            }
+        }
+        if (backward && base+lane<stop) {
+            // The sorted ID and the gradient-valid flag have disjoint
+            // scalar addresses. No two tiles own the same Gaussian slot.
+            refs[dest].key=1;
+            gradients[dest]=g;
+        }
+    }
+    if (!backward) for (uint i=0;i<2;i++) {
+        float terminal=s.surface!=0 ? (p.measured[i]>0 ? 0.36 : 0.24) : 0.12;
+        p.mass[i]=1-trans[i];
+        p.inverseDepth[i]=inversePrefix[i];
+        if (clearance) terminal+=0.12;
+        p.cost[i]=penalty[i]+terminal*trans[i]+2*strength*spread[i];
+        p.result[i]=prefix[i];
+    }
+    return end;
+}
+
+[[maximally_reconverges]] void main() {
+    if (stats.error!=0) return;
+    uint index=gl_WorkGroupID.x, lane=gl_SubgroupInvocationID;
+    uvec2 tile=uvec2(index%columns(),index/columns());
+    uint x=tile.x*8+lane%8, y=tile.y*8+lane/8;
+    Samples p;
+    for (uint i=0;i<2;i++) {
+        uint row=y+4*i, pixel=row*s.w+x;
+        p.truth[i]=x<s.w && row<s.h ? sampleTarget(pixel) : vec4(0);
+        p.measured[i]=s.geometry!=0 && s.rate>0 && p.truth[i].w>0 ? ranges[pixel] : 0;
+    }
+    bool measured=subgroupAny(p.measured[0]>0 || p.measured[1]>0);
+    uint first=tiles[index].first;
+    uint end=composite(false,measured,tile,first,tiles[index].cursor,p);
+    float loss=0;
+    for (uint i=0;i<2;i++) {
+        uint row=y+4*i;
+        vec3 error=p.result[i]-p.truth[i].xyz;
+        float energy=dot(error,error);
+        loss+=energy;
+        p.energy[i]=min(energy,0.27);
+        p.error[i]=s.robust!=0 ? error/sqrt(error*error+0.0016) : error;
+        if (s.rate==0 && x<s.w && row<s.h)
+            for (uint c=0;c<3;c++) rgb[3*(row*s.w+x)+c]=p.result[i][c];
+    }
+    if (s.rate==0) return;
+    if (s.robust==2) structure(p);
+    float sum=subgroupAdd(loss);
+    if (lane==0) rgb[index]=sum;
+    composite(true,measured,tile,first,end,p);
+}

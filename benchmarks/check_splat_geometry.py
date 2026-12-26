@@ -9,7 +9,7 @@ from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
 import room
-from check_splat import model, run, room_inputs, snapshot
+from check_splat import backends, model, run, room_inputs, snapshot
 
 
 def alignment(report):
@@ -174,25 +174,46 @@ def variant(args, name):
 
 
 def geometry_options(args):
+    if args.clearance:
+        return ['--geometry', '--surface', '--clearance']
     return ['--geometry', '--surface'] if args.surface else ['--geometry']
 
 
-def check_policy(report, args):
-    assert report['geometry'] and report['surface'] == args.surface
-    assert report['geometry_policy'] == ('surface_v1' if args.surface else 'nearest_v1')
-    assert report['range_filter'] == ('connected_rgb' if args.surface else 'nearest_square')
+def check_policy(report, flags):
+    surface = '--surface' in flags
+    clearance = '--clearance' in flags
+    assert report['geometry'] and report['surface'] == surface
+    expected = 'clearance_v1' if clearance else 'surface_v1' if surface else 'nearest_v1'
+    assert report['geometry_policy'] == expected
+    assert report['range_filter'] == ('connected_rgb' if surface else 'nearest_square')
+    assert report.get('clearance', False) == clearance
+    if clearance:
+        np.testing.assert_allclose([report['uncovered_weight'], report['measured_uncovered_weight'],
+                                    report['layer_violation_weight'], report['max_layer_spread_weight']],
+                                   [.36, .48, .35, .40])
+    else:
+        assert 'layer_violation_weight' not in report and 'max_layer_spread_weight' not in report
+        assert report['uncovered_weight'] == (.24 if surface else .12)
+        assert report['measured_uncovered_weight'] == (.36 if surface else .12)
+    scheduled = {(row['slot'], row['lens']) for row in report['training']}
+    valid = sum(photo['valid'] for photo in report['photographs']
+                if (photo['slot'], photo['lens']) in scheduled)
+    assert valid == report['valid_scheduled_pixels']
+    assert 0 <= report['supported_scheduled_pixels'] <= min(valid, report['range_samples_before_overlap'])
+    assert (report['supported_scheduled_pixels'] > 0) == (report['accepted_scheduled_rays'] > 0)
+    assert report['supported_scheduled_pixels'] + report['unsupported_scheduled_pixels'] == valid
 
 
 def check_units(args, project):
     """Depth order may use squared range. Visibility must compare two lengths."""
     scaled = variant(args, 'scaled')
-    for backend in (['cpu', 'metal'] if args.backend == 'metal' else ['cpu']):
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
         logits = []
         for source in (project, scaled):
             dest = args.output/f'units-{backend}-{source.name}'
             run(args.bsplat, 'train', source, dest, *geometry_options(args), '--detail', '--size', '80',
                 '--limit', '1536', '--steps', '8', '--backend', backend)
-            check_policy(json.loads((dest/'run.json').read_bytes()), args)
+            check_policy(json.loads((dest/'run.json').read_bytes()), geometry_options(args))
             logits.append(model(dest, 'final')[:, 9])
         error = np.abs(logits[0] - logits[1]).mean()
         print(backend, 'mean opacity logit change after rescaling', error)
@@ -204,6 +225,9 @@ def check_block(args, project):
     bad = args.output/'refused'
     pair = [args.bsplat, 'train', project, *geometry_options(args), '--detail', '--size', '80']
     run(args.bsplat, 'train', project, bad, '--surface', reject='--surface requires train with --geometry')
+    run(args.bsplat, 'train', project, bad, '--geometry', '--clearance', reject='--clearance requires --surface')
+    run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface', '--clearance',
+        reject='--surface requires train with --geometry')
     run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface',
         reject='--surface requires train with --geometry')
     for width in ('0', '17', '24'):
@@ -216,13 +240,14 @@ def check_block(args, project):
     split = ['--holdout', '24', '--offset', '8', '--holdout-width', '6']
     changed = variant(args, 'changed')
     results = []
-    for backend in (['cpu', 'metal'] if args.backend == 'metal' else ['cpu']):
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
         dest = args.output/f'block-{backend}'
         run(*pair, dest, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
             '--backend', backend, '--cache-mib', '0', *split)
         report = json.loads((dest/'run.json').read_bytes())
+        assert report['backend'] == backend
         assert report['holdout_width'] == 6 and report['eval_views'] == 12
-        check_policy(report, args)
+        check_policy(report, geometry_options(args))
         assert report['measured_rays'] > 0
         assert report['supported_seeds'] > 0 and report['planar_seeds'] > 0
         assert all(row['slot'] not in range(8, 14) for row in report['training'])
@@ -238,7 +263,11 @@ def check_block(args, project):
                 '--backend', backend, '--cache-mib', '0', *split)
             disturbed = json.loads((alt/'run.json').read_bytes())
             assert report['final']['mse'] != disturbed['final']['mse']
-            check_policy(disturbed, args)
+            check_policy(disturbed, geometry_options(args))
+            for key in ('measured_rays', 'accepted_scheduled_rays', 'range_samples_before_overlap',
+                        'supported_seeds', 'planar_seeds', 'valid_scheduled_pixels',
+                        'supported_scheduled_pixels', 'unsupported_scheduled_pixels'):
+                assert report[key] == disturbed[key], key
             assert report['training'] == disturbed['training']
             assert report['density'] == disturbed['density']
             np.testing.assert_array_equal(model(dest, 'final'), model(alt, 'final'))
@@ -267,24 +296,34 @@ def check(args):
     check_block(args, project)
     scores = []
     schedules = []
-    for name in ('baseline', 'geometry'):
+    arms = [('baseline', [])]
+    if args.clearance:
+        arms.extend([('nearest', ['--geometry']), ('surface', ['--geometry', '--surface'])])
+    arms.append(('geometry', geometry_options(args)))
+    for name, flags in arms:
         dest = root/name
         run(args.bsplat, 'train', project, dest, '--detail', '--steps', '3500', '--size', '200',
-            '--max-splats', '26000', '--backend', args.backend, *(geometry_options(args) if name == 'geometry' else []))
+            '--max-splats', '26000', '--backend', args.backend, *flags)
         report = json.loads((dest/'run.json').read_bytes())
-        if name == 'geometry':
-            check_policy(report, args)
+        assert report['backend'] == args.backend
+        if flags:
+            check_policy(report, flags)
         else:
             assert not report.get('geometry') and not report.get('surface')
         schedules.append([(s['slot'], s['lens']) for s in report['training']])
         assert report['active'] > report['initial_active']
         print(name, 'held-out capture dB', round(report['final']['psnr_db'], 4))
         scores.append(score(dest/'model.ply', transform))
-    assert len(schedules[0]) == 3500 and schedules[0] == schedules[1]
-    baseline, fitted = scores
+    assert len(schedules[0]) == 3500 and all(schedule == schedules[0] for schedule in schedules[1:])
+    baseline, fitted = scores[0], scores[-1]
     assert fitted[0] < .75*baseline[0] and fitted[1] < baseline[1]
     assert fitted[2] <= baseline[2]+.01 and fitted[3] <= baseline[3]+.01
     assert fitted[4] < baseline[4]
+    if args.clearance:
+        surface = scores[-2]
+        assert fitted[0] < surface[0] and fitted[3] <= surface[3]+.005
+        assert fitted[1] <= surface[1]+.002 and fitted[2] <= surface[2]+.005
+        assert fitted[4] <= surface[4] * 10**(.25/10)
     assert snapshot(project) == before
 
 
@@ -293,6 +332,10 @@ if __name__ == '__main__':
     cli.add_argument('output', type=Path)
     cli.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     cli.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
-    cli.add_argument('--backend', choices=['metal', 'cpu'], default='metal')
+    cli.add_argument('--backend', choices=['metal', 'vulkan', 'cpu'], default='metal')
     cli.add_argument('--surface', action='store_true', help='use surface training in the geometry arm')
-    check(cli.parse_args())
+    cli.add_argument('--clearance', action='store_true', help='also compare stacked-layer and depth penalties')
+    options = cli.parse_args()
+    if options.clearance and not options.surface:
+        cli.error('--clearance requires --surface')
+    check(options)

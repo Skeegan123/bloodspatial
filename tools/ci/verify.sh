@@ -38,6 +38,8 @@ blood --db "$work/store" --frozen lint
 export PYTHONDONTWRITEBYTECODE=1
 if [ "${1:-}" = --unit ]; then
     blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
+    blood --db "$work/store" --frozen build bsplat.main -o "$work/bsplat"
+    BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
     cmp "$work/package.lock" package.lock
     # NativeWalk skips when BSFM_BINARY is empty, even with a local bin/bsfm.
     BSFM_BINARY='' python3 -m unittest discover -s benchmarks

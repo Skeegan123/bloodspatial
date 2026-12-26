@@ -33,6 +33,12 @@ are a problem. Check fine detail and plain walls before choosing a model.
 In the [house comparison](#house-comparison), the extra constraints
 reduced foreground opacity but cost 0.21 dB on interleaved images.
 
+If large patches obscure nearby views or multiple layers appear along
+one ray, try `--detail --geometry --surface --clearance`. Keep a
+surface-only control. Inspect thin edges, reflections and views from
+a withheld stretch of the walk before selecting a fit. The extra
+penalties favor one opaque surface and can suppress real depth variation.
+
 For a quick visual check, open `initial/4-0.png` and `final/4-0.png` from
 the training directory. These show the same held-out camera before and after
 training. Its other lens is `4-1.png`. Filenames use zero-based project slots
@@ -43,12 +49,57 @@ Previews and models may contain private information.
 The two snapshots are `initial.ply` and `model.ply`. Either works with
 `render`, which puts the replay in `final/` and scores the same held-out
 views. Use the same revision, size, split, cap and backend to reproduce a render.
-Leave `--detail`, `--geometry` and `--surface` off the render command.
+Leave `--detail`, `--geometry`, `--surface` and `--clearance` off the render command.
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
 A stopped run can leave partial images, a private staging file or even
 `model.ply` if publication finished just before the interruption. Inspect
 the directory and use a fresh output path for the next attempt.
+
+## Vulkan on Windows and Linux
+
+Use the [Windows build shell](workflows.md#windows-x86-64) or the
+[Linux build instructions](workflows.md#build). The optional plugin
+needs a C++17 compiler and a Vulkan SDK with headers and `glslc` supporting
+`VK_KHR_shader_maximal_reconvergence` and `GL_EXT_maximal_reconvergence`.
+Python builds the plugin and embeds its shaders. Training and replay use
+only the native binaries and the Vulkan driver.
+
+With `VULKAN_SDK` set, run these commands from an x64 Visual Studio
+developer shell with PowerShell. Use a fresh destination for each run.
+
+~~~powershell
+blood --frozen build --release --opt 3 --lto full bsplat.main -o bin/bsplat.exe
+python tools/build_vulkan.py --splat
+$env:BSPLAT_VULKAN_LIBRARY = (Resolve-Path bin/bsplat-vulkan.dll).Path
+bin\bsplat.exe --devices
+$scene = "$HOME\BloodSpatial\Projects\scene"
+$out = "$HOME\BloodSpatial\Projects\scene-splat"
+bin\bsplat.exe train $scene $out --backend vulkan --detail --geometry --surface
+bin\bsplat.exe render $scene "$out-replay" --backend vulkan --model "$out\model.ply"
+~~~
+
+On Linux use `python3 tools/build_vulkan.py --splat` and
+`export BSPLAT_VULKAN_LIBRARY="$PWD/bin/bsplat-vulkan.so"`. Set the
+variable only to an absolute path to a trusted library. The matcher
+and trainer have separate libraries. Enabling one leaves the other
+unchanged. `bsplat --devices` reports the available training backend
+without loading a project. Check that `preferred` is `vulkan` on this
+configuration. The device probe initializes compute pipelines. It cannot
+predict how large a scene will fit.
+
+The adapter prefers a discrete GPU with Vulkan 1.3, full 32-lane compute
+subgroups, subgroup size control and maximal reconvergence. It prints
+the selected device on stderr. Verify `backend` in `run.json`. With
+`--backend vulkan`, an absent or incompatible plugin fails the run
+before the initial export. Automatic selection can fall back to CPU
+during the probe. Once training starts, a device error fails the run.
+
+Set `BSPLAT_VULKAN_PROFILE=1` for per-dispatch GPU timestamps on a
+queue with timestamp support and the peak sum of requested buffer
+sizes. Driver overhead, other applications and host allocations are
+outside that sum. Measure process time separately for a comparison
+that includes data preparation, transfers, synchronization and export.
 
 ## Adaptive training
 
@@ -216,6 +267,30 @@ more costly than a visible layer behind the surface. The derivative
 holds layer order and ranges fixed and accounts for attenuation of
 all later layers and the remaining background.
 
+### Stacked layers and depth spread
+
+Add `--clearance` to `--geometry --surface` to penalize two kinds of artifacts.
+
+* Several opaque layers can hide the measured surface and each other.
+  For each visited layer, also charge `0.35 × alpha × max(0, p − 0.6)`,
+  where p is the foreground penalty before applying visibility. A layer
+  that the compositor never visits incurs no charge. The growth vote
+  still uses the original foreground penalty.
+* At each valid pixel, discourage opacity spread over distant depths.
+  For ordered distances `z_i ≤ z_j`, charge each pair once using
+  `λ × w_i × w_j × (1 − z_i / z_j)`. Here w is visible weight.
+  The penalty vanishes at equal depths. The weight λ follows a cubic
+  smoothstep from 0 to 0.40 as the learning-rate multiplier falls
+  from 1 to 0.4. In detail mode this starts after two thirds of the
+  steps. Accumulating visible mass, weighted range and reciprocal
+  range takes linear time and constant space per pixel. Throughout
+  training the remaining transmittance costs 0.48 on measured rays
+  and 0.36 on other valid rays.
+
+These terms hold the sorted distances fixed while differentiating
+opacity and projected footprints. No extra measured rays enter the
+optimizer and the scoring mask stays unchanged.
+
 ### Growth with geometry
 
 With `--geometry` alone, growth still uses ordinary image error.
@@ -246,7 +321,8 @@ and recycling caps apply.
 For a geometry fit, `run.json` records `surface` and `geometry_policy`.
 The established mode reports `nearest_v1` with `range_filter` set to
 `nearest_square`. Adding `--surface` selects `surface_v1` and
-`connected_rgb`. The `range_radius` is the maximum reach in pixels.
+`connected_rgb`. With `--clearance`, the policy becomes `clearance_v1`
+and the same filter applies. The `range_radius` is the maximum reach in pixels.
 
 | Field in `run.json` | Meaning |
 | --- | --- |
@@ -255,6 +331,9 @@ The established mode reports `nearest_v1` with `range_filter` set to
 | `measured_rays` | Selected training rays after initial projection checks, including unscheduled photographs. |
 | `accepted_scheduled_rays` | Rays retained on scheduled photographs after the center mask check and any additional surface checks. |
 | `range_samples_before_overlap` | Sum of accepted footprint sizes before merging overlaps. Repeated epochs do not multiply this count. |
+| `valid_scheduled_pixels` | Valid training pixels in distinct scheduled photographs. |
+| `supported_scheduled_pixels` | Valid scheduled pixels with a positive range bound after overlaps. |
+| `unsupported_scheduled_pixels` | Remaining valid scheduled pixels. They still contribute to the fit. |
 | `disputed_splat_windows` | Disputes across all growth windows. A slot can count more than once. |
 | `disputed_recycled` | Slots replaced under the additional dispute rule. |
 
@@ -284,7 +363,8 @@ infer the contents of unseen spaces.
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
-| `--backend` | auto | Try Metal on Apple Silicon, otherwise CPU. An explicit `metal` requires a working device. |
+| `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |
+| `--backend` | auto | Try Metal on macOS or a configured Vulkan plugin on Windows and Linux, then CPU. Explicit `metal` or `vulkan` requires a working device. |
 | `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
 | `--memory-mib` | 2048 | Preflight ceiling applied separately to working buffers and worst-case target storage. |
 | `--output-mib` | 512 | Preflight allocation for PLYs, masks, logs and images. |
@@ -307,7 +387,7 @@ an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48
 bits, enough to preserve the three sums exactly. Other sizes use 16 bytes
 per output pixel for the weighted averages and validity.
 
-Metal can prepare the next target and its range grid while training
+GPU training can prepare the next target and its range grid while training
 on the current photograph. The cache budget counts retained targets.
 The working-buffer estimate also allows for range samples and grids.
 Excess targets go into a private file beside the output directory.
@@ -349,19 +429,18 @@ before starting.
   The screen covariance is JΣJᵀ + 0.3I in squared pixels. Clip at three
   standard deviations. Composite front to back on black by radial distance
   with seed order breaking ties. Stop below 0.0001 transmittance.
-* The Blood CPU reference and Metal both differentiate color through the
-  complete composited suffix. On Metal the model and Adam moments stay
+* All backends differentiate color through the complete composited
+  suffix. With Metal or Vulkan, the model and Adam moments stay
   on the GPU. At adaptive decisions Blood reads the per-slot statistics
   and opacity logits, gathers the chosen parents and writes back the
   changed slots. Each step uploads the camera and target, plus a range
-  grid with `--geometry`. Metal projects,
-  bins and sorts by radial depth and seed ordinal, then renders 8 × 8
-  tiles. Only layers reached before a tile stops compositing need
-  gradient storage. If a buffer needs to grow within the reference
-  ceiling, Metal repeats the view before applying Adam. It sums each
+  grid with `--geometry`. GPU kernels project, bin and sort by radial
+  depth and seed ordinal, then render 8 × 8 tiles. If a buffer needs to
+  grow within the reference ceiling, the adapter repeats the view
+  before applying Adam. Both GPU backends sum each
   Gaussian's gradients in row-major tile order. Training returns tile
   errors and counts. Scoring returns RGB.
-  Both backends update center, three log scales, rotation, opacity logit
+  All backends update center, three log scales, rotation, opacity logit
   and RGB. Rotation uses a three-dimensional tangent increment and a
   normalized quaternion. The local projection Jacobian, ordering and
   visibility stay fixed within a derivative step and are recomputed
@@ -396,7 +475,7 @@ standard deviations and a local-to-world unit quaternion in wxyz order.
 DC is (RGB − 0.5) / 0.28209479177387814. The reader requires the emitted
 layout and the two PLY comments binding revision and vertex checksum.
 
-For the final Metal export, the trainer releases the optimizer buffers
+For the final GPU export, the trainer releases the optimizer buffers
 and reads up to 4,096 vertices at a time. One pass computes the vertex
 checksum for the header. A second writes a private PLY. The trainer
 reloads those bytes in blocks, validates the complete file and scores
@@ -895,6 +974,81 @@ with both lenses withheld at six consecutive positions (12 images).
 The separate 3,500-step Metal comparison scored six translated views
 away from the capture route. PSNR was 17.62 dB with detail alone,
 18.56 dB with geometry and 19.46 dB with geometry and surface training.
+
+### Windows Vulkan room comparison
+
+The [translated-view check](../benchmarks/README.md#translated-view-geometry)
+used the same solved 24-position room for all four fits. On an RTX 4080
+with driver 610.88, each fit started with 8,725 seeds, used 3,500 steps,
+200-pixel targets, seed 3571 and a 26,000 cap, and finished with 25,544
+splats. Run the check with `--backend vulkan --surface --clearance`.
+
+Each row scores all 139,626 valid pixels in six withheld lens images
+and all 55,296 pixels in six translated pinhole views. The translated
+depth score charges each visible layer its absolute camera-axis depth
+error capped at one metre and charges missing opacity a full metre.
+Early opacity is more than 15 cm in front of a wall. Holes have over
+20% transmittance. Lower values are better for all three.
+
+| Mode with detail | Held out, dB | Depth cost, m | Early opacity | Holes | Translated, dB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Detail alone | 32.31 | 0.2695 | 8.592% | 35.46% | 17.41 |
+| Geometry | 32.03 | 0.1347 | 0.360% | 8.12% | 18.66 |
+| Geometry and surface | 31.96 | 0.0983 | 0.402% | 4.37% | 19.37 |
+| Geometry, surface and clearance | 31.94 | 0.0818 | 0.228% | 3.78% | 20.07 |
+
+Both surface fits had measured support for 283,096 of 977,382 valid
+training pixels. The other 694,286 remained in the loss. In separate
+timed runs the surface and clearance processes took 2.03 and 2.07 s,
+including device setup, transfers and export. Peak working sets were
+127.0 and 127.1 MiB. Each output used 2.91 MiB including a 1,737,587-byte
+trained PLY. These single timings illustrate cost on one machine.
+
+Repeating both surface fits with seeds 3571, 24626, 26744, 4449, 60784
+and 61866 and two splits gave lower translated depth cost and fewer holes
+with clearance in all 12 pairs. Translated PSNR improved in 11 pairs.
+Early opacity fell in only five pairs. The means below include every run.
+
+| Split | Mode | Held out, dB | Depth cost, m | Early opacity | Holes | Translated, dB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Every eighth position, offset 4 | Surface | 31.99 | 0.0962 | 0.326% | 4.71% | 19.42 |
+| Every eighth position, offset 4 | Clearance | 31.92 | 0.0819 | 0.348% | 3.71% | 19.97 |
+| Positions 8–13 | Surface | 31.52 | 0.0992 | 0.225% | 4.68% | 19.78 |
+| Positions 8–13 | Clearance | 31.45 | 0.0820 | 0.235% | 3.76% | 20.28 |
+
+For the second split use `--holdout 24 --offset 8 --holdout-width 6`
+on the same project. Use `--seed` on each training command. Keep the
+scoring poses and complete set of translated pixels fixed. The largest
+translated PSNR loss was 0.259 dB, just beyond the 0.25 dB tolerance
+used for the default check. These runs do not establish a general
+reduction in foreground opacity.
+
+In the 700-step block test with clearance, CPU scored 32.3642 dB and
+Vulkan 32.3675 dB. Changing held-out colors left the fitted PLY and
+training history identical. Same-backend replay reproduced the masks
+and final images byte for byte. Clearance has not been measured on Metal.
+
+### CPU and Vulkan on Fountain
+
+We also ran both backends on the same Windows release executable for
+the six seeds above. The five-image pinhole project used 120 × 80
+targets, 1,024 seeds, a cap of 1,150, 1,000 steps and one held-out image.
+For a replay, pass `--detail --geometry --surface --size 120 --limit 1024
+--max-splats 1150 --steps 1000` to `bsplat train`, adding `--clearance`
+for the second pair. Set `--backend` and `--seed` for each run.
+
+| Mode | Mean CPU, dB | Mean Vulkan, dB | Within 0.25 dB | Largest absolute difference |
+| --- | ---: | ---: | ---: | ---: |
+| Surface | 22.5590 | 22.4899 | 5/6 | 0.2567 dB |
+| Clearance | 22.6389 | 22.6356 | 6/6 | 0.1774 dB |
+
+Surface exceeded the tolerance at seed 60784. Training can diverge
+across backends even when the same model renders consistently.
+For clearance the mean whole-process time fell from 17.89 s to 0.81 s
+on this small fixture. The maximum process working set rose from
+43.8 to 82.5 MiB, excluding device memory. The timing includes startup,
+transfers, training, evaluation and export. Keep the training backend
+fixed when drawing conclusions about a change to the loss.
 
 ### CPU and Metal on Fountain
 

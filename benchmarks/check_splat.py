@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 from PIL import Image
@@ -12,8 +14,12 @@ from PIL import Image
 import room
 
 
-def run(*args, reject=None):
-    result = subprocess.run(args, text=True, capture_output=True)
+def backends(gpu):
+    return ['cpu', gpu] if gpu else ['cpu']
+
+
+def run(*args, reject=None, env=None):
+    result = subprocess.run(args, text=True, capture_output=True, env=env)
     if reject is None:
         if result.returncode:
             raise RuntimeError(f"{args}: {result.stderr}")
@@ -131,7 +137,7 @@ def dense_tile(args, project, cpu):
     model_file = args.output/'dense.ply'
     write_model(model_file, head, rows)
     images = []
-    for backend in ('cpu', 'metal'):
+    for backend in backends(args.gpu):
         dest = args.output/f'dense-{backend}'
         run(args.bsplat, 'render', project, dest, '--model', model_file,
             '--backend', backend, '--size', '101', '--cache-mib', '0')
@@ -145,7 +151,7 @@ def dense_tile(args, project, cpu):
     rows[:, 10:13] += 6.
     huge = args.output/'huge.ply'
     write_model(huge, head, rows)
-    for backend in ('cpu', 'metal'):
+    for backend in backends(args.gpu):
         dest = args.output/f'huge-{backend}'
         run(args.bsplat, 'render', project, dest, '--model', huge,
             '--backend', backend, '--size', '128', reject='Tile budget exceeded')
@@ -155,7 +161,7 @@ def dense_tile(args, project, cpu):
 def detail_check(args, train, project, photos, spec, cpu):
     classic = model(cpu, 'initial')
     results = []
-    for backend in (['cpu', 'metal'] if args.metal else ['cpu']):
+    for backend in backends(args.gpu):
         out = args.output/f'detail-{backend}'
         run(*train, out, '--backend', backend, '--detail', '--cache-mib', '0')
         results.append(score(out, photos, spec))
@@ -190,7 +196,7 @@ def adaptive_check(args, project, photos=None, spec=None):
     run(*train, bad, '--max-splats', '1000000', '--memory-mib', '3072', '--output-mib', '32',
         reject='--output-mib')
     results = []
-    for backend in (['cpu', 'metal'] if args.metal else ['cpu']):
+    for backend in backends(args.gpu):
         out = args.output/f'{name}-growth-{backend}'
         run(*train, out, '--backend', backend, '--max-splats', '1150')
         report = json.loads((out/'run.json').read_bytes())
@@ -215,7 +221,7 @@ def adaptive_check(args, project, photos=None, spec=None):
         assert len(np.unique(final[:, :3], axis=0)) == len(final) > len(initial)
         if room_fixture:
             results.append(score(out, photos, spec, steps=1000))
-            if backend == 'metal':
+            if backend == args.gpu:
                 repeat = args.output/f'{out.name}-repeat'
                 run(*train, repeat, '--backend', backend, '--max-splats', '1150', '--cache-mib', '0')
                 assert digest(out/'model.ply') == digest(repeat/'model.ply')
@@ -241,7 +247,7 @@ def large_replay(args, project, cpu):
     rows = vertices[np.arange(300001) % len(vertices)]
     source = args.output/'large-reader.ply'
     write_model(source, head, rows)
-    for backend in (['cpu', 'metal'] if args.metal else ['cpu']):
+    for backend in backends(args.gpu):
         dest = args.output/f'large-reader-{backend}'
         run(args.bsplat, 'render', project, dest, '--size', '16', '--model', source,
             '--backend', backend, '--max-splats', '1000000', '--memory-mib', '3072')
@@ -294,10 +300,10 @@ def fountain(args):
     run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '4')
     if args.adaptive:
         adaptive_check(args, project)
-    backends = ['cpu', 'metal'] if args.metal else ['cpu']
+    engines = backends(args.gpu)
     for detail in (False, True):
         scores = []
-        for backend in backends:
+        for backend in engines:
             out = args.output/('fountain-'+backend+('-detail' if detail else ''))
             run(args.bsplat, 'train', project, out, '--steps', '32', '--size', '120',
                 '--backend', backend, '--cache-mib', '0', *(['--detail'] if detail else []))
@@ -325,12 +331,33 @@ def fountain(args):
         rows[:, 10:13] = 5.
         source = args.output/f'wide-{count}.ply'
         write_model(source, head, rows)
-        for backend in backends:
+        for backend in engines:
             dest = args.output/f'wide-{count}-{backend}'
             over = count*81*54 > 4194304
             run(args.bsplat, 'render', project, dest, '--size', '648',
                 '--backend', backend, '--model', source, reject='Tile budget exceeded' if over else None)
             assert (dest/'run.json').exists() == (not over)
+
+
+def check_devices(args, train, cpu):
+    devices = json.loads(run(args.bsplat, '--devices'))
+    assert devices['cpu'] and devices[devices['preferred']]
+    if args.gpu:
+        assert devices[args.gpu] and devices['preferred'] == args.gpu
+    if sys.platform == 'darwin':
+        return
+    clean = os.environ.copy()
+    clean.pop('BSPLAT_VULKAN_LIBRARY', None)
+    failed = args.output/'unavailable'
+    for env in (clean, dict(clean, BSPLAT_VULKAN_LIBRARY='relative.dll')):
+        assert json.loads(run(args.bsplat, '--devices', env=env)) == dict(
+            cpu=True, metal=False, vulkan=False, preferred='cpu')
+        run(*train, failed, '--backend', 'vulkan', reject='vulkan not available', env=env)
+        assert not failed.exists()
+    fallback = args.output/'fallback'
+    run(*train, fallback, '--backend', 'auto', env=clean)
+    assert json.loads((fallback/'run.json').read_bytes())['backend'] == 'cpu'
+    assert digest(fallback/'model.ply') == digest(cpu/'model.ply')
 
 
 def replay(args):
@@ -345,6 +372,7 @@ def replay(args):
     cpu = root / 'cpu'
     run(*train, cpu, '--backend', 'cpu')
     baseline = score(cpu, photos, spec)
+    check_devices(args, train, cpu)
     run(*train, root / 'repeat', '--backend', 'cpu', '--cache-mib', '0')
     assert digest(cpu / 'model.ply') == digest(root / 'repeat' / 'model.ply')
     detail_check(args, train, project, photos, spec, cpu)
@@ -356,17 +384,19 @@ def replay(args):
         dest = root / f'replay-{stage}'
         run(*render, cpu / name, dest)
         assert snapshot(dest / 'final') == snapshot(cpu / stage)
-    if args.metal:
-        metal = root / 'metal'
-        run(*train, metal, '--backend', 'metal')
-        scores = score(metal, photos, spec)
+    if args.gpu:
+        device = root / args.gpu
+        run(*train, device, '--backend', args.gpu)
+        assert json.loads((device/'run.json').read_bytes())['backend'] == args.gpu
+        scores = score(device, photos, spec)
         assert np.max(np.abs(np.subtract(scores, baseline))) < .02
-        run(*train, root/'metal-repeat', '--backend', 'metal', '--cache-mib', '0')
-        assert digest(metal/'model.ply') == digest(root/'metal-repeat'/'model.ply')
+        repeat = root/f'{args.gpu}-repeat'
+        run(*train, repeat, '--backend', args.gpu, '--cache-mib', '0')
+        assert digest(device/'model.ply') == digest(repeat/'model.ply')
         for name, stage in [('initial.ply', 'initial'), ('model.ply', 'final')]:
-            dest = root/f'metal-{stage}'
-            run(args.bsplat, 'render', project, dest, '--model', metal/name, '--size', '100', '--backend', 'metal')
-            assert snapshot(dest/'final') == snapshot(metal/stage)
+            dest = root/f'{args.gpu}-{stage}'
+            run(args.bsplat, 'render', project, dest, '--model', device/name, '--size', '100', '--backend', args.gpu)
+            assert snapshot(dest/'final') == snapshot(device/stage)
         dense_tile(args, project, cpu)
     old = snapshot(cpu)
     run(*train, cpu, reject='already exists')
@@ -409,7 +439,9 @@ if __name__ == '__main__':
     cli.add_argument('output', type=Path)
     cli.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     cli.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
-    cli.add_argument('--metal', action='store_true')
+    gpu = cli.add_mutually_exclusive_group()
+    gpu.add_argument('--metal', dest='gpu', action='store_const', const='metal')
+    gpu.add_argument('--vulkan', dest='gpu', action='store_const', const='vulkan')
     cli.add_argument('--adaptive', action='store_true', help='Check bounded splits, replay and larger PLYs')
     cli.add_argument('--fountain', action='store_true', help='Also run the local hash-pinned Fountain images')
     options = cli.parse_args()

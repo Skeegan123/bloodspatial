@@ -1,0 +1,78 @@
+#ifndef __APPLE__
+#include "device.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+static const BSplatDevice *gpu;
+
+// Load only the explicitly configured plugin. In particular, never search
+// the input or working directory for executable code.
+int bsplat_probe(uint32_t requested, uint32_t surface) {
+    gpu = NULL;
+    if ((requested != 0 && requested != 2) || surface > 2) return 0;
+#ifdef _WIN32
+    const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
+    if (!path || !path[0] || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return 0;
+    HMODULE lib = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) {
+        fprintf(stderr, "Cannot load BloodSplat Vulkan plugin (Win32 %lu)\n", GetLastError());
+        return 0;
+    }
+    BSplatInit init = (BSplatInit)GetProcAddress(lib, "bsplat_vk_init_v1");
+#else
+    const char *path = getenv("BSPLAT_VULKAN_LIBRARY");
+    if (!path || path[0] != '/') return 0;
+    void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+    if (!lib) {
+        fprintf(stderr, "Cannot load BloodSplat Vulkan plugin: %s\n", dlerror());
+        return 0;
+    }
+    BSplatInit init = (BSplatInit)dlsym(lib, "bsplat_vk_init_v1");
+#endif
+    if (!init) {
+        fprintf(stderr, "BloodSplat Vulkan plugin does not export bsplat_vk_init_v1\n");
+        return 0;
+    }
+    const BSplatDevice *api = init(surface);
+    if (!api || !api->load || !api->surfaces || !api->step || !api->window ||
+        !api->gather || !api->replace || !api->finish || !api->model_block || !api->close) return 0;
+    if (atexit(api->close)) { api->close(); return 0; }
+    gpu = api;
+    return 2;
+}
+
+int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, const float *model, size_t n) {
+    return gpu && gpu->load(w, h, mode, refs, cap, model, n);
+}
+int bsplat_surfaces(const float *rows, size_t n) {
+    return gpu && gpu->surfaces(rows, n);
+}
+int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
+                const uint32_t *packed, size_t np, uint32_t bits, uint32_t denom, float rate,
+                const float *ranges, size_t count, float *rgb, size_t nr, uint32_t *stats, size_t ns) {
+    // Preserve the distinct tile-overflow error.
+    return gpu ? gpu->step(camera, nc, target, nt, packed, np, bits, denom, rate,
+                           ranges, count, rgb, nr, stats, ns) : 0;
+}
+int bsplat_window(float *metrics, size_t nm, float *logits, size_t n, uint32_t last) {
+    return gpu && gpu->window(metrics, nm, logits, n, last);
+}
+int bsplat_gather(const uint32_t *ids, size_t n, float *rows, size_t nr) {
+    return gpu && gpu->gather(ids, n, rows, nr);
+}
+int bsplat_replace(const uint32_t *ids, size_t n, const float *rows, size_t nr, uint32_t active) {
+    return gpu && gpu->replace(ids, n, rows, nr, active);
+}
+int bsplat_finish(uint32_t count) {
+    return gpu && gpu->finish(count);
+}
+int bsplat_model_block(uint32_t first, uint32_t upload, float *rows, size_t n) {
+    return gpu && gpu->model_block(first, upload, rows, n);
+}
+#endif

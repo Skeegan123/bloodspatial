@@ -43,9 +43,11 @@ The [workspace](../workspace.blood) pins the compiler and [package.lock](../pack
 
 ### Windows x86-64
 
-The native `bsfm.exe` CLI supports calibrated still photos and prepared rig
-images on CPU. The Windows smoke test covers a generated room. Studio,
-project editing, video and training are outside this Windows workflow.
+The native `bsfm.exe` CLI supports calibrated still photos and prepared
+rigs. The Windows smoke test covers a generated room, importing a project
+and verifying its lock. For training and replay, see
+[BloodSplat on Windows](bloodsplat.md#vulkan-on-windows-and-linux).
+Studio and video preparation are outside this Windows workflow.
 
 Install Git, Visual Studio 2022 Build Tools with **Desktop development with C++**
 and a Windows SDK, and x64 LLVM with Clang and LLD on PATH (tested with

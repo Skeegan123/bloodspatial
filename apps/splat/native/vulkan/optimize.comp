@@ -1,0 +1,120 @@
+#version 450
+#include "scene.glsl"
+layout(local_size_x=128) in;
+
+// Keep accumulation in row-major tile order. Neither the integer atomic
+// placement nor the order of binning threads affects Adam's trajectory.
+[[maximally_reconverges]] void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if (stats.error!=0) return;
+    Ellipse q;
+    q.bounds=q.first=0;
+    if (id<s.n) q=ellipses[id];
+    uint n=area(box(q.bounds));
+    vec4 a=vec4(0), b=vec4(0);
+    vec3 color=vec3(0);
+    const uint cutoff=16u;
+    uint lane=gl_SubgroupInvocationID;
+    if (n!=0 && n<=cutoff) for (uint j=q.first;j<q.first+n;j++) {
+        if (refs[j].key==0) continue;
+        Gradient g=gradients[j];
+        a+=g.xyA;
+        b.xyz+=g.bcOpacity.xyz;
+        b.w=max(b.w,g.bcOpacity.w);
+        color+=g.color.xyz;
+    }
+    // A large footprint would serialize thousands of unrelated reads on
+    // a single lane. Load adjacent slots together and visit live entries
+    // in order so the accumulation is identical to the small-box loop.
+    uint leader=n>cutoff ? lane : ~0u;
+    for (;;) {
+        uint chosen=subgroupMin(leader);
+        if (chosen==~0u) break;
+        if (lane==chosen) leader=~0u;
+        uint start=subgroupShuffle(q.first,chosen);
+        uint count=subgroupShuffle(n,chosen);
+        for (uint step=0;step<count;step+=32) {
+            uint j=start+step+lane;
+            bool valid=step+lane<count && refs[j].key!=0;
+            Gradient g=Gradient(vec4(0),vec4(0),vec4(0));
+            if (valid) g=gradients[j];
+            uint mask=subgroupBallot(valid).x;
+            while (mask!=0) {
+                uint src=findLSB(mask);
+                mask&=mask-1;
+                vec4 x=subgroupShuffle(g.xyA,src);
+                vec4 y=subgroupShuffle(g.bcOpacity,src);
+                vec3 z=subgroupShuffle(g.color.xyz,src);
+                if (lane==chosen) {
+                    a+=x;
+                    b.xyz+=y.xyz;
+                    b.w=max(b.w,y.w);
+                    color+=z;
+                }
+            }
+        }
+    }
+    if (n==0) return;
+    if (s.collect!=0) {
+        vec4 prev=evidence[id];
+        float det=q.centerAB.z*q.colorC.w-q.centerAB.w*q.centerAB.w;
+        float score=0, hits=prev.z;
+        if (s.surface!=0 && a.w<0) {
+            score=-sqrt(-a.w/float(n));
+            if (score < -0.005 && fract(hits)<500.0/512.0) hits+=1.0/512.0;
+        } else if (n<=128 && det<=1) {
+            score=sqrt(a.w/float(n));
+            if (b.w>0.0001) hits+=1;
+        }
+        evidence[id]=vec4(prev.x+score,max(prev.y,b.w),hits,prev.w+1);
+    }
+    if (all(equal(color,vec3(0))) && b.z==0) return;
+    Gaussian g=model[id];
+    vec3 u=jacobians[id].du.xyz, v=jacobians[id].dv.xyz;
+    // In principal coordinates the torque is the off-diagonal force
+    // times a difference of variances. This cancels exactly on equal
+    // axes, where subtracting world-space torques amplifies roundoff.
+    mat3 basis=orientation(g);
+    vec3 width=exp(g.scaleBase.xyz), variance=width*width;
+    vec3 x=u*basis, y=v*basis;
+    vec3 dx=2*a.z*x+b.x*y, dy=b.x*x+2*b.y*y;
+    vec3 scale=variance*(dx*x+dy*y);
+    vec3 turn=basis*((variance.yzx-variance.zxy)*(dx.yzx*x.zxy+dy.yzx*y.zxy));
+    vec4 grad[4]=vec4[4](vec4(u*a.x+v*a.y,b.z),vec4(scale,0),vec4(turn,0),vec4(color,0));
+    Moments state=moments[id];
+    // The unused scale lanes hold independent per-Gaussian Adam clocks.
+    float b1=0.9*state.m[1].w+0.1, b2=0.999*state.v[1].w+0.001;
+    vec4 change[4];
+    for (uint i=0;i<4;i++) {
+        state.m[i]=0.9*state.m[i]+0.1*grad[i];
+        state.v[i]=0.999*state.v[i]+0.001*grad[i]*grad[i];
+        change[i]=(s.rate/b1)*state.m[i]/(sqrt(state.v[i]/b2)+1e-8);
+        if (!finite4(change[i]) || !finite4(state.v[i])) { atomicOr(stats.invalidStep,1); return; }
+    }
+    state.m[1].w=b1;
+    state.v[1].w=b2;
+    moments[id]=state;
+
+    float base=g.scaleBase.w;
+    uint seed=uint(g.color.w);
+    bool planar=s.geometry!=0 && patches[2*seed+1].w>0;
+    g.centerLogit.xyz-=(planar ? 0.012 : 0.04)*exp(base)*change[0].xyz;
+    g.centerLogit.w=clamp(g.centerLogit.w-0.045*change[0].w,-7.0,4.0);
+    g.scaleBase.xyz=clamp(g.scaleBase.xyz-0.026*change[1].xyz,base-2,base+1.5);
+    vec3 d=-0.0075*change[2].xyz;
+    if (planar) {
+        vec4 anchor=patches[2*seed], normal=patches[2*seed+1];
+        vec3 axis=normal.xyz, offset=g.centerLogit.xyz-anchor.xyz;
+        float h=dot(offset,axis), limit=anchor.w*3.5;
+        vec3 side=offset-h*axis;
+        g.centerLogit.xyz=anchor.xyz+side*(limit/max(limit,length(side)))+axis*clamp(h,-normal.w,normal.w);
+        g.scaleBase.z=min(g.scaleBase.z,base+log(0.5));
+        d=axis*dot(axis,d);
+    }
+    g.spin=normalize(vec4(g.spin.xyz+d*g.spin.w+cross(d,g.spin.xyz),g.spin.w-dot(d,g.spin.xyz)));
+    g.color.xyz=clamp(g.color.xyz-0.012*change[3].xyz,0.0,1.0);
+    if (!finite4(g.centerLogit) || !finite4(g.spin)) { atomicOr(stats.invalidStep,1); return; }
+    model[id]=g;
+    uint changes=subgroupAdd(1u);
+    if (subgroupElect()) atomicAdd(stats.updated,changes);
+}

@@ -1,0 +1,88 @@
+#version 450
+#include "scene.glsl"
+layout(local_size_x=128) in;
+
+// Sensor from world, lens coordinates with half-integer pixel centers.
+// Matches the equidistant and 13-term Mei differentials in spatial.camera.
+bool differential(vec3 p, out vec2 uv, out vec3 du, out vec3 dv) {
+    float len=length(p);
+    if (!(len>1e-12 && p.z>=len*s.camera[17])) return false;
+    vec2 focal=vec2(s.camera[12],s.camera[13]), center=vec2(s.camera[14],s.camera[15]);
+    vec3 ex=vec3(1,0,0), ey=vec3(0,1,0);
+    if (s.camera[16]<0) {
+        float r=length(p.xy);
+        bool axis=r<len*1e-8;
+        float k=axis ? 1/len : atan(r,p.z)/r;
+        float q=axis ? 0.0 : (p.z/(len*len)-k)/(r*r);
+        vec3 b=vec3(q*p.xy,-1/(len*len));
+        uv=center+focal*k*p.xy;
+        du=focal.x*(k*ex+p.x*b);
+        dv=focal.y*(k*ey+p.y*b);
+        return true;
+    }
+    float k=1/(p.z+s.camera[16]*len);
+    float x=p.x*k, y=p.y*k, r2=x*x+y*y;
+    float d[13];
+    for (int i=0;i<13;i++) d[i]=s.camera[18+i];
+    float r=1+r2*(d[0]+r2*(d[1]+r2*(d[2]+r2*(d[3]+r2*d[4]))));
+    float dr=d[0]+r2*(2*d[1]+r2*(3*d[2]+r2*(4*d[3]+r2*5*d[4])));
+    float px=d[5]+r2*d[7], py=d[6]+r2*d[8];
+    float a=r2+2*x*x, b=r2+2*y*y, z=2*x*y;
+    float dx=2*(x*dr+a*d[7]+z*d[8]+d[9]+2*r2*d[11]);
+    float dy=2*(y*dr+b*d[8]+z*d[7]+d[10]+2*r2*d[12]);
+    float off=2*(y*px+x*py);
+    float xx=r+6*x*px+2*y*py+x*dx, xy=off+y*dx;
+    float yx=off+x*dy, yy=r+6*y*py+2*x*px+y*dy;
+    if (!(xx>0 && yy>0 && xx*yy-xy*yx>1e-12)) return false;
+    vec3 denominator=vec3(0,0,1)+p*(s.camera[16]/len);
+    vec3 u=(ex-denominator*x)*k, v=(ey-denominator*y)*k;
+    du=focal.x*(u*xx+v*xy);
+    dv=focal.y*(u*yx+v*yy);
+    uv=center+focal*vec2(x*r+a*px+z*py+r2*(d[9]+r2*d[11]),
+                         y*r+b*py+z*px+r2*(d[10]+r2*d[12]));
+    return true;
+}
+
+[[maximally_reconverges]] void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if (id>=s.n) return;
+    ellipses[id].bounds=0;
+    Gaussian g=model[id];
+    mat3 rt=mat3(s.camera[0],s.camera[1],s.camera[2],s.camera[4],s.camera[5],s.camera[6],
+                 s.camera[8],s.camera[9],s.camera[10]);
+    vec3 p=g.centerLogit.xyz*rt+vec3(s.camera[3],s.camera[7],s.camera[11]);
+    vec2 uv;
+    vec3 u,v;
+    if (!differential(p,uv,u,v) || !all(greaterThanEqual(uv,vec2(0))) ||
+        !all(lessThan(uv,vec2(s.w,s.h)))) return;
+    u=rt*u;
+    v=rt*v;
+    mat3 basis=axes(g);
+    vec3 x=u*basis, y=v*basis;
+    float a=dot(x,x)+0.3, b=dot(x,y), d=dot(y,y)+0.3;
+    // Expand the Gram determinant to avoid subtracting nearly equal large
+    // values when an oblique footprint is much wider than it is thick.
+    vec3 normal=cross(x,y);
+    float det=dot(normal,normal)+0.3*(dot(x,x)+dot(y,y))+0.09;
+    if (!(det>0 && finite(det))) { atomicOr(stats.error,1); return; }
+    vec2 span=3*sqrt(vec2(a,d));
+    uvec2 lo=uvec2(max(uv-span,vec2(0)))/8;
+    uvec2 hi=uvec2(min(uv+span,vec2(s.w-1,s.h-1)))/8+1;
+    uint n=(hi.x-lo.x)*(hi.y-lo.y);
+    // A single box is at most 16,384 references. Latch the first capacity
+    // crossing even if a pathological sum later wraps the 32-bit counter.
+    uint batch=subgroupAdd(n), prefix=subgroupExclusiveAdd(n);
+    uint start=0;
+    if (subgroupElect()) start=atomicAdd(stats.total,batch);
+    start=subgroupBroadcastFirst(start);
+    // count is the common host ceiling. capacity is the current allocation.
+    if (start>s.count || batch>s.count-start) { atomicOr(stats.error,2); return; }
+    if (start>s.capacity || batch>s.capacity-start) { atomicOr(stats.error,4); return; }
+    uint first=start+prefix;
+    uint bounds=lo.x|(lo.y<<8)|(hi.x<<16)|(hi.y<<24);
+    ellipses[id]=Ellipse(vec4(uv,d/det,-b/det),vec4(g.color.xyz,a/det),
+                        1/(1+exp(-g.centerLogit.w)),dot(p,p),bounds,first);
+    if (s.rate>0) jacobians[id]=Jacobian(vec4(u,0),vec4(v,0));
+    for (uint row=lo.y;row<hi.y;row++) for (uint col=lo.x;col<hi.x;col++)
+        atomicAdd(tiles[row*columns()+col].cursor,1);
+}

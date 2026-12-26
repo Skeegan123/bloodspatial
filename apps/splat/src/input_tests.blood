@@ -59,7 +59,7 @@ priv fn stage_rows(file: std.sys.AtomicFile, mut rows: Vec<f32>, count: u64)
     move result
 }
 
-test "splat Metal rows preserve PLY bytes and replay the validated vertices" {
+test "splat GPU rows preserve PLY bytes and replay the validated vertices" {
     let rows = Vec.new<f32>()
     let count = MODEL_BLOCK+1
     for i in 0..count {
@@ -180,11 +180,16 @@ test "splat range hints respect invalid source bins and prefer the nearest depth
     let (packed,_) = compact(im,[],field,384,1)
     let p = Photo { slot:0,lens:1,pose,
         rays:[Ray { pixel:0,range:4.0 },Ray { pixel:0,range:3.0 },Ray { pixel:1,range:0.5 }] }
+    let support = Vec.filled(384,0.0f32)
+    for i in [0u64,1,31,32,383] { support[i] = 2.0 }
+    assert covered_samples(packed,support) == 4
+    assert covered_samples(Target { fractional:raw.clone() },support) == 4
     support_ranges(mut p.rays,Target { fractional:move raw },384,1)
     let a = ranges(p,384,1)
     assert a[0] == 3.0 && a[1] == 0.0 && a[2] == 0.0
     support_ranges(mut p.rays,packed,384,1)
     assert a == ranges(p,384,1)
+    assert covered_samples(packed,a) == 1
     finish_ranges(mut p)
     assert p.rays.is_empty() && p.range_counts.measured == 3
     assert p.range_counts.accepted == 1 && p.range_counts.samples == 1
@@ -304,7 +309,18 @@ test "splat surface training requires explicit geometry and never applies to rep
     assert ordinary.geometry && !ordinary.surface
     let guarded = cli.parse<Options>(["train","study","out","--surface","--geometry"])?
     validate(guarded)?
-    assert guarded.surface
+    assert guarded.surface && !guarded.clearance
+    let clear = cli.parse<Options>(["train","study","out","--geometry","--surface","--clearance"])?
+    validate(clear)?
+    assert clear.clearance
+    let unsupervised = cli.parse<Options>(["train","study","out","--geometry","--clearance"])?
+    let unsupported: Option<()> = try validate(unsupervised)
+    assert unsupported.is_none()
+    let alone = cli.parse<Options>(["train","study","out","--clearance"])?
+    let no_surface: Option<()> = try validate(alone)
+    let apply = cli.parse<Options>(["render","study","out","--model","x.ply","--geometry","--surface","--clearance"])?
+    let replay: Option<()> = try validate(apply)
+    assert no_surface.is_none() && replay.is_none()
     let bare = cli.parse<Options>(["train","study","out","--surface"])?
     let missing: Option<()> = try validate(bare)
     let render = cli.parse<Options>(["render","study","out","--model","x.ply","--geometry","--surface"])?
@@ -315,18 +331,30 @@ test "splat surface training requires explicit geometry and never applies to rep
 test "splat run reports the actual visibility policy and measured and missing ray costs" {
     let density = Density { rounds:[Round { step:500,before:5,eligible:1,weak:0,split:1,
         recycled:0,active:6,disputed:0,disputed_recycled:0 }] }
-    for surface in [false,true] {
+    let policies: [spatial.splat.Visibility;3] = [.Nearest,.Surface,.Clearance { rate:1.0 }]
+    for policy in policies {
+        let surface = !(policy is .Nearest)
+        let clearance = policy is .Clearance { .. }
         let w = std.json.Writer.new()
         w.begin_object()
-        write_geometry(mut w,surface,1024,512,density)
+        write_geometry(mut w,policy,1024,512,density)
         w.end_object()
         let json = w.finish()
         let row = std.json.Cursor.new(json)
         assert row.field("surface")?.as_bool()? == surface
-        assert row.field("geometry_policy")?.as_str()? == (if surface { "surface_v1" } else { "nearest_v1" })
+        let expected = if clearance { "clearance_v1" } else if surface { "surface_v1" } else { "nearest_v1" }
+        assert row.field("geometry_policy")?.as_str()? == expected
         assert row.field("range_radius")?.as_u64()? == (if surface { 5u64 } else { 2u64 })
-        assert row.field("uncovered_weight")?.as_f64()? == (if surface { 0.24f64 } else { 0.12f64 })
-        assert row.field("measured_uncovered_weight")?.as_f64()? == (if surface { 0.36f64 } else { 0.12f64 })
+        if clearance {
+            assert row.field("clearance")?.as_bool()?
+            assert row.field("uncovered_weight")?.as_f64()? == 0.36
+            assert row.field("measured_uncovered_weight")?.as_f64()? == 0.48
+            assert row.field("layer_violation_weight")?.as_f64()? == 0.35
+            assert row.field("max_layer_spread_weight")?.as_f64()? == 0.40
+        } else {
+            assert row.field("uncovered_weight")?.as_f64()? == (if surface { 0.24f64 } else { 0.12f64 })
+            assert row.field("measured_uncovered_weight")?.as_f64()? == (if surface { 0.36f64 } else { 0.12f64 })
+        }
         assert row.field("behind_surface_weight")?.as_f64()? == (if surface { 0.12f64 } else { 0.0f64 })
         assert row.field("split_violation_weight")?.as_f64()? == (if surface { 0.5f64 } else { 0.0f64 })
     }
@@ -361,6 +389,8 @@ test "splat nearest squares mask their centres and take the closest overlapping 
         let grid = ranges(p,384,3)
         assert grid[i-2] == 0.0 && grid[i-1] == 4.0 && grid[i] == 2.0 && grid[i+1] == 2.0
         assert grid[i+2] == 2.0 && grid[i+3] == 0.0 && grid[i-384] == 2.0 && grid[i+384] == 2.0
+        // A 4 x 3 union, excluding the one masked pixel inside it.
+        assert covered_samples(t,grid) == 11
         finish_ranges(mut p)
         assert p.nearest.is_empty() && p.range_counts.measured == 4 && p.range_counts.accepted == 3
         assert p.range_counts.samples == 27

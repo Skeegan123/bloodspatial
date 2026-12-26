@@ -1,0 +1,342 @@
+// Optional Vulkan adapter. The Blood host owns input checks, training order,
+// split policy, staged publication and all project I/O.
+#include "../device.h"
+#include "compute.h"
+#include <cmath>
+#include <memory>
+
+#ifdef _WIN32
+#define API extern "C" __declspec(dllexport)
+#else
+#define API extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace {
+using namespace bsplat;
+struct Shape {
+    uint32_t w, h, n, capacity;
+    float rate;
+    uint32_t bits, denominator, robust, collect, geometry, surface, op;
+    float camera[31];
+    uint32_t count;
+};
+static_assert(sizeof(Shape)==176 && offsetof(Shape,camera)==48);
+
+void require(bool condition, const char *message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+bool finite(const float *p, size_t n) {
+    for (size_t i=0;i<n;i++) if (!std::isfinite(p[i])) return false;
+    return true;
+}
+
+struct Session {
+    Compute gpu;
+    Shape shape{};
+    uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{};
+    bool training{};
+    std::vector<uint32_t> ancestry;
+
+    void reserveReferences(uint32_t count) {
+        gpu.reserve(References,8*count);
+        // Between steps the gradients double as transfer scratch for up
+        // to one 68-byte replacement record per active slot.
+        gpu.reserve(Gradients,training ? std::max(48*count,68*cap) : 48);
+        shape.capacity=count;
+    }
+
+    void edit(uint32_t op, size_t n) {
+        shape.op=op;
+        shape.count=uint32_t(n);
+        gpu.begin();
+        gpu.update(&shape,sizeof(shape));
+        if (op==2) gpu.copy(Transfers,Gradients,4*n);
+        if (op==3) gpu.copy(Transfers,Gradients,68*n);
+        gpu.dispatch(Edit,(uint32_t(n)+127)/128);
+        if (op!=3) {
+            gpu.barrier();
+            if (op==1) gpu.copy(Gradients,Transfers,20*n);
+            else gpu.copy(Gradients,Transfers,64*n,4*n,4*n);
+        }
+        gpu.submit();
+    }
+};
+
+std::unique_ptr<Session> session;
+
+// There is no CPU retry after device work begins. Invalidate the complete
+// session on error, including a partially applied optimizer step.
+template<class F>
+int invoke(F fn) noexcept {
+    if (!session) return 0;
+    try {
+        int status=fn(*session);
+        if (status!=1) session.reset();
+        return status;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr,"BloodSplat Vulkan: %s\n",e.what());
+        session.reset();
+        return 0;
+    }
+}
+
+int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, const float *model, size_t n) {
+    return invoke([&](Session &a) {
+        auto &s=a.shape;
+        auto &gpu=a.gpu;
+        require(!s.n && !a.staged && w && h && w<=1024 && h<=1024 && model && n && n%16==0 &&
+                cap<=1000000 && n<=16*cap && refs && refs<=16000000 && mode<=3 && finite(model,n),
+                "invalid model or training bounds");
+        s.w=w;
+        s.h=h;
+        s.n=a.seeds=uint32_t(n/16);
+        a.limit=refs;
+        s.robust=mode>1 ? mode-1 : 0;
+        a.training=mode!=0;
+        a.cap=a.training ? cap : s.n;
+        s.collect=a.cap>s.n;
+        a.pixels=w*h;
+        a.tiles=((w+7)/8)*((h+7)/8);
+        // Grow only after a checked overflow, using the ordinary per-step
+        // readback. Smaller scenes do not pay for worst-case magnification.
+        gpu.reserve(Model,64*a.cap);
+        gpu.reserve(Projections,48*a.cap);
+        gpu.reserve(Bins,8*(a.tiles+1));
+        a.reserveReferences(std::min(refs,std::max(65536u,2*s.n)));
+        gpu.reserve(History,a.training ? 128*a.cap : 128);
+        gpu.reserve(Transfers,std::max(68*a.cap,20*a.pixels+16));
+        gpu.reserve(Targets,16*a.pixels);
+        gpu.reserve(Render,12*a.pixels);
+        gpu.reserve(Counts,16);
+        gpu.reserve(Frame,sizeof(Shape));
+        gpu.reserve(Derivatives,a.training ? 32*a.cap : 32);
+        gpu.reserve(Scores,s.collect ? 16*a.cap : 16);
+        gpu.reserve(Planes,32);
+        gpu.reserve(Bounds,4);
+        std::memcpy(gpu.host(),model,4*n);
+        // Carry the seed index in the spare color lane in case the
+        // host subsequently uploads surface constraints.
+        if (a.training) {
+            auto *rows=reinterpret_cast<float *>(gpu.host());
+            for (uint32_t i=0;i<s.n;i++) rows[16*i+15]=float(i);
+        }
+        gpu.begin();
+        gpu.copy(Transfers,Model,4*n);
+        if (s.collect) gpu.clear(Scores);
+        if (a.training) gpu.clear(History);
+        gpu.submit();
+        return 1;
+    });
+}
+
+int surfaces(const float *rows, size_t n) {
+    return invoke([&](Session &a) {
+        auto &s=a.shape;
+        auto &gpu=a.gpu;
+        require(a.training && !s.geometry && s.n==a.seeds && rows && n==8*s.n && finite(rows,n),
+                "invalid geometry support");
+        gpu.reserve(Planes,n*4);
+        gpu.reserve(Bounds,a.pixels*4);
+        a.ancestry.resize(a.cap);
+        for (uint32_t i=0;i<s.n;i++) a.ancestry[i]=i;
+        std::memcpy(gpu.host(),rows,4*n);
+        gpu.begin();
+        gpu.copy(Transfers,Planes,4*n);
+        gpu.submit();
+        s.geometry=1;
+        return 1;
+    });
+}
+
+// Reject malformed sparse offsets *before* allowing the shader to use them
+// as indices, including stray mask bits in the last partial 32-pixel word.
+bool validTarget(const uint32_t *p, size_t n, uint32_t bits, uint32_t denom, uint32_t pixels) {
+    const uint32_t words=(pixels+31)/32;
+    if (!p || !(bits==8 || bits==10 || bits==12 || bits==16) ||
+        !denom || denom>=(1u<<bits) || n>4*pixels || n<2*words+1) return false;
+    uint32_t count=0;
+    for (uint32_t i=0;i<words;i++) {
+        if (p[2*i]!=count) return false;
+        uint32_t mask=p[2*i+1];
+        if (i+1==words && pixels%32 && (mask>>(pixels%32))) return false;
+        // Portable SWAR population count without an extra ISA requirement.
+        mask-=((mask>>1)&0x55555555u);
+        mask=(mask&0x33333333u)+((mask>>2)&0x33333333u);
+        count+=(((mask+(mask>>4))&0x0f0f0f0fu)*0x01010101u)>>24;
+    }
+    return n==2*words+(count*3*bits+31)/32+1;
+}
+
+int step(const float *camera, size_t nc, const float *target, size_t nt, const uint32_t *packed, size_t np,
+         uint32_t bits, uint32_t denom, float rate, const float *ranges, size_t countRanges,
+         float *rgb, size_t nr, uint32_t *stats, size_t ns) {
+    return invoke([&](Session &a) {
+        auto &s=a.shape;
+        auto &gpu=a.gpu;
+        require(s.n && camera && nc==31 && finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles : 3*a.pixels) &&
+                rate>=0 && rate<=1 && (!rate || a.training) && stats && ns==2,"invalid view");
+        require((rate>0 && s.geometry) ? (ranges && countRanges==a.pixels) : countRanges==0,
+                "invalid measurement grid");
+        require(bits ? validTarget(packed,np,bits,denom,a.pixels) : (target && nt==4*a.pixels),
+                "invalid target");
+        s.rate=rate;
+        s.bits=bits;
+        s.denominator=denom;
+        std::memcpy(s.camera,camera,sizeof(s.camera));
+        size_t bytes=4*(bits ? np : nt);
+        s.count=a.limit;
+        uint32_t groups=(s.n+127)/128;
+        for (;;) {
+            // Each readback overwrites the previous input staging bytes.
+            std::memcpy(gpu.host(),bits ? static_cast<const void *>(packed) : target,bytes);
+            if (countRanges) std::memcpy(gpu.host()+bytes,ranges,4*countRanges);
+            gpu.begin();
+            gpu.update(&s,sizeof(s));
+            gpu.clear(Counts);
+            gpu.clear(Bins);
+            gpu.copy(Transfers,Targets,bytes);
+            if (countRanges) gpu.copy(Transfers,Bounds,4*countRanges,bytes);
+            gpu.dispatch(Project,groups);
+            gpu.dispatch(Scan,1);
+            gpu.dispatch(Scatter,groups);
+            gpu.dispatch(Order,a.tiles);
+            gpu.dispatch(Tiles,a.tiles);
+            if (rate>0) gpu.dispatch(Optimize,groups);
+            gpu.barrier();
+            gpu.copy(Counts,Transfers,16);
+            gpu.copy(Render,Transfers,4*nr,0,16);
+            gpu.submit();
+            auto *data=reinterpret_cast<const uint32_t *>(gpu.host());
+            if (data[2]&2) return -2;
+            // A soft overflow skips every downstream kernel, including Adam.
+            // No gradient or density history from this view has been applied.
+            if (data[2]==4 && data[0]>s.capacity && data[0]<=a.limit) {
+                a.reserveReferences(std::min(a.limit,std::max(data[0]+data[0]/4,s.capacity+s.capacity/2)));
+                continue;
+            }
+            require(!data[2] && !data[3] && data[0]<=s.capacity && data[1]<=s.n,"invalid projection or Adam state");
+            std::memcpy(stats,data,8);
+            std::memcpy(rgb,gpu.host()+16,4*nr);
+            return 1;
+        }
+    });
+}
+
+int window(float *metrics, size_t nm, float *logits, size_t n, uint32_t last) {
+    return invoke([&](Session &a) {
+        require(a.training && a.shape.collect && metrics && logits && n==a.shape.n && nm==4*n && last<=1,
+                "invalid density window");
+        a.edit(1,n);
+        std::memcpy(metrics,a.gpu.host(),4*nm);
+        std::memcpy(logits,a.gpu.host()+4*nm,4*n);
+        if (last) {
+            // The final replacements reset Adam but no later view needs
+            // density evidence. Retain just a valid descriptor.
+            a.shape.collect=0;
+            a.gpu.reserve(Scores,16);
+        }
+        return 1;
+    });
+}
+
+int gather(const uint32_t *ids, size_t n, float *rows, size_t nr) {
+    return invoke([&](Session &a) {
+        require(a.training && a.cap>a.seeds && ids && rows && n && n<=a.shape.n && nr==16*n,
+                "invalid split batch");
+        for (size_t i=0;i<n;i++) require(ids[i]<a.shape.n,"invalid split parent");
+        std::memcpy(a.gpu.host(),ids,4*n);
+        a.edit(2,n);
+        std::memcpy(rows,a.gpu.host()+4*n,4*nr);
+        return 1;
+    });
+}
+
+int replace(const uint32_t *ids, size_t n, const float *rows, size_t nr, uint32_t active) {
+    return invoke([&](Session &a) {
+        auto &s=a.shape;
+        require(a.training && a.cap>a.seeds && ids && rows && n && n%2==0 && n<=a.cap && nr==16*n &&
+                active>=s.n && active<=a.cap && finite(rows,nr),"invalid replacement rows");
+        std::vector<uint8_t> used(active);
+        uint32_t next=s.n;
+        for (size_t i=0;i<n;i++) {
+            uint32_t id=ids[i];
+            require(id<active && id<=next && !used[id] && (i%2 || id<s.n),"invalid or repeated replacement slot");
+            if (id==next) next++;
+            used[id]=1;
+            if (s.geometry) {
+                uint32_t parent=ids[i&~size_t(1)];
+                require(rows[16*i+15]==float(a.ancestry[parent]),"lost surface lineage");
+                a.ancestry[id]=a.ancestry[parent];
+            }
+        }
+        require(next==active,"incomplete replacement batch");
+        std::memcpy(a.gpu.host(),ids,4*n);
+        std::memcpy(a.gpu.host()+4*n,rows,4*nr);
+        a.edit(3,n);
+        s.n=active;
+        return 1;
+    });
+}
+
+int finish(uint32_t n) {
+    return invoke([&](Session &a) {
+        require(a.training && n && n==a.shape.n,"invalid final vertex count");
+        a.gpu.begin();
+        a.gpu.copy(Model,Transfers,64*n);
+        a.gpu.submit();
+        a.staged=n;
+        a.training=false;
+        a.shape.n=0;
+        a.shape.geometry=a.shape.collect=0;
+        a.gpu.reserve(History,128);
+        a.gpu.reserve(Gradients,48);
+        a.gpu.reserve(Derivatives,32);
+        a.gpu.reserve(Scores,16);
+        a.gpu.reserve(Planes,32);
+        a.gpu.reserve(Bounds,4);
+        return 1;
+    });
+}
+
+// The host hashes and encodes the final model, then reloads the staged
+// PLY. Do not allow evaluation of the unrounded, in-memory training rows.
+int modelBlock(uint32_t first, uint32_t upload, float *rows, size_t n) {
+    return invoke([&](Session &a) {
+        require(rows && n && n%16==0 && upload<=1 && first<a.staged && n<=16*(a.staged-first),
+                "invalid model block");
+        uint8_t *at=a.gpu.host()+64*first;
+        if (!upload) {
+            require(!a.reloaded,"model reload already started");
+            std::memcpy(rows,at,4*n);
+        } else {
+            require(first==a.reloaded && finite(rows,n),"invalid model reload");
+            std::memcpy(at,rows,4*n);
+            a.reloaded+=uint32_t(n/16);
+            if (a.reloaded==a.staged) {
+                a.gpu.begin();
+                a.gpu.copy(Transfers,Model,64*a.staged);
+                a.gpu.submit();
+                a.shape.n=a.staged;
+                a.staged=0;
+            }
+        }
+        return 1;
+    });
+}
+} // namespace
+
+API const BSplatDevice *bsplat_vk_init_v1(uint32_t surface) {
+    static const BSplatDevice api{load,surfaces,step,window,gather,replace,finish,modelBlock,[]{session.reset();}};
+    if (surface>2) return nullptr;
+    try {
+        session=std::make_unique<Session>();
+        session->shape.surface=surface;
+        session->gpu.init(surface==2);
+        return &api;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr,"BloodSplat Vulkan: %s\n",e.what());
+        session.reset();
+        return nullptr;
+    }
+}

@@ -37,6 +37,7 @@ struct Samples {
     float3 result[2], error[2];
     float4 truth[2];
     float energy[2], measured[2], cost[2];
+    float mass[2], inverseDepth[2];
 };
 
 // Specialize the color and derivative traversals of the same layer
@@ -47,6 +48,9 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                       uint first, uint last, uint base, thread Samples &p) {
     uint x=8*coord.x+lane%8, y=8*coord.y+lane/8;
     float penalty[2]={0,0};
+    bool separate=BSPLAT_SURFACE==2 && s.rate>0 && s.rate<1;
+    float strength=separate ? 0.40f*smoothstep(0.0f,0.6f,1.0f-s.rate) : 0.0f;
+    float depthPrefix[2]={0,0}, inversePrefix[2]={0,0}, spread[2]={0,0};
     float3 prefix[2]={float3(0),float3(0)};
     float trans[2]={p.truth[0].w,p.truth[1].w};
     // Each lane fetches one sorted ellipse. Broadcast in depth order
@@ -56,7 +60,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
         Ellipse own=ellipses[refs[2*min(j0+lane,j1-1)+1]];
         uint dest=slot(own,coord);
         // The sort key stores squared range. Measurements use lens distance.
-        float range=haveRanges ? sqrt(own.depth) : 0.0f;
+        float range=haveRanges || separate ? sqrt(own.depth) : 0.0f;
         Gradient reduced={};
         float2 metrics=0;
         for (uint j=j0;j<j1;j++) {
@@ -65,7 +69,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
             float4 centerAB=simd_broadcast(own.centerAB,owner);
             float4 colorC=simd_broadcast(own.colorC,owner);
             float opacity=simd_broadcast(own.opacity,owner);
-            float depth=haveRanges ? simd_broadcast(range,owner) : 0.0f;
+            float depth=haveRanges || separate ? simd_broadcast(range,owner) : 0.0f;
             float3 color=colorC.xyz;
             float2 centerGrad=0;
             float3 covGrad=0, colorGrad=0;
@@ -88,20 +92,29 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                     } else {
                         price=2.0f*clamp((0.95f-depth/p.measured[i])/0.15f,0.0f,1.0f);
                     }
-                    penalty[i]+=weight*price;
                 }
+                float violation=max(0.0f,price-0.6f);
+                if (separate) {
+                    if (!differentiate) spread[i]+=weight*max(0.0f,1.0f-trans[i]-depthPrefix[i]/depth);
+                    depthPrefix[i]+=weight*depth;
+                    inversePrefix[i]+=weight/depth;
+                    if (differentiate)
+                        price+=strength*clamp(p.mass[i]-depthPrefix[i]/depth-depth*(p.inverseDepth[i]-inversePrefix[i]),0.0f,1.0f);
+                }
+                penalty[i]+=weight*price;
                 if (differentiate) {
                     if (collect) {
                         // Only a visible two-sigma core in measured free
-                        // space can reverse a split vote. Keep Adam intact.
+                        // space can reverse a split vote. Exclude spread.
                         float vote=p.energy[i];
-                        if (BSPLAT_SURFACE && haveRanges && price>0.6f && r<=4.0f && weight>=0.005f)
-                            vote-=0.5f*(price-0.6f);
+                        if (BSPLAT_SURFACE && haveRanges && violation>0 && r<=4.0f && weight>=0.005f)
+                            vote-=0.5f*violation;
                         residual+=weight*vote;
                         peak=max(peak,weight);
                     }
                     float v=a*dot(p.error[i],trans[i]*color-(p.result[i]-prefix[i])/(1.0f-a));
                     if (s.geometry) v+=a*(trans[i]*price-(p.cost[i]-penalty[i])/(1.0f-a));
+                    if (BSPLAT_SURFACE==2) v+=a*0.35f*violation;
                     centerGrad+=v*q;
                     covGrad+=v*float3(0.5f*q.x*q.x,q.x*q.y,0.5f*q.y*q.y);
                     opacityGrad+=v*(1.0f-opacity);
@@ -132,7 +145,10 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
     }
     if (!differentiate) for (uint i=0;i<2;i++) {
         float terminal=BSPLAT_SURFACE ? (haveRanges && p.measured[i]>0 ? 0.36f : 0.24f) : 0.12f;
-        p.cost[i]=penalty[i]+terminal*trans[i];
+        p.mass[i]=1.0f-trans[i];
+        p.inverseDepth[i]=inversePrefix[i];
+        if (BSPLAT_SURFACE==2) terminal+=0.12f;
+        p.cost[i]=penalty[i]+terminal*trans[i]+2.0f*strength*spread[i];
         p.result[i]=prefix[i];
     }
     return last;

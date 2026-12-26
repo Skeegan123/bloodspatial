@@ -19,7 +19,7 @@ static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,r
 static bool training;
 static uint32_t stagedRows, reloadedRows;
 
-int bsplat_probe(uint32_t surface) {
+int bsplat_probe(uint32_t requested, uint32_t surface) {
     // A failed session must not expose the last policy or its model.
     queue=nil;
     memset(&shape,0,sizeof(shape));
@@ -29,7 +29,7 @@ int bsplat_probe(uint32_t surface) {
     for (unsigned i=0;i<17;i++) buffers[i]=nil;
     for (unsigned k=0;k<6;k++) kernels[k]=nil;
     device=nil;
-    if (surface>1) return 0;
+    if (requested>1 || surface>2) return 0;
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;

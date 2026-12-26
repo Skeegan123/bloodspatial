@@ -39,7 +39,7 @@ priv fn write_preview(view: Preview, dir: str, masks: str, w: u64, h: u64) -> f6
     error
 }
 
-priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [spatial.splat.Gaussian], metal: bool, dir: str, masks: str,
+priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [spatial.splat.Gaussian], gpu: bool, dir: str, masks: str,
                  hash: str) -> Evaluation needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
     fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
     std.sys.Fs.create_dir_mode(dir,0o700)?
@@ -56,7 +56,7 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
         restore(cache,mut data.photos[j])?
         let p = data.photos[j]
         let target = expand(p.target,w*h)
-        let rgb = if metal {
+        let rgb = if gpu {
             let rendered = Vec.filled(3*w*h,0.0f32)
             let _ = device_view(p,data,0.0,[],mut rendered)?
             move rendered
@@ -104,16 +104,24 @@ priv struct Timing {
 
 priv fn ms(start: u64) -> f64 { (std.perf.now_ns()-start).to_f64()/1000000.0 }
 
-priv fn write_geometry(mut w: std.json.Writer, surface: bool, width: u64, height: u64, density: Density) {
+priv fn write_geometry(mut w: std.json.Writer, policy: spatial.splat.Visibility, width: u64, height: u64, density: Density) {
+    let surface = !(policy is .Nearest)
+    let clearance = policy is .Clearance { .. }
     w.field("geometry",true)
     w.field("surface",surface)
-    w.field("geometry_policy",if surface { "surface_v1" } else { "nearest_v1" })
+    w.field("geometry_policy",if clearance { "clearance_v1" } else if surface { "surface_v1" } else { "nearest_v1" })
     w.field("range_filter",if surface { "connected_rgb" } else { "nearest_square" })
     w.field("range_radius",if surface { reach(width,height) } else { nearest_radius(width,height) })
     w.field("rays_per_seed_limit",RAYS_PER_SEED)
     w.field("free_space_weight",2.0f64)
-    w.field("uncovered_weight",if surface { 0.24f64 } else { 0.12f64 })
-    w.field("measured_uncovered_weight",if surface { 0.36f64 } else { 0.12f64 })
+    let bonus = if clearance { spatial.splat.COVER_BONUS } else { 0.0 }
+    w.field("uncovered_weight",if surface { 0.24f64+bonus } else { 0.12f64 })
+    w.field("measured_uncovered_weight",if surface { 0.36f64+bonus } else { 0.12f64 })
+    if clearance {
+        w.field("clearance",true)
+        w.field("layer_violation_weight",spatial.splat.LAYER_VIOLATION)
+        w.field("max_layer_spread_weight",spatial.splat.LAYER_SPREAD)
+    }
     w.field("behind_surface_weight",if surface { 0.12f64 } else { 0.0f64 })
     if !density.rounds.is_empty() {
         w.field("split_violation_weight",if surface { 0.5f64 } else { 0.0f64 })
@@ -122,7 +130,7 @@ priv fn write_geometry(mut w: std.json.Writer, surface: bool, width: u64, height
     }
 }
 
-priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, metal: bool, count: u64,
+priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backend: str, count: u64,
                log: [Step], density: Density, initial: Option<Evaluation>, result: Evaluation, start: u64, timing: Timing, supports: u64, planes: u64) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -135,7 +143,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, metal:
     w.field("metric","rgb_mse")
     w.field("detail",o.detail)
     if o.geometry {
-        write_geometry(mut w,o.surface,data.width,data.height,density)
+        write_geometry(mut w,visibility(o),data.width,data.height,density)
         w.field("supported_seeds",supports)
         w.field("planar_seeds",planes)
         let rays = 0u64
@@ -149,6 +157,9 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, metal:
         w.field("measured_rays",rays)
         w.field("accepted_scheduled_rays",accepted)
         w.field("range_samples_before_overlap",samples)
+        w.field("valid_scheduled_pixels",data.scheduled_pixels)
+        w.field("supported_scheduled_pixels",data.supported_pixels)
+        w.field("unsupported_scheduled_pixels",data.scheduled_pixels-data.supported_pixels)
     }
     if o.detail { w.field("charbonnier_epsilon",0.04f64) }
     w.field("holdout_scope","photometric only")
@@ -169,7 +180,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, metal:
     w.field("solution_sha256",p.solution)
     w.field("width",data.width)
     w.field("height",data.height)
-    w.field("backend",if metal { "metal" } else { "cpu" })
+    w.field("backend",backend)
     w.field("seed",o.seed)
     w.field("steps",log.len)
     w.field("limit",o.limit)
@@ -224,7 +235,8 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     let p = spatial.storage.photographs(o.project,o.revision)?
     let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
     let _ = spatial.storage.inspection_destination(p.original,dest)?
-    spatial.storage.check_dir(std.path.parent(dest) ?? "")?
+    let parent = spatial.storage.project_parent(dest)
+    spatial.storage.check_dir(parent)?
     let poses = p.source.poses()?
     let (n,_) = p.source.size()
     let count = std.num.min(n,o.limit)
@@ -247,13 +259,13 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     }
     timing.seeds_ms = ms(phase)
     phase = std.perf.now_ns()
-    let cache = open_cache(std.path.parent(dest) ?? "",data.may_spill)?
+    let cache = open_cache(parent,data.may_spill)?
     defer close_cache(move cache)
     prepare(mut data,cache,p,poses)?
     timing.photos_ms = ms(phase)
     phase = std.perf.now_ns()
-    let metal = o.backend != "cpu" && Device.probe(if o.surface { 1u32 } else { 0u32 }) == 1
-    spatial.storage.require(metal || o.backend != "metal","Metal not available")?
+    let backend = choose_backend(o)?
+    let gpu = backend != "cpu"
     timing.device_ms = ms(phase)
     phase = std.perf.now_ns()
     std.sys.Stdio.eprintln("${data.train.len()} train, ${data.eval.len()} held out, ${scene.len()} seeds")
@@ -273,37 +285,37 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
             save("$dest/initial.ply",raw)?
             spatial.storage.digest(raw)
         }
-        if metal {
+        if gpu {
             upload_training(scene,data,o)?
             if o.geometry { upload_surfaces(patches)? }
         }
-        initial = .Some(evaluate(mut data,cache,scene,metal,"$dest/initial",masks,initial_hash)?)
+        initial = .Some(evaluate(mut data,cache,scene,gpu,"$dest/initial",masks,initial_hash)?)
         masks = ""
         timing.initial_ms = ms(phase)
         phase = std.perf.now_ns()
-        let (steps,active) = train(mut scene,mut data,cache,o,metal,mut density,mut patches)?
+        let (steps,active) = train(mut scene,mut data,cache,o,gpu,mut density,mut patches)?
         log = move steps
         for j in data.train { data.photos[j].target = Target {} }
         if o.geometry {
             for photo in mut data.photos { finish_ranges(mut photo) }
         }
-        if metal {
-            spatial.storage.require(Device.finish(active.to_u32()) == 1,"Cannot finish Metal training")?
+        if gpu {
+            spatial.storage.require(Device.finish(active.to_u32()) == 1,"Cannot finish GPU training")?
             trained = active
         }
         timing.training_ms = ms(phase)
         phase = std.perf.now_ns()
         let changed = for item in log { if item.updated > 0 { break true } } else { false }
         spatial.storage.require(changed,"No Gaussian received a training update")?
-        if metal { std.bytes.Bytes.new() } else { encode(scene,p.record_hash)? }
+        if gpu { std.bytes.Bytes.new() } else { encode(scene,p.record_hash)? }
     }
     scene = []
-    let (result,final_count) = if metal && o.model.is_none() {
+    let (result,final_count) = if gpu && o.model.is_none() {
         let scored = score_export(mut data,cache,trained,p.record_hash,dest)?
         (move scored,trained)
     } else {
         let (hash,active) = {
-            let model = if metal { decode_model(ply,p.record_hash,data.capacity)? } else {
+            let model = if gpu { decode_model(ply,p.record_hash,data.capacity)? } else {
                 scene = decode(ply,p.record_hash,data.capacity)?
                 Vec.new<f32>()
             }
@@ -312,17 +324,17 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
                 ply = std.bytes.Bytes.new()
                 std.sys.Fs.create_dir_mode(dest,0o700)?
             }
-            if metal { upload_model(model,data,0)? }
-            (move digest,if metal { model.len()/16 } else { scene.len() })
+            if gpu { upload_model(model,data,0)? }
+            (move digest,if gpu { model.len()/16 } else { scene.len() })
         }
-        let scored = evaluate(mut data,cache,scene,metal,"$dest/final",masks,hash)?
+        let scored = evaluate(mut data,cache,scene,gpu,"$dest/final",masks,hash)?
         (move scored,active)
     }
     timing.final_ms = ms(phase)
-    let text = report(o,p,data,metal,final_count,log,density,initial,result,start,timing,supports,planes)
+    let text = report(o,p,data,backend,final_count,log,density,initial,result,start,timing,supports,planes)
     // The final model only becomes visible after all scored images have
     // been published. An interrupted directory has no completion record.
-    if !metal && o.model.is_none() { save("$dest/model.ply",ply)? }
+    if !gpu && o.model.is_none() { save("$dest/model.ply",ply)? }
     save("$dest/run.json",text)?
     std.sys.Stdio.write_out("$dest/run.json\n")?
 }

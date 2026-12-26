@@ -121,22 +121,22 @@ priv fn adaptive(o: Options, count: u64) -> bool {
     (o.max_splats ?? count) > count && last_window(o.steps) >= 500
 }
 
-priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, o: Options, metal: bool, mut density: Density, mut patches: Vec<spatial.splat.Surface>)
+priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, o: Options, gpu: bool, mut density: Density, mut patches: Vec<spatial.splat.Surface>)
     -> (Vec<Step>,u64) needs { Device,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
     let states = Vec.new<spatial.splat.Adam>()
     let loss = Vec.new<f32>()
-    if metal { loss = Vec.filled(((data.width+7)/8)*((data.height+7)/8),0.0f32) }
+    if gpu { loss = Vec.filled(((data.width+7)/8)*((data.height+7)/8),0.0f32) }
     else { states = [spatial.splat.optimizer(g) for g in scene] }
     let active = scene.len()
-    // Metal owns the live model until the last step. The seed copy and
+    // GPU owns the live model until the last step. The seed copy and
     // the host constraints used for splitting are not evaluation inputs.
-    if metal { scene = [] }
+    if gpu { scene = [] }
     let stop = last_window(o.steps)
     let growing = adaptive(o,active)
     let objective: spatial.splat.Loss = if !o.detail { .Squared } else if growing { .Structural } else { .Charbonnier }
     let history = spatial.splat.histories(if growing { active } else { 0 })
     let ranks = Vec.with_capacity<u64>(if growing { data.capacity } else { 0 })
-    let evidence = Vec.filled(if growing && !metal { 4*active } else { 0 },0.0f32)
+    let evidence = Vec.filled(if growing && !gpu { 4*active } else { 0 },0.0f32)
     let log = Vec.new<Step>()
     let pending = Vec.new<PreparedView>()
     let w = data.width
@@ -152,13 +152,19 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: 
             if move block is .Some(target) { data.photos[j].target = move target }
             move grid
         } else {
-            if !metal || i == 0 || data.schedule[i-1] != j { restore(cache,mut data.photos[j])? }
+            if !gpu || i == 0 || data.schedule[i-1] != j { restore(cache,mut data.photos[j])? }
             if geometry { ranges(data.photos[j],w,h) } else { Vec.new<f32>() }
+        }
+        // The first shuffled epoch visits every scheduled photo exactly
+        // once, including a run shorter than a full epoch.
+        if geometry && i < data.train.len() {
+            data.scheduled_pixels += data.photos[j].valid
+            data.supported_pixels += covered_samples(data.photos[j].target,depth)
         }
         let p = data.photos[j]
         let rate = if o.detail { 1.0-0.90*(3.0*i.to_f64()/o.steps.to_f64()-2.0).max(0.0) }
                    else { 1.0-0.75*i.to_f64()/o.steps.to_f64() }
-        let (references,updated,error) = if metal {
+        let (references,updated,error) = if gpu {
             let next = if i+1 < o.steps { data.schedule[i+1] } else { j }
             let (refs,changes) = if next != j && (geometry || data.photos[next].stored.is_some()) {
                 let future = data.photos[next]
@@ -179,23 +185,23 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: 
             } else { device_view(p,data,rate,depth,mut loss)? }
             let total = 0.0f64
             for e in loss { total += e.to_f64() }
-            spatial.storage.require(total.is_finite(),"Nonfinite Metal training error")?
+            spatial.storage.require(total.is_finite(),"Nonfinite GPU training error")?
             (refs,changes,total)
         } else {
             let target = expand(p.target,data.width*data.height)
             let t = spatial.splat.project_bounded(scene,p.pose,data.cameras[p.lens],data.width,data.height,data.capacity)?
-            let raster = spatial.splat.composite_ranges(t,target,true,objective,depth,mut evidence,o.surface)?
+            let raster = spatial.splat.composite_visibility(t,target,true,objective,depth,mut evidence,visibility(o,rate))?
             let count = spatial.splat.optimize_bounded(mut scene,mut states,t,raster.gradient,rate,patches)?
             (t.indices.len(),count,squared(raster.rgb,target)?)
         }
         let mse = error/(3*p.valid).to_f64()
         log.push(Step { step:i+1,slot:p.slot,lens:p.lens,mse,updated,references,active })
-        if !metal || i+1 == o.steps || data.schedule[i+1] != j { release(mut data.photos[j]) }
+        if !gpu || i+1 == o.steps || data.schedule[i+1] != j { release(mut data.photos[j]) }
         else if geometry { pending.push(PreparedView { block:.None,grid:move depth }) }
         let step = i+1
         if growing && step >= 500 && step <= stop && step%100 == 0 {
             let last = step+100 > stop
-            let logits = if metal {
+            let logits = if gpu {
                 evidence = Vec.filled(4*active,0.0f32)
                 let values = Vec.filled(active,0.0f32)
                 let ok = Device.window(mut evidence,mut values,if last { 1u32 } else { 0u32 })
@@ -206,9 +212,9 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: 
             let changes = spatial.splat.plan_reusing(mut history,mut ranks,evidence,logits,step,
                 data.train.len(),data.capacity,o.surface)?
             if last { ranks = [] }
-            if metal { replace_splits(changes,patches)? }
+            if gpu { replace_splits(changes,patches)? }
             else { spatial.splat.refine_bounded(mut scene,mut states,changes,patches)? }
-            if o.geometry && !metal { spatial.splat.inherit(mut patches,changes) }
+            if o.geometry && !gpu { spatial.splat.inherit(mut patches,changes) }
             let split = changes.parents.len()
             let recycled = changes.recycled
             density.disputed += changes.disputed
@@ -217,8 +223,8 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut data: Dataset, cache: 
                                         split,recycled,active:changes.active,
                                         disputed:changes.disputed,disputed_recycled:changes.disputed_recycled })
             active = changes.active
-            if last && metal { patches = []; history = [] }
-            evidence = Vec.filled(if !metal && !last { 4*active } else { 0 },0.0f32)
+            if last && gpu { patches = []; history = [] }
+            evidence = Vec.filled(if !gpu && !last { 4*active } else { 0 },0.0f32)
             std.sys.Stdio.eprintln("density $step: $active active, $split split, $recycled recycled")
         }
         if i == 0 || (i+1)%32 == 0 || i+1 == o.steps {
