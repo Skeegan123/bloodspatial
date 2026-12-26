@@ -28,6 +28,31 @@ For long walks `section_work` records completed local solves, including rejected
 
 For memory, sample the combined resident sizes of the process tree once a second. The peak can include shared pages more than once and can miss short spikes. The maximum RSS from `time -l` alone does not measure the combined peak. Count logical bytes once per inode within the output directory every eleven seconds and at exit. Include temporary files, exclude the input video and measure again after cache trimming.
 
+## Reading overlapping work
+
+For a matched speed comparison, keep coverage fixed and
+[check both tracking reports](../benchmarks/README.md#check-equivalent-tracking-work).
+In `keyframes.json`, `decoder_wait_s` measures time blocked on decoder children,
+including retries. `decode_s` includes concurrent tracking in the dual-decoder
+path. `lens_prepare_s` is part of `tracking_s` and includes feature extraction
+and optical-flow image preparation. The scratch bound `peak_raw_bytes` covers
+up to three gray batches when space allows. With two 384-pair batches at
+384 pixels square the bound is 216 MiB, with three it is 324 MiB.
+
+With `--track-overlap`, a failed combined decode or a missing candidate
+image triggers one more decode of that batch at the same seek. Both lenses
+must pass the same clock and image checks. A second failure stops the run
+before revisit fitting. Other walks can still continue with gray tracking
+and extract the selected color images separately.
+
+On a masked, prefetched walk, the revisit fit reads a fixed preview while
+the main task verifies the color images and masks. Neither task starts a
+section solve. In `measurements.json`, `selection_s` includes the fit and
+`revisit_overlap_s` reports how much of it ran during preparation. Adding
+these stage times counts their overlap twice. Use `through_save_s` for total
+latency and `seconds` for a preview-only run. Inspect `revisits.json` for
+search budget exhaustion and the actual verdict before comparing times.
+
 ## Controlled comparison
 
 Each column represents one fresh run from the same recording. The previous CLI was `6567a5bf7b65` (SHA-256 prefix, 6,836,065 bytes). Both new runs used `7a2b01b778d2` (7,348,272 bytes). They share the decode between tracking and preparation, retain verified measurements through retries and stream detector rows into the global graph. Only the last column enables coverage-based selection and additional patch checks. Timings are single observations on this machine.

@@ -22,22 +22,24 @@ priv struct PendingFlow {
     frame: u64, images: Vec<spatial.vision.FlowImage>, gyro: Option<spatial.geometry.M3>
 }
 
-priv fn temporal_lens(sensor: spatial.camera.Sensor, gray: [u8], detect: bool, flow: bool) -> TemporalLens {
+priv fn temporal_lens(tables: spatial.vision.DescriptorTables, sensor: spatial.camera.Sensor, gray: [u8],
+                      detect: bool, flow: bool) -> TemporalLens {
     let lens = TemporalLens {}
     if flow { lens.image = spatial.vision.flow_image(gray,PREVIEW_SIDE,PREVIEW_SIDE) }
-    if detect { lens.detection = .Some(preview_lens(sensor,gray)) }
+    if detect { lens.detection = .Some(preview_lens(tables,sensor,gray)) }
     move lens
 }
 
-priv fn temporal_prepare(sensors: [spatial.camera.Sensor], left: [u8], right: [u8], detect: [bool], flow: bool)
+priv fn temporal_prepare(tables: spatial.vision.DescriptorTables, sensors: [spatial.camera.Sensor],
+                         left: [u8], right: [u8], detect: [bool], flow: bool)
     -> Vec<TemporalLens> needs { std.tasks.Tasks } {
     let length = PREVIEW_SIDE*PREVIEW_SIDE
     let jobs = [i for i in 0..(2*detect.len)]
     std.tasks.par_map_dynamic(jobs,1) { j =>
         let k = j/2
         let start = k*length
-        if j%2 == 0 { temporal_lens(sensors[0],left[start..start+length],detect[k],flow) }
-        else { temporal_lens(sensors[1],right[start..start+length],detect[k],flow) }
+        if j%2 == 0 { temporal_lens(tables,sensors[0],left[start..start+length],detect[k],flow) }
+        else { temporal_lens(tables,sensors[1],right[start..start+length],detect[k],flow) }
     }
 }
 
@@ -49,7 +51,7 @@ priv fn temporal_pair(tracking: PreviewMap, i: u64, mut prepared: [TemporalLens]
 }
 
 priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection,
-                       frame: u64, candidate: bool, move lenses: Vec<std.json.Value>, a: [u8], b: [u8],
+                       frame: u64, candidate: bool, move lenses: Vec<spatial.storage.LensSample>, a: [u8], b: [u8],
                        mut prepared: [TemporalLens])
     needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid,std.sys.IoError } {
     let i = plan.views.len()
@@ -154,6 +156,15 @@ priv fn check_spool(rec: spatial.storage.Recording, dir: str, stop: u64)
 
 priv const TEMPORAL_BATCH: u64 = 384
 
+// Include retry stalls. Decoder runtime overlaps lens preparation and tracking.
+priv fn temporal_wait(mut plan: Selection, move child: std.sys.IoChild) -> std.sys.Exit
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let status = child.wait()?
+    plan.decoder_wait_s += seconds(start)
+    status
+}
+
 priv fn temporal_decode(rec: spatial.storage.Recording, opts: X5Options, flag: str, ids: [u64], dir: str, seek: bool, grid: [u64])
     -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir,0o700)?
@@ -182,10 +193,9 @@ priv fn temporal_collect(rec: spatial.storage.Recording, ids: [u64], grid: [u64]
 priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                        grid: [u64], ids: [u64], dir: str, total: u64)
     needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    fails { std.sys.IoError, spatial.storage.Invalid } {
     let length = plan.side*plan.side
-    let samples = spatial.storage.exposure_data(rec,ids)?
-    let lenses = std.json.decode<Vec<Vec<std.json.Value>>>(samples.lenses)?
+    let lenses = spatial.storage.exposure_rows(rec,ids)?
     let a = std.sys.Fs.open("$dir/0.gray",.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move a)
     let b = std.sys.Fs.open("$dir/1.gray",.ReadNonBlockNoFollow)?
@@ -206,7 +216,9 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
             detect.push(candidate || (plan.views.len()+j)%plan.track_step == 0)
             if candidate { next += 1 }
         }
-        let prepared = temporal_prepare(tracking.sensors,left.view_of(),right.view_of(),detect,plan.track_step > 1)
+        let prep = std.perf.now_ns()
+        let prepared = temporal_prepare(tracking.tables,tracking.sensors,left.view_of(),right.view_of(),detect,plan.track_step > 1)
+        plan.lens_prepare_s += seconds(prep)
         for j in 0..n {
             let k = begin+j
             let frame = ids[k]
@@ -287,12 +299,13 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
                 std.sys.Fs.remove_tree(pending)?
             }
         }
-        let result = child.wait()?
+        let result = temporal_wait(mut plan,move child)?
         let valid = result == .Code(0) && temporal_collect(rec,ids,frames,dir,seek,stage,run.opts.size)?
         if !valid && seek {
             std.sys.Fs.remove_tree(dir)?
             let retry = temporal_decode(rec,run.opts,flag,ids,dir,false,frames)?
-            valid = retry.wait()? == .Code(0) && temporal_collect(rec,ids,frames,dir,false,stage,run.opts.size)?
+            let status = temporal_wait(mut plan,move retry)?
+            valid = status == .Code(0) && temporal_collect(rec,ids,frames,dir,false,stage,run.opts.size)?
             if plan.decode_fallback.is_empty() { plan.decode_fallback = "decoder retry by display index" }
         }
         if !valid && !frames.is_empty() {
@@ -301,7 +314,8 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
             temporal_separate(mut plan)
             std.sys.Fs.remove_tree(dir)?
             let retry = temporal_decode(rec,run.opts,flag,ids,dir,false,[])?
-            valid = retry.wait()? == .Code(0) && temporal_collect(rec,ids,[],dir,false,stage,run.opts.size)?
+            let status = temporal_wait(mut plan,move retry)?
+            valid = status == .Code(0) && temporal_collect(rec,ids,[],dir,false,stage,run.opts.size)?
         }
         x5_require(valid,"Invalid preview display times")?
         plan.decode_s += seconds(decode)
@@ -317,14 +331,13 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
 }
 
 priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording,
-                         run: WalkRun, recipe: X5Recipe, flag: str, stage: str)
+                         run: WalkRun, recipe: X5Recipe, flag: str, stage: str, motion: Option<spatial.adjust.Motion>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let o = run.report.options
     let stop = plan.start+(o.limit ?? (rec.count-plan.start))
     let all = walk_slots(plan.start,stop,1)
     let time = Timeline { map:Selection { side:plan.side } }
-    let motion = walk_motion(run.source,all,8,o.imu)?
     if motion is .Some(m) {
         time.rotations = m.rotations.clone()
         time.profiles.push(profile_for(m))
