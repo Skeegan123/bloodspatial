@@ -224,6 +224,34 @@ def check_units(args, project):
         assert error < .0001
 
 
+def check_native_cache(args, project):
+    """Check that packing and spill reproduce an uncompressed run across an epoch boundary."""
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        expanded = args.output/f'native-{backend}'
+        compact = args.output/f'compact-{backend}'
+        options = [*geometry_options(args), '--detail', '--size', str(room.SIDE), '--limit', '1536',
+                   '--holdout', '24', '--steps', '48', '--backend', backend]
+        run(args.bsplat, 'train', project, expanded, *options, '--cache-mib', '64')
+        run(args.bsplat, 'train', project, compact, *options, '--cache-mib', '1', '--compact-cache')
+        original = json.loads((expanded/'run.json').read_bytes())
+        packed = json.loads((compact/'run.json').read_bytes())
+        assert 'compressed_targets' not in original and original['temporary_target_bytes'] == 0
+        assert 0 < packed['cache_bytes'] <= 1024**2 < original['cache_bytes']
+        assert packed['compressed_targets'] > 0 and packed['temporary_target_bytes'] > 0
+        assert packed['train_views'] < len(packed['training'])
+        for key in ('photographs', 'training', 'initial', 'final'):
+            assert original[key] == packed[key]
+        for folder in ('masks', 'initial', 'final'):
+            assert snapshot(expanded/folder) == snapshot(compact/folder)
+        replay = args.output/f'compact-replay-{backend}'
+        run(args.bsplat, 'render', project, replay, '--model', compact/'model.ply', '--holdout', '24',
+            '--size', str(room.SIDE), '--backend', backend, '--compact-cache')
+        restored = json.loads((replay/'run.json').read_bytes())
+        assert restored['compressed_targets'] == packed['eval_views']
+        for folder in ('masks', 'final'):
+            assert snapshot(compact/folder) == snapshot(replay/folder)
+
+
 def check_empty_lenses(args):
     """One excluded training lens must not move its partner or the holdout."""
     root = args.output
@@ -254,8 +282,9 @@ def check_empty_lenses(args):
         for steps in (1, 82):
             dest = root/f'masked-{steps}-{backend}'
             run(args.bsplat, 'train', project, dest, *options, '--backend', backend, '--steps', str(steps),
-                '--cache-mib', '0' if steps < 41 else '64')
+                '--compact-cache', '--cache-mib', '0' if steps < 41 else '64')
             report = json.loads((dest/'run.json').read_bytes())
+            assert report['compressed_targets'] == 0  # Downsampled targets retain their precision.
             check_policy(report, flags)
             original = json.loads((control/'run.json').read_bytes())
             assert original['initial']['images'] == report['initial']['images']
@@ -366,6 +395,7 @@ def check(args):
     transform = alignment(json.loads((root/'room.json').read_bytes()))
     before = snapshot(project)
     check_units(args, project)
+    check_native_cache(args, project)
     check_empty_lenses(args)
     check_block(args, project)
     scores = []

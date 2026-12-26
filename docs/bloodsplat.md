@@ -373,6 +373,7 @@ infer the contents of unseen spaces.
 | `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |
 | `--backend` | auto | Try Metal on macOS or a configured Vulkan plugin on Windows and Linux, then CPU. Explicit `metal` or `vulkan` requires a working device. |
 | `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
+| `--compact-cache` | off | Compress native-size RGB targets in memory when that saves space. Applies to training and replay. |
 | `--memory-mib` | 2048 | Preflight ceiling applied separately to working buffers and worst-case target storage. |
 | `--output-mib` | 512 | Preflight allocation for PLYs, masks, logs and images. |
 
@@ -414,6 +415,16 @@ boxes of at most 256 source pixels, each group of 32 output pixels uses
 an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48
 bits, enough to preserve the three sums exactly. Other sizes use 16 bytes
 per output pixel for the weighted averages and validity.
+
+At native size, `--compact-cache` stores the green byte and records
+changes in the red and blue differences from green. It rebuilds the
+pixel ranks from the mask and restores the original RGB bytes before
+use. It leaves downsampled targets, unprofitable blocks and temporary
+files in their usual format. The report adds `compressed_targets`, the
+number of photos kept in this form. `cache_bytes` includes their encoded
+payload. The working and storage checks still assume uncompressed data.
+Try this option when targets would otherwise spill to disk. If all
+targets already fit, decoding them again can cost time.
 
 GPU training can prepare the next target and its range grid while training
 on the current photograph. The cache budget counts retained targets.

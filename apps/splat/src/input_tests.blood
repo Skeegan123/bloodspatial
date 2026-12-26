@@ -325,7 +325,9 @@ test "splat projected coordinates stay inside half-open pixel edges after rescal
 
 test "splat cache admission and refill respect photo order across missing registrations" {
     let o = cli.parse<Options>(["train","study","out","--steps","6","--seed","4","--offset","5","--geometry"])?
-    for pooled in [false,true] {
+    for mode in ["serial","pool","compressed"] {
+        let pooled = mode != "serial"
+        o.compact_cache = mode == "compressed"
         provide { std.sys.MemFs } {
             std.sys.Fs.create_dir_mode("/study",0o700)?
             std.sys.Fs.create_dir_mode("/study/masks",0o700)?
@@ -362,7 +364,9 @@ test "splat cache admission and refill respect photo order across missing regist
             } for _ in 0..2u64]
             // Each target has 256 header words, packed RGB and a trailing word.
             let full = 4u64*(256+3072+1)
-            let cache_limit = 2*full+4*(256+1+1)
+            // Grayscale changes need only one pair and one word per 32 flags.
+            let entry = if o.compact_cache { 4u64*(128+128+1024+1)+2 } else { full }
+            let cache_limit = 2*entry+4*(256+1+1)
             let data = Dataset { cameras,photos,width:64,height:64,train:[0,1,2,3,4,5,6,7],eval:[8,9],schedule:[],
                 estimate:0,export_bytes:0,batch:3,preview_batch:1,capacity:1,cache_limit,may_spill:true }
             let cache = open_cache("/study",true)?
@@ -378,10 +382,20 @@ test "splat cache admission and refill respect photo order across missing regist
             assert data.photos[3].valid == 1 && data.photos[3].nearest.len() == 1
             assert data.photos[6].target.words.is_empty() && data.photos[6].stored.is_none()
             assert data.cache_bytes == cache_limit && data.spill_bytes == 5*full
-            for j in [0u64,3,4] { assert data.photos[j].stored.is_none() }
+            assert data.photos[3].stored.is_none() && data.photos[3].target.words.cap() <= 258+1024
+            assert data.compressed_targets == (if o.compact_cache { 2u64 } else { 0u64 })
+            for j in [0u64,4] {
+                if o.compact_cache {
+                    assert data.photos[j].stored.is_some() && data.photos[j].target.words.is_empty()
+                    let .Ok(next) = ahead(cache,data.photos[j],64,64,true,true) else { assert false; return }
+                    let .Some(t) = next.block else { assert false; return }
+                    restore(cache,mut data.photos[j])?
+                    assert data.photos[j].target.words == t.words
+                } else { assert data.photos[j].stored.is_none() }
+            }
             let at = 0u64
             for j in [5u64,7,8,9,1] {
-                let .Some(block) = data.photos[j].stored else { assert false; return }
+                let .Some(.Disk { block }) = data.photos[j].stored else { assert false; return }
                 assert block.at == at && block.bytes == full
                 restore(cache,mut data.photos[j])?
                 at += full
@@ -412,7 +426,7 @@ test "splat prefetch pairs identical range grids with resident and spilled targe
         defer close_cache(move cache)
         let .Ok(local) = ahead(cache,p,3,1,true,true) else { assert false; return }
         assert local.block.is_none() && local.grid == [0.0f32,2.0,0.0] && local.covered == .Some(1)
-        p.stored = .Some(Stored { at:0,bytes:48,checksum:move checksum })
+        p.stored = .Some(.Disk { block:Stored { at:0,bytes:48,checksum:move checksum } })
         release(mut p)
         let .Ok(next) = ahead(cache,p,3,1,true,true) else { assert false; return }
         assert next.covered == local.covered
@@ -420,7 +434,7 @@ test "splat prefetch pairs identical range grids with resident and spilled targe
         assert later.covered.is_none()
         let .Some(block) = next.block else { assert false; return }
         assert next.grid == local.grid && block.fractional == pixels && p.target.fractional.is_empty()
-        p.stored = .Some(Stored { at:0,bytes:48,checksum:"wrong" })
+        p.stored = .Some(.Disk { block:Stored { at:0,bytes:48,checksum:"wrong" } })
         assert ahead(cache,p,3,1,true).is_err()
     }
 }
