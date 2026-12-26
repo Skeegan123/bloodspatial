@@ -99,21 +99,29 @@ priv fn compact(im: image.Image, mask: [u8], field: [u8], w: u64, h: u64) -> (Ta
             let base = 2*(index/32)
             if index%32 == 0 { words[base] = valid.to_u32() }
             if field[index] == 0 { continue }
-            let rgb: [u32;3] = [0;3]
-            let keep = true
-            for v in 0..dy {
-                let first = (y*dy+v)*sw+x*dx
-                for k in first..(first+dx) {
-                    if (mask.len > 0 && mask[k] < 128) || im.pixels[4*k+3] != 255 { keep = false; break }
-                    rgb[0] += im.pixels[4*k].to_u32()
-                    rgb[1] += im.pixels[4*k+1].to_u32()
-                    rgb[2] += im.pixels[4*k+2].to_u32()
+            let a = if bits == 8 {
+                // Native-sized bins cover one pixel. The byte order is RGBA.
+                if mask.len > 0 && mask[index] < 128 { continue }
+                let rgba = std.bytes.load_u32_le(im.pixels,4*index)
+                if rgba >> 24 != 255 { continue }
+                (rgba&0xffffff).to_u64()
+            } else {
+                let rgb: [u32;3] = [0;3]
+                let keep = true
+                for v in 0..dy {
+                    let first = (y*dy+v)*sw+x*dx
+                    for k in first..(first+dx) {
+                        if (mask.len > 0 && mask[k] < 128) || im.pixels[4*k+3] != 255 { keep = false; break }
+                        rgb[0] += im.pixels[4*k].to_u32()
+                        rgb[1] += im.pixels[4*k+1].to_u32()
+                        rgb[2] += im.pixels[4*k+2].to_u32()
+                    }
+                    if !keep { break }
                 }
-                if !keep { break }
+                if !keep { continue }
+                rgb[0].to_u64() | (rgb[1].to_u64() << bits) | (rgb[2].to_u64() << (2*bits))
             }
-            if !keep { continue }
             words[base+1] |= 1u32 << (index%32).to_u32()
-            let a = rgb[0].to_u64() | (rgb[1].to_u64() << bits) | (rgb[2].to_u64() << (2*bits))
             buf |= a << pending
             pending += 3*bits
             while pending >= 32 {
@@ -180,20 +188,25 @@ priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, 
     compact(im,mask,field,w,h)
 }
 
-priv fn cache_view(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, i: u64, move target: Target)
-    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
-    if !data.photos[i].nearest.is_empty() {
-        prepare_nearest(mut data.photos[i],target,data.width,data.height,true)
+// Run only on scheduled targets after validating the batch. Each worker
+// owns one photograph and can use the decoder's scratch budget for the
+// temporary range grid. Actual cache allocation remains in archive order.
+priv fn prepare_view(mut p: Photo, w: u64, h: u64, available: u64) {
+    let target = std.mem.replace(mut p.target,Target {})
+    if !p.nearest.is_empty() { prepare_nearest(mut p,target,w,h,true) }
+    if !p.rays.is_empty() { support_ranges(mut p.rays,target,w,h) }
+    // A sparse mask leaves unused payload capacity. Avoid the copy when
+    // the target is already known to exceed the remaining cache budget.
+    if target.words.len()*4 <= available && target.words.cap() > target.words.len()+1024 {
+        target.words = target.words.clone()
     }
-    if !data.photos[i].rays.is_empty() {
-        support_ranges(mut data.photos[i].rays,target,data.width,data.height)
-    }
-    store_target(cache,mut data,i,move target)?
+    p.target = move target
 }
 
 // Parallel decoding is bounded by both worker count and source area.
 // Consume in archive order so completion order never changes the shuffle.
-priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial.storage.Photographs,
+priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
+                samples: [spatial.storage.Photograph], images: str, root: str,
                 poses: [Option<spatial.geometry.Pose>], o: Options)
     needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
     let sw = data.cameras[0].width
@@ -211,20 +224,21 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
     }
     let first = 0u64
     let i = 0u64
-    while first < p.samples.len() {
-        let end = std.num.min(first+data.batch,p.samples.len())
-        let batch = std.tasks.par_map(p.samples[first..end]) { sample =>
+    while first < samples.len {
+        let end = std.num.min(first+data.batch,samples.len)
+        let batch = std.tasks.par_map(samples[first..end]) { sample =>
             let result: Result<(Target,u64),str> = try {
-                .Ok(read_target(p.images,p.source.root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h)?)
+                .Ok(read_target(images,root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h)?)
             } catch {
                 spatial.storage.Invalid { message } => .Err(move message),
                 std.sys.IoError { path,kind } => .Err("Could not access $path ($kind)"),
             }
             move result
         }
+        let start = i
         let index = first
         for item in move batch {
-            let sample = p.samples[index]
+            let sample = samples[index]
             index += 1
             match move item {
                 .Err(message) => fail spatial.storage.Invalid { message:move message },
@@ -234,10 +248,19 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
                     spatial.storage.require(valid > 0 || (sample.mask.is_some() && !withheld(o,sample.slot)),
                                             "No valid pixels: ${sample.name}")?
                     data.photos[i].valid = valid
-                    if keep[i] && valid > 0 { cache_view(mut data,cache,i,move target)? }
+                    if keep[i] && valid > 0 { data.photos[i].target = move target }
                     i += 1
                 },
             }
+        }
+        let available = data.cache_limit-data.cache_bytes
+        if o.geometry || available > 0 {
+            std.tasks.par_for_chunks_mut(mut data.photos[start..i],1) { j, mut chunk =>
+                if keep[start+j] && chunk[0].valid > 0 { prepare_view(mut chunk[0],w,h,available) }
+            }
+        }
+        for j in start..i {
+            if keep[j] && data.photos[j].valid > 0 { store_target(cache,mut data,j)? }
         }
         first = end
     }
@@ -255,10 +278,12 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
         let k = order[j]
         if keep[k] { continue }
         let photo = data.photos[k]
-        let sample = p.samples[photo.slot*data.cameras.len()+photo.lens]
-        let (target,valid) = read_target(p.images,p.source.root,sample,true,sw,sh,fields[photo.lens],w,h)?
+        let sample = samples[photo.slot*data.cameras.len()+photo.lens]
+        let (target,valid) = read_target(images,root,sample,true,sw,sh,fields[photo.lens],w,h)?
         spatial.storage.require(valid == photo.valid,"Changed training target")?
-        cache_view(mut data,cache,k,move target)?
+        data.photos[k].target = move target
+        prepare_view(mut data.photos[k],w,h,data.cache_limit-data.cache_bytes)
+        store_target(cache,mut data,k)?
         keep[k] = true
     }
     for j in 0..data.photos.len() {

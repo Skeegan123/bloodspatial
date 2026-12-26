@@ -404,6 +404,11 @@ is the larger of the two requirements. `run.json` gives the batch sizes
 in `decode_batch` and `preview_batch`. Previews, errors and losses still
 follow the recorded camera order.
 
+Workers compute spacing and fit planes against a fixed set of landmark
+centers. Once a batch of photos has decoded, workers reuse that memory
+allowance to check depth support and trim unused packed storage. The
+trainer assigns targets to memory or temporary storage in archive order.
+
 Only scheduled targets and held-out targets are retained. For integral
 boxes of at most 256 source pixels, each group of 32 output pixels uses
 an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48
