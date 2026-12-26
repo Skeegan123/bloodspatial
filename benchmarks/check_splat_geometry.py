@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 
 import numpy as np
+from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
@@ -135,8 +136,8 @@ def score(ply, transform):
     return values
 
 
-def variant(args, name):
-    """Reimport a frozen solution, changing only scene units or the withheld records."""
+def variant(args, name, exclusions=()):
+    """Reimport a frozen solution, changing only scene units, withheld records or training masks."""
     root = args.output
     frames = root/'frames'
     if name == 'changed':
@@ -152,7 +153,10 @@ def variant(args, name):
         if name == 'changed' and 8 <= i < 14:
             for lens, filename in enumerate(view['images']):
                 shutil.copyfile(frames/rig['frames'][0]['images'][lens], other/filename)
-    if name == 'changed':
+    if exclusions:
+        for slot, lens in exclusions:
+            report['views'][slot]['masks'][lens] = 'empty.png'
+    elif name == 'changed':
         for point in report['points']:
             for obs in point['obs']:
                 if 8 <= obs['i'] < 14:
@@ -218,6 +222,70 @@ def check_units(args, project):
         error = np.abs(logits[0] - logits[1]).mean()
         print(backend, 'mean opacity logit change after rescaling', error)
         assert error < .0001
+
+
+def check_empty_lenses(args):
+    """One excluded training lens must not move its partner or the holdout."""
+    root = args.output
+    base = json.loads((root/'units-cpu-project'/'run.json').read_bytes())
+    visits = [(row['slot'], row['lens']) for row in base['training']]
+    slot, lens = visits[0]
+    # This lens decodes normally but all remaining mask pixels fall
+    # outside its calibrated field, as can happen with automated masks.
+    mask = np.zeros((room.SIDE, room.SIDE), np.uint8)
+    mask[:4, :4] = 255
+    Image.fromarray(mask).save(root/'frames'/'masks'/'empty.png')
+    project = variant(args, 'masked', {(slot, lens)})
+    index = json.loads((project/'project.json').read_bytes())
+    revision = json.loads((project/'records'/f"{index['history'][-1]}.json").read_bytes())
+    capture = json.loads((project/'records'/f"{revision['capture']}.json").read_bytes())
+    flags = geometry_options(args)
+    options = [*flags, '--detail', '--size', '80', '--limit', '1536']
+    bad = root/'empty-rejected'
+    run(args.bsplat, 'train', project, bad, *options, '--offset', str(slot % 8),
+        reject='No valid pixels')
+    excluded = {(i, j) for i in range(24) if i % 8 != 4 for j in range(2)}
+    all_empty = variant(args, 'no-training', excluded)
+    run(args.bsplat, 'train', all_empty, bad, *options, reject='No valid training photographs')
+    assert not bad.exists()
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        control = root/f'units-{backend}-project'
+        first = None
+        for steps in (1, 82):
+            dest = root/f'masked-{steps}-{backend}'
+            run(args.bsplat, 'train', project, dest, *options, '--backend', backend, '--steps', str(steps),
+                '--cache-mib', '0' if steps < 41 else '64')
+            report = json.loads((dest/'run.json').read_bytes())
+            check_policy(report, flags)
+            original = json.loads((control/'run.json').read_bytes())
+            assert original['initial']['images'] == report['initial']['images']
+            assert snapshot(control/'masks') == snapshot(dest/'masks')
+            assert (report['train_views'], report['eval_views'], report['empty_training_views'],
+                    report['unregistered_views']) == (41, 6, 1, 0)
+            keys = ('slot', 'lens', 'image_sha256', 'measured_rays', 'held_out')
+            for old, new in zip(base['photographs'], report['photographs'], strict=True):
+                assert all(old[k] == new[k] for k in keys)
+                assert new['id'] == capture['lenses'][old['slot']][old['lens']]['id']
+                empty = (old['slot'], old['lens']) == (slot, lens)
+                assert (new['mask_sha256'] != old['mask_sha256']) == empty
+                assert new['valid'] == (0 if empty else old['valid'])
+            actual = [(row['slot'], row['lens']) for row in report['training']]
+            if steps == 82:
+                # The short run had to re-read this target beyond its prefix.
+                # The first loss before any update must use identical pixels.
+                assert report['training'][0]['mse'] == first
+                assert actual[:len(visits)-1] == visits[1:]
+                expected = excluded - {(slot, lens)}
+                assert set(actual[:41]) == set(actual[41:]) == expected
+            else:
+                assert actual == [visits[1]]
+                first = report['training'][0]['mse']
+                assert report['cache_bytes'] == 0 and report['temporary_target_bytes'] > 0
+                replay = root/f'masked-replay-{backend}'
+                run(args.bsplat, 'render', project, replay, '--size', '80', '--model', dest/'model.ply',
+                    '--backend', backend)
+                for folder in ('masks', 'final'):
+                    assert snapshot(dest/folder) == snapshot(replay/folder)
 
 
 def check_block(args, project):
@@ -293,6 +361,7 @@ def check(args):
     transform = alignment(json.loads((root/'room.json').read_bytes()))
     before = snapshot(project)
     check_units(args, project)
+    check_empty_lenses(args)
     check_block(args, project)
     scores = []
     schedules = []

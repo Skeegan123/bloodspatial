@@ -381,6 +381,15 @@ stopping rule or snapshot selection.
 The estimates are admission checks. They do not reserve disk or cap total
 process RSS. Every source photograph is hashed. Registered images and masks
 are decoded in bounded batches, including views the shuffle never visits.
+If a registered training image has a mask and no usable pixels, the
+trainer leaves its exposure in `photographs` with `valid: 0` and skips it
+in the shuffled order. Its paired lens keeps its own place. The report
+counts skipped lenses in `empty_training_views`, separately from
+`train_views` and `unregistered_views`. A short first epoch takes the
+next usable images from the same shuffle. Training still requires at
+least one usable view. An empty held-out image, an empty unmasked image,
+a changed photograph or a damaged mask fails the run before export.
+
 Only scheduled targets and held-out targets are retained. For integral
 boxes of at most 256 source pixels, each group of 32 output pixels uses
 an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48

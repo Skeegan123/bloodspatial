@@ -177,14 +177,24 @@ priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, 
     let mask: Vec<u8> = if sample.mask is .Some(key) {
         spatial.storage.mask_pixels(spatial.storage.get_object("$root/masks",key,".png",spatial.storage.IMAGE_LIMIT)?,sw,sh)?
     } else { [] }
-    let (target,valid) = compact(im,mask,field,w,h)
-    spatial.storage.require(valid > 0,"No valid pixels: ${sample.name}")?
-    (move target,valid)
+    compact(im,mask,field,w,h)
+}
+
+priv fn cache_view(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, i: u64, move target: Target)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    if !data.photos[i].nearest.is_empty() {
+        prepare_nearest(mut data.photos[i],target,data.width,data.height,true)
+    }
+    if !data.photos[i].rays.is_empty() {
+        support_ranges(mut data.photos[i].rays,target,data.width,data.height)
+    }
+    store_target(cache,mut data,i,move target)?
 }
 
 // Parallel decoding is bounded by both worker count and source area.
 // Consume in archive order so completion order never changes the shuffle.
-priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>])
+priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial.storage.Photographs,
+                poses: [Option<spatial.geometry.Pose>], o: Options)
     needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
     let sw = data.cameras[0].width
     let sh = data.cameras[0].height
@@ -193,7 +203,12 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
     let fields = [calibrated(c,w,h) for c in data.cameras]
     let keep = Vec.filled(data.photos.len(),false)
     for i in data.eval { keep[i] = true }
-    for i in data.schedule { keep[i] = true }
+    let order = data.train.clone()
+    let state = o.seed
+    if o.action == "train" {
+        shuffle(mut order,mut state)
+        for j in 0..std.num.min(o.steps,order.len()) { keep[order[j]] = true }
+    }
     let first = 0u64
     let i = 0u64
     while first < p.samples.len() {
@@ -207,22 +222,19 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
             }
             move result
         }
+        let index = first
         for item in move batch {
+            let sample = p.samples[index]
+            index += 1
             match move item {
                 .Err(message) => fail spatial.storage.Invalid { message:move message },
                 .Ok(pair) => {
                     let (target,valid) = move pair
-                    if valid == 0 { continue }
+                    if poses[sample.slot].is_none() { continue }
+                    spatial.storage.require(valid > 0 || (sample.mask.is_some() && !withheld(o,sample.slot)),
+                                            "No valid pixels: ${sample.name}")?
                     data.photos[i].valid = valid
-                    if !data.photos[i].nearest.is_empty() {
-                        prepare_nearest(mut data.photos[i],target,w,h,keep[i])
-                    }
-                    if keep[i] {
-                        if !data.photos[i].rays.is_empty() {
-                            support_ranges(mut data.photos[i].rays,target,w,h)
-                        }
-                        store_target(cache,mut data,i,move target)?
-                    }
+                    if keep[i] && valid > 0 { cache_view(mut data,cache,i,move target)? }
                     i += 1
                 },
             }
@@ -230,6 +242,35 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
         first = end
     }
     spatial.storage.require(i == data.photos.len(),"Incomplete training data")?
+    // An empty training lens stays in the archive and the report. Filter
+    // only the epoch order so its partner and all later photo IDs survive.
+    order = [j for j in order if data.photos[j].valid > 0]
+    spatial.storage.require(!order.is_empty(),"No valid training photographs")?
+    data.train = order.clone()
+    if o.action != "train" { return }
+    // A partial epoch may need a replacement beyond the original prefix.
+    // Re-read just those targets, checking their hashes again. Each replaces
+    // one missing cache entry, so the preflight bound still holds.
+    for j in 0..std.num.min(o.steps,order.len()) {
+        let k = order[j]
+        if keep[k] { continue }
+        let photo = data.photos[k]
+        let sample = p.samples[photo.slot*data.cameras.len()+photo.lens]
+        let (target,valid) = read_target(p.images,p.source.root,sample,true,sw,sh,fields[photo.lens],w,h)?
+        spatial.storage.require(valid == photo.valid,"Changed training target")?
+        cache_view(mut data,cache,k,move target)?
+        keep[k] = true
+    }
+    for j in 0..data.photos.len() {
+        if !keep[j] || data.photos[j].valid == 0 {
+            prepare_nearest(mut data.photos[j],Target {},w,h,false)
+        }
+    }
+    for step in 0..o.steps {
+        let j = step % order.len()
+        if j == 0 && step > 0 { shuffle(mut order,mut state) }
+        data.schedule.push(order[j])
+    }
 }
 
 priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>], o: Options,
@@ -285,15 +326,6 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         if withheld(o,sample.slot) { data.eval.push(data.photos.len()) }
         else { data.train.push(data.photos.len()) }
         data.photos.push(Photo { slot:sample.slot,lens:sample.lens,pose })
-    }
-    if o.action == "train" {
-        let order = data.train.clone()
-        let state = o.seed
-        for i in 0..o.steps {
-            let j = i % order.len()
-            if j == 0 { shuffle(mut order,mut state) }
-            data.schedule.push(order[j])
-        }
     }
     move data
 }
