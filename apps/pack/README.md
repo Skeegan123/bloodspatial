@@ -18,7 +18,15 @@ This writes `runs/walk/result/studio.html` and prints its path. Open the page in
 sh tools/build_pack.sh
 ~~~
 
-Run this from the repository root with Blood 0.0.22. It builds the viewer in [apps/viewer](../viewer) as WebAssembly, writes its bytes to `apps/pack/native/viewer.inc` and builds `bin/bpack`. Set `BLOOD_WASM_LD` to a `wasm-ld` linker. A Rust installation includes one under `$(rustc --print sysroot)/lib/rustlib/HOST/bin/gcc-ld/wasm-ld`.
+Run this from the repository root with Blood 0.0.22. It builds the [viewer](../viewer) as WebAssembly, writes its bytes to `apps/pack/native/viewer.inc` and builds `bin/bpack`. The viewer needs a Clang with the `wasm32` target and a `wasm-ld` linker. The script finds the linker on PATH or in a Rust toolchain.
+
+If `clang --print-targets` omits `wasm32`, select a second compiler for the viewer only. On macOS with Homebrew, run the following from the repository root.
+
+~~~sh
+brew install llvm lld
+WASM_CC="$(brew --prefix llvm)/bin/clang" \
+  BLOOD_WASM_LD="$(brew --prefix lld)/bin/wasm-ld" sh tools/build_pack.sh
+~~~
 
 Git ignores `viewer.inc`. Repeat the build after changing the viewer or the shared viewport. The script compares `bpack --viewer-wasm` with the new module before installing the executable. Without the include, the workspace still builds and `bpack` stops with a message that names the script. The finished `bpack` works on its own.
 
