@@ -11,6 +11,9 @@ separate decision from merging a PR. There is no scheduled publishing.
    same CPU reconstruction and rejection tests as a PR, and builds the other
    four executables and the embedded WebAssembly viewer. It packages an
    allowlist of files and tests the extracted archive from a path with spaces.
+   A generated 24-position room exercises reconstruction, map and HTML export,
+   headless Studio, and a short CPU training and replay. The check verifies
+   that the saved project stays unchanged. It does not evaluate splat quality.
 3. A separate job with release permission verifies the archive checksum and
    creates a **draft prerelease**. It never runs the downloaded programs.
    PR validation has read access and cannot create a draft.

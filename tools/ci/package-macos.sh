@@ -81,6 +81,7 @@ for tool in bsfm bsplat bmap bpack studio; do
 done
 ./bin/bpack --viewer-wasm > "$work/viewer.wasm"
 test -s "$work/viewer.wasm"
+python3 "$work/source/benchmarks/ci_package.py" "$PWD/bin"
 cd "$work"
 shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
 shasum -a 256 -c "$name.tar.gz.sha256"
