@@ -46,7 +46,7 @@ Run the commands below from the extracted folder containing `bin/`.
 - `bin/bsplat` trains or renders a Gaussian scene from a solved rig project.
   Metal acceleration requires compatible hardware.
 
-See [workflows](https://github.com/Skeegan123/bloodspatial#readme)
+See [workflows](https://github.com/Skeegan123/bloodspatial/blob/main/docs/workflows.md)
 for inputs, flags and examples. The downloadable package contains executables,
 licenses and build information. Example photos are downloaded separately.
 Keep projects and captures outside the unpacked folder.
