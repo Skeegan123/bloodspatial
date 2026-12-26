@@ -9,7 +9,7 @@ pub struct SlamMap {
     priv lost: bool = false
     priv preview: bool = false
     priv next: u64 = 0
-    priv serial: u64 = 0
+    priv serial: u64 = 0, active: u64 = 0
     priv origin: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
     priv units: Option<f64> = .None
 }
@@ -100,6 +100,16 @@ priv fn slam_key(mut s: SlamMap, move k: SlamKey) {
         let _ = s.keys.try_remove(drop)
     }
     s.keys.push(move k)
+}
+
+// A new key can add and evict IDs. Metric conditioning can also discard
+// them between exposures. Refining existing observations preserves IDs.
+priv fn active_landmarks(s: SlamMap) -> u64 {
+    let ids = Set.new<u64>()
+    for k in s.keys {
+        for m in k.points { if m is .Some(p) { let _ = ids.insert(p.id) } }
+    }
+    ids.len()
 }
 
 priv fn slam_basis(a: spatial.geometry.V3, b: spatial.geometry.V3) -> Option<spatial.geometry.M3> {
@@ -351,11 +361,20 @@ priv fn extend_map(mut s: SlamMap, mut frame: SlamKey, matches: [RigPair], width
     }
 }
 
+/// Flow uses the measured turn as a search seed. It cannot independently
+/// settle a conflict with that turn or replace a verified alternative pose.
+pub fn SlamStep.allows_flow(step: SlamStep) -> bool {
+    if step.reason == "ambiguous map locations" || step.reason == "turn disagrees with visual pose" ||
+        step.second.is_some() { return false }
+    step.state == "lost" || step.state == "recovered" || (step.state == "tracked" && step.inliers < 72)
+}
+
 priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width: f64,
-                     turn: Option<spatial.geometry.M3>, mut step: SlamStep) needs { std.tasks.Tasks } {
+                     turn: Option<spatial.geometry.M3>, mut step: SlamStep, protect: bool,
+                     mut prior: Option<SlamMap>) needs { std.tasks.Tasks } {
     if frame.rays.len() < 12 {
         step.reason = "too few features"
-        if s.last.is_some() { step.state = "lost"; s.lost = true }
+        if s.last.is_some() { step.state = "lost" }
         return
     }
     let .Some(last) = s.last else {
@@ -385,7 +404,6 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
     let .Some(pose) = step.pose else {
         step.state = "lost"
         step.reason = "no consistent 3D support"
-        s.lost = true
         return
     }
     if !local {
@@ -401,7 +419,6 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
                 step.inliers = 0
                 step.state = "lost"
                 step.reason = "ambiguous map locations"
-                s.lost = true
                 return
             }
         }
@@ -458,7 +475,6 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
             step.inliers = 0
             step.state = "lost"
             step.reason = move reason
-            s.lost = true
             return
         }
     }
@@ -466,6 +482,9 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
     step.state = if s.lost || !local { "recovered" } else { "tracked" }
     step.reason = "map localization"
     let selected = if second.is_empty() { matches } else { second.view_of() }
+    // No map state has changed during fitting. Only a weak visual
+    // proposal can still be replaced by an optical-flow update.
+    if protect && step.allows_flow() { prior = .Some(s.clone()) }
     extend_map(mut s,mut frame,selected,width,mut step)
     if joint { step.reason = "verified multi-key update" }
     if !second.is_empty() { step.reason = "verified second pose" }
@@ -494,6 +513,15 @@ pub fn SlamMap.observe(mut s: SlamMap, move rays: Vec<spatial.geometry.Ray>, mat
 pub fn SlamMap.observe_turn(mut s: SlamMap, move rays: Vec<spatial.geometry.Ray>, matches: [RigPair],
                             width: f64, turn: Option<spatial.geometry.M3>)
     -> Option<SlamStep> needs { std.tasks.Tasks } {
+    let (step,_) = s.observe_with_flow(move rays,matches,width,turn,false)?
+    .Some(move step)
+}
+
+/// When flow is available, also return the exact pre-observation map for
+/// a replaceable update. Strong or contradictory fits need no backup.
+pub fn SlamMap.observe_with_flow(mut s: SlamMap, move rays: Vec<spatial.geometry.Ray>, matches: [RigPair],
+                                 width: f64, turn: Option<spatial.geometry.M3>, protect: bool)
+    -> Option<(SlamStep,Option<SlamMap>)> needs { std.tasks.Tasks } {
     if turn is .Some(r) { if !spatial.geometry.valid_rotation(r) { return .None } }
     if rays.len() > SLAM_RAYS || !(width > 0.0 && width < 0.2) { return .None }
     for r in rays {
@@ -515,13 +543,15 @@ pub fn SlamMap.observe_turn(mut s: SlamMap, move rays: Vec<spatial.geometry.Ray>
     let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
     let points = Vec.filled(rays.len(),Option<Mapped>.None)
     let frame = SlamKey { index:s.next,pose,rays:move rays,points:move points }
-    slam_advance(mut s,move frame,matches,width,turn,mut step)
-    s.next += 1
-    let ids = Set.new<u64>()
-    for k in s.keys {
-        for m in k.points { if m is .Some(p) { let _ = ids.insert(p.id) } }
+    let prior: Option<SlamMap> = .None
+    slam_advance(mut s,move frame,matches,width,turn,mut step,protect,mut prior)
+    if step.state == "lost" {
+        if protect && step.allows_flow() { prior = .Some(s.clone()) }
+        s.lost = true
     }
-    step.active = ids.len()
+    s.next += 1
+    if step.keyframe { s.active = active_landmarks(s) }
+    step.active = s.active
     step.units = s.units
-    .Some(move step)
+    .Some((move step,move prior))
 }
