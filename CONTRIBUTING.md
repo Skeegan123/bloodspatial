@@ -45,10 +45,17 @@ leaves `bin/bsfm` untouched and uses Python for independent measurements.
 The tests generate a room and a video locally. No private capture, EPFL
 download or GPU is required.
 
+After Linux verification, changes beyond Markdown also build the
+[Windows x86-64 CLI](docs/workflows.md#windows-x86-64) and run
+`python benchmarks/ci_windows.py bin/bsfm.exe` with the same Python dependencies.
+This checks a generated room in a path with spaces and rejection of invalid
+calibration. The full harness uses Unix file locks. The Windows smoke test
+does not cover Studio or project storage.
+
 Outside Markdown-only PRs, changes to Studio, native adapters, platform-specific
 Blood bindings, package manifests, the lockfile or CI also build
 `bsfm`, `bsplat` and `studio` on Apple silicon and run `bsfm --devices`.
-Dispatch the workflow manually to run both
+Dispatch the workflow manually to run all three
 jobs on any branch. The device probe does not require an available GPU.
 The required `macOS arm64` check also reports Linux failures from an Ubuntu
 runner so a skipped Apple build cannot hide a failed verification.

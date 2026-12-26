@@ -311,14 +311,25 @@ struct Context {
         return true;
     }
 };
-Context context;
+Context& context() {
+#ifdef _WIN32
+    // The host keeps this DLL loaded for the process lifetime. Calling the
+    // driver from a static destructor during DLL_PROCESS_DETACH can crash.
+    // Let Windows reclaim the single context when the process exits.
+    static Context* const instance = new Context;
+    return *instance;
+#else
+    static Context instance;
+    return instance;
+#endif
+}
 } // namespace
 
 API int bsfm_vk_init_v1() {
-    try { return context.init(); } catch (...) { return 0; }
+    try { return context().init(); } catch (...) { return 0; }
 }
 
 API int bsfm_vk_nearest_v1(const uint8_t *a, size_t na, const uint8_t *b, size_t nb, uint32_t *out) {
     if (!a || !b || !out || na < 2 || nb < 2 || na > 16384 || nb > 16384) return 0;
-    try { return context.match(a,uint32_t(na),b,uint32_t(nb),out); } catch (...) { return 0; }
+    try { return context().match(a,uint32_t(na),b,uint32_t(nb),out); } catch (...) { return 0; }
 }
