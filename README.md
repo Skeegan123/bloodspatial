@@ -6,6 +6,8 @@ Reconstruct a scene from overlapping photos or a 360° walk, inspect the camera 
 
 **Experimental · Tested on Apple silicon · [MIT license](LICENSE)**
 
+[![Checks](https://github.com/Skeegan123/bloodspatial/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Skeegan123/bloodspatial/actions/workflows/checks.yml)
+
 [Try five photos](#reproduce-the-five-photo-run) · [Process an X5 walk](#longer-x5-walks) · [Train a splat](#train-a-gaussian-splat) · [Repair a gap](#repair-a-gap-in-a-walk)
 
 ## What you can do
@@ -252,7 +254,7 @@ Choose a fresh output directory on every run. Exit codes are 0 for complete regi
 
 ## Development
 
-Run `blood test`, `blood check` and `blood lint` from the workspace root. The [benchmark guide](benchmarks/README.md) includes a synthetic room and guidance on measuring speed, coverage and accuracy. Keep source captures and generated projects outside Git.
+See [Contributing](CONTRIBUTING.md) to run the automated checks locally and submit a change. The [benchmark guide](benchmarks/README.md) includes a synthetic room and guidance on measuring speed, coverage and accuracy. Keep source captures and generated projects outside Git.
 
 Read the [roadmap](ROADMAP.md), [design notes](docs/plan.md), [phase history](docs/implementation.md) and [contributor instructions](AGENTS.md). Historical reports describe the versions they tested.
 

@@ -1,0 +1,64 @@
+# Contributing to BloodSpatial
+
+Start from [public main](https://github.com/Skeegan123/bloodspatial). Choose one
+[issue](https://github.com/Skeegan123/bloodspatial/issues) or propose a small reproducible
+change. A useful goal specifies a visible result, an input, how to measure it and
+one case that must still fail safely.
+
+## Start clean
+
+Use a new branch for each change. If you work in parallel, use separate worktrees.
+Fork the public repository if you lack write access.
+
+```sh
+git fetch origin main
+git switch -c fix/short-description origin/main
+git status --short --branch
+```
+
+Never push a branch descended from a private clone. Start from public history
+and transfer only the reviewed file changes. Check **every commit** for local paths,
+credentials, raw research, captures and build output before pushing. Run `sh tools/ci/check-public-files.sh origin/main` to
+check the index and intervening commits for common private paths. A later
+deletion leaves data in the earlier commit. A feature mask does not remove
+photographs from a project or HTML export.
+
+## Run the checks
+
+For Apple silicon macOS, install the Xcode Command Line Tools, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
+Python 3.13 and FFmpeg with libx264. Run these commands from the repository root.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
+sh tools/ci/verify.sh
+```
+
+[Checks](.github/workflows/checks.yml) runs the same command on pull requests
+to `main` and on `main`. It builds the CLI in a temporary folder, leaving
+`bin/bsfm` untouched, and uses Python for
+independent measurements. The room and video are generated locally. No private
+capture, EPFL download or GPU is required.
+
+Run focused tests while iterating. Build and exercise any other entry point you
+change using the [build instructions](README.md#build-the-other-tools). For geometry
+or performance changes, use the [benchmark guide](benchmarks/README.md).
+Include failed attempts and rejected views. Check the same inputs before and
+after, record the settings, and report both quality and cost. Run full captures
+locally only when they answer the question in the issue.
+
+## Review and merge
+
+1. Describe the outcome and failure case. Link the issue and provide a replay
+   command, results, and anything you could not check.
+2. Ask an independent person or agent to review the actual diff against the
+   base revision. Give them the acceptance criteria. Ask for specific regressions,
+   missing tests and risks to saved data. Summarize what they found and how
+   you addressed it on the PR. Recheck any changed behavior after review.
+3. A maintainer resolves discussions, checks the final revision and merges the
+   PR once the required checks pass. An agent review is evidence for the
+   maintainer. It grants no merge access.
+
+Small documentation fixes can describe their verification in one sentence.
+See [AGENTS.md](AGENTS.md) for the implementation and data handling rules.

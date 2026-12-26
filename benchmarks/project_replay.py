@@ -67,7 +67,12 @@ def run_stage(binary, out, label, action, *args, interval=.02):
 
 def measure(binary, out, label, action, *args):
     stage = run_stage(binary, out, label, action, *args)
-    require(stage["exit_code"] == 0, f"Failed {label}, see {out}/{label}.log")
+    if stage["exit_code"]:
+        log = out/f"{label}.log"
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 4096))
+            detail = stream.read().decode(errors="replace").strip()
+        raise RuntimeError(f"Failed {label} ({stage['exit_code']}), see {log}: {detail}")
     row = dict(seconds=stage["seconds"], retained=stage["durable_bytes"], cache=stage["cache_bytes"],
                peak_scratch=stage["peak_scratch_bytes"], peak_rss_bytes=stage["peak_rss_bytes"])
     print(label, row, flush=True)
@@ -133,7 +138,9 @@ def verify(out, baseline):
         return result
 
 
-def replay(baseline, video, out, binary):
+def replay(baseline, video, out, binary, *, threads=None):
+    if threads is None:
+        threads = min(8, os.cpu_count() or 1)
     out.mkdir(parents=True)
     binary = binary.resolve(strict=True)
     masks = usage(baseline/"frames/masks")
@@ -142,7 +149,7 @@ def replay(baseline, video, out, binary):
     target = len(json.loads((baseline/"rig.json").read_bytes())["frames"])//2+1
     stats = {}
     stage = partial(measure, binary, out)
-    settings = ("--threads", "8", "--backend", "cpu", "--window", str(WINDOW))
+    settings = ("--threads", str(threads), "--backend", "cpu", "--window", str(WINDOW))
     stats["import"] = stage("import", "init", baseline/"rig.json", baseline/"frames",
                             "--run", baseline/"result", *(["--video", video] if video else []))
     stats["warm"] = stage("warm", "solve", *settings)
@@ -153,7 +160,7 @@ def replay(baseline, video, out, binary):
     stats["evict"] = stage("evict", "clear-cache")
     stats["verify"] = stage("verify", "verify")
     metrics = verify(out, baseline)
-    data = dict(baseline=base, stages=stats, metrics=metrics, binary_sha256=digest(binary),
+    data = dict(baseline=base, stages=stats, metrics=metrics, threads=threads, binary_sha256=digest(binary),
                 binary_bytes=binary.stat().st_size,
                 incremental=stats["edited"]["retained"]-stats["warm"]["retained"],
                 manifest=(out/"project/project.json").stat().st_size)
