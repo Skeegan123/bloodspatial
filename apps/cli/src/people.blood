@@ -68,20 +68,39 @@ priv fn mask_workers(job: MaskJob, count: u64) -> u64 {
     std.num.min(count,std.num.min(4u64,capacity))
 }
 
-priv fn vision_batch(job: MaskJob, sensors: [SensorSpec], frames: [Capture])
+// One preparation owns its maps. Only the calibrated projections can be
+// shared across batches. Pixels, requests and predictions belong to each pair.
+priv struct MaskGeometry {
+    calibration: str = "", maps: Vec<Vec<SeamPixel>> = []
+}
+
+priv fn vision_geometry(mut pass: MaskGeometry, job: MaskJob, sensors: Vec<SensorSpec>)
+    fails { spatial.storage.Invalid } {
+    if job.mode != "x5" {
+        pass = MaskGeometry {}
+        return
+    }
+    let key = "${job.side}/${std.json.encode(sensors)}"
+    if pass.calibration == key { return }
+    let pair = seam_cameras(sensors,job.side)?
+    pass = MaskGeometry { calibration:move key, maps:[seam_map(pair,1.0),seam_map(pair,-1.0)] }
+}
+
+priv fn vision_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry)
     needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     let quality = if job.mode == "accurate" { 0u32 }
                   else if job.mode == "balanced" || job.mode == "x5" { 1u32 }
                   else if job.mode == "fast" { 2u32 }
                   else { fail spatial.storage.Invalid { message:"Unknown person masking mode" } }
     spatial.storage.require(PersonVision.available() == 1, "Vision person masking requires macOS")?
-    let maps = Vec.new<Vec<SeamPixel>>()
-    if job.mode == "x5" {
-        let pair = seam_cameras(sensors,job.side)?
-        maps.push(seam_map(pair,1.0))
-        maps.push(seam_map(pair,-1.0))
-    }
-    // Vision can race on first model initialization. Warm it with real input.
+    vision_geometry(mut pass,job,sensors)?
+    vision_group(job,quality,pass.maps,frames)?
+}
+
+priv fn vision_group(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames: [Capture])
+    needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    // Keep the first pair serial for model initialization and preserve its
+    // I/O errors. The prefetch worker may fall back on Invalid only.
     vision_pair(job,quality,maps,frames[0])?
     let workers = mask_workers(job,frames.len())
     let first = 1u64
@@ -101,7 +120,7 @@ priv fn vision_batch(job: MaskJob, sensors: [SensorSpec], frames: [Capture])
     }
 }
 
-priv fn mask_batch(job: MaskJob, sensors: [SensorSpec], frames: [Capture])
+priv fn mask_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     spatial.storage.require(!frames.is_empty() && job.side >= 256 && job.side <= 3840 &&
                             (job.padding ?? 0) <= 128, "Invalid masking dimensions or padding")?
@@ -118,6 +137,6 @@ priv fn mask_batch(job: MaskJob, sensors: [SensorSpec], frames: [Capture])
     if job.mode == "sam" {
         sam_masks(job,frames)?
     } else {
-        vision_batch(job,sensors,frames)?
+        vision_batch(job,sensors,frames,mut pass)?
     }
 }
