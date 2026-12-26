@@ -1,0 +1,103 @@
+namespace bsfm
+
+// The name is only a locator. Bind the sample to calibration and the
+// actual encoded image and mask buffers read for both lenses. Probe the
+// small file first to avoid rereading PNGs on an ordinary cache miss.
+priv struct ColorSource { domain: str = "", parts: Vec<str> = [] }
+
+priv fn color_part(mut source: ColorSource, bytes: [u8]) {
+    if !source.domain.is_empty() { source.parts.push(std.enc.hex_32(entry_digest("image",bytes))) }
+}
+
+priv fn color_key(domain: str, row: Capture) -> str {
+    spatial.storage.digest("walk/colors/v1/$domain/${std.json.encode(row.images)}")
+}
+
+priv fn color_digest(source: ColorSource) -> str {
+    spatial.storage.digest(std.json.encode(source.parts))
+}
+
+priv fn color_file(mut source: ColorSource, dir: str, file: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,file),256*1024*1024)?
+    color_part(mut source,bytes.view_of())
+}
+
+priv fn sample_input(input: RigInput, media: RigMedia, i: u64, domain: str)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = ColorSource { domain:domain.clone() }
+    let row = input.frames[i]
+    for k in 0..2u64 {
+        color_file(mut source,media.images,row.images[k])?
+        color_file(mut source,media.masks,row.masks[k])?
+    }
+    color_digest(source)
+}
+
+// Checksum, two hex digests and two (hex lens key, count, RGB) groups.
+priv const COLOR_HEADER: u64 = 8+2*64+2*(64+4)
+priv const COLOR_MAX: u64 = COLOR_HEADER+2*12300*3
+
+priv fn sample_colors(source: ColorSource, lenses: [LensImage], f: PrefetchFrame) -> Option<Vec<u8>> {
+    if source.parts.len() != 4 || lenses.len != 2 || f.features.len() != 2 || f.keys.len() != 2 { return .None }
+    let bytes = Vec.with_capacity<u8>(COLOR_HEADER+3*(f.features[0].pixels.len()+f.features[1].pixels.len()))
+    bytes.push_u64_le(frame_checksum(lenses))
+    bytes.push_bytes(color_digest(source))
+    let key = rig_feature_key(source.domain,lenses,false)
+    bytes.push_bytes(key)
+    for j in 0..2u64 {
+        let lens = lenses[j].image
+        let points = f.features[j].pixels
+        if points.len() > 12300 { return .None }
+        bytes.push_bytes(f.keys[j])
+        bytes.push_u32_le(points.len().to_u32())
+        let w = lens.w.to_u64()
+        for p in points {
+            if !(p.x >= 0.0 && p.x < w.to_f64() && p.y >= 0.0 && p.y < lens.h.to_f64()) { return .None }
+            let k = 4*(p.y.to_u64()*w+p.x.to_u64())
+            bytes.push(lens.pixels[k])
+            bytes.push(lens.pixels[k+1])
+            bytes.push(lens.pixels[k+2])
+        }
+    }
+    .Some(move bytes)
+}
+
+priv fn color_identity(bytes: [u8]) -> Option<str> {
+    let key = std.text.from_utf8_slice(bytes) ?? ""
+    if !spatial.storage.valid_key(key) { return .None }
+    .Some(move key)
+}
+
+// Require both detector rows to reconstruct the same ray and color lists.
+// The packed colors refer to native detector indices before compaction.
+priv fn cached_colors(input: RigInput, media: RigMedia, i: u64, domain: str,
+                       sensors: [spatial.camera.Sensor], cache: str) -> Option<FrameFeatures> needs { std.sys.Fs } {
+    let row = input.frames[i]
+    if row.masks.len() != 2 || row.images.len() != 2 || sensors.len != 2 { return .None }
+    let key = color_key(domain,row)
+    let .Some(bytes) = read_payload("$cache/$key.rgb",key,COLOR_MAX) else { return .None }
+    if bytes.len() < COLOR_HEADER { return .None }
+    let .Some(stamp) = color_identity(bytes[8..72]) else { return .None }
+    let .Some(identity) = color_identity(bytes[72..136]) else { return .None }
+    let at = 136u64
+    let result = FrameFeatures { key:move identity,checksum:std.bytes.load_u64_le(bytes,0),hits:2,failures:0,
+                                 lens_keys:[],channels:[],bearings:[],obs:[],counts:[] }
+    for j in 0..2u64 {
+        if bytes.len()-at < 68 { return .None }
+        let .Some(lens) = color_identity(bytes[at..at+64]) else { return .None }
+        let n = std.bytes.load_u32_le(bytes,at+64).to_u64()
+        at += 68
+        if n > 12300 || bytes.len()-at < 3*n { return .None }
+        let .Some(f) = load_features(cache,lens,input.width,input.height) else { return .None }
+        if f.pixels.len() != n { return .None }
+        let previous = result.bearings.len()
+        let channel = calibrated_features(sensors[j],move f,j,bytes[at..at+3*n],true,mut result.bearings,mut result.obs)
+        result.channels.push(move channel)
+        result.counts.push(result.bearings.len()-previous)
+        result.lens_keys.push(move lens)
+        at += 3*n
+    }
+    if at != bytes.len() || (sample_input(input,media,i,domain) ?? "") != stamp { return .None }
+    .Some(move result)
+}

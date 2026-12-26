@@ -130,6 +130,10 @@ This path requires VideoToolbox, gyro prediction, X5 masks, 1,024 pixels per len
 
 The worker packs large lens descriptors before writing its cache. Six bits per value encode the common range. A correction stream preserves every higher bit. The decoded descriptors, feature identities and match order are unchanged. The graph reader can retrieve individual rows without expanding a whole lens. The current reader also accepts uncompressed entries. An older reader treats the packed layout as a cache miss and can recompute that lens from the source images.
 
+During the first solve, sections can also reuse the three color bytes sampled at each detection. A hit requires both original detector lists, the same calibration and matching file contents for both images and masks. The solver rebuilds calibrated rays in detector order. Missing or changed inputs take the ordinary decode path, including its validation. Inserted frames can share a batch with cached frames.
+
+The worker reserves room for descriptors and matches first. If a later batch or section needs the space, it discards the whole set of color samples. Otherwise it removes them before publishing the project cache. A failed color write disables further sample writes while descriptor and match storage remain available. Failure to clean up the private cache stops the operation.
+
 The parent checks the worker’s request against the source recording, both lens clocks, calibration and preparation settings. It verifies the selected frame IDs again before preparation. The image and mask hashes must match the imported capture before the project becomes visible. Each detection key depends on the detector settings, camera model, pixels and mask. If the speculative matcher is unavailable the ordinary solve can recompute its measurements. An explicit `--track-overlap` request requires complete measurements. A bad receipt or changed input stops the import.
 
 The import and each retry check their rig descriptions, exposure clocks and image hashes. For newly inserted frames, the solver also verifies the prepared masks. Existing exposures keep their project mask edits. If the recording or solver changes during the operation, restart with a fresh output directory.
@@ -141,6 +145,8 @@ The global graph checks each full section while indexing. When the same executab
 On other eligible VideoToolbox runs with staged color and more than 256 selected positions, the solver can start complete sections while later frames are being masked. Import checks the exact route, exposure order, file hashes and section records. The last section waits for preparation to finish.
 
 Read `prefetch` in `measurements.json` for speculative masks, frames, pairs, bytes and the wait after tracking. In `attempts[].native_reuse`, `matches` counts upright lens match hits. `roll_requests` and `roll_reused` count extra searches for a rolled camera and hits for those searches. A pair contributes to `pairs` only if all required lists came from cache. `overlap.requests` and `overlap.positions` count early section solves. These can be zero even if the worker matched the entire grid. Plain `--slam` tracks the entire prepared selection first. For the final source indices, check the accepted attempt.
+
+At handoff, `prefetch.color_bytes` is included in `feature_bytes`. The `color_reclaimed_bytes` field in `prefetch`, `section_work` or `loop_work` shows which stage discarded samples under storage pressure. Check `color_write_failures` separately from descriptor failures. In each attempt, `section_work.color_frames_reused` and `loop_work.color_frames_reused` count complete two-lens loads served by these samples. Repeated visits count again. Reopening an entire cached section contributes no loads. Compare the sum of `decode_s` and `features_s` because validating a hit is part of feature loading.
 
 ### Check rotation guidance
 
