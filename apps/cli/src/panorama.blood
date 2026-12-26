@@ -156,18 +156,24 @@ priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [
 priv fn rig_detect(sensor: spatial.camera.Sensor, im: image.Image, id: u64, allowed: [u8], high_detail: bool, adaptive: bool,
                    cache: str, key: str, mut hits: u64, mut failures: u64, mut written: u64,
                    mut rays: Vec<spatial.geometry.Ray>, mut detections: Vec<Detection>) -> Channel needs { std.sys.Fs } {
+    let features = cached_lens(sensor,im,allowed,high_detail,adaptive,cache,key,mut hits,mut failures,mut written)
+    calibrated_features(sensor,move features,id,im.pixels,false,mut rays,mut detections)
+}
+
+priv fn calibrated_features(sensor: spatial.camera.Sensor, move features: spatial.vision.Features, id: u64,
+                            colors: [u8], packed: bool, mut rays: Vec<spatial.geometry.Ray>,
+                            mut detections: Vec<Detection>) -> Channel {
     let w = sensor.width
     let pad: u64 = if sensor.lens is .Equirectangular { 32 } else { 0 }
-    let features = cached_lens(sensor,im,allowed,high_detail,adaptive,cache,key,mut hits,mut failures,mut written)
     let indices = Vec.filled(features.pixels.len(), std.u64.MAX)
     for j in 0..indices.len() {
         let p = features.pixels[j]
         let pixel = spatial.geometry.Pixel { x: p.x-pad.to_f64(), y: p.y }
         let .Some(ray) = sensor.ray(pixel) else { continue }
-        let k = 4*(pixel.y.to_u64()*w+pixel.x.to_u64())
+        let k = if packed { 3*j } else { 4*(pixel.y.to_u64()*w+pixel.x.to_u64()) }
         indices[j] = rays.len()
         rays.push(ray)
-        detections.push(Detection { sensor: id, pixel, feature: indices[j].to_u32(), rgb: [im.pixels[k], im.pixels[k+1], im.pixels[k+2]] })
+        detections.push(Detection { sensor: id, pixel, feature: indices[j].to_u32(), rgb: [colors[k],colors[k+1],colors[k+2]] })
     }
     Channel { features: move features, indices: move indices }
 }
@@ -203,7 +209,7 @@ priv struct FrameFeatures {
     bearings: Vec<spatial.geometry.Ray>, obs: Vec<Detection>, checksum: u64, channels: Vec<Channel>, counts: Vec<u64>
 }
 
-priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64) -> Result<Vec<LensImage>, FrameError>
+priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64, mut stamp: ColorSource) -> Result<Vec<LensImage>, FrameError>
     needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
     let frame = input.frames[i]
     let w = input.width
@@ -228,6 +234,7 @@ priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: 
         } else {
             let path = std.path.join(media.images, frame.images[j])
             let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 256*1024*1024)?
+            color_part(mut stamp,bytes.view_of())
             image.decode(bytes.view_of(), image.Caps.default())?
         }
         if im.w.to_u64() != w || im.h.to_u64() != h {
@@ -237,6 +244,7 @@ priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: 
         if !frame.masks.is_empty() {
             let path = std.path.join(media.masks, frame.masks[j])
             let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 256*1024*1024)?
+            color_part(mut stamp,bytes.view_of())
             let src = image.decode_into(bytes.view_of(), image.Caps.default(), mut scratch.pixels)?
             if src.w.to_u64() != w || src.h.to_u64() != h {
                 return .Err(FrameError { code: 2, message: "Mask dimensions must match the working lens image for ${frame.name}." })
@@ -265,7 +273,13 @@ priv fn read_lenses(input: RigInput, media: RigMedia, out: str, i: u64, offset: 
 
 priv fn load_frame(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64) -> Result<Vec<LensImage>, FrameError>
     needs { std.sys.Fs } {
-    read_lenses(input,media,out,i,offset) catch {
+    let stamp = ColorSource {}
+    load_stamped(input,media,out,i,offset,mut stamp)
+}
+
+priv fn load_stamped(input: RigInput, media: RigMedia, out: str, i: u64, offset: u64, mut stamp: ColorSource) -> Result<Vec<LensImage>, FrameError>
+    needs { std.sys.Fs } {
+    read_lenses(input,media,out,i,offset,mut stamp) catch {
         std.sys.IoError { path, .. } => .Err(FrameError { code: 1, message: "Could not read or write $path. Check paths and permissions." }),
         image.Error.Malformed => .Err(FrameError { code: 1, message: "Malformed image data." }),
         image.Error.Unsupported => .Err(FrameError { code: 1, message: "Unsupported image format." }),
@@ -422,14 +436,12 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         std.sys.Stdio.eprintln("Output already exists. Choose a new directory to preserve previous results.")
         return 2
     }
-    if std.path.parent_view(out) is .Some(parent) {
-        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
-    }
+    let output_parent = std.path.parent(out) ?? ""
+    if !output_parent.is_empty() { std.sys.Fs.make_dir_all(output_parent)? }
     std.sys.Fs.create_dir_mode(out, 0o700)?
     if !cache.is_empty() && !std.sys.Fs.exists(cache)? {
-        if std.path.parent_view(cache) is .Some(parent) {
-            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
-        }
+        let cache_parent = std.path.parent(cache) ?? ""
+        if !cache_parent.is_empty() { std.sys.Fs.make_dir_all(cache_parent)? }
         std.sys.Fs.create_dir_mode(cache,0o700)?
     }
     let report = RigReport { cache_enabled: !cache.is_empty(), width, height: h, layout: input.layout.clone(), sensors: [],
@@ -494,6 +506,9 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     // After mapping, poses and landmarks stay live alongside the cutouts.
     // Halve the pixel budget there to leave room for that extra state.
     let batch = std.num.min(report.threads, std.num.max(1u64, (32*1024*1024)/(width*h)))
+    let colors = !cache.is_empty() && previews.is_empty() && input.layout == "separate" &&
+                  input.width == 1024 && h == 1024 && report.adaptive && !input.high_detail &&
+                  sensors.len() == 2 && !(sensors[0].lens is .Equirectangular) && !(sensors[1].lens is .Equirectangular)
     // The full frame count participates in pair seeding, even before the
     // last batch has been decoded. Pair order stays lexicographic.
     for _ in 0..n { rays.push([]) }
@@ -506,7 +521,15 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         let end = std.num.min(n, first+batch)
         let indices = [i for i in first..end]
         let start = std.perf.now_ns()
-        let loaded = std.tasks.par_map(indices) { i => load_frame(input,media,previews,i,offset) }
+        let ready: Vec<Option<FrameFeatures>> = if colors {
+            std.tasks.par_map(indices) { i => cached_colors(input,media,i,domain,sensors,cache) }
+        } else { [.None for _ in first..end] }
+        let missing = [i for i in first..end if ready[i-first].is_none()]
+        report.color_frames_reused += indices.len()-missing.len()
+        // A hit includes descriptor validation and calibrated rays.
+        report.features_ms += elapsed(start)
+        let decode = std.perf.now_ns()
+        let loaded = std.tasks.par_map(missing) { i => load_frame(input,media,previews,i,offset) }
         let frames: Vec<Vec<LensImage>> = []
         for result in move loaded {
             match move result {
@@ -514,14 +537,20 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
                 .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
             }
         }
-        report.decode_ms += elapsed(start)
+        report.decode_ms += elapsed(decode)
         profile_stage(profiling,"decode",end)
         let detect = std.perf.now_ns()
         let found = std.tasks.par_map(frames) { lenses => frame_features(sensors, lenses, input.high_detail, report.adaptive, cache, domain) }
         frames.clear()
         report.features_ms += elapsed(detect)
         profile_stage(profiling,"extract",end)
+        let slot = 0u64
         for f in move found {
+            ready[missing[slot]-first] = .Some(move f)
+            slot += 1
+        }
+        for item in move ready {
+            let .Some(f) = move item else { return 2 }
             let frame = input.frames[report.views.len()]
             let count = f.bearings.len()
             std.sys.Stdio.eprintln("${frame.name}  $count calibrated rays")

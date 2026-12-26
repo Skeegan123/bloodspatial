@@ -12,13 +12,14 @@ priv const PREFETCH_LINKS: u64 = 32+4*12300
 
 priv struct PrefetchWindow {
     previous: Vec<AdjacentRanks> = [], target: f64 = 0.0, side: u64 = 0
-    full: bool = false
+    full: bool = false, skip_colors: bool = false
     cache: str, domain: str, media: RigMedia, sensors: Vec<spatial.camera.Sensor>, backend: u32
     frames: Vec<PrefetchFrame> = []
 }
 
 priv struct PrefetchFrame {
     features: Vec<spatial.vision.Features> = [], keys: Vec<str> = [], failures: u64 = 0, written: u64 = 0
+    color_bytes: u64 = 0, color_write_failed: bool = false
 }
 
 priv fn prefetch_rows(first: u64, end: u64, adjacent_only: bool = false) -> Vec<RigPairRow> {
@@ -32,13 +33,15 @@ priv fn prefetch_rows(first: u64, end: u64, adjacent_only: bool = false) -> Vec<
 }
 
 priv fn prefetch_frame(rig: RigInput, media: RigMedia, sensors: [spatial.camera.Sensor],
-                       i: u64, cache: str, domain: str) -> Result<PrefetchFrame,FrameError> needs { std.sys.Fs } {
-    let lenses = match load_frame(rig,media,"",i,0) {
+                       i: u64, cache: str, domain: str, colors: bool) -> Result<PrefetchFrame,FrameError> needs { std.sys.Fs } {
+    let stamp = ColorSource {}
+    if colors && !cache.is_empty() { stamp.domain = domain.clone() }
+    let lenses = match load_stamped(rig,media,"",i,0,mut stamp) {
         .Ok(lenses) => move lenses,
         .Err(e) => return .Err(move e),
     }
-    // Lens-local descriptor ranks need no 3D rays, colors or geometry.
-    // Only the final measured section constructs them, after selection.
+    // Defer ray construction and geometry to the selected sections. Save
+    // only the RGB values they will sample, in original detector order.
     let f = PrefetchFrame {}
     for j in 0..sensors.len {
         let key = rig_feature_key("$domain/lens/$j",lenses[j..j+1],true)
@@ -48,11 +51,41 @@ priv fn prefetch_frame(rig: RigInput, media: RigMedia, sensors: [spatial.camera.
         f.features.push(move features)
         f.keys.push(move key)
     }
+    if !stamp.domain.is_empty() && f.failures == 0 {
+        if sample_colors(stamp,lenses,f) is .Some(bytes) {
+            let n = bytes.len()+32
+            // Only spend space left by the compact descriptor encoding.
+            if f.written+n <= 2*PREFETCH_LENS {
+                let key = color_key(domain,rig.frames[i])
+                if write_payload("$cache/$key.rgb",key,move bytes) { f.color_bytes = n; f.written += n }
+                else { f.color_write_failed = true }
+            }
+        }
+    }
     .Ok(move f)
 }
 
+// Reserve both mandatory writes first. Samples can use spare space in
+// either budget, but are discarded before they block either kind of write.
+priv fn reserve_features(mut state: PrefetchWindow, mut report: PrefetchReport, count: u64, pairs: u64)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if state.full { return false }
+    let needed = count*2*PREFETCH_LENS
+    let store = report.feature_bytes-report.color_bytes+needed <= PREFETCH_SCRATCH-PREFETCH_RANKS
+    let ranks = report.link_bytes+pairs*4*PREFETCH_LINKS
+    let reserve = if store { needed } else { 0u64 }
+    if report.feature_bytes+reserve+ranks > PREFETCH_SCRATCH && report.color_bytes > 0 {
+        prepare_early_cache(state.cache,false)?
+        report.feature_bytes -= report.color_bytes
+        report.color_reclaimed_bytes += report.color_bytes
+        report.color_bytes = 0
+        state.skip_colors = true
+    }
+    store
+}
+
 priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, rig: RigInput, requested: str)
-    -> bool needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    -> bool needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     let first = 0u64
     while first < rig.frames.len() {
         let end = std.num.min(first+8,rig.frames.len())
@@ -66,10 +99,11 @@ priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, 
             rows = prefetch_rows(offset,offset+end-first,true)
         }
         let cache = if state.full { "" } else { state.cache.clone() }
-        let store = !state.full && report.feature_bytes+(end-first)*2*PREFETCH_LENS <= PREFETCH_SCRATCH-PREFETCH_RANKS
+        let store = reserve_features(mut state,mut report,end-first,rows.len())?
+        let colors = store && !state.skip_colors && report.color_write_failures == 0
         let detect = std.perf.now_ns()
         let found = std.tasks.par_map([i for i in first..end]) { i =>
-            prefetch_frame(rig,state.media,state.sensors,i,if store { state.cache } else { "" },state.domain)
+            prefetch_frame(rig,state.media,state.sensors,i,if store { state.cache } else { "" },state.domain,colors)
         }
         for item in move found {
             let f = match move item {
@@ -78,6 +112,8 @@ priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, 
             }
             report.write_failures += f.failures
             report.feature_bytes += f.written
+            report.color_bytes += f.color_bytes
+            if f.color_write_failed { report.color_write_failures += 1 }
             state.frames.push(move f)
             report.frames += 1
         }
