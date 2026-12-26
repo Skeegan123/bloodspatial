@@ -35,10 +35,11 @@ python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
 sh tools/ci/verify.sh
 ```
 
-[Checks](.github/workflows/checks.yml) runs the same command on pull requests
-to `main` and on `main`. It builds the CLI in a temporary folder, leaving
-`bin/bsfm` untouched, and uses Python for
-independent measurements. The room and video are generated locally. No private
+[Checks](.github/workflows/checks.yml) checks public paths and local Markdown
+links on pull requests to `main` and on `main`. For a Markdown-only change
+run `python3 tools/ci/check_docs.py`. All other changes also run the full
+verification command above. It builds in a temporary folder, leaving
+`bin/bsfm` untouched, and uses Python for independent measurements. The room and video are generated locally. No private
 capture, EPFL download or GPU is required.
 
 Run focused tests while iterating. Build and exercise any other entry point you
