@@ -1,0 +1,97 @@
+namespace bsplat
+
+// Lossless native targets. Keep one validity word per 32 pixels and one
+// green byte per valid pixel. A change bit selects a new (R-G, B-G) pair
+// modulo 256, so changes in brightness alone require no new pair.
+priv struct NativeColor {
+    planes: Vec<u32>, chroma: Vec<u16>, masks: u64, groups: u64
+}
+
+priv fn resident_size(c: NativeColor) -> u64 { 4*c.planes.len()+2*c.chroma.len() }
+
+priv fn encode_native(t: Target, pixels: u64, valid: u64, available: u64) -> Option<NativeColor> {
+    if t.bits != 8 || valid < 4 { return .None }
+    let masks = (pixels+31)/32
+    let groups = valid/4
+    let colors = masks+(groups+7)/8
+    let rest = 2*masks+3*groups
+    let len = colors+groups+t.words.len()-rest
+    // No skipped bin or data-dependent stream may grow the cache.
+    let limit = std.num.min(4*t.words.len()-1,available)
+    if 4*len+2 > limit { return .None }
+    let planes = Vec.filled(len,0u32)
+    for i in 0..masks { planes[i] = t.words[2*i+1] }
+    for i in rest..t.words.len() { planes[colors+groups+i-rest] = t.words[i] }
+    let budget = std.num.min(4*groups,(limit-4*len)/2)
+    let chroma = Vec.with_capacity<u16>(budget)
+    let prev = 4294967295u32
+    let flags = 0u32
+    for j in 0..groups {
+        let k = 2*masks+3*j
+        let a = t.words[k]
+        let b = t.words[k+1]
+        let c = t.words[k+2]
+        let rgb: [u32;4] = [a,(a>>24)|(b<<8),(b>>16)|(c<<16),c>>8]
+        let green = 0u32
+        let changes = 0u32
+        for q in 0..4u64 {
+            let g = (rgb[q]>>8)&255
+            green |= g<<(8*q).to_u32()
+            // Guard the subtraction in each byte against a borrow.
+            let diff = ((rgb[q]&0xff00ff)|0x01000100)-g*0x010001
+            let code = (diff&255)|((diff>>8)&0xff00)
+            if code != prev {
+                if chroma.len() == budget { return .None }
+                if !chroma.is_empty() { changes |= 1u32<<q.to_u32() }
+                chroma.push(code.to_u16())
+                prev = code
+            }
+        }
+        flags |= changes<<(4*(j%8)).to_u32()
+        if j%8 == 7 || j+1 == groups {
+            planes[masks+j/8] = flags
+            flags = 0
+        }
+        planes[colors+j] = green
+    }
+    if chroma.len() < chroma.cap() { chroma = chroma.clone() }
+    .Some(NativeColor { planes:move planes,chroma:move chroma,masks,groups })
+}
+
+priv fn native_triple(y: u32, uv: u16) -> u32 {
+    let g = y&255
+    let d = uv.to_u32()
+    let delta = (d&255)|((d&0xff00)<<8)
+    ((delta+g*0x010001)&0xff00ff)|(g<<8)
+}
+
+priv fn decode_native(c: NativeColor) -> Target {
+    let colors = c.masks+(c.groups+7)/8
+    let tail = colors+c.groups
+    let words = Vec.filled(2*c.masks+3*c.groups+c.planes.len()-tail,0u32)
+    let valid = 0u32
+    for i in 0..c.masks {
+        let mask = c.planes[i]
+        words[2*i] = valid
+        words[2*i+1] = mask
+        valid += mask.popcount()
+    }
+    let at = 0u64
+    let bits = 0u32
+    for j in 0..c.groups {
+        if j%8 == 0 { bits = c.planes[c.masks+j/8] }
+        let green = c.planes[colors+j]
+        let rgb: [u32;4] = [0;4]
+        for q in 0..4u64 {
+            at += ((bits>>q.to_u32())&1).to_u64()
+            rgb[q] = native_triple(green>>(8*q).to_u32(),c.chroma[at])
+        }
+        bits >>= 4
+        let k = 2*c.masks+3*j
+        words[k] = rgb[0]|(rgb[1]<<24)
+        words[k+1] = (rgb[1]>>8)|(rgb[2]<<16)
+        words[k+2] = (rgb[2]>>16)|(rgb[3]<<8)
+    }
+    for i in tail..c.planes.len() { words[2*c.masks+3*c.groups+i-tail] = c.planes[i] }
+    Target { words:move words,bits:8,denominator:255 }
+}

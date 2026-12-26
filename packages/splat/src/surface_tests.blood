@@ -84,6 +84,80 @@ test "splat visible distance prices have separate near and far limits" {
     assert occlusion(20.0,10.0) == 0.12
 }
 
+// Independent three-layer oracle. Only the central pixel is valid. At
+// ranges 2, 3 and 6 against a measurement of 4, the first two layers
+// are strictly in free space and the last is behind the surface.
+priv fn three_layer_loss(logits: [f64;3], ramp: f64, measured: bool) -> f64 {
+    let z = [2.0f64,3.0f64,6.0f64]
+    let mass = [0.0f64;3]
+    let trans = 1.0f64
+    let cost = 0.0f64
+    for i in 0..3u64 {
+        let alpha = 1.0/(1.0+(-logits[i]).exp())
+        mass[i] = alpha*trans
+        if measured {
+            if i < 2 { cost += 2.0*mass[i]+1.4*LAYER_VIOLATION*alpha }
+            else { cost += 0.12*mass[i] }
+        }
+        for j in 0..i {
+            cost += ramp*LAYER_SPREAD*mass[i]*mass[j]*(1.0-z[j]/z[i])
+        }
+        trans *= 1.0-alpha
+    }
+    let miss = if measured { 0.36f64 } else { 0.24f64 }
+    cost+trans*(miss+COVER_BONUS)
+}
+
+test "clearance gradients match all pair derivatives on measured and unsupported rays" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let scene = [spot(2.0,0.0),spot(3.0,0.0),spot(6.0,0.0)]
+    let logits = [1.4f64,2.0f64,-0.7f64]
+    for i in 0..3u64 {
+        scene[i].logit = logits[i]
+        scene[i].rgb = spatial.geometry.v(0.0,0.0,0.0)
+    }
+    let t = project(scene,origin(),camera,8,8)?
+    let target = Vec.filled(256,0.0f32)
+    let ranges = Vec.filled(64,0.0f32)
+    let empty = Vec.new<f32>()
+    ranges[36] = 4.0
+    let masked = composite_visibility(t,target,true,.Squared,ranges,mut empty,.Clearance { rate:0.1 })?
+    for value in masked.gradient { assert value == 0.0 }
+    let invalid: Option<Raster> = try composite_visibility(t,target,true,.Squared,ranges,mut empty,.Clearance { rate:0.0 })
+    assert invalid.is_none()
+    target[4*36+3] = 1.0
+    for measured in [false,true] {
+        ranges[36] = if measured { 4.0f32 } else { 0.0f32 }
+        for rate in [1.0f64,0.7f64,0.1f64] {
+            let ramp = if rate == 1.0 { 0.0f64 } else if rate == 0.7 { 0.5f64 } else { 1.0f64 }
+            let result = composite_visibility(t,target,true,.Squared,ranges,mut empty,.Clearance { rate })?
+            let h = 0.00001f64
+            for i in 0..3u64 {
+                let hi = logits
+                let lo = logits
+                hi[i] += h
+                lo[i] -= h
+                let slope = (three_layer_loss(hi,ramp,measured)-three_layer_loss(lo,ramp,measured))/(2.0*h)
+                assert (result.gradient[STRIDE*i+5].to_f64()-slope).abs() < 0.000001
+            }
+        }
+    }
+}
+
+test "clearance spread does not separate layers at the same radial distance" {
+    let scene = [spot(2.0,0.0),spot(2.0,0.5)]
+    let t = project(scene,origin(),pinhole(),8,8)?
+    let target = Vec.filled(256,0.0f32)
+    target[4*36+3] = 1.0
+    let depth = Vec.filled(64,0.0f32)
+    let empty = Vec.new<f32>()
+    let start = composite_visibility(t,target,true,.Squared,depth,mut empty,.Clearance { rate:1.0 })?
+    let end = composite_visibility(t,target,true,.Squared,depth,mut empty,.Clearance { rate:0.1 })?
+    assert start.gradient.len() == 2*STRIDE && start.gradient == end.gradient
+}
+
 test "splat geometry preserves RGB evidence and the original uncovered and clearance gradients" {
     let camera = pinhole()
     let .Mei { calibration:m } = camera.lens else { assert false; return }
@@ -117,4 +191,34 @@ test "splat geometry preserves RGB evidence and the original uncovered and clear
     let _ = composite_ranges(one,target,true,.Structural,depth,mut surface,true)?
     assert nearest == rgb && nearest[0] > 0.0 && nearest[2] == 1.0
     assert surface[0] < 0.0 && surface[2] == 1.0f32/512.0
+}
+
+test "splat parallel planes preserve the order of trusted and untrusted seeds" {
+    let scene = Vec.new<Gaussian>()
+    let trusted = Vec.new<bool>()
+    for i in 0..275u64 {
+        let x = (i%19).to_f64()
+        let y = (i/19).to_f64()
+        let p = spatial.geometry.v(x,y,5.0+0.25*x)
+        scene.push(seed(p,p.scale(0.01),1.0))
+        trusted.push(i%7 != 0)
+    }
+    let serial = scene.clone()
+    adapt_spacing(mut serial)
+    let expected = surfaces(mut serial,trusted)?
+    let actual = provide { std.tasks.PoolTasks } {
+        adapt_spacing_parallel(mut scene)
+        surfaces_parallel(mut scene,trusted)?
+    }
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() {
+        assert actual[i].band > 0.0 && actual[i].band == expected[i].band
+        assert actual[i].radius == expected[i].radius
+        assert actual[i].anchor.sub(expected[i].anchor).norm() == 0.0
+        assert actual[i].normal.sub(expected[i].normal).norm() == 0.0
+        assert scene[i].center.sub(serial[i].center).norm() == 0.0
+        assert scene[i].log_scale.sub(serial[i].log_scale).norm() == 0.0
+        assert scene[i].rotation.w == serial[i].rotation.w
+        assert scene[i].rotation.v.sub(serial[i].rotation.v).norm() == 0.0
+    }
 }

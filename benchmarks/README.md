@@ -475,7 +475,10 @@ masks, local paths, camera poses and point clouds.
 
 Use Python with NumPy, SciPy and Pillow for this independent fixture. Build
 `bsfm` and `bsplat` using the [workspace instructions](../README.md#build).
-Omit `--metal` to exercise CPU alone. With the five checksum-pinned
+Choose `--metal` or `--vulkan` to compare a GPU against the CPU in the
+same executable. Omit both to exercise CPU alone. For Vulkan,
+[build and select the plugin](../docs/bloodsplat.md#vulkan-on-windows-and-linux)
+first. With the five checksum-pinned
 [Fountain images](../datasets/fountain-p11.json) in `datasets/local/images`,
 append `--fountain` to include the public control. The harness reads
 local images only and does not fetch them.
@@ -491,8 +494,8 @@ model hashes with and without a resident target cache, replayed PNGs,
 parameter updates and independently scored 8-bit images. Test both the
 standard and `--detail` objectives. Require at least 1 dB pooled
 improvement, agreement with the
-floating-point report within 0.03 dB and CPU versus Metal within 0.02 dB.
-The Metal check also exercises a dense tile with 2,053 equal-depth seeds
+floating-point report within 0.03 dB and CPU versus GPU within 0.02 dB.
+The GPU check also exercises a dense tile with 2,053 equal-depth seeds
 and refusal above the tile limit. The harness interrupts its own CPU job
 after the first spilled target is read and verifies that no temporary
 targets, final model or completion record remain. It also attempts a
@@ -515,8 +518,11 @@ active count, require growth at steps 500, 600 and 700 and exact image
 and mask replay. For these longer fits require at least 1 dB improvement
 and CPU versus Metal within 0.25 dB. Check every shuffled epoch in the
 room, the two PLY counts and the smaller-cap and budget refusals. A
-separate synthetic 300,001-vertex PLY exercises the large reader on
-each backend. Its repeated vertices are only a file-format test.
+separate synthetic 1,000,001-vertex PLY exercises the large reader on
+each backend. A second model covers more than 2³² tile references
+at 500 pixels. The backend must reject the view even if the low
+32 bits would fit into a larger buffer. Both models use repeated
+vertices and supply no evidence about image quality.
 
 For performance measurements keep the same accepted revision, seed,
 landmark count, image size and split. Use a fresh output directory per
@@ -557,8 +563,19 @@ Both modes use the same acceptance thresholds. The test checks the
 reported policy, rejects surface training without geometry and rejects
 training flags on replay.
 
-Use `--backend cpu` to run without Metal. The Metal check also compares
-against CPU on the shorter fits. First, divide every camera translation,
+For the clearance comparison use `--surface --clearance`. The long
+test then fits four models with the same schedule. The detail,
+nearest-range and surface controls precede the clearance fit. In
+addition to the ordinary geometry checks, require lower translated
+depth cost than the surface control. Allow at most 0.2 percentage
+points more early opacity, 0.5 points more uncovered area or holes
+and 0.25 dB less translated PSNR. Reconcile unique supported and
+unsupported pixels with the valid count in the scheduled photographs.
+Both groups remain in the training set.
+
+Use `--backend cpu` for CPU only. With `--backend metal` or
+`--backend vulkan` the shorter fits also compare against CPU.
+First, divide every camera translation,
 lens baseline and landmark by 16. The mean absolute change in opacity
 logits after eight training steps must be below 0.0001. This catches
 using a squared depth sort key in place of lens distance.
@@ -573,9 +590,9 @@ tests the trainer after SfM initialization. Require exact mask and PNG
 replay and backend agreement within 0.25 dB. Reject empty or wrapping intervals
 and a fit without enough triangulated landmarks.
 
-For the longer pair, solve the room once. Keep identical photographs,
+For the longer comparisons, solve the room once. Keep identical photographs,
 seed selection, shuffle, masks and 3,500-step budget. Enable adaptive
-detail training on both, adding `--geometry` on only the second run.
+detail training throughout, adding `--geometry` after the first run.
 Fit one similarity from the solved camera centers to the known route.
 Never align a model to the walls. Render the two PLYs independently
 from six pinhole cameras at two positions away from the walk. All

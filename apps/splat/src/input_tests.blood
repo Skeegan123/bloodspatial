@@ -1,5 +1,42 @@
 namespace bsplat
 
+test "splat capacity includes every possible split and no unused windows" {
+    assert reachable(101,1000000,665) == 101
+    assert reachable(101,1000000,666) == 107
+    assert reachable(101,1000000,800) == 113
+    assert reachable(101,111,800) == 111
+    assert reachable(1024,4000,1000) == 1187
+    assert reachable(1,1000000,666) == 2
+    assert reachable(1000000,1000000,100000) == 1000000
+    assert reachable(94712,1000000,15000) == 1000000
+}
+
+test "splat extra decode and preview batches share the same spare memory" {
+    let n = 1048576u64
+    let (a,b,bytes) = batches(12,n,n,32,6,0)
+    assert a == 6 && b == 1 && bytes == 0
+    let (c,d,extra) = batches(12,n,n,32,6,96*n)
+    assert c == 10 && d == 2 && extra == 96*n
+    let (e,f,used) = batches(12,n,n,3,6,1200*n)
+    assert e == 12 && f == 3 && used == 192*n
+    let (g,h,same) = batches(1,n*16,n,32,1,1024*n)
+    assert g == 1 && h == 1 && same == 0
+}
+
+test "splat preview validates every channel before quantizing even outside the scoring mask" {
+    let t = Target { fractional:[0.5,1.0,0.0,1.0,0.0,0.0,0.0,0.0] }
+    let rgb: [f32;6] = [0.5,0.75,0.0,0.0,0.0,1.0]
+    let (pixels,mask,error) = preview_pixels(rgb,t,true)?
+    assert pixels == [128,191,0,255,0,0,255,255] && mask == [255,0]
+    assert error == 0.0625 && error == squared(rgb,t.fractional)?
+    for i in 0..6u64 {
+        let bad = rgb
+        bad[i] = std.f32.from_bits(0x7fc00000)
+        let result: Option<(Vec<u8>,Vec<u8>,f64)> = try preview_pixels(bad,t,false)
+        assert result.is_none()
+    }
+}
+
 test "splat fractional area and strict masks respect every overlapping source pixel" {
     let im = image.Image { w:3,h:1,pixels:[0,0,0,255,90,30,60,255,180,240,210,255] }
     let (a,n) = downsample(im,[],[255,255],2,1)
@@ -59,7 +96,7 @@ priv fn stage_rows(file: std.sys.AtomicFile, mut rows: Vec<f32>, count: u64)
     move result
 }
 
-test "splat Metal rows preserve PLY bytes and replay the validated vertices" {
+test "splat GPU rows preserve PLY bytes and replay the validated vertices" {
     let rows = Vec.new<f32>()
     let count = MODEL_BLOCK+1
     for i in 0..count {
@@ -156,9 +193,19 @@ test "splat packed target addresses survive word and mask boundaries" {
             for c in 0..3u64 { im.pixels[4*i+c] = ((i*211+c*59)%256).to_u8() }
         }
         let field = [if i%7 == 0 || i/32 == 2 { 0u8 } else { 255u8 } for i in 0..259u64]
-        let (t,count) = compact(im,[],field,37,7)
-        let (reference,v) = downsample(im,[],field,37,7)
+        let mask = if side == 1 { Vec.filled(n,255u8) } else { Vec.new<u8>() }
+        if side == 1 {
+            mask[31] = 127
+            mask[32] = 128
+            im.pixels[4*33+3] = 254
+        }
+        let (t,count) = compact(im,mask,field,37,7)
+        let (reference,v) = downsample(im,mask,field,37,7)
         assert count == v && expand(t,259) == reference
+        if side == 1 {
+            assert t.bits == 8 && (t.words[1]>>31) == 0
+            assert (t.words[3]&3) == 1
+        }
         for i in 0..259u64 {
             let sample = hint_color(t,259,i)
             if reference[4*i+3] == 0.0 { assert sample.is_none(); continue }
@@ -180,11 +227,16 @@ test "splat range hints respect invalid source bins and prefer the nearest depth
     let (packed,_) = compact(im,[],field,384,1)
     let p = Photo { slot:0,lens:1,pose,
         rays:[Ray { pixel:0,range:4.0 },Ray { pixel:0,range:3.0 },Ray { pixel:1,range:0.5 }] }
+    let support = Vec.filled(384,0.0f32)
+    for i in [0u64,1,31,32,383] { support[i] = 2.0 }
+    assert covered_samples(packed,support) == 4
+    assert covered_samples(Target { fractional:raw.clone() },support) == 4
     support_ranges(mut p.rays,Target { fractional:move raw },384,1)
     let a = ranges(p,384,1)
     assert a[0] == 3.0 && a[1] == 0.0 && a[2] == 0.0
     support_ranges(mut p.rays,packed,384,1)
     assert a == ranges(p,384,1)
+    assert covered_samples(packed,a) == 1
     finish_ranges(mut p)
     assert p.rays.is_empty() && p.range_counts.measured == 3
     assert p.range_counts.accepted == 1 && p.range_counts.samples == 1
@@ -271,6 +323,92 @@ test "splat projected coordinates stay inside half-open pixel edges after rescal
     assert range_ray(sensor,bottom,bottom.norm(),high_y,384,384).is_none()
 }
 
+test "splat cache admission and refill respect photo order across missing registrations" {
+    let o = cli.parse<Options>(["train","study","out","--steps","6","--seed","4","--offset","5","--geometry"])?
+    for mode in ["serial","pool","compressed"] {
+        let pooled = mode != "serial"
+        o.compact_cache = mode == "compressed"
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/study",0o700)?
+            std.sys.Fs.create_dir_mode("/study/masks",0o700)?
+            let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+            let poses: Vec<Option<spatial.geometry.Pose>> = [
+                .Some(pose),.None,.Some(pose),.Some(pose),.Some(pose),.Some(pose)]
+            let samples = Vec.new<spatial.storage.Photograph>()
+            let photos = Vec.new<Photo>()
+            for i in 0..12u64 {
+                let name = "$i.png"
+                let pixels = Vec.filled(4096,0u8)
+                pixels[i] = 255
+                let png = spatial.storage.mask_png(64,64,pixels)
+                let hash = spatial.storage.digest(png)
+                std.sys.Fs.write(std.path.join("/study",name),std.bytes.Bytes.into_vec(move png))?
+                let mask: Option<str> = if i == 4 || i == 5 {
+                    let field = Vec.filled(4096,0u8)
+                    if i == 5 { field[5] = 255 }
+                    let bytes = spatial.storage.mask_png(64,64,field)
+                    let key = spatial.storage.digest(bytes)
+                    std.sys.Fs.write("/study/masks/$key.png",std.bytes.Bytes.into_vec(move bytes))?
+                    .Some(move key)
+                } else { .None }
+                samples.push(spatial.storage.Photograph { slot:i/2,lens:i%2,id:"$i",name,hash,mask })
+                // The unregistered pair straddles a three-photo decode boundary.
+                if i/2 != 1 {
+                    let nearest: Vec<Measurement> = [Measurement { pixel:5,range:1.0 },Measurement { pixel:6,range:2.0 }]
+                    photos.push(Photo { slot:i/2,lens:i%2,pose,nearest })
+                }
+            }
+            let cameras = [spatial.camera.Sensor { width:64,height:64,sensor_from_rig:pose,
+                lens:.Mei { calibration:spatial.camera.Mei {
+                    fx:64.0,fy:64.0,cx:32.0,cy:32.0,xi:0.0,max_angle:1.2,d:[0.0;13] } }
+            } for _ in 0..2u64]
+            // Each target has 256 header words, packed RGB and a trailing word.
+            let full = 4u64*(256+3072+1)
+            // Grayscale changes need only one pair and one word per 32 flags.
+            let entry = if o.compact_cache { 4u64*(128+128+1024+1)+2 } else { full }
+            let cache_limit = 2*entry+4*(256+1+1)
+            let data = Dataset { cameras,photos,width:64,height:64,train:[0,1,2,3,4,5,6,7],eval:[8,9],schedule:[],
+                estimate:0,export_bytes:0,batch:3,preview_batch:1,capacity:1,cache_limit,may_spill:true }
+            let cache = open_cache("/study",true)?
+            defer close_cache(move cache)
+            if pooled {
+                provide { std.tasks.PoolTasks } { prepare(mut data,cache,samples,"/study","/study",poses,o)? }
+            } else {
+                provide { std.tasks.Tasks.Deterministic } { prepare(mut data,cache,samples,"/study","/study",poses,o)? }
+            }
+            // The empty lens drops out. Photo 1 refills its place after the first pass.
+            assert data.schedule == [3u64,7,4,0,5,1]
+            assert data.photos[2].valid == 0 && data.photos[2].stored.is_none()
+            assert data.photos[3].valid == 1 && data.photos[3].nearest.len() == 1
+            assert data.photos[6].target.words.is_empty() && data.photos[6].stored.is_none()
+            assert data.cache_bytes == cache_limit && data.spill_bytes == 5*full
+            assert data.photos[3].stored.is_none() && data.photos[3].target.words.cap() <= 258+1024
+            assert data.compressed_targets == (if o.compact_cache { 2u64 } else { 0u64 })
+            for j in [0u64,4] {
+                if o.compact_cache {
+                    assert data.photos[j].stored.is_some() && data.photos[j].target.words.is_empty()
+                    let .Ok(next) = ahead(cache,data.photos[j],64,64,true,true) else { assert false; return }
+                    let .Some(t) = next.block else { assert false; return }
+                    restore(cache,mut data.photos[j])?
+                    assert data.photos[j].target.words == t.words
+                } else { assert data.photos[j].stored.is_none() }
+            }
+            let at = 0u64
+            for j in [5u64,7,8,9,1] {
+                let .Some(.Disk { block }) = data.photos[j].stored else { assert false; return }
+                assert block.at == at && block.bytes == full
+                restore(cache,mut data.photos[j])?
+                at += full
+            }
+            for j in [0u64,1,3,4,5,7,8,9] {
+                let p = data.photos[j]
+                let .Some(rgb) = hint_color(p.target,4096,2*p.slot+p.lens) else { assert false; return }
+                assert rgb[0] == 1.0
+            }
+        }
+    }
+}
+
 test "splat prefetch pairs identical range grids with resident and spilled targets" {
     provide { std.sys.MemFs } {
         let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
@@ -286,14 +424,17 @@ test "splat prefetch pairs identical range grids with resident and spilled targe
         let reader = std.sys.Fs.open("/target",.ReadNonBlockNoFollow)?
         let cache = std.sync.Mutex.new(CacheFiles { writer:.None,reader:.Some(move reader) })
         defer close_cache(move cache)
-        let .Ok(local) = ahead(cache,p,3,1,true) else { assert false; return }
-        assert local.block.is_none() && local.grid == [0.0f32,2.0,0.0]
-        p.stored = .Some(Stored { at:0,bytes:48,checksum:move checksum })
+        let .Ok(local) = ahead(cache,p,3,1,true,true) else { assert false; return }
+        assert local.block.is_none() && local.grid == [0.0f32,2.0,0.0] && local.covered == .Some(1)
+        p.stored = .Some(.Disk { block:Stored { at:0,bytes:48,checksum:move checksum } })
         release(mut p)
-        let .Ok(next) = ahead(cache,p,3,1,true) else { assert false; return }
+        let .Ok(next) = ahead(cache,p,3,1,true,true) else { assert false; return }
+        assert next.covered == local.covered
+        let .Ok(later) = ahead(cache,p,3,1,true) else { assert false; return }
+        assert later.covered.is_none()
         let .Some(block) = next.block else { assert false; return }
         assert next.grid == local.grid && block.fractional == pixels && p.target.fractional.is_empty()
-        p.stored = .Some(Stored { at:0,bytes:48,checksum:"wrong" })
+        p.stored = .Some(.Disk { block:Stored { at:0,bytes:48,checksum:"wrong" } })
         assert ahead(cache,p,3,1,true).is_err()
     }
 }
@@ -304,7 +445,18 @@ test "splat surface training requires explicit geometry and never applies to rep
     assert ordinary.geometry && !ordinary.surface
     let guarded = cli.parse<Options>(["train","study","out","--surface","--geometry"])?
     validate(guarded)?
-    assert guarded.surface
+    assert guarded.surface && !guarded.clearance
+    let clear = cli.parse<Options>(["train","study","out","--geometry","--surface","--clearance"])?
+    validate(clear)?
+    assert clear.clearance
+    let unsupervised = cli.parse<Options>(["train","study","out","--geometry","--clearance"])?
+    let unsupported: Option<()> = try validate(unsupervised)
+    assert unsupported.is_none()
+    let alone = cli.parse<Options>(["train","study","out","--clearance"])?
+    let no_surface: Option<()> = try validate(alone)
+    let apply = cli.parse<Options>(["render","study","out","--model","x.ply","--geometry","--surface","--clearance"])?
+    let replay: Option<()> = try validate(apply)
+    assert no_surface.is_none() && replay.is_none()
     let bare = cli.parse<Options>(["train","study","out","--surface"])?
     let missing: Option<()> = try validate(bare)
     let render = cli.parse<Options>(["render","study","out","--model","x.ply","--geometry","--surface"])?
@@ -315,18 +467,30 @@ test "splat surface training requires explicit geometry and never applies to rep
 test "splat run reports the actual visibility policy and measured and missing ray costs" {
     let density = Density { rounds:[Round { step:500,before:5,eligible:1,weak:0,split:1,
         recycled:0,active:6,disputed:0,disputed_recycled:0 }] }
-    for surface in [false,true] {
+    let policies: [spatial.splat.Visibility;3] = [.Nearest,.Surface,.Clearance { rate:1.0 }]
+    for policy in policies {
+        let surface = !(policy is .Nearest)
+        let clearance = policy is .Clearance { .. }
         let w = std.json.Writer.new()
         w.begin_object()
-        write_geometry(mut w,surface,1024,512,density)
+        write_geometry(mut w,policy,1024,512,density)
         w.end_object()
         let json = w.finish()
         let row = std.json.Cursor.new(json)
         assert row.field("surface")?.as_bool()? == surface
-        assert row.field("geometry_policy")?.as_str()? == (if surface { "surface_v1" } else { "nearest_v1" })
+        let expected = if clearance { "clearance_v1" } else if surface { "surface_v1" } else { "nearest_v1" }
+        assert row.field("geometry_policy")?.as_str()? == expected
         assert row.field("range_radius")?.as_u64()? == (if surface { 5u64 } else { 2u64 })
-        assert row.field("uncovered_weight")?.as_f64()? == (if surface { 0.24f64 } else { 0.12f64 })
-        assert row.field("measured_uncovered_weight")?.as_f64()? == (if surface { 0.36f64 } else { 0.12f64 })
+        if clearance {
+            assert row.field("clearance")?.as_bool()?
+            assert row.field("uncovered_weight")?.as_f64()? == 0.36
+            assert row.field("measured_uncovered_weight")?.as_f64()? == 0.48
+            assert row.field("layer_violation_weight")?.as_f64()? == 0.35
+            assert row.field("max_layer_spread_weight")?.as_f64()? == 0.40
+        } else {
+            assert row.field("uncovered_weight")?.as_f64()? == (if surface { 0.24f64 } else { 0.12f64 })
+            assert row.field("measured_uncovered_weight")?.as_f64()? == (if surface { 0.36f64 } else { 0.12f64 })
+        }
         assert row.field("behind_surface_weight")?.as_f64()? == (if surface { 0.12f64 } else { 0.0f64 })
         assert row.field("split_violation_weight")?.as_f64()? == (if surface { 0.5f64 } else { 0.0f64 })
     }
@@ -361,6 +525,8 @@ test "splat nearest squares mask their centres and take the closest overlapping 
         let grid = ranges(p,384,3)
         assert grid[i-2] == 0.0 && grid[i-1] == 4.0 && grid[i] == 2.0 && grid[i+1] == 2.0
         assert grid[i+2] == 2.0 && grid[i+3] == 0.0 && grid[i-384] == 2.0 && grid[i+384] == 2.0
+        // A 4 x 3 union, excluding the one masked pixel inside it.
+        assert covered_samples(t,grid) == 11
         finish_ranges(mut p)
         assert p.nearest.is_empty() && p.range_counts.measured == 4 && p.range_counts.accepted == 3
         assert p.range_counts.samples == 27

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "device.h"
 
 #define BSPLAT_SHADER(...) @#__VA_ARGS__
 static NSString *const source = @"#include <metal_stdlib>\n"
@@ -14,22 +15,22 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> kernels[6];
 static id<MTLBuffer> buffers[17];
-static uint32_t limit, maxActive, seedCount;
-static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots; } shape;
+static uint32_t maxActive, seedCount;
+static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit; } shape;
 static bool training;
 static uint32_t stagedRows, reloadedRows;
 
-int bsplat_probe(uint32_t surface) {
+int bsplat_probe(uint32_t requested, uint32_t surface) {
     // A failed session must not expose the last policy or its model.
     queue=nil;
     memset(&shape,0,sizeof(shape));
-    limit=maxActive=seedCount=0;
+    maxActive=seedCount=0;
     training=false;
     stagedRows=reloadedRows=0;
     for (unsigned i=0;i<17;i++) buffers[i]=nil;
     for (unsigned k=0;k<6;k++) kernels[k]=nil;
     device=nil;
-    if (surface>1) return 0;
+    if (requested>1 || surface>2) return 0;
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;
@@ -67,18 +68,18 @@ static bool fitImage(unsigned i, size_t bytes) {
 }
 
 int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_t cap, const float *model, size_t n) {
-    if (!queue || !w || !h || w>1024 || h>1024 || !model || !n || n%16 || cap>1000000 || n>16*cap) return 0;
+    if (!queue || !w || !h || w>1024 || h>1024 || !model || !n || n%16 || cap>BSPLAT_MAX_SPLATS || n>16*cap) return 0;
     @autoreleasepool {
         shape.w=w; shape.h=h; shape.n=(uint32_t)n/16;
-        if (!maxRefs || maxRefs>16000000 || mode>3) return 0;
-        limit=maxRefs;
+        if (!maxRefs || maxRefs>BSPLAT_MAX_REFERENCES || mode>3) return 0;
+        shape.limit=maxRefs;
         training=mode!=0;
         shape.robust=mode>1 ? mode-1 : 0;
         maxActive=training ? cap : shape.n;
         shape.collect=maxActive>shape.n;
         shape.geometry=0;
         unsigned tiles=((w+7)/8)*((h+7)/8);
-        shape.capacity=MIN(limit,MAX(shape.capacity,MAX(1024,4*shape.n)));
+        shape.capacity=MIN(shape.limit,MAX(shape.capacity,MAX(1024,4*shape.n)));
         shape.slots=MIN(shape.capacity,MAX(shape.slots,MAX(1024u,2*shape.n)));
         if (!reserve(0,64*maxActive) || !reserve(1,48*maxActive) || !reserve(2,4*tiles) || !reserve(3,4*(tiles+1)) ||
             !reserve(16,training ? 24*maxActive : 24) || !reserve(6,training ? 128*maxActive : 4) || !reserve(7,w*h*16) ||
@@ -130,7 +131,7 @@ int bsplat_model_block(uint32_t first,uint32_t upload,float *rows,size_t n) {
     memcpy(model+16*first,rows,n*4);
     reloadedRows+=(uint32_t)n/16;
     if (reloadedRows<stagedRows) return 1;
-    return bsplat_load(shape.w,shape.h,0,limit,stagedRows,model,16*stagedRows);
+    return bsplat_load(shape.w,shape.h,0,shape.limit,stagedRows,model,16*stagedRows);
 }
 
 int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
@@ -199,9 +200,10 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
             return 0;
         }
         const uint32_t *result=buffers[9].contents;
+        if (result[2]&8) return -2;
         if (result[2]==2 || result[2]==4) {
             bool refs=result[2]==2;
-            unsigned need=refs ? result[0] : result[3], ceiling=refs ? limit : shape.capacity;
+            unsigned need=refs ? result[0] : result[3], ceiling=refs ? shape.limit : shape.capacity;
             uint32_t *capacity=refs ? &shape.capacity : &shape.slots;
             if (need<=*capacity || need>ceiling) return refs ? -2 : -1;
             *capacity=MIN(ceiling,need+MAX(1024u,need/8));

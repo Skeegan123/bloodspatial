@@ -13,7 +13,7 @@ struct Ellipse {
     uint first;
 };
 struct Jacobian { packed_float3 du, dv; };
-struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots; };
+struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit; };
 struct Stats { atomic_uint refs, changed, error, rendered; };
 struct Gradient { packed_float3 xyA, bcOpacity, color; };
 
@@ -91,7 +91,7 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     float a=dot(x,x)+0.3f, b=dot(x,y), d=dot(y,y)+0.3f;
     float det=a*d-b*b;
     if (!(det>0 && isfinite(det))) {
-        atomic_store_explicit(&stats.error,1,memory_order_relaxed);
+        atomic_fetch_or_explicit(&stats.error,1u,memory_order_relaxed);
         return;
     }
     float2 span=3*sqrt(float2(a,d));
@@ -102,11 +102,18 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     // at least one tile, so only its first lane has an empty prefix.
     uint offset=simd_prefix_exclusive_sum(n), count=simd_sum(n), base=0;
     if (!offset) base=atomic_fetch_add_explicit(&stats.refs,count,memory_order_relaxed);
-    uint first=simd_sum(base)+offset;
-    if (first>s.capacity || n>s.capacity-first) {
-        atomic_store_explicit(&stats.error,2,memory_order_relaxed);
+    base=simd_sum(base);
+    // Latch a hard overflow before adding the lane offset. Even if the
+    // total later wraps, no retry can use the wrapped reference count.
+    if (base>s.limit || count>s.limit-base) {
+        atomic_fetch_or_explicit(&stats.error,8u,memory_order_relaxed);
         return;
     }
+    if (base>s.capacity || count>s.capacity-base) {
+        atomic_fetch_or_explicit(&stats.error,2u,memory_order_relaxed);
+        return;
+    }
+    uint first=base+offset;
     Ellipse q;
     q.centerAB=float4(uv,d/det,-b/det);
     q.colorC=float4(g.color.xyz,a/det);

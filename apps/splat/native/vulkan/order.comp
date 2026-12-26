@@ -1,0 +1,84 @@
+#version 450
+#define MERGE_TILES
+#include "scene.glsl"
+layout(local_size_x=128) in;
+shared uvec2 keys[1024];
+
+bool later(uvec2 a, uvec2 b) { return a.x>b.x || (a.x==b.x && a.y>b.y); }
+uvec2 loadKey(uint i) { return uvec2(refs[i].key,refs[i].id); }
+void saveKey(uint i, uvec2 a) { refs[i]=Reference(a.x,a.y); }
+
+// Merge two ascending runs by mirroring the first compare. The final five
+// distances fit in registers. Padded lanes participate with infinite keys.
+uvec2 mergeLanes(uvec2 a, uint span) {
+    for (uint d=min(16u,span/2);d>0;d/=2) {
+        uvec2 b=subgroupShuffleXor(a,d==span/2 ? span-1 : d);
+        if (later(a,b)==((gl_SubgroupInvocationID&d)==0)) a=b;
+    }
+    return a;
+}
+
+[[maximally_reconverges]] void main() {
+    if (stats.error!=0) return;
+    uint tile=gl_WorkGroupID.x, lane=gl_SubgroupID*32+gl_SubgroupInvocationID;
+    uint first=tiles[tile].first, n=tiles[tile].cursor-first;
+    uint total=tiles[tile+1].first-first;
+    // After sorting the old keys mark written gradients in Gaussian slot
+    // order. Zero also the unsorted space left by culling.
+    for (uint i=lane+(n<2 ? 0 : n);i<total;i+=128) refs[first+i].key=0;
+    if (n<2) return;
+    for (uint start=0;start<n;start+=1024) {
+        uint m=min(1024u,n-start), padded=(m+31)&~31u;
+        for (uint j=lane;j<padded;j+=128) {
+            uvec2 a=j<m ? loadKey(first+start+j) : uvec2(~0u);
+            for (uint span=2;span<=32;span*=2) a=mergeLanes(a,span);
+            keys[j]=a;
+        }
+        barrier();
+        for (uint span=64;span/2<m;span*=2) {
+            for (uint d=span/2;d>=32;d/=2) {
+                for (uint j=lane;j<(m+d)/2;j+=128) {
+                    uint i=j+(j&~(d-1)), k=i^(d==span/2 ? span-1 : d);
+                    if (k<m) {
+                        uvec2 a=keys[i], b=keys[k];
+                        if (later(a,b)) { keys[i]=b; keys[k]=a; }
+                    }
+                }
+                barrier();
+            }
+            for (uint j=lane;j<padded;j+=128) keys[j]=mergeLanes(keys[j],span);
+            barrier();
+        }
+        for (uint j=lane;j<m;j+=128) {
+            uvec2 a=keys[j];
+            if (n<=1024) a.x=0;
+            saveKey(first+start+j,a);
+        }
+        barrier();
+    }
+    if (n<=1024) return;
+    // Continue dense tiles in their own slice. No fixed per-tile truncation.
+    memoryBarrierBuffer();
+    barrier();
+    for (uint span=2048;span/2<n;span*=2) {
+        for (uint d=span/2;d>=32;d/=2) {
+            for (uint j=lane;j<(n+d)/2;j+=128) {
+                uint i=j+(j&~(d-1)), k=i^(d==span/2 ? span-1 : d);
+                if (k<n) {
+                    uvec2 a=loadKey(first+i), b=loadKey(first+k);
+                    if (later(a,b)) { saveKey(first+i,b); saveKey(first+k,a); }
+                }
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        for (uint j=lane;j<((n+31)&~31u);j+=128) {
+            uvec2 a=j<n ? loadKey(first+j) : uvec2(~0u);
+            a=mergeLanes(a,span);
+            if (span>=n) a.x=0;
+            if (j<n) saveKey(first+j,a);
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

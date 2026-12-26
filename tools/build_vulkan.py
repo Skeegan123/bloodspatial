@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional Vulkan 1.1 matcher without modifying the Blood workspace."""
+"""Build the optional Vulkan matcher or BloodSplat compute plugin."""
 import argparse
 import os
 from pathlib import Path
@@ -10,7 +10,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "apps" / "cli" / "native" / "vulkan"
 SUFFIX = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
 
 
@@ -20,8 +19,13 @@ def main():
     parser.add_argument("--include", type=Path, help="Directory containing vulkan/vulkan.h")
     parser.add_argument("--lib", type=Path, help="Directory containing the Vulkan loader")
     parser.add_argument("--glslc", type=Path)
-    parser.add_argument("--output", type=Path, default=ROOT / "bin" / ("bsfm-vulkan" + SUFFIX))
+    parser.add_argument("--splat", action="store_true", help="Build the BloodSplat trainer instead of the matcher")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    app, binary, cpp, kernels = (
+        ("splat", "bsplat", "trainer.cpp", ("project", "scan", "scatter", "order", "tiles", "optimize", "edit"))
+        if args.splat else ("cli", "bsfm", "matcher.cpp", ("search", "finish")))
+    source = ROOT / "apps" / app / "native" / "vulkan"
     windows = sys.platform == "win32"
     if args.sdk:
         args.include = args.include or args.sdk / ("Include" if windows else "include")
@@ -31,14 +35,14 @@ def main():
     glslc = args.glslc or shutil.which("glslc")
     if not glslc or not shutil.which(glslc) or not shutil.which(compiler):
         parser.error("Install a Vulkan SDK with glslc and a C++17 compiler, or supply their paths.")
-    out = args.output.resolve()
+    out = (args.output or ROOT / "bin" / (binary + "-vulkan" + SUFFIX)).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bsfm-vk-", dir=out.parent) as name:
         tmp = Path(name)
         with (tmp / "shaders.h").open("w", encoding="ascii") as header:
-            for kernel in ("search", "finish"):
+            for kernel in kernels:
                 code = tmp / (kernel + ".spv")
-                subprocess.run([glslc, "--target-env=vulkan1.1", "-O", SOURCE / (kernel + ".comp"),
+                subprocess.run([glslc, "--target-env=vulkan1.1", "-O", source / (kernel + ".comp"),
                                 "-o", code], check=True)
                 words = struct.iter_unpack("<I", code.read_bytes())
                 print(f"static const uint32_t {kernel}Code[] = {{", file=header)
@@ -50,7 +54,7 @@ def main():
             cmd = [compiler, "/nologo", "/std:c++17", "/O2", "/EHsc", "/LD", f"/I{tmp}"]
             if args.include:
                 cmd.append(f"/I{args.include.resolve()}")
-            cmd += [SOURCE / "matcher.cpp", f"/Fe:{target}", "/link", "vulkan-1.lib"]
+            cmd += [source / cpp, f"/Fe:{target}", "/link", "vulkan-1.lib"]
             if args.lib:
                 cmd.append(f"/LIBPATH:{args.lib.resolve()}")
         else:
@@ -60,10 +64,10 @@ def main():
                 cmd.append(f"-I{args.include.resolve()}")
             if args.lib:
                 cmd += [f"-L{args.lib.resolve()}", f"-Wl,-rpath,{args.lib.resolve()}"]
-            cmd += [SOURCE / "matcher.cpp", "-lvulkan", "-o", target]
+            cmd += [source / cpp, "-lvulkan", "-o", target]
         subprocess.run(cmd, cwd=tmp, check=True)
         os.replace(target, out)
-    print(f"Set BSFM_VULKAN_LIBRARY to {out} and use --backend vulkan.")
+    print(f"Set {binary.upper()}_VULKAN_LIBRARY to {out} and use --backend vulkan.")
 
 
 if __name__ == "__main__":
