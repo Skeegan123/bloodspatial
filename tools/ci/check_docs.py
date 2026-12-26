@@ -7,6 +7,13 @@ import subprocess
 from urllib.parse import unquote, urlsplit
 
 
+# Match plain destinations and paths with spaces in angle brackets.
+# Both forms can be followed by a link title.
+LINK = re.compile(
+    r"""\]\(\s*(?:<([^<>]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"""
+)
+
+
 @lru_cache(maxsize=None)
 def prose(path):
     # Omit fenced examples without changing line numbers.
@@ -50,7 +57,8 @@ def main():
     for filename in files.split("\0")[:-1]:
         source = root / filename
         for number, line in enumerate(prose(source), 1):
-            for link in re.findall(r"\]\(([^\s)]+)\)", line):
+            for bracketed, plain in LINK.findall(line):
+                link = bracketed or plain
                 url = urlsplit(link)
                 if url.netloc or url.scheme:
                     continue

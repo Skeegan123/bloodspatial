@@ -35,12 +35,13 @@ python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
 sh tools/ci/verify.sh
 ```
 
-[Checks](.github/workflows/checks.yml) checks public paths and local Markdown
-links on pull requests to `main` and on `main`. For a Markdown-only change
-run `python3 tools/ci/check_docs.py`. All other changes also run the full
-verification command above. It builds in a temporary folder, leaving
-`bin/bsfm` untouched, and uses Python for independent measurements. The room and video are generated locally. No private
-capture, EPFL download or GPU is required.
+[CI](.github/workflows/checks.yml) checks public paths and local Markdown
+links on pull requests and merges to `main`. For a Markdown-only PR, run
+`python3 tools/ci/check_docs.py`. All other PRs and every merge to `main`
+run the full verification command above. It builds in a temporary folder,
+leaves `bin/bsfm` untouched and uses Python for independent measurements.
+The tests generate a room and a video locally. No private capture, EPFL
+download or GPU is required.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry
