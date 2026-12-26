@@ -16,9 +16,11 @@ concurrency:
 
 jobs:
   verify:
-    name: macOS arm64
-    runs-on: macos-15
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      apple: ${{ steps.platform.outputs.apple }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,6 +30,24 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: sh tools/ci/check-public-files.sh "$BASE"
+      - name: Check for changes to Apple builds
+        id: platform
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Manual runs and unavailable bases always check both platforms.
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD -- \
+              .github/workflows tools/ci workspace.blood package.lock '*/package.blood' \
+              apps/studio apps/cli/native apps/splat/native \
+              apps/cli/src/{backend,people,prepare_cache,walk_command}.blood apps/splat/src/backend.blood)
+            if [[ -z "$changed" ]]; then exit 0; fi
+          fi
+          echo 'apple=true' >> "$GITHUB_OUTPUT"
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libopenblas-dev time
       - name: Install pinned Blood and standard library
         run: |
           sh tools/ci/install-blood.sh "$RUNNER_TEMP/blood"
@@ -43,3 +63,33 @@ jobs:
           echo "$RUNNER_TEMP/video" >> "$GITHUB_PATH"
       - name: Check, test, build and reconstruct
         run: sh tools/ci/verify.sh
+
+  apple:
+    # This is main's required check. A skipped dependency would otherwise
+    # satisfy branch protection even if the Linux verification failed.
+    name: macOS arm64
+    needs: verify
+    if: always() && (needs.verify.result != 'success' || needs.verify.outputs.apple == 'true')
+    runs-on: ${{ needs.verify.result == 'success' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - name: Propagate failed or cancelled Linux verification
+        if: needs.verify.result != 'success'
+        run: |
+          echo '::error::Linux verification did not pass.'
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Apple adapters and Studio
+        run: |
+          sh tools/ci/install-blood.sh "$RUNNER_TEMP/blood"
+          export PATH="$RUNNER_TEMP/blood:$PATH"
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood --frozen pkg fetch
+          blood check
+          for app in bsfm bsplat studio; do
+            blood --frozen build "${app}.main" -o "$RUNNER_TEMP/$app"
+          done
+          "$RUNNER_TEMP/bsfm" --devices

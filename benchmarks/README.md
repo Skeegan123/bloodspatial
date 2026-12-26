@@ -163,7 +163,8 @@ writes the pair and support map as JSON, or as an offline page with `--html FILE
 
 ## Run
 
-Use Python 3.10+ on Linux or macOS with NumPy and Pillow. The walk comparisons and
+Use Python 3.10+ on Linux or macOS with NumPy and Pillow. On Linux, install GNU
+time at `/usr/bin/time` (`sudo apt-get install time` on Ubuntu). The walk comparisons and
 `room.py` also need SciPy. Comparing either
 external engine also needs SciPy and pycolmap to fit cameras and read the
 exported models. Tested on macOS with Python 3.13, NumPy 2.3.3, Pillow 11.3,
@@ -423,8 +424,12 @@ with `--label` when comparing prebuilt binaries.
   Keep unrelated workloads idle and use multiple rounds for performance claims.
 - `wall_seconds` sums wall time from launch through exit of each solver stage.
   `cpu_seconds` sums user and system time. `peak_rss_bytes` is the largest
-  per-stage process RSS from `wait4`, converted from KiB on Linux. This omits
-  separate GPU allocations. `binary_bytes` measures only the executable.
+  per-stage process RSS. macOS uses `wait4` directly. Linux launches each stage
+  through GNU time so the scorer's resident pages at fork cannot inflate the
+  solver peak. Wall and CPU times include the wrapper. Earlier Linux runs can
+  overstate RSS, especially when comparing external engines. `compare.py`
+  rejects summaries with different RSS methods. Measurements omit separate
+  GPU allocations. `binary_bytes` measures only the executable.
   Shared libraries, application bundles, model weights and distribution sizes
   need separate accounting. Blood now reports verification and mapping
   separately. Phase 5 folded verification into `map_ms`.

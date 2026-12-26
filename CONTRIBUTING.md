@@ -25,21 +25,30 @@ photographs from a project or HTML export.
 
 ## Run the checks
 
-For Apple silicon macOS, install the Xcode Command Line Tools, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
-Python 3.13 and FFmpeg with libx264. Run these commands from the repository root.
+Follow the [build instructions](docs/workflows.md#build) for x86-64 Linux or Apple
+silicon macOS. Install Python 3.13 and FFmpeg with libx264 for the independent
+tests. On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
+memory measurements. Run these commands from the repository root.
 
 ```sh
-python3 -m venv .venv
+python3.13 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
 sh tools/ci/verify.sh
 ```
 
-[Checks](.github/workflows/checks.yml) runs the same command on pull requests
-to `main` and on `main`. It builds the CLI in a temporary folder, leaving
+[Checks](.github/workflows/checks.yml) runs the same command on Ubuntu for
+pull requests and pushes to `main`. It builds the CLI in a temporary folder, leaving
 `bin/bsfm` untouched, and uses Python for
 independent measurements. The room and video are generated locally. No private
 capture, EPFL download or GPU is required.
+
+Changes to Studio, native adapters, platform-specific Blood bindings, package
+manifests, the lockfile or CI also build `bsfm`, `bsplat` and `studio` on Apple
+silicon and run `bsfm --devices`. Dispatch the workflow manually to run both
+jobs on any branch. The device probe does not require an available GPU.
+The required `macOS arm64` check also reports Linux failures from an Ubuntu
+runner so a skipped Apple build cannot hide a failed verification.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry

@@ -55,6 +55,8 @@ def stage_times(row):
 def compatible(a, b):
     if not a["complete"] or not b["complete"]:
         raise ValueError("Incomplete comparison")
+    if a.get("rss_method", "wait4") != b.get("rss_method", "wait4"):
+        raise ValueError("Different RSS measurement methods. Rerun both variants with the same harness.")
     for field in ("schema", "fixture_sha256", "effective_spec_sha256", "protocol", "window", "start",
                   "frames", "masked", "threads", "truth_sha256", "archive_sha256", "pose_evidence",
                   "evaluated_rows_sha256"):

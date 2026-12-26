@@ -31,7 +31,8 @@ the download, build, scoring, viewer and Gaussian training. The CLI extracted fr
 macOS archive had SHA-256 prefix `ab22c60079ff`. Builds can vary in size and hash.
 
 After building the [CLI](README.md#build) and fetching the photos, install
-NumPy for scoring. Choose a new output directory for each trial.
+NumPy for scoring. Choose a new output directory for each trial. On Linux
+install GNU time and replace `/usr/bin/time -l` with `/usr/bin/time -v`.
 
 ```sh
 out=$(mktemp -d)

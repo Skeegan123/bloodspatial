@@ -21,6 +21,8 @@ import subprocess
 import sys
 import time
 
+from process_stats import rss_command
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -186,16 +188,16 @@ def interrupted(*_):
 
 
 def stage(name, argv, dest, env, deadline):
-    """Use the specific child's wait4 result, never a cumulative children high-water mark."""
+    """Measure one command in its own process group, including startup."""
     from engines import write_json
 
     argv = list(map(str, argv))
     log = dest / (name+".log")
-    with log.open("xb") as stream:
+    with log.open("xb") as stream, rss_command(argv) as (cmd, peak):
         start = time.monotonic()
         if start >= deadline:
             deadline_expired()
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, env=env,
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, env=env,
                                 start_new_session=True)
         try:
             signal.setitimer(signal.ITIMER_REAL, max(1e-6, deadline-time.monotonic()))
@@ -212,9 +214,10 @@ def stage(name, argv, dest, env, deadline):
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
         elapsed = time.monotonic()-start
+        rss = peak(stats)
     record = dict(stage=name, argv=argv, exit_code=proc.returncode, wall_seconds=elapsed,
                   user_seconds=stats.ru_utime, system_seconds=stats.ru_stime,
-                  peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+                  peak_rss_bytes=rss)
     write_json(dest / (name+".json"), record)
     if proc.returncode:
         raise RuntimeError(f"{name} exited {proc.returncode}, see {log}")
@@ -293,6 +296,7 @@ def run(args):
                     truth_sha256=digest(args.truth) if truth else None,
                     cache="new output and feature state per trial, OS and driver caches uncontrolled",
                     scope="solver processes from prepared lens PNGs through sparse output, excluding scoring",
+                    rss_method="gnu-time" if sys.platform == "linux" else "wait4",
                     rss="largest solver stage process RSS in bytes, excludes separate GPU allocations",
                     binary_size="executable only, excludes dependencies, app resources and weights")
     write_json(args.output / "manifest.json", settings)

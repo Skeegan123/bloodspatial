@@ -20,6 +20,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/bloodspatial-ci.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 BLOOD_THREADS=$(python3 -c 'import os; print(min(4, os.cpu_count() or 1))')
 export BLOOD_THREADS
+# Let Blood schedule parallel work without a second pool for each BLAS call.
+export OPENBLAS_NUM_THREADS=1
 echo "Testing with up to $BLOOD_THREADS CPU threads"
 
 cp package.lock "$work/package.lock"
