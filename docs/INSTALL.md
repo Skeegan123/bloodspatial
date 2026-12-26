@@ -16,16 +16,26 @@ Run these commands in the download directory. Replace the tag with the
 version you selected. Extract into a fresh directory.
 
 ```sh
-tag=v0.1.0-alpha
-name="bloodspatial-$tag-macos-arm64"
-shasum -a 256 -c "$name.tar.gz.sha256" &&
-  mkdir "$name-install" &&
+(
+  set -eu
+  tag=v0.1.0-alpha
+  name="bloodspatial-$tag-macos-arm64"
+  actual=$(shasum -a 256 "$name.tar.gz")
+  expected=$(cat "$name.tar.gz.sha256")
+  if [ "$actual" != "$expected" ]; then
+    echo 'Archive name or checksum mismatch.' >&2
+    exit 1
+  fi
+  mkdir "$name-install"
   tar -xzf "$name.tar.gz" -C "$name-install"
-cd "$name-install/$name"
-bin/bsfm --help
+  cd "$name-install/$name"
+  bin/bsfm --help
+)
 ```
 
 ## Choose a tool
+
+Run the commands below from the extracted folder containing `bin/`.
 
 - `bin/bsfm` estimates camera poses and reconstructs a sparse point cloud.
   Use `bin/bsfm walk --help` for 360° video. Video decoding needs FFmpeg on PATH.
@@ -36,7 +46,7 @@ bin/bsfm --help
 - `bin/bsplat` trains or renders a Gaussian scene from a solved rig project.
   Metal acceleration requires compatible hardware.
 
-See [workflows](https://github.com/Skeegan123/bloodspatial/blob/main/docs/workflows.md)
+See [workflows](https://github.com/Skeegan123/bloodspatial#readme)
 for inputs, flags and examples. The downloadable package contains executables,
 licenses and build information. Example photos are downloaded separately.
 Keep projects and captures outside the unpacked folder.
