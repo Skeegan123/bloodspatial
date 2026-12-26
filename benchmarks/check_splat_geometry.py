@@ -308,6 +308,7 @@ def check_block(args, project):
     split = ['--holdout', '24', '--offset', '8', '--holdout-width', '6']
     changed = variant(args, 'changed')
     results = []
+    coverage = set()
     for backend in backends(args.backend if args.backend != 'cpu' else None):
         dest = args.output/f'block-{backend}'
         run(*pair, dest, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
@@ -316,6 +317,8 @@ def check_block(args, project):
         assert report['backend'] == backend
         assert report['holdout_width'] == 6 and report['eval_views'] == 12
         check_policy(report, geometry_options(args))
+        assert report['temporary_target_bytes'] > 0
+        coverage.add((report['supported_scheduled_pixels'], report['unsupported_scheduled_pixels']))
         assert report['measured_rays'] > 0
         assert report['supported_seeds'] > 0 and report['planar_seeds'] > 0
         assert all(row['slot'] not in range(8, 14) for row in report['training'])
@@ -346,6 +349,8 @@ def check_block(args, project):
             assert snapshot(dest/folder) == snapshot(replay/folder)
         results.append(report['final']['psnr_db'])
         print(backend, 'six-position withheld block dB', round(results[-1], 4))
+    # Compare synchronous CPU counts to the device's prefetched targets.
+    assert len(coverage) == 1
     assert max(results) - min(results) < .25
 
 
@@ -381,6 +386,10 @@ def check(args):
             assert not report.get('geometry') and not report.get('surface')
         schedules.append([(s['slot'], s['lens']) for s in report['training']])
         assert report['active'] > report['initial_active']
+        if name == 'geometry' and args.backend == 'vulkan':
+            # Keep this fit large enough to exercise a soft overflow and retry.
+            initial = max(65536, 2 * report['initial_active'])
+            assert max(s['references'] for s in report['training']) > initial
         print(name, 'held-out capture dB', round(report['final']['psnr_db'], 4))
         scores.append(score(dest/'model.ply', transform))
     assert len(schedules[0]) == 3500 and all(schedule == schedules[0] for schedule in schedules[1:])

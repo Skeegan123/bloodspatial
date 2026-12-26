@@ -3,6 +3,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Mirror spatial.splat. The per-view reference guard is independent of
+// model size. Even the largest Adam buffer fits a 32-bit byte offset.
+#define BSPLAT_MAX_SPLATS 4000000u
+#define BSPLAT_MAX_REFERENCES 16000000u
+
 // One synchronous training or replay session per process. All slice lengths
 // count elements. Version the entry point whenever a signature or layout changes.
 typedef struct {

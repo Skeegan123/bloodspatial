@@ -108,7 +108,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         state.v[i]=0.999f*state.v[i]+0.001f*grad[i]*grad[i];
         step[i]=(s.rate/b1)*state.m[i]/(sqrt(state.v[i]/b2)+1e-8f);
         if (!all(isfinite(step[i])) || !all(isfinite(state.v[i]))) {
-            atomic_store_explicit(&stats.error,3,memory_order_relaxed);
+            atomic_fetch_or_explicit(&stats.error,16u,memory_order_relaxed);
             return;
         }
     }

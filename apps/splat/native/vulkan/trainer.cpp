@@ -40,10 +40,15 @@ struct Session {
 
     void reserveReferences(uint32_t count) {
         gpu.reserve(References,8*count);
-        // Between steps the gradients double as transfer scratch for up
-        // to one 68-byte replacement record per active slot.
-        gpu.reserve(Gradients,training ? std::max(48*count,68*cap) : 48);
+        gpu.ensure(Gradients,training ? 48*count : 48);
         shape.capacity=count;
+    }
+
+    // No gradients are live between training steps. Size both sides of
+    // an edit transfer for the actual batch before writing any input.
+    void payload(size_t bytes) {
+        gpu.ensure(Gradients,bytes);
+        gpu.ensure(Transfers,bytes);
     }
 
     void edit(uint32_t op, size_t n) {
@@ -86,7 +91,7 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         auto &s=a.shape;
         auto &gpu=a.gpu;
         require(!s.n && !a.staged && w && h && w<=1024 && h<=1024 && model && n && n%16==0 &&
-                cap<=1000000 && n<=16*cap && refs && refs<=16000000 && mode<=3 && finite(model,n),
+                cap<=BSPLAT_MAX_SPLATS && n<=16*cap && refs && refs<=BSPLAT_MAX_REFERENCES && mode<=3 && finite(model,n),
                 "invalid model or training bounds");
         s.w=w;
         s.h=h;
@@ -105,7 +110,7 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         gpu.reserve(Bins,8*(a.tiles+1));
         a.reserveReferences(std::min(refs,std::max(65536u,2*s.n)));
         gpu.reserve(History,a.training ? 128*a.cap : 128);
-        gpu.reserve(Transfers,std::max(68*a.cap,20*a.pixels+16));
+        gpu.reserve(Transfers,std::max(64*s.n,20*a.pixels+16));
         gpu.reserve(Targets,16*a.pixels);
         gpu.reserve(Render,12*a.pixels);
         gpu.reserve(Counts,16);
@@ -201,7 +206,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             gpu.dispatch(Scan,1);
             gpu.dispatch(Scatter,groups);
             gpu.dispatch(Order,a.tiles);
-            gpu.dispatch(Tiles,a.tiles);
+            gpu.dispatch(s.surface==2 && rate>0 && rate<1 ? LateTiles : Tiles,a.tiles);
             if (rate>0) gpu.dispatch(Optimize,groups);
             gpu.barrier();
             gpu.copy(Counts,Transfers,16);
@@ -212,7 +217,8 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             // A soft overflow skips every downstream kernel, including Adam.
             // No gradient or density history from this view has been applied.
             if (data[2]==4 && data[0]>s.capacity && data[0]<=a.limit) {
-                a.reserveReferences(std::min(a.limit,std::max(data[0]+data[0]/4,s.capacity+s.capacity/2)));
+                // Each spare reference costs another 56 bytes in training.
+                a.reserveReferences(std::min(a.limit,std::max(data[0]+data[0]/16,s.capacity+s.capacity/8)));
                 continue;
             }
             require(!data[2] && !data[3] && data[0]<=s.capacity && data[1]<=s.n,"invalid projection or Adam state");
@@ -227,6 +233,7 @@ int window(float *metrics, size_t nm, float *logits, size_t n, uint32_t last) {
     return invoke([&](Session &a) {
         require(a.training && a.shape.collect && metrics && logits && n==a.shape.n && nm==4*n && last<=1,
                 "invalid density window");
+        a.payload(20*n);
         a.edit(1,n);
         std::memcpy(metrics,a.gpu.host(),4*nm);
         std::memcpy(logits,a.gpu.host()+4*nm,4*n);
@@ -245,6 +252,7 @@ int gather(const uint32_t *ids, size_t n, float *rows, size_t nr) {
         require(a.training && a.cap>a.seeds && ids && rows && n && n<=a.shape.n && nr==16*n,
                 "invalid split batch");
         for (size_t i=0;i<n;i++) require(ids[i]<a.shape.n,"invalid split parent");
+        a.payload(68*n);
         std::memcpy(a.gpu.host(),ids,4*n);
         a.edit(2,n);
         std::memcpy(rows,a.gpu.host()+4*n,4*nr);
@@ -271,6 +279,7 @@ int replace(const uint32_t *ids, size_t n, const float *rows, size_t nr, uint32_
             }
         }
         require(next==active,"incomplete replacement batch");
+        a.payload(68*n);
         std::memcpy(a.gpu.host(),ids,4*n);
         std::memcpy(a.gpu.host()+4*n,rows,4*nr);
         a.edit(3,n);
@@ -282,9 +291,7 @@ int replace(const uint32_t *ids, size_t n, const float *rows, size_t nr, uint32_
 int finish(uint32_t n) {
     return invoke([&](Session &a) {
         require(a.training && n && n==a.shape.n,"invalid final vertex count");
-        a.gpu.begin();
-        a.gpu.copy(Model,Transfers,64*n);
-        a.gpu.submit();
+        // Retire training buffers before staging the complete fitted model.
         a.staged=n;
         a.training=false;
         a.shape.n=0;
@@ -295,6 +302,10 @@ int finish(uint32_t n) {
         a.gpu.reserve(Scores,16);
         a.gpu.reserve(Planes,32);
         a.gpu.reserve(Bounds,4);
+        a.gpu.ensure(Transfers,64*n);
+        a.gpu.begin();
+        a.gpu.copy(Model,Transfers,64*n);
+        a.gpu.submit();
         return 1;
     });
 }

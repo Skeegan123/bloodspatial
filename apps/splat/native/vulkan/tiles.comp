@@ -1,7 +1,9 @@
 #version 450
 #include "scene.glsl"
 layout(local_size_x=32) in;
-layout(constant_id=0) const bool clearance=false;
+layout(constant_id=0) const uint phase=0;
+const bool clearance=phase!=0;
+const bool separate=phase==2;
 
 // Compact targets store two header words per 32 pixels. The payload has
 // 8, 10, 12 or 16 bits per component, plus one zero lookahead word.
@@ -47,7 +49,6 @@ void structure(inout Samples p) {
 // Suffix differentiation only needs the composited totals and a second
 // forward traversal. Keep all lanes in the reductions until the tile ends.
 uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, inout Samples p) {
-    bool separate=clearance && s.rate>0 && s.rate<1;
     float strength=separate ? 0.40*smoothstep(0.0,0.6,1.0-s.rate) : 0;
     vec2 depthPrefix=vec2(0), inversePrefix=vec2(0), spread=vec2(0);
     uint lane=gl_SubgroupInvocationID;
@@ -61,6 +62,7 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
         // The ordering key is squared distance. Range hints are radial.
         float depth=measured || separate ? sqrt(own.depth2) : 0;
         Gradient g=Gradient(vec4(0),vec4(0),vec4(0));
+        bool written=false;
         for (uint j=base;j<stop;j++) {
             if (!backward && !subgroupAny(max(trans.x,trans.y)>=0.0001)) { end=j; break; }
             uint src=j-base;
@@ -114,14 +116,30 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
                 }
                 trans[i]*=1-alpha;
             }
-            if (backward && subgroupAny(touched)) {
-                vec3 a=subgroupAdd(xyA.xyz), b=subgroupAdd(bcOpacity.xyz), c=subgroupAdd(color);
-                float residual=s.collect!=0 ? subgroupAdd(xyA.w) : 0;
-                float peak=s.collect!=0 ? subgroupMax(bcOpacity.w) : 0;
-                if (lane==src) g=Gradient(vec4(a,residual),vec4(b,peak),vec4(c,0));
+            uint participants=backward ? subgroupBallot(touched).x : 0;
+            if (participants!=0) {
+                vec3 a,b,c;
+                float residual,peak;
+                // A single contributing lane already holds the complete
+                // gradient and both density statistics for this tile.
+                if ((participants&(participants-1))==0) {
+                    uint source=findLSB(participants);
+                    vec4 x=subgroupShuffle(xyA,source), y=subgroupShuffle(bcOpacity,source);
+                    a=x.xyz; b=y.xyz; c=subgroupShuffle(color,source);
+                    residual=x.w; peak=y.w;
+                } else {
+                    a=subgroupAdd(xyA.xyz); b=subgroupAdd(bcOpacity.xyz); c=subgroupAdd(color);
+                    residual=s.collect!=0 ? subgroupAdd(xyA.w) : 0;
+                    peak=s.collect!=0 ? subgroupMax(bcOpacity.w) : 0;
+                }
+                if (lane==src) {
+                    written=true;
+                    g=Gradient(vec4(a,residual),vec4(b,peak),vec4(c,0));
+                }
             }
         }
-        if (backward && base+lane<stop) {
+        // order.comp resets every gradient flag, including culled entries.
+        if (backward && written && base+lane<stop) {
             // The sorted ID and the gradient-valid flag have disjoint
             // scalar addresses. No two tiles own the same Gaussian slot.
             refs[dest].key=1;

@@ -24,7 +24,7 @@ enum Binding {
     Model, Projections, Bins, References, Gradients, History, Transfers, Targets,
     Render, Counts, Frame, Derivatives, Scores, Planes, Bounds, BindingCount
 };
-enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, KernelCount };
+enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, LateTiles, KernelCount };
 
 struct Buffer {
     VkBuffer handle{};
@@ -133,7 +133,7 @@ class Compute {
     }
 
     template<size_t N>
-    void pipeline(Kernel index, const uint32_t (&code)[N], VkBool32 clearance=VK_FALSE) {
+    void pipeline(Kernel index, const uint32_t (&code)[N], uint32_t phase=0) {
         VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         info.codeSize=sizeof(code);
         info.pCode=code;
@@ -148,9 +148,9 @@ class Compute {
         pipe.stage.module=module;
         pipe.stage.pName="main";
         // Keep the extra ray moments out of the ordinary tile kernel.
-        const VkSpecializationMapEntry entry{0,0,sizeof(clearance)};
-        const VkSpecializationInfo mode{1,&entry,sizeof(clearance),&clearance};
-        if (index==Tiles) pipe.stage.pSpecializationInfo=&mode;
+        const VkSpecializationMapEntry entry{0,0,sizeof(phase)};
+        const VkSpecializationInfo mode{1,&entry,sizeof(phase),&phase};
+        if (index==Tiles || index==LateTiles) pipe.stage.pSpecializationInfo=&mode;
         pipe.layout=pipelineLayout;
         VkResult result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&pipe,nullptr,&pipelines[index]);
         vkDestroyShaderModule(device,module,nullptr);
@@ -173,7 +173,8 @@ public:
             vkDeviceWaitIdle(device);
             if (queries) {
                 std::fprintf(stderr,"Vulkan peak buffer bytes: %llu\n",(unsigned long long)peakBytes);
-                const char *names[]={"project","scan","scatter","order","tiles","optimize","edit"};
+                const char *names[]={"project","scan","scatter","order","tiles","optimize","edit","late_tiles"};
+                static_assert(sizeof(names)/sizeof(*names)==KernelCount);
                 for (unsigned i=0;i<KernelCount;i++) if (samples[i])
                     std::fprintf(stderr,"Vulkan %s: %.3f ms/dispatch (%u samples)\n",
                                  names[i],elapsed[i]/samples[i],samples[i]);
@@ -228,7 +229,9 @@ public:
         pipeline(Scan,scanCode);
         pipeline(Scatter,scatterCode);
         pipeline(Order,orderCode);
-        pipeline(Tiles,tilesCode,clearance);
+        // Only late clearance steps need both prefix sums for layer separation.
+        pipeline(Tiles,tilesCode,clearance ? 1u : 0u);
+        if (clearance) pipeline(LateTiles,tilesCode,2);
         pipeline(Optimize,optimizeCode);
         pipeline(Edit,editCode);
         const char *profile=std::getenv("BSPLAT_VULKAN_PROFILE");
@@ -239,6 +242,11 @@ public:
             VK_CHECK(vkCreateQueryPool(device,&qp,nullptr,&queries));
         }
         std::fprintf(stderr,"BloodSplat Vulkan: %s\n",props.deviceName);
+    }
+
+    // Grow scratch between submissions. No old contents survive reallocation.
+    void ensure(Binding index, VkDeviceSize bytes) {
+        if (bytes>buffers[index].bytes) reserve(index,bytes);
     }
 
     void reserve(Binding index, VkDeviceSize bytes) {
@@ -260,7 +268,8 @@ public:
         alloc.memoryTypeIndex=UINT32_MAX;
         for (uint32_t i=0;i<memory.memoryTypeCount;i++) {
             auto flags=memory.memoryTypes[i].propertyFlags;
-            if ((req.memoryTypeBits&(1u<<i)) && (flags&wanted)==wanted) {
+            if ((req.memoryTypeBits&(1u<<i)) && (flags&wanted)==wanted &&
+                memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size>=req.size) {
                 alloc.memoryTypeIndex=i;
                 if (index!=Transfers || (flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) break;
             }

@@ -518,8 +518,11 @@ active count, require growth at steps 500, 600 and 700 and exact image
 and mask replay. For these longer fits require at least 1 dB improvement
 and CPU versus Metal within 0.25 dB. Check every shuffled epoch in the
 room, the two PLY counts and the smaller-cap and budget refusals. A
-separate synthetic 300,001-vertex PLY exercises the large reader on
-each backend. Its repeated vertices are only a file-format test.
+separate synthetic 1,000,001-vertex PLY exercises the large reader on
+each backend. A second model covers more than 2³² tile references
+at 500 pixels. The backend must reject the view even if the low
+32 bits would fit into a larger buffer. Both models use repeated
+vertices and supply no evidence about image quality.
 
 For performance measurements keep the same accepted revision, seed,
 landmark count, image size and split. Use a fresh output directory per

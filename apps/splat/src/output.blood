@@ -16,24 +16,42 @@ priv struct ResultImage { slot: u64, lens: u64, valid: u64, mse: f64 }
 priv struct Evaluation { model_sha256: str, mse: f64, psnr_db: f64, valid: u64, images: Vec<ResultImage> }
 
 priv struct Preview {
-    slot: u64, lens: u64, valid: u64, rgb: Vec<f32>, target: Vec<f32>
+    photo: u64, rgb: Vec<f32>
 }
 
-priv fn write_preview(view: Preview, dir: str, masks: str, w: u64, h: u64) -> f64
-    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
-    let error = squared(view.rgb,view.target)?
-    let pixels = Vec.filled(4*w*h,255u8)
-    let mask = Vec.filled(if masks.is_empty() { 0u64 } else { w*h },0u8)
-    for i in 0..(w*h) {
-        if !masks.is_empty() && view.target[4*i+3] > 0.0 { mask[i] = 255 }
+priv fn preview_pixels(rgb: [f32], target: Target, with_mask: bool) -> (Vec<u8>,Vec<u8>,f64)
+    fails { spatial.storage.Invalid } {
+    let n = rgb.len/3
+    let error = 0.0f64
+    let pixels = Vec.filled(4*n,255u8)
+    let mask = Vec.filled(if with_mask { n } else { 0u64 },0u8)
+    for i in 0..n {
+        // Read the cached target in place. Keep the same RGB accumulation
+        // order as squared() without expanding a full RGBA float image.
+        if hint_color(target,n,i) is .Some(value) {
+            if with_mask { mask[i] = 255 }
+            for c in 0..3u64 {
+                let e = rgb[3*i+c].to_f64()-value[c].to_f64()
+                error += e*e
+            }
+        }
         for c in 0..3u64 {
-            pixels[4*i+c] = (255.0*std.num.clamp(view.rgb[3*i+c].to_f64(),0.0,1.0)).round().to_u8()
+            let v = rgb[3*i+c].to_f64()
+            if !v.is_finite() { fail spatial.storage.Invalid { message:"Nonfinite render" } }
+            pixels[4*i+c] = (255.0*std.num.clamp(v,0.0,1.0)).round().to_u8()
         }
     }
+    spatial.storage.require(error.is_finite(),"Nonfinite render")?
+    (move pixels,move mask,error)
+}
+
+priv fn write_preview(rgb: [f32], photo: Photo, dir: str, masks: str, w: u64, h: u64) -> f64
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let (pixels,mask,error) = preview_pixels(rgb,photo.target,!masks.is_empty())?
     let png = image.png_encode(image.Image { w:w.to_u32(),h:h.to_u32(),pixels:move pixels }) catch {
         _ => fail spatial.storage.Invalid { message:"Cannot encode rendered view" }
     }
-    let name = "${view.slot}-${view.lens}.png"
+    let name = "${photo.slot}-${photo.lens}.png"
     save("$dir/$name",png)?
     if !masks.is_empty() { save("$masks/$name",spatial.storage.mask_png(w,h,mask))? }
     error
@@ -50,28 +68,27 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
     let valid: u64 = 0
     let images = Vec.new<ResultImage>()
     let pending = Vec.new<Preview>()
-    let batch = std.num.min(std.num.min(6u64,std.tasks.Tasks.width()),1048576/(w*h))
+    let batch = data.preview_batch
     for index in 0..data.eval.len() {
         let j = data.eval[index]
         restore(cache,mut data.photos[j])?
         let p = data.photos[j]
-        let target = expand(p.target,w*h)
         let rgb = if gpu {
             let rendered = Vec.filled(3*w*h,0.0f32)
             let _ = device_view(p,data,0.0,[],mut rendered)?
             move rendered
         } else {
             let t = spatial.splat.project_bounded(scene,p.pose,data.cameras[p.lens],w,h,data.capacity)?
+            let target = expand(p.target,w*h)
             let r = spatial.splat.raster(t,target,false)?
             move r.rgb
         }
-        pending.push(Preview { slot:p.slot,lens:p.lens,valid:p.valid,rgb:move rgb,target:move target })
-        release(mut data.photos[j])
+        pending.push(Preview { photo:j,rgb:move rgb })
         if pending.len() < batch && index+1 < data.eval.len() { continue }
         // Score and encode independently. Accumulate in exposure order.
         let results = std.tasks.par_map(pending) { view =>
             let result: Result<f64,str> = try {
-                .Ok(write_preview(view,dir,masks,w,h)?)
+                .Ok(write_preview(view.rgb,data.photos[view.photo],dir,masks,w,h)?)
             } catch {
                 spatial.storage.Invalid { message } => .Err(move message),
                 std.sys.IoError { path,kind } => .Err("Could not write $path ($kind)"),
@@ -79,7 +96,7 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             move result
         }
         for k in 0..pending.len() {
-            let view = pending[k]
+            let view = data.photos[pending[k].photo]
             let error = match results[k] {
                 .Ok(value) => value,
                 .Err(message) => fail spatial.storage.Invalid { message:message.clone() },
@@ -88,6 +105,7 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             valid += view.valid
             images.push(ResultImage { slot:view.slot,lens:view.lens,valid:view.valid,mse:error/(3*view.valid).to_f64() })
         }
+        for view in pending { release(mut data.photos[view.photo]) }
         pending.clear()
     }
     let mse = sum/(3*valid).to_f64()
@@ -171,6 +189,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.field("cache_mib",o.cache_mib)
     w.field("temporary_target_bytes",data.spill_bytes)
     w.field("decode_batch",data.batch)
+    w.field("preview_batch",data.preview_batch)
     w.field("timing",timing)
     w.field("output_budgeted_bytes",data.export_bytes)
     w.field("revision",p.revision)

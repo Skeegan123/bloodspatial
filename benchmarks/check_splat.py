@@ -189,9 +189,11 @@ def adaptive_check(args, project, photos=None, spec=None):
              '--detail', '--limit', '1024', '--seed', '3571']
     render = [args.bsplat, 'render', project, '--size', size, '--model']
     bad = args.output/'rejected-growth'
-    run(*train, bad, '--max-splats', '0', reject='between 1 and 1000000')
+    run(args.bsplat, 'train', project, bad, '--limit', '1000001', reject='Invalid size, steps, limit')
+    run(*train, bad, '--max-splats', '0', reject='between 1 and 4000000')
     run(*train, bad, '--max-splats', '1023', reject='below initial count')
-    run(*train, bad, '--max-splats', '1000001', reject='between 1 and 1000000')
+    run(*train, bad, '--max-splats', '4000001', reject='between 1 and 4000000')
+    run(*train, bad, '--max-splats', '4000000', '--memory-mib', '2048', reject='--memory-mib')
     run(*train, bad, '--max-splats', '1000000', '--memory-mib', '1024', reject='--memory-mib')
     run(*train, bad, '--max-splats', '1000000', '--memory-mib', '3072', '--output-mib', '32',
         reject='--output-mib')
@@ -226,6 +228,17 @@ def adaptive_check(args, project, photos=None, spec=None):
                 run(*train, repeat, '--backend', backend, '--max-splats', '1150', '--cache-mib', '0')
                 assert digest(out/'model.ply') == digest(repeat/'model.ply')
                 assert report['density'] == json.loads((repeat/'run.json').read_bytes())['density']
+                # Only three windows can grow the model. Exercise a device
+                # allocation below the requested cap, including staged reload.
+                roomy = args.output/f'{out.name}-roomy'
+                run(*train, roomy, '--backend', backend, '--max-splats', '4000')
+                result = json.loads((roomy/'run.json').read_bytes())
+                assert result['max_splats'] == 4000 and result['active'] == 1187
+                assert [r['active'] for r in result['density']] == [1076, 1130, 1187]
+                replay = args.output/f'{out.name}-roomy-replay'
+                run(*render, roomy/'model.ply', replay, '--backend', backend, '--max-splats', '4000')
+                for directory in ('final', 'masks'):
+                    assert snapshot(replay/directory) == snapshot(roomy/directory)
         else:
             quality = [report[stage]['psnr_db'] for stage in ('initial', 'final')]
             assert quality[1] > quality[0] + 1
@@ -244,17 +257,30 @@ def large_replay(args, project, cpu):
     """Cross the old reader limit with synthetic vertices, without a large fit."""
     head, body = (cpu/'initial.ply').read_bytes().split(b'end_header\n', 1)
     vertices = np.frombuffer(body, '<f4').reshape(-1, 17)
-    rows = vertices[np.arange(300001) % len(vertices)]
+    rows = vertices[np.arange(1000001) % len(vertices)]
     source = args.output/'large-reader.ply'
     write_model(source, head, rows)
     for backend in backends(args.gpu):
         dest = args.output/f'large-reader-{backend}'
         run(args.bsplat, 'render', project, dest, '--size', '16', '--model', source,
-            '--backend', backend, '--max-splats', '1000000', '--memory-mib', '3072')
+            '--backend', backend, '--limit', '1000000', '--max-splats', '4000000', '--memory-mib', '6144')
         report = json.loads((dest/'run.json').read_bytes())
         assert report['active'] == report['initial_active'] == len(rows)
         assert report['reference_limit'] == 16000000 and report['density'] == []
         assert report['final']['model_sha256'] == digest(source)
+    # 500 pixels produce 63 x 63 tiles. Make the total cross 2**32,
+    # with a wrapped value that would look eligible for a buffer retry.
+    count = (1 << 32) // (63 * 63) + 2200
+    rows = np.repeat(vertices[:1], count, axis=0)
+    rows[:, 10:13] += 6.
+    huge = args.output/'wrapped-refs.ply'
+    write_model(huge, head, rows)
+    for backend in backends(args.gpu):
+        dest = args.output/f'wrapped-refs-{backend}'
+        run(args.bsplat, 'render', project, dest, '--size', '500', '--model', huge,
+            '--backend', backend, '--max-splats', '4000000', '--memory-mib', '6144',
+            reject='Tile budget exceeded')
+        assert not (dest/'run.json').exists()
 
 
 def interrupted(args, project):

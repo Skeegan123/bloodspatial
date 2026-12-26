@@ -101,6 +101,13 @@ sizes. Driver overhead, other applications and host allocations are
 outside that sum. Measure process time separately for a comparison
 that includes data preparation, transfers, synchronization and export.
 
+Vulkan reports `tiles` and `late_tiles` separately for clearance runs.
+Multiply each mean by its dispatch count and add the totals to measure
+both phases. The second kernel includes the ordered depth penalty and
+runs only once the learning rate drops below one. For very small splats,
+a single lane can supply the entire gradient for one tile. Empty
+contributions need no gradient write.
+
 ## Adaptive training
 
 Use `--limit` to choose how many landmarks seed the fit. Set
@@ -358,8 +365,8 @@ infer the contents of unseen spaces.
 | `--seed` | 3571 | Shuffle the training pool without replacement within each epoch. |
 | `--holdout`, `--offset` | 8, 4 | Reserve all lenses at slots whose remainder is 4 modulo 8. |
 | `--holdout-width` | 1 | Reserve this many consecutive positions starting at the offset. The block must fit within the period and leave a training position. |
-| `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 300,000. |
-| `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 1,000,000. |
+| `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 1,000,000. |
+| `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
@@ -390,6 +397,13 @@ next usable images from the same shuffle. Training still requires at
 least one usable view. An empty held-out image, an empty unmasked image,
 a changed photograph or a damaged mask fails the run before export.
 
+The trainer uses spare working memory to decode images and encode
+previews in batches of up to twelve, subject to the worker count.
+The two phases run separately. Their extra allocation in the estimate
+is the larger of the two requirements. `run.json` gives the batch sizes
+in `decode_batch` and `preview_batch`. Previews, errors and losses still
+follow the recorded camera order.
+
 Only scheduled targets and held-out targets are retained. For integral
 boxes of at most 256 source pixels, each group of 32 output pixels uses
 an 8-byte validity index. Each valid RGB triple takes 24, 30, 36 or 48
@@ -410,7 +424,23 @@ or 4,194,304 above 262,144 output pixels. The larger ceiling adds 128 MiB
 to the preflight estimate. Above a 300,000-Gaussian cap, allow 16 times
 the cap in tile references, up to 16 million. The preflight uses this
 upper bound even before training starts. A view that exceeds the ceiling
-stops the run.
+stops the run. Increasing `--max-splats` beyond one million cannot
+raise the per-view ceiling. Reduce `--size` or the number of splats
+if a view exceeds it.
+
+For short runs the GPU reserves space for only the splats that can
+exist by the last split window. Each window can add at most 5% of the
+current count, rounded up. Recycled splats occupy existing slots. This
+saves optimizer memory while keeping both budget checks and the reported
+model cap based on the requested maximum. Rebuild the optional Vulkan
+plugin before using models above one million splats.
+
+Vulkan grows edit buffers on demand. Before copying the final model
+back to the host, it releases the optimizer state and allocates any
+remaining staging space. Leave room for 64 bytes per active splat in
+host-visible memory. If a later allocation fails, the run can stop
+after training without publishing a finished model.
+
 For disposable experiments, [reserve space](../benchmarks/README.md#experiment-storage)
 before starting.
 

@@ -161,7 +161,7 @@ priv struct Dataset {
     photos: Vec<Photo>, train: Vec<u64>, eval: Vec<u64>, schedule: Vec<u64>
     capacity: u64, cache_limit: u64, spill_bytes: u64 = 0, may_spill: bool
     scheduled_pixels: u64 = 0, supported_pixels: u64 = 0
-    estimate: u64, export_bytes: u64, cache_bytes: u64 = 0, batch: u64
+    estimate: u64, export_bytes: u64, cache_bytes: u64 = 0, batch: u64, preview_batch: u64
 }
 
 priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, registered: bool,
@@ -273,6 +273,17 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, p: spatial
     }
 }
 
+// Preserve the original admission threshold. Decoding and preview encoding
+// run in separate phases, so each can use the same spare working memory.
+priv fn batches(workers: u64, source: u64, pixels: u64, held: u64, base: u64, spare: u64) -> (u64,u64,u64) {
+    let width = std.num.min(12u64,workers)
+    let preview = std.num.min(std.num.min(6u64,workers),std.num.min(held,1048576/pixels))
+    let decode = std.num.min(std.num.min(width,std.num.max(1u64,12582912/source)),base+spare/(20*source))
+    let write = std.num.min(std.num.min(width,held),preview+spare/(96*pixels))
+    let extra = std.num.max((decode-base)*20*source,(write-preview)*96*pixels)
+    (decode,write,extra)
+}
+
 priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>], o: Options,
              count: u64) -> Dataset needs { std.tasks.Tasks } fails { std.json.Bad, spatial.storage.Invalid } {
     let doc = std.json.Cursor.new(p.source.header)
@@ -291,7 +302,8 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         if withheld(o,sample.slot) { held += 1 }
     }
     spatial.storage.require(held > 0 && registered > held,"Need both training and held-out positions")?
-    let batch = std.num.min(std.num.min(6u64,std.tasks.Tasks.width()),std.num.max(1u64,6291456/(sw*sh)))
+    let workers = std.tasks.Tasks.width()
+    let base = std.num.min(std.num.min(6u64,workers),std.num.max(1u64,6291456/(sw*sh)))
     let used = if o.action == "train" { std.num.min(registered-held,o.steps) } else { 0u64 }
     let bits = precision(sw,sh,w,h)
     let bytes = if bits == 0 { 16*w*h } else { 4*(2*((w*h+31)/32)+(3*bits*w*h+31)/32+1) }
@@ -300,7 +312,7 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
     spatial.storage.require(cache <= o.memory_mib*1048576,"Target storage exceeds --memory-mib. Reduce --size.")?
     let capacity = o.max_splats ?? count
     spatial.storage.require(o.action == "render" || capacity >= count,"--max-splats below initial count. Reduce --limit.")?
-    let estimate = memory(std.num.min(cache_limit,cache)+spec.len()*w*h,w,h,capacity,sw*sh*batch)
+    let estimate = memory(std.num.min(cache_limit,cache)+spec.len()*w*h,w,h,capacity,sw*sh*base)
     if o.geometry {
         let (_,links) = p.source.size()
         // Only one ray vector is populated per photograph. Allow for its
@@ -311,6 +323,8 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
     }
     spatial.storage.require(estimate <= o.memory_mib*1048576,
         "Estimated working buffers ${(estimate+1048575)/1048576} MiB exceed --memory-mib. Reduce --size, --limit or --max-splats.")?
+    let (batch,preview_batch,extra) = batches(workers,sw*sh,w*h,held,base,o.memory_mib*1048576-estimate)
+    estimate += extra
     let export_bytes = (count+capacity)*BYTES+held*(12*w*h+4096)+registered*1024+o.steps*192+65536
     spatial.storage.require(export_bytes <= o.output_mib*1048576,
         "Estimated output ${(export_bytes+1048575)/1048576} MiB exceeds --output-mib")?
@@ -319,7 +333,7 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         let sensor = camera(c,sw,sh)?
         cameras.push(move sensor)
     }
-    let data = Dataset { cameras:move cameras,width:w,height:h,photos:[],train:[],eval:[],schedule:[],estimate,export_bytes,batch,
+    let data = Dataset { cameras:move cameras,width:w,height:h,photos:[],train:[],eval:[],schedule:[],estimate,export_bytes,batch,preview_batch,
                          capacity,cache_limit,may_spill:cache > cache_limit }
     for sample in p.samples {
         let .Some(pose) = poses[sample.slot] else { continue }

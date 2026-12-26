@@ -199,7 +199,7 @@ kernel void tiles(device const Ellipse *ellipses [[buffer(1)]], device const uin
     if (!lane) base=atomic_fetch_add_explicit(&stats.rendered,n,memory_order_relaxed);
     base=simd_broadcast(base,0);
     if (base+n>s.slots) {
-        if (!lane) atomic_store_explicit(&stats.error,4,memory_order_relaxed);
+        if (!lane) atomic_fetch_or_explicit(&stats.error,4u,memory_order_relaxed);
         return;
     }
     if (s.collect) {
