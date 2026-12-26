@@ -16,11 +16,11 @@ static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> kernels[6];
 static id<MTLBuffer> buffers[17];
 static uint32_t maxActive, seedCount;
-static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit; } shape;
+static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch; } shape;
 static bool training;
 static uint32_t stagedRows, reloadedRows;
 
-int bsplat_probe(uint32_t requested, uint32_t surface) {
+int bsplat_probe(uint32_t requested, uint32_t policy) {
     // A failed session must not expose the last policy or its model.
     queue=nil;
     memset(&shape,0,sizeof(shape));
@@ -30,14 +30,15 @@ int bsplat_probe(uint32_t requested, uint32_t surface) {
     for (unsigned i=0;i<17;i++) buffers[i]=nil;
     for (unsigned k=0;k<6;k++) kernels[k]=nil;
     device=nil;
-    if (requested>1 || surface>2) return 0;
+    if (requested>1 || !bsplat_valid_policy(policy)) return 0;
+    shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;
         NSError *error = nil;
         MTLCompileOptions *options = [MTLCompileOptions new];
         // Only compile the requested training objective for this CLI session.
-        options.preprocessorMacros=@{@"BSPLAT_SURFACE":@(surface)};
+        options.preprocessorMacros=@{@"BSPLAT_SURFACE":@(policy & ~BSPLAT_LIMIT_STRETCH)};
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
         NSArray *names = @[@"project",@"scan",@"scatter",@"order",@"tiles",@"optimize"];

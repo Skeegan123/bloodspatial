@@ -10,7 +10,7 @@ from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
 import room
-from check_splat import backends, model, run, room_inputs, snapshot
+from check_splat import backends, digest, model, run, room_inputs, snapshot
 
 
 def alignment(report):
@@ -336,7 +336,7 @@ def check_block(args, project):
     assert not bad.exists()
     split = ['--holdout', '24', '--offset', '8', '--holdout-width', '6']
     changed = variant(args, 'changed')
-    results = []
+    results, bounded = [], []
     coverage = set()
     for backend in backends(args.backend if args.backend != 'cpu' else None):
         dest = args.output/f'block-{backend}'
@@ -378,9 +378,112 @@ def check_block(args, project):
             assert snapshot(dest/folder) == snapshot(replay/folder)
         results.append(report['final']['psnr_db'])
         print(backend, 'six-position withheld block dB', round(results[-1], 4))
+        limited = args.output/f'stretch-{backend}'
+        run(*pair, limited, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
+            '--backend', backend, '--cache-mib', '0', '--limit-stretch', *split)
+        trial = json.loads((limited/'run.json').read_bytes())
+        assert trial['max_major_to_middle'] == 4 and 'max_major_to_middle' not in report
+        assert trial['initial']['model_sha256'] == report['initial']['model_sha256']
+        assert trial['final']['valid'] == report['final']['valid']
+        for folder, limited_axes in ((dest, False), (limited, True)):
+            logs = np.sort(model(folder, 'final')[:, 10:13], axis=1)
+            peak = np.exp(logs[:, 2] - logs[:, 1]).max()
+            assert (peak <= 4.0001) == limited_axes, (backend, folder, peak)
+        bounded.append(trial['final']['psnr_db'])
+        assert bounded[-1] >= results[-1] - .25
     # Compare synchronous CPU counts to the device's prefetched targets.
     assert len(coverage) == 1
     assert max(results) - min(results) < .25
+    assert max(bounded) - min(bounded) < .25
+
+
+def check_viewer(args, project, transform):
+    """Use the known cube floor and an independent quaternion implementation."""
+    root = args.output
+    src, dest = root/'geometry', root/'viewer'
+    source = src/'model.ply'
+    before = digest(source)
+    cmd = [args.bsplat, 'export', project, dest, '--model', source]
+    run(*cmd)
+    output = dest/'viewer.ply'
+    record = json.loads((dest/'viewer.json').read_bytes())
+    assert record['source_sha256'] == before and record['viewer_sha256'] == digest(output)
+    frame = np.array(record['viewer_from_world']).reshape(3, 4)
+    r, t = frame[:, :3], frame[:, 3]
+    np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-8)
+    assert np.linalg.det(r) > .999999
+    scale, rotation, shift = transform
+    np.testing.assert_allclose(r[1] @ rotation, [0., 1., 0.], atol=.01)
+    origin = -scale * (r.T @ t) @ rotation + shift
+    assert abs(origin[1] - 3.) < .03
+    original = model(src, 'final')
+    body = output.read_bytes().split(b'end_header\n', 1)[1]
+    viewer = np.frombuffer(body, '<f4').reshape(-1, 17)
+    assert len(viewer) == len(original) == record['count']
+    np.testing.assert_array_equal(viewer[:, 3:13], original[:, 3:13])
+    np.testing.assert_allclose(viewer[:, :3], original[:, :3] @ r.T + t, atol=1e-6)
+
+    def axes(rows):
+        return Rotation.from_quat(rows[:, [14, 15, 16, 13]]).as_matrix()
+
+    np.testing.assert_allclose(axes(viewer), r @ axes(original), atol=1e-6)
+    assert record['filter'] is None
+    check_filtered_viewer(args, project, original, viewer)
+    run(*cmd, reject='already exists')
+    bad = root/'rotated-replay'
+    run(args.bsplat, 'render', project, bad, '--model', output, '--max-splats', '26000',
+        '--size', '80', '--backend', 'cpu', reject='Corrupt Gaussian PLY or wrong project revision')
+    assert not bad.exists() and digest(source) == before and digest(output) == record['viewer_sha256']
+
+
+def check_filtered_viewer(args, project, original, viewer):
+    """The two fixture lenses have different focal lengths and offset centers."""
+    root, sigma = args.output, .45
+    src = root/'geometry'
+    path = src/'run.json'
+    report = json.loads(path.read_bytes())
+    room_data = json.loads((root/'room.json').read_bytes())
+    lenses = room_data['sensors']
+    selected = {(s['slot'], s['lens']) for s in report['training']}
+    centers = []
+    for slot, lens in sorted(selected):
+        view, sensor = room_data['views'][slot], lenses[lens]
+        offset = -np.reshape(sensor['r'], (3, 3)).T @ sensor['t']
+        centers.append(np.reshape(view['r'], (3, 3)).T @ (offset - view['t']))
+    focal = max(c['fx'] / (1 + c['xi']) for c in lenses) * report['height'] / room_data['height']
+    dest = root/'filtered'
+    run(args.bsplat, 'export', project, dest, '--model', src/'model.ply', '--filter-px', str(sigma))
+    meta = json.loads((dest/'viewer.json').read_bytes())
+    check = meta['filter']
+    assert check['run_sha256'] == digest(path) and check['cameras'] == len(centers)
+    assert check['sigma_px'] == sigma and abs(check['focal_px'] - focal) < 1e-8
+    prefix, data = (dest/'viewer.ply').read_bytes().split(b'end_header\n', 1)
+    assert b'comment training_filter_sigma_px 0.45\n' in prefix
+    actual = np.frombuffer(data, '<f4').reshape(-1, 17)
+    np.testing.assert_array_equal(actual[:, :9], viewer[:, :9])
+    np.testing.assert_array_equal(actual[:, 13:], viewer[:, 13:])
+    d = np.linalg.norm(original[:, None, :3] - np.array(centers), axis=-1).min(axis=1)
+    widths = np.exp(original[:, 10:13].astype(float))
+    expected = np.hypot(widths, d[:, None] * sigma / focal)
+    np.testing.assert_allclose(actual[:, 10:13], np.log(expected), atol=1e-6)
+    ratio = np.sort(widths, axis=1)[:, 1:] / np.sort(expected, axis=1)[:, 1:]
+    alpha = ratio.prod(axis=1) / (1 + np.exp(-original[:, 9]))
+    np.testing.assert_allclose(1 / (1 + np.exp(-actual[:, 9])), alpha, atol=1e-6)
+    bad = root/'wrong-report'
+    run(args.bsplat, 'export', project, bad, '--model', src/'initial.ply',
+        '--filter-px', str(sigma), reject='matching BloodSplat training run.json')
+    staged = root/'edited-schedule'
+    staged.mkdir()
+    local = staged/'model.ply'
+    shutil.copyfile(src/'model.ply', local)
+    command = [args.bsplat, 'export', project, bad, '--model', local, '--filter-px', str(sigma)]
+    run(*command, reject='Could not access')
+    for slot, message in [(len(room_data['views']), 'Invalid scheduled camera'),
+                          (report['offset'], 'Scheduled camera is held out')]:
+        report['training'][0]['slot'] = slot
+        (staged/'run.json').write_text(json.dumps(report), encoding='utf-8')
+        run(*command, reject=message)
+    assert not bad.exists()
 
 
 def check(args):
@@ -432,6 +535,7 @@ def check(args):
         assert fitted[0] < surface[0] and fitted[3] <= surface[3]+.005
         assert fitted[1] <= surface[1]+.002 and fitted[2] <= surface[2]+.005
         assert fitted[4] <= surface[4] * 10**(.25/10)
+    check_viewer(args, project, transform)
     assert snapshot(project) == before
 
 

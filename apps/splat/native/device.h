@@ -23,7 +23,11 @@ typedef struct {
     void (*close)(void);
 } BSplatDevice;
 
-// Visibility policies 0, 1 and 2 select nearest, surface and clearance.
-// An unsupported policy must fail at probe time.
+// The low two bits select nearest (0), surface (1) or clearance (2).
+// Bit 2 limits stretch. Fail closed at probe time on any other bits.
+#define BSPLAT_LIMIT_STRETCH 4u
+static inline int bsplat_valid_policy(uint32_t policy) {
+    return (policy & ~BSPLAT_LIMIT_STRETCH) <= 2u;
+}
 typedef const BSplatDevice *(*BSplatInit)(uint32_t);
 #endif

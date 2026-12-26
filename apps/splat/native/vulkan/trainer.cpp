@@ -18,9 +18,9 @@ struct Shape {
     float rate;
     uint32_t bits, denominator, robust, collect, geometry, surface, op;
     float camera[31];
-    uint32_t count;
+    uint32_t count, limitStretch;
 };
-static_assert(sizeof(Shape)==176 && offsetof(Shape,camera)==48);
+static_assert(sizeof(Shape)==180 && offsetof(Shape,camera)==48 && offsetof(Shape,limitStretch)==176);
 
 void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
@@ -337,13 +337,14 @@ int modelBlock(uint32_t first, uint32_t upload, float *rows, size_t n) {
 }
 } // namespace
 
-API const BSplatDevice *bsplat_vk_init_v1(uint32_t surface) {
+API const BSplatDevice *bsplat_vk_init_v1(uint32_t policy) {
     static const BSplatDevice api{load,surfaces,step,window,gather,replace,finish,modelBlock,[]{session.reset();}};
-    if (surface>2) return nullptr;
+    if (!bsplat_valid_policy(policy)) return nullptr;
     try {
         session=std::make_unique<Session>();
-        session->shape.surface=surface;
-        session->gpu.init(surface==2);
+        session->shape.surface=policy & ~BSPLAT_LIMIT_STRETCH;
+        session->shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
+        session->gpu.init(session->shape.surface==2);
         return &api;
     } catch (const std::exception &e) {
         std::fprintf(stderr,"BloodSplat Vulkan: %s\n",e.what());

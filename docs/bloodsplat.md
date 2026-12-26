@@ -39,6 +39,10 @@ surface-only control. Inspect thin edges, reflections and views from
 a withheld stretch of the walk before selecting a fit. The extra
 penalties favor one opaque surface and can suppress real depth variation.
 
+If long streaks appear when you move sideways, try training with
+`--limit-stretch`. Inspect real thin structures such as rails and wires
+from several angles as well as the average image score.
+
 For a quick visual check, open `initial/4-0.png` and `final/4-0.png` from
 the training directory. These show the same held-out camera before and after
 training. Its other lens is `4-1.png`. Filenames use zero-based project slots
@@ -49,12 +53,71 @@ Previews and models may contain private information.
 The two snapshots are `initial.ply` and `model.ply`. Either works with
 `render`, which puts the replay in `final/` and scores the same held-out
 views. Use the same revision, size, split, cap and backend to reproduce a render.
-Leave `--detail`, `--geometry`, `--surface` and `--clearance` off the render command.
+Leave `--detail`, `--geometry`, `--surface`, `--clearance` and `--limit-stretch`
+off the render command.
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
 A stopped run can leave partial images, a private staging file or even
 `model.ply` if publication finished just before the interruption. Inspect
 the directory and use a fresh output path for the next attempt.
+
+### Export a level copy for a viewer
+
+The training and replay files use the solved project coordinates. If the
+floor looks tilted in a viewer such as SuperSplat, export a separate copy
+from the same solved revision. This takes no training and needs no GPU.
+
+~~~sh
+bin/bsplat export "$scene" "$out-viewer" --model "$out/model.ply"
+~~~
+
+Open `viewer.ply` with the viewer's default PLY import transform. Use
+`--revision N` when the fit came from an earlier solution. The command
+checks the source hash and revision binding, then uses the project's
+[floor alignment](project-storage.md). It stops if no reliable alignment
+is available. It accepts either snapshot and up to four million splats.
+The default `--output-mib 512` covers the PLY and its completion record.
+
+The floor origin maps to zero in the same units. In floor coordinates
+the file stores `(X, -Z, Y)`. A half turn about Z on import brings the
+floor normal to positive Y. The export rotates the centers and all
+three Gaussian axes together. By default, color, opacity and scale bytes stay
+unchanged. Use `model.ply` or `initial.ply` for project replay.
+Leveling an existing model leaves its streaks in place. To constrain
+their shape, retrain with [`--limit-stretch`](#limit-single-axis-stretch)
+before exporting the viewer copy.
+
+`viewer.json` records both file hashes and the revision. The row-major
+3 by 4 matrix `viewer_from_world` maps a project point `[x, y, z, 1]`
+to the PLY before the viewer's import transform. For its rotation R
+and translation t, map a viewer-file point v back with `Rᵀ (v - t)`.
+An interrupted directory without this record is incomplete.
+
+### Filter fine splats for close views
+
+Try this if small, opaque dots sparkle as you move closer to a wall.
+Keep the unfiltered copy for comparison, especially around lettering and wires.
+
+~~~sh
+bin/bsplat export "$scene" "$out-filtered" --model "$out/model.ply" --filter-px 0.45
+~~~
+
+`--filter-px` is a Gaussian standard deviation in training pixels, from
+0 (off) to 2. Positive values require the final model and its adjacent
+`run.json` from training. The exporter checks the revision and model hashes,
+then uses the distinct cameras in the training schedule. The filter record
+includes their count, the report hash, the focal length and the chosen sigma.
+Filtered PLYs also carry a `training_filter_sigma_px` comment.
+
+This adapts the [3D sampling filter from Mip-Splatting](https://niujinshuchong.github.io/mip-splatting/)
+for a static viewer copy. With nearest camera distance d, pixel sigma s
+and maximum optical-axis focal length f at training resolution, the exporter
+adds `(s d / f)²` to each principal variance. It reduces opacity by the
+ratio of old to new area on the two widest axes. This approximation preserves
+face-on coverage of thin surfaces. The pixel sigma is nominal at the optical
+axis. Near fisheye seams, higher angular resolution can make the blur wider
+in pixels. A nearby camera may face away or be occluded, leaving other details
+undersmoothed. The filter leaves training and replay unchanged.
 
 ## Vulkan on Windows and Linux
 
@@ -355,6 +418,25 @@ the scale of the displacement bounds. The constraints can preserve
 errors in that solution. They do not estimate new camera poses or
 infer the contents of unseen spaces.
 
+### Limit single-axis stretch
+
+`--limit-stretch` works with each training loss and visibility policy.
+After each contributing Adam update and any local plane constraint,
+the longest standard deviation is capped at four times the middle
+one. In log scale this is a ceiling of `median(s) + ln(4)` for each
+component. The shorter two axes stay unchanged. A thin disk with
+two broad axes keeps its area.
+
+The optimizer can adjust neighboring splats as the fit progresses.
+A thin surface seen edge-on can still draw a line, and a moving object
+can leave inconsistent observations. Compare the same held-out block
+and view the result from outside the camera path before selecting it.
+Training records `max_major_to_middle` in `run.json` when enabled.
+
+Rebuild the optional Vulkan plugin for this flag. An older plugin
+rejects the policy at startup. Use `--backend vulkan` to require
+GPU training or `--backend auto` to allow CPU fallback.
+
 ## Controls
 
 | Option | Default | Meaning |
@@ -371,6 +453,7 @@ infer the contents of unseen spaces.
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
 | `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |
+| `--limit-stretch` | off | Limit a single long axis during training. Keeps thin disks intact. |
 | `--backend` | auto | Try Metal on macOS or a configured Vulkan plugin on Windows and Linux, then CPU. Explicit `metal` or `vulkan` requires a working device. |
 | `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
 | `--compact-cache` | off | Compress native-size RGB targets in memory when that saves space. Applies to training and replay. |

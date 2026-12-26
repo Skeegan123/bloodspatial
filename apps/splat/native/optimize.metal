@@ -132,6 +132,11 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         g.scaleBase.z=min(g.scaleBase.z,base+log(0.5f));
         d=n*dot(n,d);
     }
+    if (s.limitStretch) {
+        float3 v=g.scaleBase.xyz;
+        float middle=max(min(v.x,v.y),min(max(v.x,v.y),v.z));
+        g.scaleBase.xyz=min(v,float3(middle+1.3862943611198906f));
+    }
     g.spin=normalize(float4(g.spin.xyz+d*g.spin.w+cross(d,g.spin.xyz),g.spin.w-dot(d,g.spin.xyz)));
     g.color.xyz=clamp(g.color.xyz-0.012f*step[3].xyz,0.0f,1.0f);
     model[id]=g;

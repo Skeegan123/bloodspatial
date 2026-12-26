@@ -46,7 +46,7 @@ layout(std430, binding=10) readonly buffer Frame {
     uint bits, denominator, robust;
     uint collect, geometry, surface, op;
     float camera[31];
-    uint count;
+    uint count, limitStretch;
 } s;
 layout(std430, binding=11) buffer Derivatives { Jacobian jacobians[]; };
 layout(std430, binding=12) buffer Scores { vec4 evidence[]; };

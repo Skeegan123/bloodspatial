@@ -13,7 +13,7 @@ struct Ellipse {
     uint first;
 };
 struct Jacobian { packed_float3 du, dv; };
-struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit; };
+struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit, limitStretch; };
 struct Stats { atomic_uint refs, changed, error, rendered; };
 struct Gradient { packed_float3 xyA, bcOpacity, color; };
 

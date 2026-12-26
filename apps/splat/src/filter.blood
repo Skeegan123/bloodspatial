@@ -1,0 +1,79 @@
+namespace bsplat
+
+@derive(std.Json)
+priv struct FilterReport {
+    run_sha256: str, cameras: u64, focal_px: f64, sigma_px: f64
+}
+
+priv struct ViewerFilter { samples: spatial.splat.CameraSamples, report: FilterReport }
+
+// Use the largest optical-axis resolution among the scheduled lenses.
+// A cropped image may exclude the optical axis. The linear terms of
+// the lens model still give the nominal pixels per radian there.
+priv fn focal_pixels(sensor: spatial.camera.Sensor, w: u64, h: u64) -> f64 fails { spatial.storage.Invalid } {
+    let (fx,fy) = match sensor.lens {
+        .Mei { calibration } => (calibration.fx/(1.0+calibration.xi),calibration.fy/(1.0+calibration.xi)),
+        .Equidistant { f,.. } => (f,f),
+        .Equirectangular => fail spatial.storage.Invalid { message:"Unsupported sampling lens" },
+    }
+    let x = fx*w.to_f64()/sensor.width.to_f64()
+    let y = fy*h.to_f64()/sensor.height.to_f64()
+    spatial.storage.require(x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite(),"Invalid lens sampling scale")?
+    x.max(y)
+}
+
+// A training report identifies the actual scheduled sensors, even for a
+// partial epoch. Poses come from the immutable solution, never the report.
+priv fn viewer_filter(p: spatial.storage.Photographs, input: str, source: str, pixels: f64) -> ViewerFilter
+    needs { std.sys.Fs } fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
+    let raw = spatial.storage.read_file(std.path.join(spatial.storage.project_parent(input),"run.json"),spatial.storage.META_LIMIT)?
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail spatial.storage.Invalid { message:"Invalid training report encoding" }
+    }
+    let run = std.json.Cursor.new(text)
+    spatial.storage.require(run.field("format")?.as_str()? == "bloodsplat" && run.field("version")?.as_u64()? == 1 &&
+        run.field("action")?.as_str()? == "train" && run.field("revision_sha256")?.as_str()? == p.record_hash &&
+        run.field("final")?.field("model_sha256")?.as_str()? == source,
+        "Expected the matching BloodSplat training run.json next to the model")?
+    let w = run.field("width")?.as_u64()?
+    let h = run.field("height")?.as_u64()?
+    let header = std.json.Cursor.new(p.source.header)
+    let spec = header.field("sensors")?.decode<Vec<Calibration>>()?
+    let sw = header.field("width")?.as_u64()?/spec.len()
+    let sh = header.field("height")?.as_u64()?
+    let size = run.field("size")?.as_u64()?
+    let side = std.num.max(sw,sh)
+    spatial.storage.require(size >= 16 && size <= 1024 && size <= side &&
+        w == std.num.max(1,(sw*size+side/2)/side) && h == std.num.max(1,(sh*size+side/2)/side),
+        "Invalid camera resolution in training report")?
+    let sensors = [camera(c,sw,sh)? for c in spec]
+    let poses = p.source.poses()?
+    let period = run.field("holdout")?.as_u64()?
+    let offset = run.field("offset")?.as_u64()?
+    let width = run.field("holdout_width")?.as_u64()?
+    spatial.storage.require(period > 1 && offset < period && width > 0 && width < period && width <= period-offset,
+                            "Invalid training split")?
+    let steps = run.field("training")?.decode<Vec<Step>>()?
+    spatial.storage.require(!steps.is_empty() && steps.len() <= 100000 && steps.len() == run.field("steps")?.as_u64()?,
+                            "Invalid training schedule")?
+    let seen = Vec.filled(p.samples.len(),false)
+    let centers = Vec.new<spatial.geometry.V3>()
+    let focal = 0.0f64
+    for i in 0..steps.len() {
+        let entry = steps[i]
+        spatial.storage.require(entry.step == i+1 && entry.slot < poses.len() && entry.lens < sensors.len(),
+                                "Invalid scheduled camera")?
+        let k = entry.slot%period
+        spatial.storage.require(k < offset || k-offset >= width,"Scheduled camera is held out")?
+        let j = entry.slot*sensors.len()+entry.lens
+        spatial.storage.require(j < seen.len(),"Invalid scheduled photograph")?
+        if seen[j] { continue }
+        seen[j] = true
+        let .Some(pose) = poses[entry.slot] else { fail spatial.storage.Invalid { message:"Missing scheduled pose" } }
+        let sensor = sensors[entry.lens]
+        focal = focal.max(focal_pixels(sensor,w,h)?)
+        centers.push(pose.r.transpose().apply(sensor.sensor_from_rig.center().sub(pose.t)))
+    }
+    ViewerFilter { samples:spatial.splat.camera_samples(centers)?,
+        report:FilterReport { run_sha256:spatial.storage.digest(raw),cameras:centers.len(),focal_px:focal,sigma_px:pixels } }
+}

@@ -13,9 +13,9 @@ static const BSplatDevice *gpu;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
-int bsplat_probe(uint32_t requested, uint32_t surface) {
+int bsplat_probe(uint32_t requested, uint32_t policy) {
     gpu = NULL;
-    if ((requested != 0 && requested != 2) || surface > 2) return 0;
+    if ((requested != 0 && requested != 2) || !bsplat_valid_policy(policy)) return 0;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
     if (!path || !path[0] || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return 0;
@@ -39,7 +39,11 @@ int bsplat_probe(uint32_t requested, uint32_t surface) {
         fprintf(stderr, "BloodSplat Vulkan plugin does not export bsplat_vk_init_v1\n");
         return 0;
     }
-    const BSplatDevice *api = init(surface);
+    const BSplatDevice *api = init(policy);
+    if (!api && (policy & BSPLAT_LIMIT_STRETCH)) {
+        fprintf(stderr, "BloodSplat Vulkan: cannot start with --limit-stretch. Check the device and rebuild older plugins.\n");
+        return 0;
+    }
     if (!api || !api->load || !api->surfaces || !api->step || !api->window ||
         !api->gather || !api->replace || !api->finish || !api->model_block || !api->close) return 0;
     if (atexit(api->close)) { api->close(); return 0; }
