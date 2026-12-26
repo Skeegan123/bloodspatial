@@ -1,5 +1,81 @@
 namespace bsfm
 
+test "a failed prefetch match releases the next watermark wait without a receipt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, NativeMatcher, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let media = RigMedia {images:"/stage",masks:"/stage/masks"}
+        let window = PrefetchWindow {cache:"",domain:"",media:move media,sensors:[],backend:0}
+        let worker = std.sync.Mutex.new(PrefetchMatcher {window:move window,report:PrefetchReport {masked:1}})
+        let rig = RigInput {width:32,height:32,sensors:[SensorSpec {model:"mei"},SensorSpec {model:"mei"}],
+                            frames:x5_frames([0],true)}
+        // No first image. A failed load must not be downgraded to a backend decline.
+        let result = scope {
+            let job = fork { prefetch_match_batch(worker,rig,"cpu","/stage/prefetch",stop) }
+            std.tasks.Task.join_ok(move job)
+        }
+        let used = std.sync.Mutex.into_inner(move worker)
+        assert result is .Err(.Invalid { .. }) && stop.is_cancelled()
+        assert used.report.frames == 0 && used.report.receipt.is_empty()
+        assert prefetch_ready("/stage/prefetch",1,4,stop.token())? == 1
+    }
+}
+
+test "a decoder stop cancels the queued prefetch match before it loads images" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, NativeMatcher, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("/job")?
+        std.sys.Fs.write_atomic("/job/stop","")?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let media = RigMedia {images:"/job",masks:"/job/masks"}
+        let window = PrefetchWindow {cache:"",domain:"",media:move media,sensors:[],backend:0}
+        let worker = std.sync.Mutex.new(PrefetchMatcher {window:move window,report:PrefetchReport {}})
+        let rig = RigInput {width:32,height:32,sensors:[],frames:x5_frames([0],true)}
+        let result = prefetch_match_batch(worker,rig,"cpu","/job",stop)
+        let used = std.sync.Mutex.into_inner(move worker)
+        assert result is .Ok(false) && stop.is_cancelled()
+        assert used.report.frames == 0 && used.report.receipt.is_empty()
+        assert !prefetch_active("/job",stop.token())?
+    }
+}
+
+test "prefetch reports the earliest failure even when the next PNG fails first" {
+    let declined = prefetch_ordered(.Ok(false),.Err(.Invalid { message:"later" }))?
+    assert declined is .None
+    let failed = try {
+        let _ = prefetch_ordered(.Err(.Invalid { message:"first" }),.Err(.Invalid { message:"later" }))?
+        false
+    } catch {
+        spatial.storage.Invalid { message } => message == "first",
+        _ => ?,
+    }
+    assert failed
+    let missing = try {
+        let _ = prefetch_ordered(.Ok(true),.Err(.Io { error:std.sys.IoError {path:"frame.png",kind:.NotFound} }))?
+        false
+    } catch {
+        std.sys.IoError { path,kind } => path == "frame.png" && kind == .NotFound,
+        _ => ?,
+    }
+    assert missing
+    let cache_error = try {
+        let _ = prefetch_ordered(.Err(.Io { error:std.sys.IoError {path:"cache",kind:.NotFound} }),
+                                 .Err(.Invalid {message:"later"}))?
+        false
+    } catch {
+        std.sys.IoError { path,.. } => path == "cache",
+        _ => ?,
+    }
+    assert cache_error
+}
+
+test "prefetch overlap excludes watermark waits and the empty final batch" {
+    assert prefetch_overlap(100,200,250,400) == 0.0
+    assert prefetch_overlap(100,200,0,0) == 0.0
+    assert prefetch_overlap(0,2000000000,1500000000,3000000000) == 0.5
+    assert prefetch_overlap(500000000,1500000000,0,3000000000) == 1.0
+}
+
 test "declined prefetch keeps selected colors but cannot nominate any cached masks" {
     let plan = Selection { single_decode:true }
     let key = spatial.storage.digest("original calibration")
