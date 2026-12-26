@@ -84,6 +84,23 @@ For a public check without a video, `python3 tools/evaluate/insp.py --compare-ra
 in a full checkout renders a room and measures camera and wall errors at both X5
 photo resolutions.
 
+To isolate X5 prefetch on macOS, use two release CLIs and a new directory.
+The [worker check](check_prefetch.py) renders 257 positions, resizes each lens
+to 1,024 pixels, and makes every image available before timing the child.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py prefetch-01 --reserve-gib 4 --create) || exit 1
+python3 benchmarks/check_prefetch.py "$study/metal" --control "$BASELINE" --binary bin/bsfm
+python3 benchmarks/check_prefetch.py "$study/cpu" --control "$BASELINE" --binary bin/bsfm --backend cpu
+~~~
+
+The four alternating runs include process startup, Vision and all cache writes.
+Each output records wall time, peak RSS, physical footprint and logical bytes.
+The check compares every pinned image, mask, cache entry, coverage decision
+and pair count across runs, then removes one input from the second batch of a
+private copy. The worker must fail without publishing a receipt. Use a full
+video walk to measure time through save with a live decoder.
+
 For the separate [project storage replay](../docs/phase-6a.md#replay-the-storage-check), use
 `project_replay.py` with the original 256-position house preparation, its INSV and a
 new destination. Build `bsfm.main` first or pass `--binary PATH`. Each timed stage
