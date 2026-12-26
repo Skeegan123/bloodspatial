@@ -63,9 +63,9 @@ with those changes.
 
 With the original selection, reuse preserved the final camera poses and every
 landmark chunk. Coverage selection added **70 positions before mapping** and
-needed no repair pass. The previous run added 74 during repair. Coverage saved
-35.3% of the earlier wall time with 0.4% fewer points and higher memory and disk
-use. The comparison uses sampled process-tree RSS. Shared pages can count
+needed no repair pass. The previous run added 74 during repair. Together, reuse and coverage reduced the earlier wall time by 35.3%, with
+0.4% fewer points and higher memory and disk use. Coverage saved an
+additional 50.9 seconds (6.9%) over reuse alone. The comparison uses sampled process-tree RSS. Shared pages can count
 twice and short peaks can fall between samples.
 
 The coverage run had 767,321 landmarks and 581,953 tracks seen at least three

@@ -7,7 +7,7 @@ Reconstruct a 3D scene from photos or an unstitched 360° video. Inspect camera 
 | [5 photos from EPFL Fountain](#reproduce-the-five-photo-run) · CPU | **0.324 s** | 5/5 cameras · 13,425 points |
 | [22-minute Insta360 X5 walk](docs/slam-handoff.md) · Metal | **11m 30s** | 2,811/2,811 selected positions · 767,321 points |
 
-The photo time is the median of five runs. The indoor walk took one attempt from video to saved project. Both timings exclude splat training. [See accuracy, memory and settings →](BENCHMARKS.md)
+The photo time is the median of five runs. The walk is an earlier single run from video to saved project, with no repair pass. Both timings exclude splat training. [See accuracy, memory and settings →](BENCHMARKS.md)
 
 ## Build
 
