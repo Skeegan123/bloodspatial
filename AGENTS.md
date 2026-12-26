@@ -3,14 +3,15 @@
 Use one issue, one branch and one observable outcome per thread. Start from
 public `main` in a clean checkout. Check the current branch, diff and relevant
 code before editing. Leave other worktrees and unrelated edits alone.
-Read [contributing](CONTRIBUTING.md) for the PR process, the [roadmap](ROADMAP.md)
-for priorities and the [benchmark guide](benchmarks/README.md) for replays.
+Read [contributing](CONTRIBUTING.md) for the PR process. Find priorities in
+[the roadmap](ROADMAP.md), package boundaries in [the architecture](ARCHITECTURE.md),
+and acceptance criteria in [benchmarks](BENCHMARKS.md).
 Past phase reports describe their own revisions.
 
 ## Ownership
 
 - For coordinated work, agree on scope with the user, brief the lead and review the result with the user.
-- The lead defines one observable outcome, a baseline, tolerances and a failure case. The lead owns shared interfaces, manifests, dependency locks, integration and the phase commit.
+- The lead defines one observable outcome, a baseline, tolerances and a failure case. The lead owns shared interfaces, manifests, dependency locks, integration and the integration commit.
 - Use up to three workers when tasks are independent. Give each the same base revision, exclusive paths and a verification command. Workers return changes and evidence to the lead without delegating further.
 - Serialize writes to a shared Blood store and run expensive benchmarks one at a time. Use separate output directories.
 - Keep durable projects in `$HOME/BloodSpatial/Projects`. For generated benchmarks, [check the budget and reserve a fresh directory](benchmarks/README.md#experiment-storage) in `$HOME/BloodSpatial/Experiments`. Review retained outputs after each run. Never automatically delete user data.

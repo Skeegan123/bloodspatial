@@ -3,7 +3,7 @@
 Run from the repository root. This harness measures reconstruction from prepared
 lens images through a saved sparse model. It leaves video demuxing, image
 extraction, mask generation, camera fitting, scoring and viewer packing outside
-the timer. Use [the capture instructions](../README.md#insta360-x5) to prepare
+the timer. Use [the capture instructions](../docs/workflows.md#insta360-x5) to prepare
 your own data. No private capture, correspondence archive or solver is bundled.
 
 The scripts never import the application. They run the native `bsfm` executable

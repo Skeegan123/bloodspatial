@@ -39,7 +39,7 @@ A new revision points to both the state it extends and the preceding committed r
 
 The CLI can inspect and verify projects larger than an individual rig solve. Version 1 and 2 archives keep separate measurement and geometry blocks. A point query reads one pair. Export streams them in order. Verification recomputes track support, ownership and summary data. `verify --offline` skips external media. Without `--revision`, verification visits the whole history.
 
-The native solver accepts up to 256 prepared positions. It invokes the same Blood binary's `rig` entry with the requested thread count. Pass `--binary` only to select a trusted alternate build. There is no automatic fallback to Python. The migration schedules global numerical work for 6N.3, long-walk solve, insertion retries and repair for 6N.4, and Studio for 6N.5. Continue to use the [existing long-walk workflow](../README.md#longer-x5-walks) for those solves during migration.
+The native solver accepts up to 256 prepared positions. It invokes the same Blood binary's `rig` entry with the requested thread count. Pass `--binary` only to select a trusted alternate build. There is no automatic fallback to Python. The migration schedules global numerical work for 6N.3, long-walk solve, insertion retries and repair for 6N.4, and Studio for 6N.5. Continue to use the [existing long-walk workflow](workflows.md#longer-x5-walks) for those solves during migration.
 
 ## Replay and checks
 

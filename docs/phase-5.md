@@ -46,7 +46,7 @@ The shorter section, frames 159–198 inclusive, fell to 16/32 with the same omi
 
 ## Replay
 
-Use fresh outputs. The private X5 walk used 256 masked dual-fisheye frames, 1024 pixels per lens, sampled every 16 source frames. Use the [X5 preparation instructions](../README.md#insta360-x5) or set `RIG` and `IMAGES` to prepared inputs. `BEARINGS_NPZ` is optional and follows the [Phase 4.6 procedure](phase-4.6.md#reproduce). The scoring command needs NumPy.
+Use fresh outputs. The private X5 walk used 256 masked dual-fisheye frames, 1024 pixels per lens, sampled every 16 source frames. Use the [X5 preparation instructions](workflows.md#insta360-x5) or set `RIG` and `IMAGES` to prepared inputs. `BEARINGS_NPZ` is optional and follows the [Phase 4.6 procedure](phase-4.6.md#reproduce). The scoring command needs NumPy.
 
 ~~~sh
 export BLOOD_THREADS=8

@@ -74,7 +74,7 @@ BLOOD_THREADS=8 bin/bsfm rig runs/loop-46/rig.json runs/loop-46 runs/loop-46-res
 python3 tools/evaluate/loop.py --score runs/loop-46-result/run.json
 ~~~
 
-For a local X5 clip use the [capture instructions](../README.md#insta360-x5) or replay prepared images. The following commands use the same inputs for the two paths.
+For a local X5 clip use the [capture instructions](workflows.md#insta360-x5) or replay prepared images. The following commands use the same inputs for the two paths.
 
 ~~~sh
 export BLOOD_THREADS=8
