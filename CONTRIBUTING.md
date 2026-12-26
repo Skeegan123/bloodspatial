@@ -64,3 +64,8 @@ locally only when they answer the question in the issue.
 
 Small documentation fixes can describe their verification in one sentence.
 See [AGENTS.md](AGENTS.md) for the implementation and data handling rules.
+
+## Releases
+
+Maintainers can [rehearse a macOS build and prepare an alpha draft](docs/releases.md).
+Publishing requires a separate decision after the packaged tools have been tested.
