@@ -37,15 +37,18 @@ python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
 sh tools/ci/verify.sh
 ```
 
-[Checks](.github/workflows/checks.yml) runs the same command on Ubuntu for
-pull requests and pushes to `main`. It builds the CLI in a temporary folder, leaving
-`bin/bsfm` untouched, and uses Python for
-independent measurements. The room and video are generated locally. No private
-capture, EPFL download or GPU is required.
+[CI](.github/workflows/checks.yml) checks public paths and local Markdown
+links on pull requests and merges to `main`. For a Markdown-only PR, run
+`python3 tools/ci/check_docs.py`. All other PRs and every merge to `main`
+run the full verification command above on Ubuntu. It builds in a temporary folder,
+leaves `bin/bsfm` untouched and uses Python for independent measurements.
+The tests generate a room and a video locally. No private capture, EPFL
+download or GPU is required.
 
-Changes to Studio, native adapters, platform-specific Blood bindings, package
-manifests, the lockfile or CI also build `bsfm`, `bsplat` and `studio` on Apple
-silicon and run `bsfm --devices`. Dispatch the workflow manually to run both
+Outside Markdown-only PRs, changes to Studio, native adapters, platform-specific
+Blood bindings, package manifests, the lockfile or CI also build
+`bsfm`, `bsplat` and `studio` on Apple silicon and run `bsfm --devices`.
+Dispatch the workflow manually to run both
 jobs on any branch. The device probe does not require an available GPU.
 The required `macOS arm64` check also reports Linux failures from an Ubuntu
 runner so a skipped Apple build cannot hide a failed verification.
@@ -71,3 +74,8 @@ locally only when they answer the question in the issue.
 
 Small documentation fixes can describe their verification in one sentence.
 See [AGENTS.md](AGENTS.md) for the implementation and data handling rules.
+
+## Releases
+
+Maintainers can [rehearse a macOS build and prepare an alpha draft](docs/releases.md).
+Publishing requires a separate decision after the packaged tools have been tested.

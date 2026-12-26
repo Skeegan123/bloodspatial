@@ -54,7 +54,7 @@ The result includes a colored point cloud in `runs/fountain/cloud.ply` and camer
 
 ### Explore the result
 
-For an interactive view, build the [offline viewer](../apps/pack/README.md#build). This step needs `wasm-ld` on your path or a Rust toolchain that includes it.
+For an interactive view, build the [offline viewer](../apps/pack/README.md#build). This step needs Clang with the `wasm32` target and a `wasm-ld` linker.
 
 ```sh
 sh tools/build_pack.sh
