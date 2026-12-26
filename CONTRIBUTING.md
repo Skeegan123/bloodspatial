@@ -18,14 +18,15 @@ git status --short --branch
 
 Never push a branch descended from a private clone. Start from public history
 and transfer only the reviewed file changes. Check **every commit** for local paths,
-credentials, raw research, captures and build output before pushing. A later
+credentials, raw research, captures and build output before pushing. Run `sh tools/ci/check-public-files.sh origin/main` to
+check the index and intervening commits for common private paths. A later
 deletion leaves data in the earlier commit. A feature mask does not remove
 photographs from a project or HTML export.
 
 ## Run the checks
 
 For Apple silicon macOS, install the Xcode Command Line Tools, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
-Python 3.13 and FFmpeg with libx264. From the repository root:
+Python 3.13 and FFmpeg with libx264. Run these commands from the repository root.
 
 ```sh
 python3 -m venv .venv
@@ -35,7 +36,8 @@ sh tools/ci/verify.sh
 ```
 
 [Checks](.github/workflows/checks.yml) runs the same command on pull requests
-to `main` and on `main`. It builds and runs the native CLI and uses Python for
+to `main` and on `main`. It builds the CLI in a temporary folder, leaving
+`bin/bsfm` untouched, and uses Python for
 independent measurements. The room and video are generated locally. No private
 capture, EPFL download or GPU is required.
 

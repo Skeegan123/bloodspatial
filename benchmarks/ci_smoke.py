@@ -6,6 +6,9 @@ import unittest
 
 # NativeWalk renders and solves the room once for these checks and the video tests.
 REQUIRED = {
+    "test_harness.NativeWalk.test_slam_selects_video_before_preparation_and_verifies_the_route",
+    "test_harness.NativeWalk.test_slam_preview_keeps_a_new_room_separate_and_recovers_the_original",
+    "test_harness.NativeWalk.test_slam_temporal_poses_use_intermediate_images_and_exact_segment_clocks",
     "test_harness.NativeWalk.test_export_and_audit_agree_with_the_native_archive",
     "test_harness.NativeWalk.test_known_room_geometry",
     "test_harness.NativeWalk.test_slam_rejects_repeated_exposure_times_even_with_a_valid_checksum",

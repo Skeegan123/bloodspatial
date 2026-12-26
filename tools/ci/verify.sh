@@ -31,9 +31,14 @@ blood --frozen pkg fetch
 blood --db "$work/store" check
 blood --db "$work/store" --frozen test
 blood --db "$work/store" --frozen lint
-mkdir -p bin
-blood --db "$work/store" --frozen build --release --opt 3 --lto full bsfm.main -o bin/bsfm
+blood --db "$work/store" --frozen build --release --opt 3 --lto full bsfm.main -o "$work/bsfm"
 cmp "$work/package.lock" package.lock
 
 # Use the release just built, even if the caller normally tests another binary.
-BSFM_BINARY="$PWD/bin/bsfm" PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/ci_smoke.py
+BSFM_BINARY="$work/bsfm" PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/ci_smoke.py
+
+# Release packaging can retain a tested binary in a new directory.
+if [ "$#" -eq 1 ]; then
+    mkdir "$1"
+    cp "$work/bsfm" "$1/bsfm"
+fi
