@@ -114,6 +114,51 @@ priv fn flow_view(mut tracking: PreviewMap, keys: Selection, frame: u64, move le
     move view
 }
 
+// Two large one-frame residuals are a warning even when they have opposite
+// signs. Only schedule an extra observation during uninterrupted tracking.
+priv fn early_mapping(plan: Selection, lost: u64, current: Preview) -> Option<FlowCheck> {
+    let i = plan.views.len()
+    if !plan.adaptive_track || plan.track_step != 4 || lost != 0 || i%4 != 2 { return .None }
+    let previous = plan.views[i-1]
+    if previous.mapping || current.mapping || previous.state != "tracked" || current.state != "tracked" ||
+       previous.reference != current.reference || previous.frame+1 != current.frame ||
+       previous.confirmed < 8 || current.confirmed < 8 ||
+       4*previous.confirmed < 3*previous.held || 4*current.confirmed < 3*current.held { return .None }
+    let reference = current.reference?
+    let previous_deg = previous.gyro_error_deg?
+    let current_deg = current.gyro_error_deg?
+    if !(previous_deg > 0.3 && current_deg > 0.3) { return .None }
+    .Some(FlowCheck { frame:current.frame,reference,previous_deg,current_deg,
+                      held:current.held,confirmed:current.confirmed })
+}
+
+// A probe may not suspend the map or use the same flow tracks for its own
+// confirmation. With no pending flow or bridge, only the numerical map
+// advances during preview_active. Descriptor keys change on acceptance.
+priv fn check_mapping(mut tracking: PreviewMap, mut current: SlamImage, mut rays: Vec<spatial.geometry.Ray>,
+                      mut split: u64, adjacent: spatial.sfm.RigPair, history: Selection, mut check: FlowCheck)
+    -> spatial.sfm.SlamStep needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let .Some(flow) = tracking.flow.pose else { fail spatial.storage.Invalid { message:"Missing flow pose" } }
+    x5_require(tracking.flow.ready && tracking.live.map_id.is_some(),"Missing verified flow support")?
+    let saved = tracking.live.tracker.clone()
+    tracking.flow.ready = false
+    let step = preview_active(mut tracking,mut current,mut rays,mut split,adjacent,history,.None)?
+    tracking.flow.ready = true
+    check.reason = step.reason.clone()
+    if step.pose is .Some(pose) {
+        let difference = spatial.geometry.log_rotation(pose.r.mul(flow.r.transpose())).norm()
+        check.difference_deg = .Some(difference*180.0/std.f64.PI)
+        if step.state == "tracked" && difference <= 0.012 {
+            preview_keys(mut tracking.live,step,current)
+            check.accepted = true
+            return move step
+        }
+        check.reason = if step.state == "tracked" { "probe disagrees with flow" } else { "not a local pose" }
+    }
+    tracking.live.tracker = move saved
+    move step
+}
+
 // Extraction and mapping use different clocks. Verify common landmark
 // identities at three actual candidates, never at adjacent mapping rows.
 priv fn candidate_overlap(mut time: Timeline, tracking: PreviewMap, mut plan: Selection, view: Preview) {

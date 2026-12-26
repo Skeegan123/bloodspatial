@@ -585,10 +585,10 @@ class NativeWalk(unittest.TestCase):
                     "-c:v", "rawvideo", "-f", "rawvideo", spool/f"{i}.gray"]
         subprocess.run(cmd, check=True)
 
-        def run(name, *args, refused=False, step=5, track_step=4, solve=False):
+        def run(name, *args, refused=False, step=5, track_step=4, solve=False, imu="off"):
             dest = self.root/name
             flags = ["--slam", "--keyframes", "--preview-only", "--step", str(step), "--track-step", str(track_step),
-                     "--imu", "off", "--mask", "none", "--threads", PAIR_THREADS, "--decoder", "cpu", "--backend", "cpu"]
+                     "--imu", imu, "--mask", "none", "--threads", PAIR_THREADS, "--decoder", "cpu", "--backend", "cpu"]
             if solve:
                 flags.remove("--preview-only")
                 flags += ["--retries", "0"]
@@ -601,6 +601,15 @@ class NativeWalk(unittest.TestCase):
             return json.loads((dest/"keyframes.json").read_bytes())
 
         t = run("timeline-whole")
+        run("timeline-disabled-gyro", "--adaptive-track", refused=True)
+        run("timeline-short-interval", "--adaptive-track", track_step=2, imu="auto", refused=True)
+        # A recording without motion samples can still use the ordinary tracking schedule.
+        checked = run("timeline-adaptive", "--adaptive-track", imu="auto")
+        self.assertTrue(checked["adaptive_track"])
+        self.assertFalse(checked["gyro_prediction"])
+        self.assertEqual(checked["flow_checks"], [])
+        self.assertEqual(checked["views"], t["views"])
+        self.assertEqual(checked["selected"], t["selected"])
         posed = [v for v in t["views"] if v["r"]]
         self.assertEqual(t["selected"], list(range(0, len(route), 5)))
         self.assertEqual(t["mapping_views"], 9)
