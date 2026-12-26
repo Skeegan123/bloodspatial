@@ -314,32 +314,72 @@ priv fn extension_observation(e: Extension, counts: [Vec<u64>], width: u64, heig
 // An unused detector can extend an existing track only when its ray
 // already agrees with the landmark. A failed refit leaves all owners and
 // all prior measurements intact. Thresholds are angular degrees.
+priv enum ExtensionFit { Invalid, Conflict, Rejected, Added { point: RigPoint } }
+
+priv fn fit_extension(e: Extension, point: RigPoint, counts: [Vec<u64>], poses: [spatial.geometry.Pose],
+                      sensors: [spatial.camera.Sensor], limit: f64, max_prior: f64) -> ExtensionFit {
+    let .Some(o) = extension_observation(e,counts,sensors[0].width,sensors[0].height) else { return .Invalid }
+    let bound = 0.15
+    for old in point.obs {
+        if old.i == o.i { return .Conflict }
+        bound = std.num.max(bound,old.error_deg)
+    }
+    let prior = visit_residual([o],triple(point.xyz,0),poses,sensors) ?? std.f64.INFINITY
+    if prior > max_prior { return .Rejected }
+    let .Some(obs) = merge_samples(point.obs,[o]) else { return .Conflict }
+    let next = RigPoint {xyz:[],rgb:[],obs:[]}
+    if !refit_saved(triple(point.xyz,0),move obs,poses,sensors,std.num.min(limit,bound),mut next,true) {
+        return .Rejected
+    }
+    .Added { point:move next }
+}
+
+priv struct ExtensionTrial {
+    owner: u64 = std.u64.MAX, length: u64 = 0, fit: ExtensionFit = .Rejected
+}
+
 priv fn apply_extensions(edges: [Extension], counts: [Vec<u64>], poses: [spatial.geometry.Pose],
                          sensors: [spatial.camera.Sensor], limit: f64, mut owners: Map<u64,u64>,
-                         mut held: Vec<RigPoint>, mut linked: Vec<bool>, max_prior: f64 = 0.40) -> ExtensionSummary {
+                         mut held: Vec<RigPoint>, mut linked: Vec<bool>, max_prior: f64 = 0.40)
+    -> ExtensionSummary needs { std.tasks.Tasks } {
     let stats = ExtensionSummary { candidates:edges.len() }
-    for e in edges {
-        let .Some(id) = owners.lookup(e.anchor) else { stats.missing += 1; continue }
-        if owners.contains(e.target) { stats.claimed += 1; continue }
-        let .Some(o) = extension_observation(e,counts,sensors[0].width,sensors[0].height) else {
-            stats.invalid += 1
-            continue
+    let begin = 0u64
+    while begin < edges.len() {
+        let end = std.num.min(begin+768,edges.len())
+        // Publishing one extension can claim a later target, introduce a
+        // new anchor or change an earlier fit. Workers see a frozen batch.
+        // Defer long tracks to keep speculative observations bounded.
+        let trials = std.tasks.par_map_dynamic(edges[begin..end],16) { e =>
+            let trial = ExtensionTrial {}
+            if owners.lookup(e.anchor) is .Some(id) && held[id].obs.len() <= 64 && !owners.contains(e.target) {
+                trial.owner = id
+                trial.length = held[id].obs.len()
+                trial.fit = fit_extension(e,held[id],counts,poses,sensors,limit,max_prior)
+            }
+            move trial
         }
-        let bound = 0.15
-        let conflict = for old in held[id].obs {
-            if old.i == o.i { break true }
-            bound = std.num.max(bound,old.error_deg)
-        } else { false }
-        if conflict { stats.conflicts += 1; continue }
-        let xyz = triple(held[id].xyz,0)
-        let prior = visit_residual([o],xyz,poses,sensors) ?? std.f64.INFINITY
-        if prior > max_prior || !extend_track(mut held[id],[o],poses,sensors,std.num.min(limit,bound),true) {
-            stats.rejected += 1
-            continue
+        for trial in move trials {
+            let e = edges[begin]
+            begin += 1
+            let .Some(id) = owners.lookup(e.anchor) else { stats.missing += 1; continue }
+            if owners.contains(e.target) { stats.claimed += 1; continue }
+            // Only additions mutate tracks here. Equal owner and length
+            // prove that this fit still has exactly its original inputs.
+            let fit = if trial.owner == id && trial.length == held[id].obs.len() { move trial.fit }
+                      else { fit_extension(e,held[id],counts,poses,sensors,limit,max_prior) }
+            match move fit {
+                .Invalid => { stats.invalid += 1 },
+                .Conflict => { stats.conflicts += 1 },
+                .Rejected => { stats.rejected += 1 },
+                .Added { point } => {
+                    owners.insert(e.target,id)
+                    held[id].xyz = move point.xyz
+                    held[id].obs = move point.obs
+                    linked[id] = true
+                    stats.accepted += 1
+                },
+            }
         }
-        owners.insert(e.target,id)
-        linked[id] = true
-        stats.accepted += 1
     }
     stats
 }
