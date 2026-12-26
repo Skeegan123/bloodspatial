@@ -61,9 +61,28 @@ BLOOD_THREADS=8 bin/bsfm rig runs/walk/rig.json runs/walk/frames runs/vulkan \
   --window 5 --backend vulkan
 ~~~
 
-The Vulkan probe skips software CPU devices. The development check used
-MoltenVK on Apple Silicon. Native Linux and Windows GPU execution remain
-unverified. The build helper includes a Windows DLL target.
+The Vulkan probe skips software CPU devices. Development checks used
+MoltenVK on Apple silicon and an RTX 4080 on Windows. Native Linux GPU
+execution remains unverified.
+
+On [Windows x86-64](../../../docs/workflows.md#windows-x86-64), use the same
+x64 developer shell with Python 3 and the Vulkan SDK. Check that `VULKAN_SDK`
+points to the SDK root, then run the following from the repository root.
+
+~~~powershell
+python tools/build_vulkan.py
+$env:BSFM_VULKAN_LIBRARY = (Resolve-Path bin\bsfm-vulkan.dll).Path
+.\bin\bsfm.exe --devices
+clang -O3 -Iapps/cli/native tools/evaluate/gpu.c apps/cli/native/dispatch.c -o bin/check-gpu.exe
+.\bin\check-gpu.exe vulkan
+.\bin\bsfm.exe datasets/fountain-p11.json datasets/local/images "runs\Fountain Vulkan" --backend vulkan
+if ($LASTEXITCODE -ne 0) { throw "Vulkan reconstruction exited with $LASTEXITCODE" }
+~~~
+
+The last command uses the [five downloaded photos](../../../README.md#reproduce-the-five-photo-run).
+Check the exit status even when the files exist. A driver call during Windows
+DLL teardown could previously crash after export. Compare `views` and `points`
+in both reports and check for ten GPU pairs and zero fallbacks.
 
 ## Correctness and timing
 

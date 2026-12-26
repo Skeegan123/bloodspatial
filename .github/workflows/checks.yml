@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      reconstruct:
+        description: Run generated room and video reconstructions
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,12 +20,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Linux x86_64
+  scope:
+    name: Public files and documentation
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
     outputs:
-      apple: ${{ steps.scope.outputs.apple }}
+      code: ${{ steps.scope.outputs.code }}
+      native: ${{ steps.scope.outputs.native }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,44 +44,54 @@ jobs:
           fi
           sh tools/ci/check-public-files.sh "$base"
           python3 tools/ci/check_docs.py
-          if [ -n "$PR_BASE" ] && git diff --quiet --no-renames "$PR_BASE" HEAD -- . ':(exclude,glob)**/*.md'; then
-            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          sh -n tools/ci/package-macos.sh
+          sh -n tools/build_pack.sh
+          python3 -m py_compile benchmarks/ci_package.py benchmarks/ci_smoke.py benchmarks/ci_windows.py
+          if [ -n "$base" ] && git diff --quiet --no-renames "$base" HEAD -- . ':(exclude,glob)**/*.md'; then
             exit 0
           fi
-          # Manual runs have no base and always check both platforms.
+          echo 'code=true' >> "$GITHUB_OUTPUT"
+          # Manual runs have no base and always check all platforms.
           if [ -n "$base" ]; then
             changed=$(git diff --no-renames --name-only "$base" HEAD -- \
-              .github/workflows .github/actions tools/ci workspace.blood package.lock '*/package.blood' \
+              .github/workflows .github/actions tools/ci benchmarks/ci_windows.py workspace.blood package.lock '*/package.blood' \
               apps/studio apps/cli/native apps/splat/native \
               apps/cli/src/{backend,people,prepare_cache,walk_command}.blood apps/splat/src/backend.blood)
             if [[ -z "$changed" ]]; then exit 0; fi
           fi
-          echo 'apple=true' >> "$GITHUB_OUTPUT"
+          echo 'native=true' >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Linux x86_64
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install native build dependencies
-        if: steps.scope.outputs.docs_only != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld libopenblas-dev time
       - uses: ./.github/actions/bootstrap
-        if: steps.scope.outputs.docs_only != 'true'
-      - name: Check, test, build and reconstruct
-        if: steps.scope.outputs.docs_only != 'true'
+        with:
+          video: ${{ inputs.reconstruct || false }}
+      - name: Check, run unit tests and build
+        if: ${{ !inputs.reconstruct }}
+        run: sh tools/ci/verify.sh --unit
+      - name: Verify with generated reconstructions
+        if: inputs.reconstruct
         run: sh tools/ci/verify.sh
 
   apple:
-    # This is main's required check. A skipped dependency would otherwise
-    # satisfy branch protection even if the Linux verification failed.
-    name: macOS arm64
-    needs: verify
-    if: always() && (needs.verify.result != 'success' || needs.verify.outputs.apple == 'true')
-    runs-on: ${{ needs.verify.result == 'success' && 'macos-15' || 'ubuntu-24.04' }}
+    name: Build Apple adapters and Studio
+    needs: scope
+    if: needs.scope.outputs.native == 'true'
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - name: Propagate failed or cancelled Linux verification
-        if: needs.verify.result != 'success'
-        run: |
-          echo '::error::Linux verification did not pass.'
-          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,3 +107,64 @@ jobs:
             blood --frozen build "${app}.main" -o "$RUNNER_TEMP/$app"
           done
           "$RUNNER_TEMP/bsfm" --devices
+
+  windows:
+    name: Windows x86_64
+    needs: scope
+    if: needs.scope.outputs.native == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and probe the CLI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $tools = "$env:RUNNER_TEMP\tools-bsfm"
+          .\tools\ci\install-windows.ps1 $tools
+          $env:PATH = "$tools\blood\bin;$env:PATH"
+          $env:LIB = "$tools\openblas\lib;$env:LIB"
+          $env:BLOOD_CC = (Get-Command clang.exe).Source
+          $env:BLOOD_TOOLCHAIN_AUTO = '0'
+          blood --version
+          blood pkg fetch
+          blood --frozen pkg fetch
+          blood check
+          New-Item -ItemType Directory bin
+          blood --frozen build bsfm.main -o bin/bsfm.exe
+          git diff --exit-code -- package.lock
+          Copy-Item "$tools\openblas\bin\libopenblas.dll" bin
+          .\bin\bsfm.exe --devices
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.reconstruct
+        with:
+          python-version: '3.13'
+      - name: Reconstruct a generated room
+        if: inputs.reconstruct
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --only-binary=:all: -r tools/ci/requirements.txt
+          python benchmarks/ci_windows.py bin/bsfm.exe
+
+  required:
+    # Keep main's protected check name while the platform builds run in parallel.
+    name: macOS arm64
+    needs: [scope, verify, apple, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every selected job to pass
+        run: |
+          test "${{ needs.scope.result }}" = success
+          if [ "${{ needs.scope.outputs.code }}" = true ]; then
+            test "${{ needs.verify.result }}" = success
+          fi
+          if [ "${{ needs.scope.outputs.native }}" = true ]; then
+            test "${{ needs.apple.result }}" = success
+            test "${{ needs.windows.result }}" = success
+          fi

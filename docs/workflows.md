@@ -41,6 +41,64 @@ blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 
 The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. Studio requires macOS.
 
+### Windows x86-64
+
+The native `bsfm.exe` CLI supports calibrated still photos and prepared rig
+images on CPU. The Windows smoke test covers a generated room. Studio,
+project editing, video and training are outside this Windows workflow.
+
+Install Git, Visual Studio 2022 Build Tools with **Desktop development with C++**
+and a Windows SDK, and x64 LLVM with Clang and LLD on PATH (tested with
+21.1.8). Open an **x64** Visual Studio developer shell and run PowerShell
+from the repository root. Check that `$env:VSCMD_ARG_TGT_ARCH` is `x64`.
+The developer shell supplies the SDK and runtime library paths in `LIB`.
+
+Run the [download helper](../tools/ci/install-windows.ps1) once with a new
+directory. It verifies the Windows archives for Blood 0.0.22 and LP64
+OpenBLAS 0.3.34 before unpacking them. Keep Blood beside its standard library.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools\ci\install-windows.ps1 .blood\windows
+```
+
+In each build shell, prepend OpenBLAS to the existing library search path.
+Blood 0.0.22's CBLAS package supplies no Windows link setting. The walk
+package links `libopenblas.lib` to resolve `cblas_sgemm`, even for a photo-only build.
+
+```powershell
+$tools = (Resolve-Path .blood\windows).Path
+$env:PATH = "$tools\blood\bin;$env:PATH"
+$env:LIB = "$tools\openblas\lib;$env:LIB"
+$env:BLOOD_CC = (Get-Command clang.exe).Source
+$env:BLOOD_TOOLCHAIN_AUTO = '0'
+blood --version
+blood pkg fetch
+blood --frozen pkg fetch
+blood check
+New-Item -ItemType Directory -Force bin | Out-Null
+blood --frozen build --release --opt 3 --lto full bsfm.main -o bin/bsfm.exe
+if ($LASTEXITCODE -ne 0) { throw "Windows build exited with $LASTEXITCODE" }
+Copy-Item "$tools\openblas\bin\libopenblas.dll" bin
+.\bin\bsfm.exe --devices
+```
+
+Keep the DLL beside the executable. The solver runs without Python.
+For the public example, install Python 3 and use a fresh output directory.
+Only the optional scoring step needs NumPy.
+
+```powershell
+python datasets/fetch.py
+if ($LASTEXITCODE -ne 0) { throw "Dataset verification exited with $LASTEXITCODE" }
+$env:BLOOD_THREADS = '8'
+$env:OPENBLAS_NUM_THREADS = '1'
+.\bin\bsfm.exe datasets/fountain-p11.json datasets/local/images "runs\Fountain CPU" --backend cpu
+if ($LASTEXITCODE -ne 0) { throw "CPU reconstruction exited with $LASTEXITCODE" }
+python tools/evaluate/score.py "runs\Fountain CPU\run.json"
+```
+
+Expect 5/5 cameras and about 13,425 points. The [optional Vulkan matcher](../apps/cli/native/README.md#vulkan)
+has a startup cost that can outweigh faster matching on small inputs.
+
 ## Reproduce the five-photo run
 
 The [EPFL fountain-P11 example](../datasets/README.md) downloads about 70 MB. You need Python 3 and curl for the downloader. The solver itself runs without Python. Use a fresh output directory for each run.

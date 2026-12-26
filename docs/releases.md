@@ -8,7 +8,7 @@ separate decision from merging a PR. There is no scheduled publishing.
    `v0.1.0-alpha` or `v0.1.0-alpha.2`. Verify the run's commit is the one to
    ship. Reusing a tag or release is an error.
 2. The macOS job downloads the pinned toolchain, checks the source, runs the
-   same CPU reconstruction and rejection tests as a PR, and builds the other
+   full CPU reconstruction and rejection tests, and builds the other
    four executables and the embedded WebAssembly viewer. It packages an
    allowlist of files and tests the extracted archive from a path with spaces.
    A generated 24-position room exercises reconstruction, map and HTML export,
@@ -16,7 +16,7 @@ separate decision from merging a PR. There is no scheduled publishing.
    that the saved project stays unchanged. It does not evaluate splat quality.
 3. A separate job with release permission verifies the archive checksum and
    creates a **draft prerelease**. It never runs the downloaded programs.
-   PR validation has read access and cannot create a draft.
+   Pull requests do not trigger this workflow.
 4. Download both assets from the draft. Follow [the install instructions](INSTALL.md)
    on an Apple silicon Mac. Reproduce the [Fountain example](../README.md#reproduce-the-five-photo-run)
    with the extracted solver. Verify the source commit in `BUILD.txt` and list
