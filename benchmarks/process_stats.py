@@ -20,6 +20,8 @@ def rss_command(argv):
         raise RuntimeError("Linux benchmarks require GNU time at /usr/bin/time")
     with NamedTemporaryFile() as peak:
         def read_peak(_):
-            return int(peak.read()) * 1024
+            # GNU time may prefix %M with a diagnostic for a signalled child.
+            value = peak.read().strip().split(b"\n")[-1]
+            return int(value) * 1024
 
         yield [timer, "-q", "-f", "%M", "-o", peak.name, "--", *argv], read_peak
