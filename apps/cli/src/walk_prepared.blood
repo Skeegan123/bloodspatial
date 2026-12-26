@@ -19,7 +19,7 @@ priv fn walk_motion(video: str, ids: [u64], step: u64, imu: str) -> Option<spati
         key_forces:move m.forces,lever:m.lever,returns:[] })
 }
 
-priv struct PreparedOptions { loops:bool, all:bool, previous:str, imu:str }
+priv struct PreparedOptions { plan:bool = false, loops:bool, all:bool, previous:str, imu:str }
 
 priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveOptions, flags: PreparedOptions)
     -> str
@@ -32,6 +32,7 @@ priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveO
     let n = std.json.decode<RigInput>(job.spec)?.frames.len()
     x5_require(flags.imu == "auto" || flags.imu == "off" || flags.imu == "require","Unknown IMU policy")?
     if n <= 256 {
+        x5_require(!flags.plan,"Section planning requires more than 256 positions")?
         x5_require(flags.previous.is_empty() && flags.imu != "require","Expected a long walk")?
         let short = o.clone()
         short.force_revisits = flags.loops
@@ -51,11 +52,17 @@ priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveO
     let motion: Option<spatial.adjust.Motion> = .None
     let loops = flags.loops
     let patch_retry = false
+    let route: Vec<RoutePose> = []
+    let guidance = ""
     if !lineage.is_empty() {
         let plan = std.json.decode<WalkPlan>(lineage)?
         let cap = std.json.decode<WalkCapture>(job.capture)?
         let ids = [cap.lenses[i][0].frame ?? i for i in 0..cap.lenses.len()]
-        if plan.frames == ids { history.windows = move plan.windows }
+        if previous.is_empty() { history.windows = inherited_windows(plan,ids) }
+        guidance = move plan.guidance
+        let saved: Option<SavedRoute> = if guidance.is_empty() { .None } else {
+            .Some(std.json.decode<SavedRoute>(spatial.storage.walk_guidance(job,guidance)?)?)
+        }
         for skipped in plan.omitted {
             if !ids.contains(skipped.frame) { history.omitted.push(skipped.clone()) }
         }
@@ -63,9 +70,15 @@ priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveO
         history.step = plan.step
         loops = loops || plan.loops
         patch_retry = plan.walk_patch_retry
-        if flags.imu != "off" && plan.imu {
+        // A solve with the IMU disabled keeps the reference for a later
+        // explicit request, but cannot activate the gyro-derived turns.
+        let restore = flags.imu == "require" && (saved is .Some(guide) && guide.imu)
+        if flags.imu != "off" && (plan.imu || restore) && ordered_exposures(ids) {
             let .Some(video) = linked else { fail spatial.storage.Invalid { message:"Missing original recording for motion" } }
             motion = walk_motion(video,ids,plan.step,"require")?
+        }
+        if saved is .Some(guide) && (!guide.imu || motion.is_some()) {
+            route = inherited_route(guide,ids,cap.lenses[0][0].source)?
         }
     }
     x5_require(flags.imu != "require" || motion.is_some(),"Expected a walk with a retained X5 sampling grid")?
@@ -74,8 +87,17 @@ priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveO
     // The generated X5 rig predates the selection-specific recovery setting.
     // section_config still requires motion for patch recovery.
     if patch_retry { r.rig.walk_patch_retry = true }
+    // An earlier import can use more zero padding than the route worker.
+    // Its stable lens IDs remain valid without the rotation prior.
+    for i in 0..route.len() {
+        if !route_name(r.rig.frames[i].name,route[i].frame) { route.clear(); break }
+    }
+    r.route = move route
+    r.guidance = move guidance
     r.recording = linked ?? ""
     r.original = original
+    r.inserted = spatial.storage.walk_insertions(r.job)?
+    if flags.plan { return preview_sections(r)? }
     solve_walk(mut r) catch {
         spatial.storage.Invalid { message } => {
             let pairs = current_pairs(mut r)

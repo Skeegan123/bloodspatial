@@ -7,15 +7,87 @@ priv struct WalkPlan {
     step: u64, imu: bool, loops: bool, frames: Vec<u64>, windows: Vec<Span>
     omitted: Vec<spatial.storage.Omission>, requests: Map<str,RequestRecord>
     walk_patch_retry: bool = false
+    guidance: str = ""
 }
 
-priv fn record_plan(r: Walk) -> WalkPlan {
+@derive(std.Json)
+priv struct SavedRoute {
+    version: u64, source: str, imu: bool, poses: Vec<RoutePose>
+}
+
+// The original guidance is immutable. Revisions with different masks
+// or extra frames still reference the same accepted preview measurements.
+priv fn new_guidance(r: Walk, poses: str) -> str fails { std.json.Bad } {
+    if !r.guidance.is_empty() || poses.is_empty() || r.source.is_empty() ||
+       poses.len() > spatial.storage.META_LIMIT { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version",1u64)
+    w.field("source",r.source)
+    w.field("imu",r.motion.is_some())
+    w.field_raw("poses",poses)?
+    w.end_object()
+    let text = w.finish()
+    if text.len() > spatial.storage.META_LIMIT { return "" }
+    move text
+}
+
+priv fn record_plan(r: Walk, guidance: str) -> WalkPlan {
     WalkPlan { step:r.history.step,imu:r.motion.is_some(),loops:r.loops,frames:r.indices.clone(),
-               walk_patch_retry:r.rig.walk_patch_retry,
+               walk_patch_retry:r.rig.walk_patch_retry,guidance:guidance.clone(),
                windows:r.history.windows.clone(),omitted:r.history.omitted.clone(),requests:r.history.requests.clone() }
 }
 
-priv fn section_hit(r: Walk, key: str, path: str) -> Option<RequestRecord>
+priv fn ordered_exposures(ids: [u64]) -> bool {
+    for j in 1..ids.len { if ids[j-1] >= ids[j] { return false } }
+    true
+}
+
+// Insertions preserve the earlier lens IDs, clock ticks and calibrated
+// pixels. Keep original section boundaries in exposure space, then map
+// them into the edited capture. Extension outside that range needs a
+// new plan, as does any remap that would leave an unsafe overlap.
+priv fn inherited_windows(plan: WalkPlan, ids: [u64]) -> Vec<Span> {
+    let old = plan.frames
+    if old == ids { return plan.windows.clone() }
+    if !ordered_exposures(ids) || old.len() < 2 || old.len() >= ids.len || old[0] != ids[0] || old[old.len()-1] != ids[ids.len-1] ||
+       old[old.len()-1] == std.u64.MAX || !safe_plan(plan.windows,old.len(),8) { return [] }
+    let i = 0u64
+    for j in 0..ids.len {
+        if i < old.len() && ids[j] == old[i] { i += 1 }
+    }
+    if i != old.len() { return [] }
+    let next: Option<Vec<Span>> = try remap(plan.windows,old,ids)
+    let .Some(kept) = move next else { return [] }
+    move kept
+}
+
+// Preview rotations are measured independently of project mask edits.
+// They are solver inputs, including on a fresh solve. Only exact exposure
+// matches can receive a prior. An insertion breaks the old adjacent edge.
+priv fn inherited_route(saved: SavedRoute, ids: [u64], source: str) -> Vec<RoutePose> fails { spatial.storage.Invalid } {
+    if saved.version != 1 || source.is_empty() || saved.source != source || saved.poses.is_empty() { return [] }
+    if !ordered_exposures(ids) { return [] }
+    let rows = Vec.with_capacity<RoutePose>(ids.len)
+    let i = 0u64
+    for frame in ids {
+        if i == saved.poses.len() || saved.poses[i].frame != frame {
+            rows.push(RoutePose { frame,r:[] })
+            continue
+        }
+        let row = saved.poses[i].clone()
+        x5_require(row.metric_t.is_empty() && row.check_rotation.is_empty(),"Unexpected metric walk guidance")?
+        if row.direct is .Some(d) {
+            if rows.is_empty() || rows[rows.len()-1].frame != d.from { row.direct = .None }
+        }
+        rows.push(move row)
+        i += 1
+    }
+    if i != saved.poses.len() { return [] }
+    move rows
+}
+
+priv fn cached_section(r: Walk, key: str) -> Option<RequestRecord>
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     if r.job.budget == 0 { return .None }
     let .Some(entry) = r.history.prior.get_view(key) else { return .None }
@@ -23,8 +95,15 @@ priv fn section_hit(r: Walk, key: str, path: str) -> Option<RequestRecord>
     let file = "${r.job.root}/cache/${entry.hash}.sec"
     if !std.sys.Fs.exists(file)? { return .None }
     if std.sys.Fs.lstat(file)?.kind != .File || spatial.storage.file_hash(file)? != entry.hash { return .None }
-    std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(path))?
     .Some(entry.to_owned())
+}
+
+priv fn section_hit(r: Walk, key: str, path: str) -> Option<RequestRecord>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let .Some(entry) = cached_section(r,key)? else { return .None }
+    let file = "${r.job.root}/cache/${entry.hash}.sec"
+    std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(path))?
+    .Some(move entry)
 }
 
 priv fn keep_section(r: Walk, entry: RequestRecord, path: str)
