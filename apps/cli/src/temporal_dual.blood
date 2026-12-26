@@ -36,24 +36,27 @@ priv fn temporal_separate(mut plan: Selection) {
     plan.decode_fallback = "combined decode failed, separate color extraction"
 }
 
-// A successful decoder can still omit a PNG. Keep the two verified
-// grayscale streams and stop staging color, including from later children
-// already launched by the time the error was discovered.
+// A successful decoder can still omit a PNG. Coverage needs color at
+// every candidate. Other walks can keep the verified gray streams and
+// ignore speculative color from children that are already running.
 priv fn temporal_accept(mut plan: Selection, rec: spatial.storage.Recording, ids: [u64], frames: [u64],
-                        dir: str, seek: bool, stage: str, side: u64)
+                        dir: str, seek: bool, stage: str, side: u64, require_color: bool = false)
     -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(gray) = temporal_gray(rec,ids,dir,seek)? else { return false }
     if plan.single_decode && !frames.is_empty() && !x5_collect(rec,frames,seek,"$dir/grid",stage,side,.Some(gray))? {
+        if require_color { return false }
         temporal_separate(mut plan)
     }
     true
 }
 
-priv fn temporal_retry_gray(rec: spatial.storage.Recording, opts: X5Options, flag: str, ids: [u64], dir: str, seek: bool)
+priv fn temporal_retry_gray(mut plan: Selection, rec: spatial.storage.Recording, opts: X5Options, flag: str,
+                            ids: [u64], dir: str, seek: bool)
     -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.remove_tree(dir)?
     let retry = temporal_decode(rec,opts,flag,ids,dir,seek,[])?
-    retry.wait()? == .Code(0) && temporal_gray(rec,ids,dir,seek)?.is_some()
+    let status = temporal_wait(mut plan,move retry)?
+    status == .Code(0) && temporal_gray(rec,ids,dir,seek)?.is_some()
 }
 
 priv fn temporal_complete(mut plan: Selection, rec: spatial.storage.Recording, run: WalkRun, flag: str, all: [u64],
@@ -61,15 +64,28 @@ priv fn temporal_complete(mut plan: Selection, rec: spatial.storage.Recording, r
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
     let ids = all[slot.first..slot.end]
     let frames = run.report.selected[slot.start..slot.next]
-    if status == .Code(0) && temporal_accept(mut plan,rec,ids,frames,slot.dir,slot.seek,stage,run.opts.size)? { return }
+    let required = run.track_overlap > 0.0 && !frames.is_empty()
+    if status == .Code(0) && temporal_accept(mut plan,rec,ids,frames,slot.dir,slot.seek,stage,run.opts.size,required)? { return }
+    if required {
+        // No PNG is moved until both clocks and the whole batch validate.
+        // Retry this range once, including the final slot. A gray-only
+        // retry cannot recover the full-resolution matches for coverage.
+        std.sys.Fs.remove_tree(slot.dir)?
+        let retry = temporal_decode(rec,run.opts,flag,ids,slot.dir,slot.seek,frames)?
+        let result = temporal_wait(mut plan,move retry)?
+        x5_require(result == .Code(0) && temporal_collect(rec,ids,frames,slot.dir,slot.seek,stage,run.opts.size)?,
+                   "Combined decode failed twice for track overlap at frame ${ids[0]}")?
+        plan.decode_fallback = "retried combined decode for track overlap"
+        return
+    }
     // Retry a failed joint command with the same seek and no PNG branch.
     // At most one retry needs to decode from the display origin.
     if !frames.is_empty() {
         temporal_separate(mut plan)
-        if slot.seek && temporal_retry_gray(rec,run.opts,flag,ids,slot.dir,true)? { return }
+        if slot.seek && temporal_retry_gray(mut plan,rec,run.opts,flag,ids,slot.dir,true)? { return }
     }
     if slot.seek && plan.decode_fallback.is_empty() { plan.decode_fallback = "decoder retry by display index" }
-    x5_require((slot.seek || !frames.is_empty()) && temporal_retry_gray(rec,run.opts,flag,ids,slot.dir,false)?,
+    x5_require((slot.seek || !frames.is_empty()) && temporal_retry_gray(mut plan,rec,run.opts,flag,ids,slot.dir,false)?,
                "Invalid preview display times")?
 }
 
@@ -78,7 +94,7 @@ priv fn temporal_complete(mut plan: Selection, rec: spatial.storage.Recording, r
 priv fn temporal_retire(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                         grid: [u64], all: [u64], slot: TemporalSlot, launched: u64)
     needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    fails { std.sys.IoError, spatial.storage.Invalid } {
     x5_require(slot.first == plan.views.len() && slot.first < slot.end && slot.end <= launched &&
                launched <= all.len && launched-slot.first <= 3*TEMPORAL_BATCH,"Out-of-order preview batch")?
     plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(launched-slot.first)*plan.side*plan.side)
@@ -86,14 +102,18 @@ priv fn temporal_retire(mut tracking: PreviewMap, mut time: Timeline, mut plan: 
     std.sys.Fs.remove_tree(slot.dir)?
 }
 
-// With prefetch, refill the two decoder slots before tracking one verified
-// batch. Validation, retries and color publication stay in display order.
+// With enough scratch, refill the two decoder slots before tracking one
+// verified batch. Retries and color publication stay in display order.
 // decode_s spans the first launch through final validation, including overlap.
 priv fn temporal_dual(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                       run: WalkRun, flag: str, all: [u64], stage: str, scratch: str, prefetch: bool = false)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
-    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    fails { std.sys.IoError, spatial.storage.Invalid } {
     let grid = run.report.selected
+    // Full prefetch already reserves this space. For preview alone,
+    // keep the two-batch schedule on small or unknown volumes.
+    let refill = prefetch || (all.len > 2*TEMPORAL_BATCH &&
+                 graph_can_overlap(scratch,6*TEMPORAL_BATCH*plan.side*plan.side))
     let decode = std.perf.now_ns()
     let slot = temporal_slot(rec,all,grid,scratch,0,0,plan.single_decode)
     let queued: Option<TemporalSlot> = .None
@@ -112,13 +132,19 @@ priv fn temporal_dual(mut tracking: PreviewMap, mut time: Timeline, mut plan: Se
             // Before replacement the error guard owns the first child.
             // After replacement it owns the second, while wait consumes the first.
             let oldest = std.mem.replace(mut pending,move child)
-            let result = oldest.wait()?
+            let result = temporal_wait(mut plan,move oldest)?
+            let joint = plan.single_decode
             temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
+            if prefetch && joint && !plan.single_decode {
+                // A gray-only retry cannot supply the remaining masks.
+                // Release the worker now, even on a very long preview.
+                std.sys.Fs.write_atomic("$stage/prefetch/stop","")?
+            }
             if prefetch && plan.single_decode && slot.next > slot.start {
                 std.sys.Fs.write_atomic("$stage/prefetch/ready","${slot.next}")?
             }
             let completed = std.mem.replace(mut slot,move next)
-            if prefetch && plan.single_decode && slot.end < all.len {
+            if refill && slot.end < all.len {
                 queued = .Some(move completed)
             } else {
                 temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,completed,slot.end)?
@@ -126,7 +152,7 @@ priv fn temporal_dual(mut tracking: PreviewMap, mut time: Timeline, mut plan: Se
         }
         x5_require(plan.views.len() == slot.first,"Incomplete preview prefix")?
     }
-    let result = pending.wait()?
+    let result = temporal_wait(mut plan,move pending)?
     temporal_complete(mut plan,rec,run,flag,all,stage,slot,result)?
     if prefetch && plan.single_decode { std.sys.Fs.write_atomic("$stage/prefetch/ready","${slot.next}")? }
     plan.decode_s += seconds(decode)

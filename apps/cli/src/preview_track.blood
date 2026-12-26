@@ -11,24 +11,28 @@ priv fn new_preview(i: u64) -> PreviewTrack {
 }
 
 priv fn preview_step(mut map: spatial.sfm.SlamMap, keys: [SlamImage], current: SlamImage, rays: [spatial.geometry.Ray],
-                     adjacent: spatial.sfm.RigPair, backend: u32, mut stats: MatchStats, turn: Option<spatial.geometry.M3>) -> spatial.sfm.SlamStep
+                     adjacent: spatial.sfm.RigPair, backend: u32, mut stats: MatchStats, turn: Option<spatial.geometry.M3>,
+                     protect: bool = false) -> (spatial.sfm.SlamStep,Option<spatial.sfm.SlamMap>)
     needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
     let i = current.key.index
     let refs = map.references()
-    let batch = if backend == 1 { preview_search(keys,current,refs) } else { Option<PreviewSearch>.None }
+    // Temporal mapping only needs the previous image when it is a retained
+    // reference. Include it in the same search as all the other keys.
+    let reuse = i > 0 && adjacent.b == i && adjacent.a == i-1
+    let batch = if backend == 1 { preview_search(keys,current,refs,reuse) } else { Option<PreviewSearch>.None }
     let matches = if batch is .Some(search) {
         search_preview(keys,current,adjacent,search,mut stats)
     } else {
         let pairs = Vec.new<spatial.sfm.RigPair>()
         for id in refs {
-            if id+1 == i { pairs.push(adjacent.clone()); continue }
+            if reuse && id == adjacent.a { pairs.push(adjacent.clone()); continue }
             for key in keys {
                 if key.key.index == id { pairs.push(slam_match(key,current,backend,mut stats,i-id > 5)) }
             }
         }
         move pairs
     }
-    let .Some(step) = map.observe_turn(rays.to_vec(),matches,0.012,turn) else {
+    let .Some(step) = map.observe_with_flow(rays.to_vec(),matches,0.012,turn,protect) else {
         fail spatial.storage.Invalid { message:"Invalid preview correspondences" }
     }
     move step
@@ -51,7 +55,7 @@ priv fn preview_recover(mut tracking: PreviewMap, current: SlamImage, rays: [spa
     for k in 0..tracking.prior.len() {
         let probe = tracking.prior[k].tracker.clone()
         if !probe.resume(i) { continue }
-        let back = preview_step(mut probe,tracking.prior[k].keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
+        let (back,_) = preview_step(mut probe,tracking.prior[k].keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
         if back.reason == "ambiguous map locations" || (back.state == "recovered" && found.is_some()) {
             tracking.live = new_preview(i+1)
             return .Some(spatial.sfm.SlamStep { index:i,state:"lost",reason:"ambiguous map locations" })
@@ -70,26 +74,24 @@ priv fn preview_recover(mut tracking: PreviewMap, current: SlamImage, rays: [spa
 priv fn preview_active(mut tracking: PreviewMap, mut current: SlamImage, mut rays: Vec<spatial.geometry.Ray>, mut split: u64,
                        adjacent: spatial.sfm.RigPair, history: Selection, move pending: Option<PendingFlow>) -> spatial.sfm.SlamStep
     needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
-    if pending.is_none() && !tracking.flow.ready {
-        return preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,
-                            tracking.backend,mut tracking.stats,tracking.turn)?
-    }
-    // Fit on the copy. A rejected proposal may mark its map lost, and
-    // even a successful weak one can replace keys or change the gauge.
-    let proposal = tracking.live.tracker.clone()
-    let step = preview_step(mut proposal,tracking.live.keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
-    let eligible = bridge_eligible(step)
+    let protect = pending.is_some() || tracking.flow.ready
+    let (step,prior) = preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,
+                                    tracking.backend,mut tracking.stats,tracking.turn,protect)?
+    // A bridge samples against the old map. Keep the proposed update
+    // untouched until the alternative has passed all of its own checks.
+    let proposal: Option<spatial.sfm.SlamMap> = .None
+    if prior is .Some(old) { proposal = .Some(std.mem.replace(mut tracking.live.tracker,move old)) }
     if pending.take() is .Some(input) {
-        if eligible { let _ = flow_view(mut tracking,history,input.frame,[],input.images,input.gyro) }
-        // The bridge samples descriptors in the new image. The next
-        // exposure also starts here, including after a skipped fit.
+        if proposal.is_some() { let _ = flow_view(mut tracking,history,input.frame,[],input.images,input.gyro) }
         tracking.flow.images = move input.images
     }
-    let probe = std.mem.replace(mut tracking.live.tracker,move proposal)
-    if eligible && tracking.flow.ready {
-        if bridge_update(mut tracking,mut probe,mut current,mut rays,mut split,step) is .Some(fit) {
-            tracking.live.tracker = move probe
-            return move fit
+    if proposal is .Some(updated) {
+        let probe = std.mem.replace(mut tracking.live.tracker,move updated)
+        if tracking.flow.ready {
+            if bridge_update(mut tracking,mut probe,mut current,mut rays,mut split,step) is .Some(fit) {
+                tracking.live.tracker = move probe
+                return move fit
+            }
         }
     }
     move step
@@ -119,7 +121,7 @@ priv fn preview_advance(mut tracking: PreviewMap, mut current: SlamImage, mut ra
         loss = .Some(move step)
     }
     if preview_recover(mut tracking,current,rays,adjacent)? is .Some(back) { return move back }
-    let step = preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
+    let (step,_) = preview_step(mut tracking.live.tracker,tracking.live.keys,current,rays,adjacent,tracking.backend,mut tracking.stats,tracking.turn)?
     preview_keys(mut tracking.live,step,current)
     // The first unmatched frame can seed a local baseline, but never
     // receives a fabricated pose or hides the original loss.

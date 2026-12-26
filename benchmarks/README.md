@@ -1,6 +1,7 @@
 # Calibrated 360° rig comparisons
 
-Run from the repository root. This harness measures reconstruction from prepared
+Run from the repository root. The [full walk measurement](#measure-a-full-walk)
+starts with video. The prepared-image harness measures reconstruction from prepared
 lens images through a saved sparse model. It leaves video demuxing, image
 extraction, mask generation, camera fitting, scoring and viewer packing outside
 the timer. Use [the capture instructions](../docs/workflows.md#insta360-x5) to prepare
@@ -52,12 +53,65 @@ any [projects](../docs/project-storage.md) and comparisons you want to retain
 outside it. The helper never deletes, replaces or expires data. If a check fails,
 inspect the saved runs before starting another.
 
+## Measure a full walk
+
+`measure_walk.py` times `bsfm walk` from launch through exit, including failed
+attempts. It then times project verification separately. This example renders
+269 positions so the solver must join sections. Use matching release builds,
+the same input and flags, and a fresh directory for each run. Set `BASELINE`
+and `CANDIDATE` to the two CLI paths. The example needs FFmpeg with libx264,
+eight CPU threads, `ps` and, on Linux, GNU time.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py walk-memory-01 --reserve-gib 6 --create) || exit 1
+export BLOOD_THREADS=8 OPENBLAS_NUM_THREADS=1
+PYTHONPATH=benchmarks python3 - "$study" <<'PY'
+from pathlib import Path
+import sys
+import room, room_video
+root = Path(sys.argv[1])
+room.generate(root/"frames", count=269, clock=True)
+room_video.make(root/"loop.insv", root/"frames", range(269))
+PY
+for build in before after; do
+    binary=$BASELINE
+    if [ "$build" = after ]; then binary=$CANDIDATE; fi
+    python3 benchmarks/measure_walk.py --binary "$binary" --interval .1 --disk-interval 1 \
+        "$study/loop.insv" "$study/$build" --step 1 --backend cpu --decoder cpu \
+        --mask none --imu off --threads 8 --loops --retries 0 --strict || exit 1
+done
+~~~
+
+Read `resources.json` next to each `walk/` directory. Compare `walk/measurements.json`
+and the saved cameras, pairs and tracks before interpreting time or memory.
+The generated video has no gyro. Exercise the global graph separately on a
+recording with motion data and verified returns.
+
+- `sampled_tree_bytes` sums simultaneous resident sizes of the CLI and its
+  descendants, including a waiting parent. Shared pages can count twice.
+  macOS RSS excludes compressed pages. Use an otherwise idle machine and
+  check physical footprint separately under memory pressure.
+  `peak_process_bytes` is the largest single-process high-water mark. Never
+  sum individual high-water marks.
+- Each stage shows the largest and last observed totals, parent bytes,
+  process count and elapsed time. Progress messages and the final fusion
+  request label samples. Work overlaps, brief stages can go unobserved and
+  a boundary sample can fall on either side of the transition.
+- Disk figures count logical bytes once per file identity inside `walk/`.
+  The scratch peak and retained project size are subsets measured separately.
+  The video, sampling logs and verification are outside this tree. Both
+  samplers can miss short peaks. The intervals are targets in seconds.
+  Check `sample_errors` before comparing peaks. Alternate build order across
+  repeated trials to check sensitivity to caching and background load.
+
 ## Harness checks
 
 ~~~sh
 python3 benchmarks/test_experiments.py   # budget, competing requests and refusal cases
+python3 benchmarks/test_measure_walk.py  # process trees and failed measurements
 python3 benchmarks/test_harness.py       # readers, scorers and a cached lens edit
 python3 benchmarks/check_fusion.py       # fuse and archive 4,097 positions
+python3 benchmarks/check_fusion.py --graph  # rejoin a split track and reject a conflict
 ~~~
 
 These use `bin/bsfm`. Pass `--binary PATH` to `check_fusion.py`, or set
@@ -166,6 +220,74 @@ Report both the number of connected pairs and the number of distinct landmarks s
 With a separate reference export, `compare_walks.py --reference-pixels` also
 [predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
 Report the number of eligible landmarks, failed fits and test positions alongside the angles.
+
+### Check equivalent tracking work
+
+For a speed change, run [the same walk command](../docs/slam-handoff.md#repeat-the-measurement)
+with the previous and candidate release builds. Use a fresh directory each time.
+Keep the recording, decoder, backend, thread count, masks, IMU, revisit and
+coverage options fixed. Alternate the order when repeating a short run.
+
+~~~sh
+"$BEFORE" spatial verify "$OLD/project"
+"$AFTER" spatial verify "$NEW/project"
+python3 benchmarks/check_tracking.py "$OLD" "$NEW"
+~~~
+
+The check also accepts two successful `--preview-only` runs. It compares each
+exposure, including both lens clocks, support and active landmark counts,
+candidate decisions, scale windows, return witnesses and rejected trials.
+For saved projects it also compares the effective masks, detector keys, cameras,
+pairs and landmark chunk digests. Worker grouping, receipt digests that depend
+on grouping, timers, binary identities, raw scratch bounds and preview GPU job
+counts may differ. Inspect those costs separately. Measure the whole process
+tree and [include temporary files](../docs/slam-handoff.md#repeat-the-measurement).
+
+To generate the short video used by the integration tests, choose a fresh
+`$study` as in [experiment storage](#experiment-storage). The output directory
+of each solve must also be new.
+
+~~~sh
+PYTHONPATH=benchmarks python3 - "$study" <<'PY'
+from pathlib import Path
+import sys
+import room, room_video
+
+root = Path(sys.argv[1])
+room.generate(root/"frames", prefix=24, clock=True)
+route = list(range(24)) + list(range(22, 12, -1))
+room_video.make(root/"curved.insv", root/"frames", route)
+PY
+BLOOD_THREADS=8 "$AFTER" walk "$study/curved.insv" "$NEW" \
+  --step 1 --threads 8 --backend cpu --decoder cpu --mask none --imu off \
+  --loops --retries 0 --slam --keyframes --track-step 1
+~~~
+
+The original room poses stay with the scorer. Compare the same binary's
+accelerated backend with CPU separately. A backend change intentionally fails
+the matched-settings check.
+
+### Compare raw camera tracks
+
+Use a complete metric X5 walk with one continuous span and a Spirula v4
+camera track from the same recording. Pass a dataset directory or ZIP with
+`tracks/images.track` and `sparse/0`, or supply a bare track and optionally a
+separate adjusted dataset.
+
+~~~sh
+python3 benchmarks/compare_tracking.py "$NEW" "$REFERENCE" --video "$VIDEO"
+python3 benchmarks/compare_tracking.py "$NEW" "$TRACK" --video "$VIDEO" --adjusted "$REFERENCE"
+~~~
+
+The scorer checks raw shutter ticks and calibrated exposure centres against the
+video. Without `--video` the selected clocks must differ by a constant offset.
+At 60 Hz a track may only sample even display indices. Interpolated, bridged
+and unsupported rows never count as measurements. The centre is the midpoint
+of the two optical centres, with world-to-lens-zero rotation. A similarity
+fitted on alternating common frames maps each trajectory to the reference.
+The other frames measure disagreement. Report the scale factor, missing views
+and split digest. `with_saved` scores the previews and saved cameras on one
+intersection. Neither raw nor adjusted cameras establish ground truth.
 
 To test a [change in SLAM keyframe selection](../docs/slam-handoff.md), verify both projects and run
 `python3 benchmarks/compare_walks.py "$NEW_PROJECT" "$REFERENCE" --baseline-project "$OLD_PROJECT"`.
