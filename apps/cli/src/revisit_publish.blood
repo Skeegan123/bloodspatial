@@ -49,10 +49,10 @@ priv fn revisit_commit(dest: str, mut plan: Selection, mut log: RevisitLog, resu
 
 priv fn revisit_fit(cap: RevisitCapture, sensors: [spatial.camera.Sensor], plan: Selection, backend: u32,
                     mut log: RevisitLog) -> Vec<spatial.geometry.Pose>
-    needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError,std.json.Bad } {
+    needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError } {
     if !cap.skipped.is_empty() { log.verdict.status = cap.skipped.clone(); return [] }
     let check = std.perf.now_ns()
-    x5_require(revisit_clock(plan,cap)?,"Invalid revisit clocks or sampling schedule")?
+    x5_require(revisit_clock(plan,cap),"Invalid revisit clocks or sampling schedule")?
     log.verdict.status = "requires one continuous metric preview"
     if !plan.continuous || plan.spans != 1 || plan.post_bootstrap_missing != 0 || plan.submaps.len() != 1 ||
        plan.submaps[0].scale_source != "visual-inertial" || plan.calibration_units_per_unit != .Some(1.0) ||
@@ -96,25 +96,43 @@ priv fn revisit_fit(cap: RevisitCapture, sensors: [spatial.camera.Sensor], plan:
         return []
     }
     if log.exhausted { log.verdict.status = "revisit search budget exhausted"; return [] }
+    x5_require(!std.tasks.scope_cancelled(),"Return fit cancelled")?
     let fit = std.perf.now_ns()
     let result = spatial.adjust.close_returns(poses,times,g.scale(1.0/g.norm()),lines,mut log.verdict)
     log.fit_s = seconds(fit)
     move result
 }
 
-priv fn revisit_finish(run: WalkRun, tracking: PreviewMap, mut plan: Selection)
-    needs { std.sys.Fs, std.sys.Stdio, NativeMatcher } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+// A return fit reads only immutable preview measurements. Its correction
+// cannot influence which color images are decoded, hashed or masked.
+priv struct ReturnWork {
+    cap: RevisitCapture, sensors: Vec<spatial.camera.Sensor>, backend: u32, requested: str
+}
+
+priv struct ReturnSolution {
+    log: RevisitLog, poses: Vec<spatial.geometry.Pose>, start: u64, end: u64
+}
+
+priv fn revisit_solution(work: ReturnWork, plan: Selection) -> ReturnSolution
+    needs { std.sys.Fs, NativeMatcher } fails { std.sys.IoError, spatial.storage.Invalid } {
     let start = std.perf.now_ns()
-    let cap = tracking.revisits
+    let cap = work.cap
     let log = RevisitLog { source:plan.source.clone(),binary_sha256:plan.binary_sha256.clone(),
         calibration_sha256:plan.calibration_sha256.clone(),backend:plan.backend.clone(),start:plan.start,
         exposures:plan.views.len(),poses:plan.poses,track_step:plan.track_step,captured:cap.records.len(),
         bytes:cap.bytes,capture_s:cap.capture_ns.to_f64()/1000000000.0 }
-    let result = revisit_fit(cap,tracking.sensors,plan,tracking.backend,mut log)?
+    let poses = revisit_fit(cap,work.sensors,plan,work.backend,mut log)?
     if log.verification_s == 0.0 && cap.skipped.is_empty() && log.matching_s == 0.0 { log.verification_s = seconds(start) }
-    x5_require(allow_fallbacks(run.report.options.backend,log.gpu_fallbacks),"Revisit matcher failed")?
-    revisit_commit(run.dest,mut plan,mut log,result)?
-    log.seconds = log.capture_s+seconds(start)
-    std.sys.Fs.write_atomic("${run.dest}/revisits.json",std.json.encode(log))?
+    ReturnSolution { log:move log,poses:move poses,start,end:std.perf.now_ns() }
+}
+
+priv fn revisit_finish(dest: str, requested: str, mut plan: Selection, move solution: ReturnSolution)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let start = std.perf.now_ns()
+    let log = move solution.log
+    x5_require(allow_fallbacks(requested,log.gpu_fallbacks),"Revisit matcher failed")?
+    revisit_commit(dest,mut plan,mut log,solution.poses)?
+    log.seconds = log.capture_s+(solution.end-solution.start).to_f64()/1e9+seconds(start)
+    std.sys.Fs.write_atomic("$dest/revisits.json",std.json.encode(log))?
     std.sys.Stdio.eprintln("Revisits · ${log.witnesses.len()}/${log.probes} verified · ${log.verdict.status} · ${log.seconds} s")
 }
