@@ -25,11 +25,13 @@ photographs from a project or HTML export.
 
 ## Run the checks
 
-For Apple silicon macOS, install the Xcode Command Line Tools, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
-Python 3.13 and FFmpeg with libx264. Run these commands from the repository root.
+Follow the [build instructions](docs/workflows.md#build) for x86-64 Linux or Apple
+silicon macOS. Install Python 3.13 and FFmpeg with libx264 for the independent
+tests. On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
+memory measurements. Run these commands from the repository root.
 
 ```sh
-python3 -m venv .venv
+python3.13 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install --only-binary=:all: -r tools/ci/requirements.txt
 sh tools/ci/verify.sh
@@ -38,10 +40,18 @@ sh tools/ci/verify.sh
 [CI](.github/workflows/checks.yml) checks public paths and local Markdown
 links on pull requests and merges to `main`. For a Markdown-only PR, run
 `python3 tools/ci/check_docs.py`. All other PRs and every merge to `main`
-run the full verification command above. It builds in a temporary folder,
+run the full verification command above on Ubuntu. It builds in a temporary folder,
 leaves `bin/bsfm` untouched and uses Python for independent measurements.
 The tests generate a room and a video locally. No private capture, EPFL
 download or GPU is required.
+
+Outside Markdown-only PRs, changes to Studio, native adapters, platform-specific
+Blood bindings, package manifests, the lockfile or CI also build
+`bsfm`, `bsplat` and `studio` on Apple silicon and run `bsfm --devices`.
+Dispatch the workflow manually to run both
+jobs on any branch. The device probe does not require an available GPU.
+The required `macOS arm64` check also reports Linux failures from an Ubuntu
+runner so a skipped Apple build cannot hide a failed verification.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry

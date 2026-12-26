@@ -12,10 +12,10 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import sys
 from threading import Event
 import time
 
+from process_stats import rss_command
 from project_reader import BINARY, Project, digest, require
 
 WINDOW = 5
@@ -49,20 +49,21 @@ def run_stage(binary, out, label, action, *args, interval=.02):
 
     with (out/f"{label}.log").open("x") as log, (out/f"{label}.json").open("x") as result:
         cmd = [binary, "spatial", action, project, *args]
-        with ThreadPoolExecutor(max_workers=1) as sampler:
+        with rss_command(cmd) as (launch, peak), ThreadPoolExecutor(max_workers=1) as sampler:
             scratch = sampler.submit(sample_scratch)
             try:
                 start = time.perf_counter()
-                with subprocess.Popen(cmd, stdout=result, stderr=log) as process:
+                with subprocess.Popen(launch, stdout=result, stderr=log) as process:
                     _, status, ru = os.wait4(process.pid, 0)
                     seconds = time.perf_counter() - start
                     process.returncode = os.waitstatus_to_exitcode(status)
+                    rss = peak(ru)
             finally:
                 stop.set()
     cache = usage(project/"cache")
     return dict(seconds=round(seconds, 4), durable_bytes=usage(project)-cache, cache_bytes=cache,
                 peak_scratch_bytes=scratch.result(), exit_code=process.returncode,
-                peak_rss_bytes=ru.ru_maxrss*(1 if sys.platform == "darwin" else 1024))
+                peak_rss_bytes=rss)
 
 
 def measure(binary, out, label, action, *args):

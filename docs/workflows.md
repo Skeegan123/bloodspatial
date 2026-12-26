@@ -20,7 +20,17 @@ retain in a separate directory outside the checkout.
 
 ## Build
 
-Start with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a native compiler. On macOS, install the Xcode Command Line Tools. Run these commands from the repository root. The first package fetch needs network access.
+Start with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later, LLD and the LP64 OpenBLAS development package. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
+
+```sh
+sudo apt-get update
+sudo apt-get install clang lld libopenblas-dev git curl
+mkdir -p .blood
+sh tools/ci/install-blood.sh .blood/toolchain
+export PATH="$PWD/.blood/toolchain:$PATH"
+```
+
+The installer expects a new directory and keeps Blood beside its standard library. Build from the repository root on either platform. The first package fetch needs network access.
 
 ```sh
 blood --version
@@ -61,7 +71,7 @@ For an independent comparison to the published camera poses, install NumPy and r
 
 ```sh
 blood build --release --opt 3 --lto full bsplat.main -o bin/bsplat
-blood build --release --opt 3 --lto full studio.main -o bin/studio
+blood build --release --opt 3 --lto full studio.main -o bin/studio  # macOS only
 blood build --release --opt 3 --lto full bmap.main -o bin/bmap
 ```
 

@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -26,6 +27,7 @@ import match_compare
 from project_reader import BINARY, Project, Report
 import project_replay
 import revisit_score
+import rig
 import room
 import room_video
 from spirula_walk import check_clocks
@@ -40,6 +42,20 @@ COUNT = 24
 CPUS = os.cpu_count() or 1
 THREADS = str(min(4, CPUS))
 PAIR_THREADS = str(min(2, CPUS))
+
+
+class Accounting(unittest.TestCase):
+    def test_small_stage_does_not_inherit_scorer_memory(self):
+        # Touch the pages so the parent is measurably larger than the shell.
+        live = b"x" * (32 * 2**20)
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            cmd = ["/bin/sh", "-c", "echo measured"]
+            row = rig.stage("small", cmd, dest, os.environ, time.monotonic()+10)
+            self.assertEqual((dest/"small.log").read_text(), "measured\n")
+            self.assertLess(row["peak_rss_bytes"], len(live))
+            with self.assertRaisesRegex(RuntimeError, "failed exited 7"):
+                rig.stage("failed", ["/bin/sh", "-c", "exit 7"], dest, os.environ, time.monotonic()+10)
 
 
 class PairedWalk(unittest.TestCase):
