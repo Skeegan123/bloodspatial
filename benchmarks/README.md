@@ -1,6 +1,7 @@
 # Calibrated 360° rig comparisons
 
-Run from the repository root. This harness measures reconstruction from prepared
+Run from the repository root. The [full walk measurement](#measure-a-full-walk)
+starts with video. The prepared-image harness measures reconstruction from prepared
 lens images through a saved sparse model. It leaves video demuxing, image
 extraction, mask generation, camera fitting, scoring and viewer packing outside
 the timer. Use [the capture instructions](../docs/workflows.md#insta360-x5) to prepare
@@ -52,12 +53,65 @@ any [projects](../docs/project-storage.md) and comparisons you want to retain
 outside it. The helper never deletes, replaces or expires data. If a check fails,
 inspect the saved runs before starting another.
 
+## Measure a full walk
+
+`measure_walk.py` times `bsfm walk` from launch through exit, including failed
+attempts. It then times project verification separately. This example renders
+269 positions so the solver must join sections. Use matching release builds,
+the same input and flags, and a fresh directory for each run. Set `BASELINE`
+and `CANDIDATE` to the two CLI paths. The example needs FFmpeg with libx264,
+eight CPU threads, `ps` and, on Linux, GNU time.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py walk-memory-01 --reserve-gib 6 --create) || exit 1
+export BLOOD_THREADS=8 OPENBLAS_NUM_THREADS=1
+PYTHONPATH=benchmarks python3 - "$study" <<'PY'
+from pathlib import Path
+import sys
+import room, room_video
+root = Path(sys.argv[1])
+room.generate(root/"frames", count=269, clock=True)
+room_video.make(root/"loop.insv", root/"frames", range(269))
+PY
+for build in before after; do
+    binary=$BASELINE
+    if [ "$build" = after ]; then binary=$CANDIDATE; fi
+    python3 benchmarks/measure_walk.py --binary "$binary" --interval .1 --disk-interval 1 \
+        "$study/loop.insv" "$study/$build" --step 1 --backend cpu --decoder cpu \
+        --mask none --imu off --threads 8 --loops --retries 0 --strict || exit 1
+done
+~~~
+
+Read `resources.json` next to each `walk/` directory. Compare `walk/measurements.json`
+and the saved cameras, pairs and tracks before interpreting time or memory.
+The generated video has no gyro. Exercise the global graph separately on a
+recording with motion data and verified returns.
+
+- `sampled_tree_bytes` sums simultaneous resident sizes of the CLI and its
+  descendants, including a waiting parent. Shared pages can count twice.
+  macOS RSS excludes compressed pages. Use an otherwise idle machine and
+  check physical footprint separately under memory pressure.
+  `peak_process_bytes` is the largest single-process high-water mark. Never
+  sum individual high-water marks.
+- Each stage shows the largest and last observed totals, parent bytes,
+  process count and elapsed time. Progress messages and the final fusion
+  request label samples. Work overlaps, brief stages can go unobserved and
+  a boundary sample can fall on either side of the transition.
+- Disk figures count logical bytes once per file identity inside `walk/`.
+  The scratch peak and retained project size are subsets measured separately.
+  The video, sampling logs and verification are outside this tree. Both
+  samplers can miss short peaks. The intervals are targets in seconds.
+  Check `sample_errors` before comparing peaks. Alternate build order across
+  repeated trials to check sensitivity to caching and background load.
+
 ## Harness checks
 
 ~~~sh
 python3 benchmarks/test_experiments.py   # budget, competing requests and refusal cases
+python3 benchmarks/test_measure_walk.py  # process trees and failed measurements
 python3 benchmarks/test_harness.py       # readers, scorers and a cached lens edit
 python3 benchmarks/check_fusion.py       # fuse and archive 4,097 positions
+python3 benchmarks/check_fusion.py --graph  # rejoin a split track and reject a conflict
 ~~~
 
 These use `bin/bsfm`. Pass `--binary PATH` to `check_fusion.py`, or set
