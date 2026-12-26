@@ -16,6 +16,7 @@ priv struct PrefetchReport {
     pairs: u64 = 0, gpu_pairs: u64 = 0, gpu_expanded: u64 = 0, gpu_fallbacks: u64 = 0, write_failures: u64 = 0
     feature_bytes: u64 = 0, link_bytes: u64 = 0
     mask_s: f64 = 0.0, feature_s: f64 = 0.0, match_s: f64 = 0.0, drain_s: f64 = 0.0
+    mask_match_overlap_s: f64 = 0.0
     receipt: str = "", discarded: str = ""
 }
 
@@ -75,7 +76,10 @@ priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     let fd = std.sys.Fs.open("$dir/input.json",.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
     std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
-    let threads = std.num.min(run.report.options.threads,6u64)
+    // Vision buffers can now overlap the matcher's working set. Keep one
+    // extra lane for CPU descriptor searches, which have no device queue.
+    let limit = if plan.backend == "cpu" { 5u64 } else { 4u64 }
+    let threads = std.num.min(run.report.options.threads,limit)
     let cmd = child_command(run.binary,["walk-early",stage.clone(),"--prefetch"],threads)
     let child = x5_start(cmd)?
     {
@@ -128,9 +132,9 @@ priv fn prefetch_decline(dir: str, move result: PrefetchReport, why: str) needs 
 
 // A single monotonic watermark is sufficient. The input lock belongs to
 // the decoding process and is released by the OS even on an early exit.
-priv fn prefetch_ready(dir: str, first: u64, count: u64) -> u64
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, spatial.storage.Invalid } {
-    while early_alive(dir)? && !std.sys.Fs.exists("$dir/stop")? {
+priv fn prefetch_ready(dir: str, first: u64, count: u64, stop: std.tasks.CancelToken) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    while prefetch_active(dir,stop)? {
         let done = std.sys.Fs.exists("$dir/done")?
         if std.sys.Fs.exists("$dir/ready")? {
             let end = std.num.parse_u64(x5_read("$dir/ready")?) ?? 0
@@ -141,6 +145,11 @@ priv fn prefetch_ready(dir: str, first: u64, count: u64) -> u64
         std.time.sleep(std.time.millis(20))
     }
     first
+}
+
+priv fn prefetch_active(dir: str, stop: std.tasks.CancelToken) -> bool needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    !stop.is_cancelled() && !std.sys.Fs.exists("$dir/stop")? && early_alive(dir)?
 }
 
 priv fn prefetch_worker(stage: str)
@@ -178,12 +187,80 @@ priv fn prefetch_worker(stage: str)
     let state = PrefetchWindow { cache:move cache,sensors:move sensors,backend,side:request.side,target:request.target,
         media:RigMedia { images:stage.clone(),masks:"$stage/masks" },
         domain:rig_domain(request.side,request.side,true,false,request.sensors) }
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let batch = prefetch_batch(mut p,dir,request,0,stop.token())?
     let first = 0u64
     while first < n {
-        let end = prefetch_ready(dir,first,n)?
-        if end == first { return }
+        if !batch.declined.is_empty() {
+            prefetch_decline(dir,move report,batch.declined)?
+            return
+        }
+        if batch.end == first { return }
+        report.masked += batch.frames.len()
+        report.workers = std.num.max(report.workers,batch.workers)
+        report.batches += 1
+        report.mask_s += (batch.finish_ns-batch.start_ns).to_f64()/1e9
+        first = batch.end
+        let rig = RigInput {width:request.side,height:request.side,sensors:request.sensors.clone(),frames:move batch.frames}
+        let worker = std.sync.Mutex.new(PrefetchMatcher {window:move state,report:move report})
+        let (result,pending) = scope {
+            let job = fork { prefetch_match_batch(worker,rig,request.backend,dir,stop) }
+            let next: Result<PrefetchBatch,X5Failure> = try {
+                .Ok(prefetch_batch(mut p,dir,request,first,stop.token())?)
+            } catch {
+                std.sys.IoError { path,kind } => .Err(.Io { error:std.sys.IoError { path:move path,kind } }),
+                spatial.storage.Invalid { message } => .Err(.Invalid { message:move message }),
+            }
+            (std.tasks.Task.join_ok(move job),move next)
+        }
+        let previous = std.sync.Mutex.into_inner(move worker)
+        state = move previous.window
+        report = move previous.report
+        let .Some(next) = prefetch_ordered(move result,move pending)? else {
+            if !early_alive(dir)? || std.sys.Fs.exists("$dir/stop")? { return }
+            prefetch_decline(dir,move report,"Unavailable full-resolution match")?
+            return
+        }
+        report.mask_match_overlap_s += prefetch_overlap(previous.start_ns,previous.finish_ns,next.start_ns,next.finish_ns)
+        batch = move next
+    }
+    if !early_alive(dir)? || std.sys.Fs.exists("$dir/stop")? { return }
+    prefetch_publish(dir,p,request,move report)?
+}
+
+// Preserve serial error precedence. A declined matcher ends speculation
+// before the next batch and cannot nominate any measurements for reuse.
+priv fn prefetch_ordered(move matched: Result<bool,X5Failure>, move next: Result<PrefetchBatch,X5Failure>)
+    -> Option<PrefetchBatch> fails { std.sys.IoError, spatial.storage.Invalid } {
+    match move matched {
+        .Ok(true) => {},
+        .Ok(false) => return .None,
+        .Err(.Io { error }) => fail move error,
+        .Err(.Invalid { message }) => fail spatial.storage.Invalid {message:move message},
+    }
+    match move next {
+        .Ok(batch) => .Some(move batch),
+        .Err(.Io { error }) => fail move error,
+        .Err(.Invalid { message }) => fail spatial.storage.Invalid {message:move message},
+    }
+}
+
+// The mask producer owns the hashing state. A batch becomes eligible for
+// matching only after the source images and both completed masks are pinned.
+priv struct PrefetchBatch {
+    end: u64, frames: Vec<Capture> = [], declined: str = ""
+    start_ns: u64 = 0, finish_ns: u64 = 0, workers: u64 = 0
+}
+
+priv fn prefetch_batch(mut p: X5Pipeline, dir: str, request: PrefetchInput, first: u64, stop: std.tasks.CancelToken)
+    -> PrefetchBatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, PersonVision }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    if first == request.grid.len() { return PrefetchBatch {end:first} }
+    let end = prefetch_ready(dir,first,request.grid.len(),stop)?
+    if end > first {
         let ids = request.grid[first..end]
-        let start = std.perf.now_ns()
+        let start_ns = std.perf.now_ns()
         let frames = x5_frames(ids,true)
         let images: Vec<PngInput> = []
         let masks: Vec<PngInput> = []
@@ -193,26 +270,54 @@ priv fn prefetch_worker(stage: str)
                 masks.push(PngInput { leaf:"masks/$leaf",mask:true })
             }
         }
+        if !prefetch_active(dir,stop)? { return PrefetchBatch {end:first} }
         x5_digest_batch(mut p,images)?
         mask_batch(p.job,p.sensors,x5_frames(ids,false)) catch {
             spatial.storage.Invalid { message } => {
-                prefetch_decline(dir,move report,message)?
-                return
+                return PrefetchBatch {end,declined:move message}
             },
             _ => ?,
         }
+        if !prefetch_active(dir,stop)? { return PrefetchBatch {end:first} }
         x5_digest_batch(mut p,masks)?
-        report.masked += ids.len
-        report.workers = std.num.max(report.workers,mask_workers(p.job,ids.len))
-        report.batches += 1
-        report.mask_s += seconds(start)
-        let rig = RigInput { width:request.side,height:request.side,sensors:request.sensors.clone(),frames:move frames }
-        if !prefetch_matches(mut state,mut report,rig,request.backend)? {
-            prefetch_decline(dir,move report,"Unavailable full-resolution match")?
-            return
-        }
-        first = end
+        return PrefetchBatch {end,frames:move frames,workers:mask_workers(p.job,ids.len),start_ns,finish_ns:std.perf.now_ns()}
     }
+    PrefetchBatch {end:first}
+}
+
+// Only this task can advance the ordered neighbor window. Transfer it back
+// after the join, without copying the active descriptor rows into the task.
+priv struct PrefetchMatcher {
+    window: PrefetchWindow, report: PrefetchReport
+    start_ns: u64 = 0, finish_ns: u64 = 0
+}
+
+priv fn prefetch_match_batch(worker: std.sync.Mutex<PrefetchMatcher>, rig: RigInput,
+                             backend: str, dir: str, stop: std.tasks.CancelSource)
+    -> Result<bool,X5Failure> needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks } {
+    worker.with { mut w =>
+        w.start_ns = std.perf.now_ns()
+        let matched: Result<bool,X5Failure> = try {
+            .Ok(!std.sys.Fs.exists("$dir/stop")? && prefetch_matches(mut w.window,mut w.report,rig,backend)?)
+        } catch {
+            std.sys.IoError { path,kind } => .Err(.Io { error:std.sys.IoError { path:move path,kind } }),
+            spatial.storage.Invalid { message } => .Err(.Invalid { message:move message }),
+        }
+        w.finish_ns = std.perf.now_ns()
+        if !(matched is .Ok(true)) { stop.cancel() }
+        move matched
+    }
+}
+
+priv fn prefetch_overlap(a: u64, b: u64, c: u64, d: u64) -> f64 {
+    let start = std.num.max(a,c)
+    let end = std.num.min(b,d)
+    if end > start { (end-start).to_f64()/1e9 } else { 0.0 }
+}
+
+priv fn prefetch_publish(dir: str, p: X5Pipeline, request: PrefetchInput, move report: PrefetchReport)
+    needs {std.sys.Fs} fails {std.sys.IoError, spatial.storage.Invalid} {
+    let n = request.grid.len()
     let pins = std.json.encode(p.hashes)
     x5_require(pins.len() <= spatial.storage.META_LIMIT,"Prefetch receipt too large")?
     std.sys.Fs.write_atomic("$dir/hashes.json",pins)?
