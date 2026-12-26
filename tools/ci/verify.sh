@@ -21,8 +21,11 @@ trap 'rm -rf "$work"' EXIT
 export BLOOD_THREADS=4
 
 cp package.lock "$work/package.lock"
-blood --frozen pkg fetch
+# A clean clone has no local provenance receipts. Fetch the locked packages
+# once, check the lock byte-for-byte, then require the complete frozen set.
+blood pkg fetch
 cmp "$work/package.lock" package.lock
+blood --frozen pkg fetch
 
 # A new store needs one accepted head before frozen verdicts can run.
 blood --db "$work/store" check
