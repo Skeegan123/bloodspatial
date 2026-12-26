@@ -56,7 +56,7 @@ def _records(stream):
     return result[3], result[4]
 
 
-def _times(stream, record, first, count, fps):
+def _clocks(stream, record, first, count, fps):
     start, size = record
     if size % _EXPOSURE.itemsize or not count <= size//_EXPOSURE.itemsize <= count+64:
         raise ValueError("X5 exposure count differs from video")
@@ -74,7 +74,19 @@ def _times(stream, record, first, count, fps):
     if (not np.all(np.abs(np.diff(times)*fps-1) < .02)
             or not np.all((shutter > 0) & (shutter*fps <= 1.02))):
         raise ValueError("Invalid X5 exposure timing")
-    return times+_OFFSET-shutter*.5
+    return times, times+_OFFSET-shutter*.5
+
+
+def exposure_clocks(path: Path, count: int):
+    """Raw shutter ticks and calibrated shutter centres in seconds, in display order."""
+    m = metadata(path)
+    first = m.get(24)
+    if (m.get(2) != b"Insta360 X5" or m.get(20) not in (30, 60) or type(first) is not int
+            or not 0 <= first < 2**63 or type(count) is not int or not 2 <= count <= 1_000_000):
+        raise ValueError("Unsupported X5 exposure clock")
+    with path.open("rb") as stream:
+        _, exposure = _records(stream)
+        return _clocks(stream, exposure, first, count, m[20])
 
 
 def _integrate(stream, record, first, delay, times):
@@ -208,7 +220,7 @@ def read_motion(path: Path, count: int) -> Motion:
             raise ValueError("Invalid X5 motion clock origin")
         with path.open("rb") as stream:
             imu, exposure = _records(stream)
-            times = _times(stream, exposure, first, count, m[20])
+            _, times = _clocks(stream, exposure, first, count, m[20])
             rotations, moments = _integrate(stream, imu, first, delay, times)
     except (OSError, struct.error, TypeError, OverflowError) as exc:
         raise ValueError("Unreadable X5 motion data") from exc

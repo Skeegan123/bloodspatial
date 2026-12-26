@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -41,7 +42,7 @@ def landmark(k, poses):
     return dict(xyz=xyz, rgb=[95, 111, 130], obs=obs)
 
 
-def check(root, binary, count):
+def check(root, binary, count, graph=False):
     def emit(name, value):
         path = root/name
         path.write_text(json.dumps(value))
@@ -57,17 +58,44 @@ def check(root, binary, count):
                 threshold_deg=.5, high_detail=False, adaptive=False)
     header = dict(**base, schema=2, model="rig", threads=1, pair_window=5, pairs=[])
     sections = []
-    for start, end in boundaries(count):
+    windows = boundaries(count)
+    a, b = windows[len(windows)//2]
+    split = (a+b)//2  # Interior of one window, clear of both overlaps.
+    for start, end in windows:
         if not start:
             rig = emit("rig.json", dict(**base, frames=frames[:end]))
         points = [landmark(k, poses[start:end]) for k in range(25)]
+        if graph and start < split < end:
+            # Leave two disjoint owners for the last landmark. Only the
+            # global link below can restore the original continuous track.
+            p = points.pop()
+            cut = split-start
+            points.extend([dict(p, obs=p["obs"][:cut]), dict(p, obs=p["obs"][cut:])])
         path = emit(f"s{start}.json", dict(**header, views=views[start:end], registered=end-start, points=points))
         sections.append(dict(start=start, r=rotation, t=[0., 0., 0.], scale=1., path=path))
 
-    config = emit("fusion.json", dict(poses=poses, sections=sections, rig=rig))
+    request = dict(poses=poses, sections=sections, rig=rig)
+    if graph:
+        links = root/"links.bin"
+        with links.open("xb") as f:
+            # Merge, repeat, try a conflicting track, then probe an absent ID.
+            for target in [24, 24, 0, (1 << 32)-1]:
+                f.write(struct.pack("<IIII", 0, 24, count-1, target))
+            # Touch every measured detector. After the merge, both ends
+            # of every adjacent link must resolve to the same owner.
+            for i in range(count-1):
+                for k in range(25):
+                    f.write(struct.pack("<IIII", i, k, i+1, k))
+        request["links"] = str(links)
+    config = emit("fusion.json", request)
     out = root/"fused"
     subprocess.run([binary, "fuse", config, out], check=True)
     summary = json.loads((out/"summary.json").read_bytes())
+    if graph:
+        adjacent = 25*(count-1)
+        require(summary["graph"] == dict(candidates=adjacent+4, merged=1, redundant=adjacent+1,
+                                         conflicts=1, missing=1, rejected=0),
+                "Changed graph merge, conflict or missing detector handling")
     require(summary["points"] == summary["tracks3"] == 25 and summary["observations"] == 25*count,
             "Fusion lost or split a landmark")
     report = dict(**header, views=views, registered=count, tracks3=summary["tracks3"], walk={})
@@ -102,6 +130,7 @@ def check(root, binary, count):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--graph", action="store_true", help="Require a graph link to rejoin one split track")
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        check(Path(tmp).resolve(), args.binary.resolve(strict=True), 4097)
+        check(Path(tmp).resolve(), args.binary.resolve(strict=True), 4097, args.graph)
