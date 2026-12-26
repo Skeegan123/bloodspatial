@@ -612,9 +612,9 @@ class NativeWalk(unittest.TestCase):
         for name in ("rig.json", "source-frames.json"):
             shutil.copy(self.frames/name, base/name)
         subprocess.run([self.binary, "rig", base/"rig.json", base/"frames", base/"result", "--backend", "cpu",
-                        "--window", "5"], check=True, capture_output=True, env=dict(os.environ, BLOOD_THREADS="8"))
+                        "--window", "5"], check=True, capture_output=True, env=dict(os.environ, BLOOD_THREADS=THREADS))
         with redirect_stdout(io.StringIO()):
-            project_replay.replay(base, None, out, self.binary)
+            project_replay.replay(base, None, out, self.binary, threads=int(THREADS))
         metrics = json.loads((out/"measurements.json").read_bytes())["metrics"]
         self.assertEqual(metrics["reused"]["features"], 2*COUNT-1)
         self.assertEqual(metrics["edited"]["points"], metrics["fresh"]["points"])
