@@ -18,7 +18,9 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodspatial-ci.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-export BLOOD_THREADS=4
+BLOOD_THREADS=$(python3 -c 'import os; print(min(4, os.cpu_count() or 1))')
+export BLOOD_THREADS
+echo "Testing with up to $BLOOD_THREADS CPU threads"
 
 cp package.lock "$work/package.lock"
 # A clean clone has no local provenance receipts. Fetch the locked packages

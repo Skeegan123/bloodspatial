@@ -5,7 +5,8 @@ set -eu
 base=${1:-}
 set -- research/ runs/ .blood/ datasets/local/ Projects/ Experiments/ Results/ \
     ':(icase)*.insv' ':(icase)*.insp' '*.ply' '*.spz' '*.splat' '*.ksplat' \
-    ':(icase,glob)**/studio.html' '*.pem' '*.key' '*.p12' '*.pfx' '.env' '*/.env'
+    ':(icase,glob)**/studio.html' '*.pem' '*.key' '*.p12' '*.pfx' '.env' '*/.env' \
+    ':(glob)**/.env.*' ':(exclude,glob)**/.env.example'
 files=$(git ls-files -- "$@")
 if [ -n "$base" ]; then
     base=$(git rev-parse --verify --end-of-options "$base^{commit}")

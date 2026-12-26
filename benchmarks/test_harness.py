@@ -33,6 +33,10 @@ from walk_replay import verify_export
 
 NATIVE = Path(os.environ.get("BSFM_BINARY", BINARY))
 COUNT = 24
+# The solver rejects thread counts above the host's logical CPU count.
+CPUS = os.cpu_count() or 1
+THREADS = str(min(4, CPUS))
+PAIR_THREADS = str(min(2, CPUS))
 
 
 class Geometry(unittest.TestCase):
@@ -116,13 +120,15 @@ class NativeWalk(unittest.TestCase):
                 mask.save(cls.frames/"masks"/name)
         (cls.frames/"rig.json").write_text(json.dumps(spec))
         cls.native("init", cls.project, cls.frames/"rig.json", cls.frames)
-        cls.native("solve", cls.project, "--backend", "cpu", "--threads", "4", "--window", "5")
+        cls.native("solve", cls.project, "--backend", "cpu", "--threads", THREADS, "--window", "5")
         cls.native("export", cls.project, cls.root/"run.json")
         external_model.write(cls.project, cls.model)
 
     @classmethod
     def native(cls, action, *args):
-        subprocess.run([cls.binary, "spatial", action, *args], check=True, capture_output=True)
+        call = subprocess.run([cls.binary, "spatial", action, *args], capture_output=True)
+        if call.returncode:
+            raise AssertionError(f"spatial {action} failed ({call.returncode}): {call.stderr.decode(errors='replace')}")
 
     def test_export_and_audit_agree_with_the_native_archive(self):
         self.assertGreater(verify_export(self.project, self.root/"run.json"), 1000)
@@ -152,9 +158,9 @@ class NativeWalk(unittest.TestCase):
         rig = self.frames/"full.json"
         rig.write_text(json.dumps(spec))
         self.native("init", self.root/"control", rig, self.frames)
-        self.native("solve", self.root/"control", "--threads", "4", "--backend", "cpu", "--window", "5")
+        self.native("solve", self.root/"control", "--threads", THREADS, "--backend", "cpu", "--window", "5")
         self.native("export", self.root/"control", self.root/"control.json")
-        cmd = [self.binary, "slam", rig, self.frames, out, "--threads", "4", "--backend", "cpu"]
+        cmd = [self.binary, "slam", rig, self.frames, out, "--threads", THREADS, "--backend", "cpu"]
         subprocess.run(cmd, check=True, capture_output=True)
         self.native("verify", out/"project")
         trace = json.loads((out/"slam.json").read_bytes())
@@ -233,7 +239,7 @@ class NativeWalk(unittest.TestCase):
         video = self.root/"curved.insv"
         dest = self.root/"keyframes"
         room_video.make(video, self.frames, route)
-        flags = ["--step", "1", "--imu", "off", "--mask", "none", "--threads", "4",
+        flags = ["--step", "1", "--imu", "off", "--mask", "none", "--threads", THREADS,
                  "--backend", "cpu", "--decoder", "cpu", "--slam", "--keyframes", "--retries", "0"]
         subprocess.run([self.binary, "walk", video, dest, *flags], check=True, capture_output=True)
         self.native("verify", dest/"project")
@@ -334,7 +340,7 @@ class NativeWalk(unittest.TestCase):
         room_video.make(video, frames, route)
         dest = self.root/"local-maps"
         cmd = [self.binary, "walk", video, dest, "--step", "1", "--imu", "off", "--mask", "none",
-               "--threads", "2", "--backend", "cpu", "--decoder", "cpu", "--preview-only"]
+               "--threads", PAIR_THREADS, "--backend", "cpu", "--decoder", "cpu", "--preview-only"]
         for flags in ([], ["--slam"], ["--slam", "--keyframes", "--reuse", str(self.frames)]):
             self.assertNotEqual(subprocess.run(cmd+flags, capture_output=True).returncode, 0)
             self.assertFalse(dest.exists())
@@ -379,7 +385,7 @@ class NativeWalk(unittest.TestCase):
             probe = self.root/f"substitution-{count}"
             subprocess.run([self.binary, "walk", swapped, probe, "--slam", "--keyframes", "--preview-only",
                             "--step", "5", "--track-step", "4", "--imu", "off", "--mask", "none",
-                            "--threads", "2", "--backend", "cpu", "--decoder", "cpu"], check=True, capture_output=True)
+                            "--threads", PAIR_THREADS, "--backend", "cpu", "--decoder", "cpu"], check=True, capture_output=True)
             return json.loads((probe/"keyframes.json").read_bytes())
 
         timeline = substitute(1)
@@ -426,7 +432,7 @@ class NativeWalk(unittest.TestCase):
         def run(name, *args, refused=False, step=5, track_step=4, solve=False):
             dest = self.root/name
             flags = ["--slam", "--keyframes", "--preview-only", "--step", str(step), "--track-step", str(track_step),
-                     "--imu", "off", "--mask", "none", "--threads", "2", "--decoder", "cpu", "--backend", "cpu"]
+                     "--imu", "off", "--mask", "none", "--threads", PAIR_THREADS, "--decoder", "cpu", "--backend", "cpu"]
             if solve:
                 flags.remove("--preview-only")
                 flags += ["--retries", "0"]
@@ -523,7 +529,7 @@ class NativeWalk(unittest.TestCase):
         previous = None
         for mode in ("tracking", "solve"):
             out = self.root/mode
-            cmd = [self.binary, "slam", frames/"rig.json", frames, out, "--threads", "4"]
+            cmd = [self.binary, "slam", frames/"rig.json", frames, out, "--threads", THREADS]
             if mode == "tracking":
                 cmd.append("--track-only")
             result = subprocess.run(cmd, capture_output=True)
