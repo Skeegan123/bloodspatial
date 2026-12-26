@@ -13,7 +13,7 @@ priv fn track_owner_table(t: TrackSet, count: u64) -> Vec<Vec<u32>> {
 
 priv struct TrackPreview {
     fused: TrackSet = TrackSet {}, points: Vec<TrackPoint> = []
-    reference: Vec<u64> = [], support: u64 = 0
+    descriptors: TrackDescriptors = TrackDescriptors {}, support: u64 = 0
 }
 
 // Pairwise summation matches the original strided reduction. Its last
@@ -44,7 +44,14 @@ priv fn track_sum(features: [f32], owners: [u64], mut total: [f32]) {
 // Pool original descriptor support in observation order. Newly recovered
 // detectors have no owner in this table and cannot reinforce themselves.
 // The 100k boundary preserves the reduction order of the reference batches.
-priv fn track_pool(local: TrackSet, owners: [u64], mut preview: TrackPreview) {
+priv fn track_pool(local: TrackSet, owners: [u64], active: bool, mut preview: TrackPreview) {
+    if !active || owners.is_empty() {
+        // These hits still occupy detectors and count toward the next batch.
+        // An unowned track has zero similarity to every detector and no rotation.
+        preview.support += owners.len()
+        preview.descriptors.rows.push(.Inactive)
+        return
+    }
     let d: [f32;128] = [0.0;128]
     let first = 0u64
     while first < owners.len() {
@@ -57,15 +64,29 @@ priv fn track_pool(local: TrackSet, owners: [u64], mut preview: TrackPreview) {
         first = end
     }
     track_normalize(mut d)
-    for x in d { preview.fused.descriptors.push(x) }
-    preview.reference.push(if owners.is_empty() { std.u64.MAX } else { owners[owners.len()/2] })
+    let owner = owners[owners.len()/2]
+    // Even repeating a single owner can change the last bit on normalization.
+    let same = for i in 0..128u64 {
+        if d[i] != local.descriptors[128*owner+i] { break false }
+    } else { true }
+    if same {
+        preview.descriptors.rows.push(.Local {owner})
+        return
+    }
+    let n = preview.descriptors.pages.len()
+    if n == 0 || preview.descriptors.pages[n-1].len() == TRACK_PAGE {
+        preview.descriptors.pages.push(Vec.with_capacity<[f32;128]>(TRACK_PAGE))
+    }
+    let page = preview.descriptors.pages.len()-1
+    let index = page*TRACK_PAGE+preview.descriptors.pages[page].len()
+    preview.descriptors.pages[page].push(move d)
+    preview.descriptors.rows.push(.Pooled {index,owner})
 }
 
 priv fn track_preview(g: TrackGraph, folder: str) -> TrackPreview
     needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
     let table = track_owner_table(g.local,g.poses.len())
     let preview = TrackPreview {}
-    preview.fused.descriptors.reserve(g.local.descriptors.len())
     let owners: Vec<u64> = []
     for section in 0..g.sections {
         let shard = spatial.storage.fusion_shard(folder,section)
@@ -90,10 +111,12 @@ priv fn track_preview(g: TrackGraph, folder: str) -> TrackPreview
                 let xyz = track_vector(p.xyz,0)
                 let a = track_direction(xyz,g.poses[p.obs[0].i],1e-9)
                 let b = track_direction(xyz,g.poses[p.obs[p.obs.len()-1].i],1e-9)
-                preview.fused.spans.push(TrackSpan {start,end,frame})
-                preview.points.push(TrackPoint {xyz,direction:a,distance:0.0,spread:a.sub(b).norm()*0.5,
-                                                error:worst*std.f64.PI/180.0})
-                track_pool(g.local,owners,mut preview)
+                let span = TrackSpan {start,end,frame}
+                let point = TrackPoint {xyz,direction:a,distance:0.0,spread:a.sub(b).norm()*0.5,
+                                        error:worst*std.f64.PI/180.0}
+                preview.fused.spans.push(span)
+                preview.points.push(point)
+                track_pool(g.local,owners,track_source(span,point,true),mut preview)
             }
         }
     }
@@ -125,7 +148,7 @@ pub fn track_revisit(mut g: TrackGraph, folder: str, times: [f64], accepted: boo
     g.points = move preview.points
     track_extra_peers(g.fused,mut g.peers)
     g.pass = track_projection(g.fused,g.points,times,true,accepted,guided)
-    g.pass.ref = move preview.reference
+    g.pass.descriptors = move preview.descriptors
     g.revisited = true
     g.finish = false
 }
