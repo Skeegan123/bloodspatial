@@ -199,6 +199,74 @@ With a separate reference export, `compare_walks.py --reference-pixels` also
 [predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
 Report the number of eligible landmarks, failed fits and test positions alongside the angles.
 
+### Check equivalent tracking work
+
+For a speed change, run [the same walk command](../docs/slam-handoff.md#repeat-the-measurement)
+with the previous and candidate release builds. Use a fresh directory each time.
+Keep the recording, decoder, backend, thread count, masks, IMU, revisit and
+coverage options fixed. Alternate the order when repeating a short run.
+
+~~~sh
+"$BEFORE" spatial verify "$OLD/project"
+"$AFTER" spatial verify "$NEW/project"
+python3 benchmarks/check_tracking.py "$OLD" "$NEW"
+~~~
+
+The check also accepts two successful `--preview-only` runs. It compares each
+exposure, including both lens clocks, support and active landmark counts,
+candidate decisions, scale windows, return witnesses and rejected trials.
+For saved projects it also compares the effective masks, detector keys, cameras,
+pairs and landmark chunk digests. Worker grouping, receipt digests that depend
+on grouping, timers, binary identities, raw scratch bounds and preview GPU job
+counts may differ. Inspect those costs separately. Measure the whole process
+tree and [include temporary files](../docs/slam-handoff.md#repeat-the-measurement).
+
+To generate the short video used by the integration tests, choose a fresh
+`$study` as in [experiment storage](#experiment-storage). The output directory
+of each solve must also be new.
+
+~~~sh
+PYTHONPATH=benchmarks python3 - "$study" <<'PY'
+from pathlib import Path
+import sys
+import room, room_video
+
+root = Path(sys.argv[1])
+room.generate(root/"frames", prefix=24, clock=True)
+route = list(range(24)) + list(range(22, 12, -1))
+room_video.make(root/"curved.insv", root/"frames", route)
+PY
+BLOOD_THREADS=8 "$AFTER" walk "$study/curved.insv" "$NEW" \
+  --step 1 --threads 8 --backend cpu --decoder cpu --mask none --imu off \
+  --loops --retries 0 --slam --keyframes --track-step 1
+~~~
+
+The original room poses stay with the scorer. Compare the same binary's
+accelerated backend with CPU separately. A backend change intentionally fails
+the matched-settings check.
+
+### Compare raw camera tracks
+
+Use a complete metric X5 walk with one continuous span and a Spirula v4
+camera track from the same recording. Pass a dataset directory or ZIP with
+`tracks/images.track` and `sparse/0`, or supply a bare track and optionally a
+separate adjusted dataset.
+
+~~~sh
+python3 benchmarks/compare_tracking.py "$NEW" "$REFERENCE" --video "$VIDEO"
+python3 benchmarks/compare_tracking.py "$NEW" "$TRACK" --video "$VIDEO" --adjusted "$REFERENCE"
+~~~
+
+The scorer checks raw shutter ticks and calibrated exposure centres against the
+video. Without `--video` the selected clocks must differ by a constant offset.
+At 60 Hz a track may only sample even display indices. Interpolated, bridged
+and unsupported rows never count as measurements. The centre is the midpoint
+of the two optical centres, with world-to-lens-zero rotation. A similarity
+fitted on alternating common frames maps each trajectory to the reference.
+The other frames measure disagreement. Report the scale factor, missing views
+and split digest. `with_saved` scores the previews and saved cameras on one
+intersection. Neither raw nor adjusted cameras establish ground truth.
+
 To test a [change in SLAM keyframe selection](../docs/slam-handoff.md), verify both projects and run
 `python3 benchmarks/compare_walks.py "$NEW_PROJECT" "$REFERENCE" --baseline-project "$OLD_PROJECT"`.
 The reference is an independent reconstruction with numeric source frame names.
