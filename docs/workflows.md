@@ -205,6 +205,55 @@ bin/bsfm spatial poses runs/long > runs/trajectory.json
 
 After a mask edit, repeat `bin/bsfm spatial solve runs/new-walk/project --threads 8` with the original solver and matching settings. The command inherits the walk’s exposure grid and loop search, reuses eligible sections and recomputes the global fit. Add `--fresh` for a run without cached matches or sections. Use `bin/bsfm spatial export runs/new-walk/project runs/walk-export.json` to write a native rig report.
 
+### Check a long repair before solving
+
+For more than 256 positions, use the same options for the plan and the solve.
+Choose the edited revision in both commands if you have since made other edits.
+
+~~~sh
+bin/bsfm spatial solve "$scene" --threads 8 --plan
+bin/bsfm spatial solve "$scene" --threads 8 --all-sections
+~~~
+
+The plan lists the prior solved revision on this branch, inserted slots,
+changed mask files and section ranges. All slots and lens indices are zero
+based. Add one to a slot when using `mask --frame`. Use `source_frames` on
+timed recordings to look up each original exposure. The first brush on an
+unmasked pair also creates a white mask on its sibling.
+The `guidance` field shows whether the prior rotations are `restored`,
+`inactive` for this request or `absent` from the project.
+Edits are relative to the nearest solved ancestor, or the initial import
+if there is no earlier solution. `checked_insertions` includes earlier
+repair slots on this branch, even after a mask edit or a short solve.
+An omitted exposure counts as an insertion when restored. The solver
+accepts automatic retries and older long solves as the starting capture.
+
+For each section, `narrow` and, when applicable, `wide` show which requests
+can reuse work. `cached` and `cached_failure` identify verified files from
+earlier successful or failed requests. `new` means the inputs or settings
+have changed or that request has never run. `missing` means a previous
+file is absent or failed its digest check. `disabled` means the solve
+will bypass the cache. The plan does no fitting. Retries, joins and the
+global fit depend on the results of the local fits.
+
+Guided walks store the original preview rotations once and reference them
+from later revisions. A solve with `--imu off` retains any gyro-derived
+guidance without using it. With the recording available, `--imu require`
+can reactivate it. A preview larger than the 64 MiB project record limit
+falls back to the earlier behavior on reopening.
+An internal insertion keeps safe section boundaries in source coordinates.
+If the new slots mix source times out of order, the solver disables the
+rotation and IMU priors. A request for `--imu require` then fails.
+Exposure names with extra leading zeros also disable the rotation prior.
+New positions get no inherited pose, and the solver drops direct turns
+across them. A fresh solve uses the same guidance and boundaries. Older
+projects without saved rotations can still reuse matching sections. On
+long repairs the solver requires at least 20 local three-view tracks
+between an inserted interval and the earlier capture on each available
+side. It checks that minimum on each available side of every inserted
+camera too. See
+[`insertion_support` in the repair replay](../benchmarks/README.md#check-a-section-repair).
+
 To [inspect match support or plan fewer measurements](phase-6b2.md), save the failed solve with `--all-sections` or create an offline match map from an accepted project. A long dual-lens solve can opt into `--loops` to test a visually retrieved return. Keep a baseline to compare against, as repeated rooms can be ambiguous.
 
 ~~~sh
