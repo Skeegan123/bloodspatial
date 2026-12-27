@@ -70,7 +70,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
             float4 colorC=simd_broadcast(own.colorC,owner);
             float opacity=simd_broadcast(own.opacity,owner);
             float depth=haveRanges || separate ? simd_broadcast(range,owner) : 0.0f;
-            float3 color=colorC.xyz;
+            float3 color=BSPLAT_DEGREE ? max(colorC.xyz,0.0f) : colorC.xyz;
             float2 centerGrad=0;
             float3 covGrad=0, colorGrad=0;
             float opacityGrad=0, residual=0, peak=0;

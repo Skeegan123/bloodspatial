@@ -46,12 +46,17 @@ layout(std430, binding=10) readonly buffer Frame {
     uint bits, denominator, robust;
     uint collect, geometry, surface, op;
     float camera[31];
-    uint count, limitStretch;
+    uint count, limitStretch, bands;
+    float lens[3];
 } s;
 layout(std430, binding=11) buffer Derivatives { Jacobian jacobians[]; };
 layout(std430, binding=12) buffer Scores { vec4 evidence[]; };
 layout(std430, binding=13) readonly buffer Planes { vec4 patches[]; };
+#ifdef UPDATE_MODEL
+layout(std430, binding=14) buffer BandMoments { vec2 history[]; };
+#else
 layout(std430, binding=14) readonly buffer Bounds { float ranges[]; };
+#endif
 
 uint columns() { return (s.w+7)/8; }
 uint tileCount() { return columns()*((s.h+7)/8); }

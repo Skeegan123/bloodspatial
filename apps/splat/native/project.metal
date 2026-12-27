@@ -13,9 +13,17 @@ struct Ellipse {
     uint first;
 };
 struct Jacobian { packed_float3 du, dv; };
-struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit, limitStretch; };
+struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit, limitStretch, bands; float lens[3]; };
 struct Stats { atomic_uint refs, changed, error, rendered; };
 struct Gradient { packed_float3 xyA, bcOpacity, color; };
+
+)
+BSPLAT_EXPAND(
+inline void basisSH(float3 d,thread float4 *p) { BSPLAT_SH_BASIS(float4) }
+)
+BSPLAT_SHADER(
+constant uint terms=BSPLAT_DEGREE*(BSPLAT_DEGREE+2);
+constant uint channels=3*terms;
 
 inline float3x3 axes(Gaussian g) {
     float3 v=g.spin.xyz, s=exp(g.scaleBase.xyz);
@@ -73,6 +81,7 @@ inline bool differential(constant float *c, float3 p, thread float2 &uv,
 
 kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *ellipses [[buffer(1)]],
                     device Jacobian *jacobians [[buffer(16)]],
+                    device const float *coefficients [[buffer(17)]],
                     device atomic_uint *counts [[buffer(2)]], device Stats &stats [[buffer(9)]],
                     constant float *c [[buffer(10)]], constant Shape &s [[buffer(11)]],
                     uint id [[thread_position_in_grid]]) {
@@ -116,7 +125,20 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     uint first=base+offset;
     Ellipse q;
     q.centerAB=float4(uv,d/det,-b/det);
-    q.colorC=float4(g.color.xyz,a/det);
+    float3 color=g.color.xyz;
+    if (BSPLAT_DEGREE && s.bands) {
+        float3 ray=g.centerLogit.xyz-float3(s.lens[0],s.lens[1],s.lens[2]);
+        if (!(dot(ray,ray)>0 && isfinite(dot(ray,ray)))) {
+            atomic_fetch_or_explicit(&stats.error,1u,memory_order_relaxed);
+            return;
+        }
+        float4 basisValues[15];
+        basisSH(normalize(ray),basisValues);
+        for (uint channel=0;channel<3;channel++)
+            for (uint j=0;j<s.bands*(s.bands+2);j++)
+                color[channel]+=basisValues[j].x*coefficients[id*channels+channel*terms+j];
+    }
+    q.colorC=float4(color,a/det);
     q.opacity=1/(1+exp(-g.centerLogit.w));
     q.depth=dot(p,p);
     q.box=uchar4(uchar2(lo),uchar2(hi));

@@ -43,8 +43,7 @@ def compare(a, b):
     assert snapshot(a / 'final') == snapshot(b / 'final')
 
 
-def check(args):
-    root = args.output
+def check(args, root, degree):
     root.mkdir()
     project, photos = root / 'project', root / 'frames'
     spec = room_inputs(photos)
@@ -53,13 +52,16 @@ def check(args):
     original = snapshot(project)
     command = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80', '--limit', '1536',
                '--max-splats', '1600', '--steps', '700', '--geometry', '--detail', '--surface',
-               '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', '3' if args.backend == 'cpu' else '0']
+               '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', str(degree)]
     base, stop, split, end = (root / name for name in ('base', 'stopped', 'split', 'end'))
     run(*command, base)
     uninterrupted = root / 'uninterrupted'
     run(*command, uninterrupted, '--checkpoint-every', '237')
     compare(base, uninterrupted)
-    assert checkpoint(uninterrupted)['recipe']['backend'] == args.backend
+    saved = checkpoint(uninterrupted)
+    assert saved['recipe']['backend'] == args.backend and saved['recipe']['degree'] == degree
+    if args.backend != 'cpu':
+        assert saved['version'] == (4 if degree else 3)
     interrupted(command, stop, 474)
     before = snapshot(stop)
     resume = [args.bsplat, 'resume', project, '--from']
@@ -80,7 +82,7 @@ def check(args):
         # last block. This also exercises a fit without geometry or growth.
         large, paused, restored = (root / name for name in ('large', 'paused', 'restored'))
         short = [args.bsplat, 'train', project, '--backend', args.backend,
-                 '--limit', '4097', '--steps', '17', '--size', '64', '--checkpoint']
+                 '--limit', '4097', '--steps', '17', '--size', '64', '--checkpoint', '--sh-degree', str(degree)]
         run(*short, large)
         run(*short, paused, '--pause-after', '9')
         assert checkpoint(paused)['active'] == 4097
@@ -92,9 +94,10 @@ def check(args):
     # uses the structural loss when the capacity increases.
     fixed, changed = root / 'fixed', root / 'changed'
     run(args.bsplat, 'train', project, fixed, '--backend', args.backend, '--limit', '256', '--size', '32', '--detail',
-        '--steps', '700', '--checkpoint')
+        '--steps', '700', '--checkpoint', '--sh-degree', str(degree))
     run(*resume, fixed / 'checkpoint.bspc', changed, '--steps', '701', '--max-splats', '512')
     result = report(changed)
+    assert result.get('sh_degree', 0) == degree
     assert result['density'] == [] and result['loss'] == 'rgb_charbonnier_dssim'
     assert [s['loss'] for s in result['training_stages']] == ['rgb_charbonnier', result['loss']]
 
@@ -141,4 +144,10 @@ if __name__ == '__main__':
     cli.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     cli.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
     cli.add_argument('--backend', choices=('cpu', 'metal', 'vulkan'), default='cpu')
-    check(cli.parse_args())
+    args = cli.parse_args()
+    if args.backend == 'cpu':
+        check(args, args.output, 3)
+    else:
+        args.output.mkdir()
+        for degree in (0, 3):
+            check(args, args.output / f'sh{degree}', degree)

@@ -18,9 +18,10 @@ struct Shape {
     float rate;
     uint32_t bits, denominator, robust, collect, geometry, surface, op;
     float camera[31];
-    uint32_t count, limitStretch;
+    uint32_t count, limitStretch, bands;
+    float lens[3];
 };
-static_assert(sizeof(Shape)==180 && offsetof(Shape,camera)==48 && offsetof(Shape,limitStretch)==176);
+static_assert(sizeof(Shape)==196 && offsetof(Shape,camera)==48 && offsetof(Shape,limitStretch)==176);
 
 void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
@@ -36,6 +37,9 @@ struct Session {
     Shape shape{};
     uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{}, restored{};
     bool training{};
+    uint32_t degree{};
+    uint32_t channels() const { return 3*degree*(degree+2); }
+    uint32_t moments() const { return 2*(channels()+degree); }
     std::vector<uint32_t> ancestry;
 
     void reserveReferences(uint32_t count) {
@@ -110,6 +114,8 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         gpu.reserve(Bins,8*(a.tiles+1));
         a.reserveReferences(std::min(refs,std::max(65536u,2*s.n)));
         gpu.reserve(History,a.training ? 128*a.cap : 128);
+        gpu.reserve(Coefficients,a.degree ? 4ull*a.channels()*a.cap : 4);
+        gpu.reserve(BandMoments,a.training && a.degree ? 4ull*a.moments()*a.cap : 8);
         gpu.reserve(Transfers,std::max(64*s.n,20*a.pixels+16));
         gpu.reserve(Targets,16*a.pixels);
         gpu.reserve(Render,12*a.pixels);
@@ -130,6 +136,10 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         gpu.copy(Transfers,Model,4*n);
         if (s.collect) gpu.clear(Scores);
         if (a.training) gpu.clear(History);
+        if (a.training && a.degree) {
+            gpu.clear(Coefficients);
+            gpu.clear(BandMoments);
+        }
         gpu.submit();
         return 1;
     });
@@ -179,12 +189,18 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
     return invoke([&](Session &a) {
         auto &s=a.shape;
         auto &gpu=a.gpu;
-        require(s.n && camera && nc==31 && finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles : 3*a.pixels) &&
+        require(s.n && camera && nc==(a.degree ? 35u : 31u) && finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles : 3*a.pixels) &&
                 rate>=0 && rate<=1 && (!rate || a.training) && stats && ns==2,"invalid view");
         require((rate>0 && s.geometry) ? (ranges && countRanges==a.pixels) : countRanges==0,
                 "invalid measurement grid");
         require(bits ? validTarget(packed,np,bits,denom,a.pixels) : (target && nt==4*a.pixels),
                 "invalid target");
+        if (a.degree) {
+            require(camera[31]>=0 && camera[31]<=a.degree && camera[31]==uint32_t(camera[31]),
+                    "invalid SH degree");
+            s.bands=uint32_t(camera[31]);
+            std::memcpy(s.lens,camera+32,sizeof(s.lens));
+        }
         s.rate=rate;
         s.bits=bits;
         s.denominator=denom;
@@ -302,7 +318,9 @@ int finish(uint32_t n) {
         a.gpu.reserve(Scores,16);
         a.gpu.reserve(Planes,32);
         a.gpu.reserve(Bounds,4);
-        a.gpu.ensure(Transfers,64*n);
+        if (a.degree) a.gpu.reserve(BandMoments,8);
+        // Keep the staged base model intact across both PLY passes.
+        a.gpu.ensure(Transfers,64ull*n+4ull*a.channels()*std::min(n,BSPLAT_MODEL_BLOCK));
         a.gpu.begin();
         a.gpu.copy(Model,Transfers,64*n);
         a.gpu.submit();
@@ -386,14 +404,48 @@ API int bsplat_vk_state_v1(uint32_t first, uint32_t active, uint32_t restore, fl
     });
 }
 
+API int bsplat_vk_sh_v1(uint32_t first, uint32_t upload, float *rest, size_t n, float *moments, size_t nm) {
+    return invoke([&](Session &a) {
+        auto &gpu=a.gpu;
+        const uint32_t end=a.staged ? a.staged : (a.training && upload ? a.restored : a.shape.n);
+        require(a.degree && rest && n && n%a.channels()==0 && upload<=1 && first<end,
+                "invalid SH transfer");
+        const size_t rows=n/a.channels();
+        require(rows<=end-first && rows<=BSPLAT_MODEL_BLOCK &&
+                nm==(a.training ? a.moments()*rows : 0) && (!nm || moments),"invalid SH block size");
+        const size_t offset=64ull*a.staged, at=4ull*first*a.channels(), state=4ull*first*a.moments();
+        if (a.staged) require(upload ? first==a.reloaded : !a.reloaded,"invalid SH staging sequence");
+        else gpu.ensure(Transfers,4*(n+nm));
+        auto *p=gpu.host()+offset;
+        if (upload) {
+            require(finite(rest,n) && finite(moments,nm),"invalid SH state");
+            std::memcpy(p,rest,4*n);
+            if (nm) std::memcpy(p+4*n,moments,4*nm);
+            gpu.begin();
+            gpu.copy(Transfers,Coefficients,4*n,offset,at);
+            if (nm) gpu.copy(Transfers,BandMoments,4*nm,offset+4*n,state);
+            gpu.submit();
+        } else {
+            gpu.begin();
+            gpu.copy(Coefficients,Transfers,4*n,at,offset);
+            if (nm) gpu.copy(BandMoments,Transfers,4*nm,state,offset+4*n);
+            gpu.submit();
+            std::memcpy(rest,p,4*n);
+            if (nm) std::memcpy(moments,p+4*n,4*nm);
+        }
+        return 1;
+    });
+}
+
 API const BSplatDevice *bsplat_vk_init_v1(uint32_t policy) {
     static const BSplatDevice api{load,surfaces,step,window,gather,replace,finish,modelBlock,[]{session.reset();}};
     if (!bsplat_valid_policy(policy)) return nullptr;
     try {
         session=std::make_unique<Session>();
-        session->shape.surface=policy & ~BSPLAT_LIMIT_STRETCH;
+        session->shape.surface=policy & 3u;
+        session->degree=(policy & BSPLAT_DEGREE)>>3;
         session->shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
-        session->gpu.init(session->shape.surface==2);
+        session->gpu.init(session->shape.surface==2,session->degree);
         return &api;
     } catch (const std::exception &e) {
         std::fprintf(stderr,"BloodSplat Vulkan: %s\n",e.what());

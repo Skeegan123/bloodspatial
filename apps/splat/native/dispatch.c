@@ -11,12 +11,14 @@
 
 static const BSplatDevice *gpu;
 static BSplatState transfer;
+static BSplatSH colors;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
 int bsplat_probe(uint32_t requested, uint32_t policy) {
     gpu = NULL;
     transfer = NULL;
+    colors = NULL;
     if ((requested != 0 && requested != 2) || !bsplat_valid_policy(policy)) return 0;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
@@ -41,6 +43,17 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
         fprintf(stderr, "BloodSplat Vulkan plugin does not export bsplat_vk_init_v1\n");
         return 0;
     }
+    if (policy & BSPLAT_DEGREE) {
+#ifdef _WIN32
+        colors = (BSplatSH)GetProcAddress(lib, "bsplat_vk_sh_v1");
+#else
+        colors = (BSplatSH)dlsym(lib, "bsplat_vk_sh_v1");
+#endif
+        if (!colors) {
+            fprintf(stderr, "BloodSplat Vulkan: rebuild the plugin for SH support.\n");
+            return 0;
+        }
+    }
     const BSplatDevice *api = init(policy);
     if (!api && (policy & BSPLAT_LIMIT_STRETCH)) {
         fprintf(stderr, "BloodSplat Vulkan: cannot start with --limit-stretch. Check the device and rebuild older plugins.\n");
@@ -56,6 +69,10 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
 #endif
     gpu = api;
     return 2;
+}
+
+int bsplat_sh(uint32_t first, uint32_t upload, float *rest, size_t n, float *moments, size_t nm) {
+    return gpu && colors && colors(first,upload,rest,n,moments,nm)==1;
 }
 
 int bsplat_state_available(void) { return gpu && transfer; }

@@ -77,7 +77,7 @@ Presets stop at the native lens resolution. Click a value to type an exact numbe
 New fits use detailed seed spacing, geometry and surface support, clearance
 and stretch limits. The Gaussian budget allows growth from up to 150,000
 seeds. **Auto** uses CPU for checkpointed training. Choose a compatible
-Metal or Vulkan trainer for GPU runs. On CPU, increase SH degree from zero
+Metal or Vulkan trainer for GPU runs. Increase SH degree from zero
 to learn view-dependent color. **Balance exposure** is optional. The
 working budget includes a target cache of one quarter of that amount.
 The trainer applies the same allowance separately to output. Allow extra

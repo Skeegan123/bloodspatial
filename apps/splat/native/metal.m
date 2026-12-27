@@ -1,8 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "device.h"
+#include "harmonics.h"
+#include <math.h>
 
 #define BSPLAT_SHADER(...) @#__VA_ARGS__
+#define BSPLAT_EXPAND(...) BSPLAT_SHADER(__VA_ARGS__)
 static NSString *const source = @"#include <metal_stdlib>\n"
 #include "project.metal"
 #include "tiles.metal"
@@ -14,11 +17,30 @@ static NSString *const source = @"#include <metal_stdlib>\n"
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> kernels[6];
-static id<MTLBuffer> buffers[17];
-static uint32_t maxActive, seedCount;
-static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch; } shape;
+static id<MTLBuffer> buffers[19];
+static uint32_t maxActive, seedCount, degree;
+static uint32_t channels(void) { return 3*degree*(degree+2); }
+static uint32_t shHistory(void) { return 2*(channels()+degree); }
+static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch,bands; float lens[3]; } shape;
 static bool training;
 static uint32_t stagedRows, reloadedRows, restoredRows;
+
+int bsplat_sh(uint32_t first,uint32_t upload,float *rest,size_t n,float *moments,size_t nm) {
+    const uint32_t end=stagedRows ? stagedRows : (training && upload ? restoredRows : shape.n);
+    if (!degree || !rest || !n || n%channels() || upload>1 || first>=end) return 0;
+    const size_t rows=n/channels();
+    if (rows>end-first || rows>BSPLAT_MODEL_BLOCK || nm!=(training ? shHistory()*rows : 0) || (nm && !moments)) return 0;
+    if (stagedRows && (upload ? first!=reloadedRows : reloadedRows!=0)) return 0;
+    float *values=(float *)buffers[17].contents+(size_t)first*channels();
+    if (upload) memcpy(values,rest,4*n);
+    else memcpy(rest,values,4*n);
+    if (nm) {
+        float *state=(float *)buffers[18].contents+(size_t)first*shHistory();
+        if (upload) memcpy(state,moments,4*nm);
+        else memcpy(moments,state,4*nm);
+    }
+    return 1;
+}
 
 int bsplat_probe(uint32_t requested, uint32_t policy) {
     // A failed session must not expose the last policy or its model.
@@ -27,9 +49,10 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
     maxActive=seedCount=0;
     training=false;
     stagedRows=reloadedRows=0;
-    for (unsigned i=0;i<17;i++) buffers[i]=nil;
+    for (unsigned i=0;i<sizeof buffers/sizeof buffers[0];i++) buffers[i]=nil;
     for (unsigned k=0;k<6;k++) kernels[k]=nil;
     device=nil;
+    degree=(policy & BSPLAT_DEGREE)>>3;
     if (requested>1 || !bsplat_valid_policy(policy)) return 0;
     shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
     @autoreleasepool {
@@ -38,7 +61,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
         NSError *error = nil;
         MTLCompileOptions *options = [MTLCompileOptions new];
         // Only compile the requested training objective for this CLI session.
-        options.preprocessorMacros=@{@"BSPLAT_SURFACE":@(policy & ~BSPLAT_LIMIT_STRETCH)};
+        options.preprocessorMacros=@{@"BSPLAT_SURFACE":@(policy & 3u),@"BSPLAT_DEGREE":@(degree)};
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
         NSArray *names = @[@"project",@"scan",@"scatter",@"order",@"tiles",@"optimize"];
@@ -56,6 +79,11 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
 }
 
 static bool reserve(unsigned i, size_t bytes) {
+    if (bytes>device.maxBufferLength) {
+        fprintf(stderr,"BloodSplat Metal buffer %u needs %zu bytes, device limit %zu\n",
+                i,bytes,(size_t)device.maxBufferLength);
+        return false;
+    }
     if (buffers[i].length < bytes)
         buffers[i]=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     return buffers[i]!=nil;
@@ -86,6 +114,12 @@ int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_
         if (!reserve(0,64*maxActive) || !reserve(1,48*maxActive) || !reserve(2,4*tiles) || !reserve(3,4*(tiles+1)) ||
             !reserve(16,training ? 24*maxActive : 24) || !reserve(6,training ? 128*maxActive : 4) || !reserve(7,w*h*16) ||
             !reserve(8,w*h*12) || !reserve(9,16) || !reserve(14,32) || !reserve(15,4) || !reserve(13,shape.collect ? 16*maxActive : 16)) return 0;
+        if (!reserve(17,degree ? 4ull*maxActive*channels() : 4) ||
+            !reserve(18,degree && training ? 4ull*maxActive*shHistory() : 8)) return 0;
+        if (training && degree) {
+            memset(buffers[17].contents,0,4ull*shape.n*channels());
+            memset(buffers[18].contents,0,4ull*shape.n*shHistory());
+        }
         // A staged reload has already replaced every row in this buffer.
         if (model!=buffers[0].contents) memcpy(buffers[0].contents,model,n*4);
         stagedRows=reloadedRows=0;
@@ -149,7 +183,9 @@ int bsplat_finish(uint32_t count) {
     reloadedRows=0;
     training=false;
     shape.n=shape.capacity=shape.slots=shape.collect=0;
-    for (unsigned i=1;i<sizeof buffers/sizeof buffers[0];i++) buffers[i]=nil;
+    for (unsigned i=1;i<sizeof buffers/sizeof buffers[0];i++) {
+        if (i!=17) buffers[i]=nil; // Color coefficients survive both PLY passes.
+    }
     return 1;
 }
 
@@ -174,8 +210,13 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
                 const uint32_t *packed, size_t np, uint32_t bits, uint32_t denom, float rate,
                 const float *ranges, size_t countRanges, float *rgb, size_t nr, uint32_t *stats, size_t ns) {
     unsigned tiles=((shape.w+7)/8)*((shape.h+7)/8), pixels=shape.w*shape.h;
-    if (!shape.n || !camera || nc!=31 || !rgb || nr!=(rate>0 ? tiles : 3*pixels) ||
+    if (!shape.n || !camera || nc!=(degree ? 35u : 31u) || !rgb || nr!=(rate>0 ? tiles : 3*pixels) ||
         !(rate>=0 && rate<=1) || (rate>0 && !training) || !stats || ns!=2) return 0;
+    if (degree) {
+        if (!(camera[31]>=0 && camera[31]<=degree && camera[31]==(uint32_t)camera[31])) return 0;
+        shape.bands=(uint32_t)camera[31];
+        memcpy(shape.lens,camera+32,sizeof(shape.lens));
+    }
     if (rate>0 && shape.geometry) {
         if (!ranges || countRanges!=pixels || !reserve(15,4*pixels)) return 0;
         memcpy(buffers[15].contents,ranges,4*pixels);
@@ -218,6 +259,8 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         [enc setBuffer:buffers[14] offset:0 atIndex:14];
         [enc setBuffer:buffers[15] offset:0 atIndex:15];
         [enc setBuffer:buffers[16] offset:0 atIndex:16];
+        [enc setBuffer:buffers[17] offset:0 atIndex:17];
+        [enc setBuffer:buffers[18] offset:0 atIndex:18];
         [enc setBytes:camera length:4*nc atIndex:10];
         [enc setBytes:&shape length:sizeof(shape) atIndex:11];
         unsigned groups=(shape.n+127)/128;
@@ -289,7 +332,7 @@ int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr
     if (n%2) return 0;
     uint32_t next=shape.n;
     for (size_t i=0;i<n;i++) {
-        if (slots[i]>next || slots[i]>=active) return 0;
+        if (slots[i]>next || slots[i]>=active || (!(i%2) && slots[i]>=shape.n)) return 0;
         if (slots[i]==next) next++;
     }
     if (next!=active) return 0;
@@ -303,6 +346,13 @@ int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr
     for (size_t i=0;i<n;i++) {
         memcpy(model+16*slots[i],rows+16*i,64);
         memset(moments+128*slots[i],0,128);
+        if (degree) {
+            if (i%2) {
+                float *colors=buffers[17].contents;
+                memmove(colors+(size_t)channels()*slots[i],colors+(size_t)channels()*slots[i-1],4*channels());
+            }
+            memset((float *)buffers[18].contents+(size_t)shHistory()*slots[i],0,4*shHistory());
+        }
     }
     shape.n=active;
     return 1;
