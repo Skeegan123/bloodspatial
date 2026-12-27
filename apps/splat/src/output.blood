@@ -21,16 +21,46 @@ priv struct Preview {
     photo: u64, rgb: Vec<f32>
 }
 
+// The CPU forward pass only reads alpha. Leave packed colors in place
+// for scoring and borrow fractional targets without copying them.
+priv fn preview_validity(t: Target, n: u64) -> Vec<f32> {
+    if t.bits == 0 { return [] }
+    let values = Vec.filled(4*n,0.0f32)
+    for group in 0..((n+31)/32) {
+        let bits = t.words[2*group+1]
+        while bits != 0 {
+            values[4*(32*group+bits.trailing_zeros().to_u64())+3] = 1.0
+            bits &= bits-1
+        }
+    }
+    move values
+}
+
 priv fn preview_pixels(rgb: [f32], target: Target, with_mask: bool) -> (Vec<u8>,Vec<u8>,f64)
     fails { spatial.storage.Invalid } {
     let n = rgb.len/3
     let error = 0.0f64
     let pixels = Vec.filled(4*n,255u8)
     let mask = Vec.filled(if with_mask { n } else { 0u64 },0u8)
+    let colors: [f32;256] = [0.0;256]
+    if target.bits == 8 {
+        for i in 0..256u64 { colors[i] = (i.to_f64()/target.denominator.to_f64()).to_f32() }
+    }
+    let headers = 2*((n+31)/32)
+    let offset = 0u64
     for i in 0..n {
-        // Read the cached target in place. Keep the same RGB accumulation
-        // order as squared() without expanding a full RGBA float image.
-        if hint_color(target,n,i) is .Some(value) {
+        // Native RGB triples are consecutive across mask gaps. Preserve
+        // the f32 conversion and channel order used by squared().
+        let sample: Option<[f32;3]> = if target.bits != 8 { hint_color(target,n,i) }
+            else if target.words[2*(i/32)+1] & (1u32 << (i%32).to_u32()) == 0 { .None }
+            else {
+                let at = headers+offset/32
+                let block = target.words[at].to_u64() | (target.words[at+1].to_u64()<<32)
+                let v = block >> (offset%32)
+                offset += 24
+                .Some([colors[v&255],colors[(v>>8)&255],colors[(v>>16)&255]])
+            }
+        if sample is .Some(value) {
             if with_mask { mask[i] = 255 }
             for c in 0..3u64 {
                 let e = rgb[3*i+c].to_f64()-value[c].to_f64()
@@ -40,7 +70,9 @@ priv fn preview_pixels(rgb: [f32], target: Target, with_mask: bool) -> (Vec<u8>,
         for c in 0..3u64 {
             let v = rgb[3*i+c].to_f64()
             if !v.is_finite() { fail spatial.storage.Invalid { message:"Nonfinite render" } }
-            pixels[4*i+c] = (255.0*std.num.clamp(v,0.0,1.0)).round().to_u8()
+            // For f32 inputs the scaled value and half-step are exact
+            // in f64 near every byte threshold, including ties.
+            pixels[4*i+c] = (255.0*std.num.clamp(v,0.0,1.0)+0.5).to_u8()
         }
     }
     spatial.storage.require(error.is_finite(),"Nonfinite render")?
@@ -81,7 +113,8 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             move rendered
         } else {
             let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,sh.bands,data.references)?
-            let target = expand(p.target,w*h)
+            let validity = preview_validity(p.target,w*h)
+            let target = if p.target.bits == 0 { p.target.fractional.view_of() } else { validity.view_of() }
             let none = Vec.new<f32>()
             let r = spatial.splat.composite_parallel(t,target,false,.Squared,[],mut none,.Nearest)?
             move r.rgb
