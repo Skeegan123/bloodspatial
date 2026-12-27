@@ -60,8 +60,8 @@ verify a copy before moving it. Keep the source video for later extraction.
   Python, Swift and web [reference tools](docs/phase-6n6.md#replay-the-reference)
   stay independent. The production executables never dispatch to these references.
 - CPU is the numerical reference. Report device setup, transfers and fallback.
-  Studio uses AppKit. GPU features, video decoding and the command-line CPU
-  solver have different platform requirements.
+  Studio uses AppKit on macOS and GTK 3 on Linux. GPU features, video
+  decoding and the command-line CPU solver have different platform requirements.
 - Preserve identities, timestamps, masks and provenance across retries. A frame
   number in a solver array is local to that solve. Verify reused inputs before
   accepting cached work. Never manufacture IMU data when a stream is absent.

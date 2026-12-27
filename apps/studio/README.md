@@ -2,19 +2,37 @@
 
 Use Studio to inspect a saved reconstruction, adjust masks and run a new solve. You can keep inspecting the previous result while a job is running.
 
-## Native Mac app
+## Native app on macOS and Linux
 
-Build both executables with Blood 0.0.22 from the repository root.
+Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.22 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
 
 ~~~sh
 blood pkg fetch
 mkdir -p bin
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
-blood build --release --opt 3 --lto full studio.main -o bin/studio
-bin/studio runs/scene
 ~~~
 
-Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. A mask excludes features while leaving the original image visible.
+On Apple silicon use the system AppKit frameworks.
+
+~~~sh
+blood build --release --opt 3 --lto full studio.main -o bin/studio
+~~~
+
+On Linux, let the compiler wrapper find GTK with pkg-config. It forwards other C sources to the existing compiler.
+
+~~~sh
+STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-cc.sh" \
+  blood build --release --opt 3 --lto full studio.main -o bin/studio
+~~~
+
+Open a project from a graphical session, or write a screenshot in a fresh directory without a display.
+
+~~~sh
+bin/studio runs/scene
+bin/studio runs/scene --smoke runs/inspect
+~~~
+
+Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. A mask excludes features while leaving the original image visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
 ### Open a reconstruction or source frames
 
