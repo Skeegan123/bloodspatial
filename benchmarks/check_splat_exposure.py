@@ -16,7 +16,7 @@ def gain(slot, lens):
     return np.exp((0.18 if slot % 5 <= 2 else -0.18) + (0.05 if lens else -0.05))
 
 
-def board(bsfm, root, change=False):
+def board(bsfm, root, change=False, slots=10):
     """X right, Y down, Z forward. Pixel centers are offset by half a pixel."""
     frames, views, points = [], [], []
     photos = root/'images'
@@ -26,12 +26,13 @@ def board(bsfm, root, change=False):
                     d=[0.]*13, r=rotation, t=[lens/48, 0., 0.]) for lens in range(2)]
     # A fronto-parallel surface at z=2. Camera shifts are integral pixels.
     y, x = np.indices((80, 96))
-    for slot in range(10):
+    for slot in range(slots):
+        shift = slot % 10 - 5
         frame = dict(name=str(slot), images=[f'{slot}-{lens}.png' for lens in range(2)])
         frames.append(frame)
-        views.append(dict(**frame, registered=True, r=rotation, t=[(slot-5)/48, 0., 0.]))
+        views.append(dict(**frame, registered=True, r=rotation, t=[shift/48, 0., 0.]))
         for lens, name in enumerate(frame['images']):
-            neutral = 102 + 22*np.sin((x-slot+5-lens)/7) + 14*np.cos(y/9)
+            neutral = 102 + 22*np.sin((x-shift-lens)/7) + 14*np.cos(y/9)
             level = gain(slot, lens)
             if change and slot % 5 == 0:
                 level = 1.48
@@ -40,11 +41,11 @@ def board(bsfm, root, change=False):
     for row in range(9, 73, 4):
         for col in range(12, 85, 4):
             obs = []
-            for slot in range(10):
+            for slot in range(slots):
                 # A track sees only one sensor per position. Vary the sensor
                 # to connect the two gain estimates through shared landmarks.
                 lens = ((len(points)*37 + slot*19) % 11) % 2
-                u = col+0.5 + slot-5 + lens + lens*96
+                u = col+0.5 + slot % 10 - 5 + lens + lens*96
                 v = row+0.5
                 obs.append(dict(i=slot, sensor=lens, feature=len(points), x=u, y=v, u=u, v=v, error_deg=0.))
             points.append(dict(xyz=[(col+.5-48)/48, (row+.5-40)/48, 2.], rgb=[102]*3, obs=obs))
@@ -87,6 +88,14 @@ def check(args):
     run(args.bsplat, 'render', project, out/'rejected', '--model', fit/'model.ply',
         '--balance-exposure', reject='training only')
     assert not (out/'rejected').exists()
+    # With 32 usable observations per track, a fixed stride of two
+    # leaves half of the photographs completely uncalibrated.
+    long_project = board(args.bsfm, out/'long', slots=40)
+    run(args.bsplat, 'train', long_project, out/'long-fit', *flags, '--geometry')
+    photos = json.loads((out/'long-fit'/'run.json').read_bytes())['photographs']
+    residuals = [np.log(p['training_gain']/gain(p['slot'], p['lens']))
+                 for p in photos if not p['held_out']]
+    assert len(residuals) == 64 and np.abs(residuals).max() < .025, residuals
     print('Training gain RMS log error', round(np.linalg.norm(errors)/4, 6),
           'held-out neutral PSNR', a['final']['psnr_db'], b['final']['psnr_db'])
 

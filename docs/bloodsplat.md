@@ -140,7 +140,11 @@ training photographs. It fits a common brightness for each landmark
 and a relative gain for each participating photograph, including each
 lens of a pair. This works in the input RGB encoding. It assumes a
 single brightness multiplier across each image and cannot undo clipped
-highlights, local tone mapping or changes in white balance.
+highlights, local tone mapping or changes in white balance. Tracks need
+two training rays with at least 1.5° of parallax and angular errors no
+greater than 0.18°. Small camera movements may leave too few such
+tracks for a correction. For long tracks, the trainer samples up to
+16 observations, varying the positions by landmark.
 
 The fit uses a robust loss on log brightness. The gain stays at one for
 weak measurements and for groups with at most 2% RMS variation in log
