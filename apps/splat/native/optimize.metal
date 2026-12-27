@@ -10,7 +10,8 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
                      device const float2 *partial [[buffer(12)]], device float4 *evidence [[buffer(13)]],
                      device const float4 *patches [[buffer(14)]],
                      device Stats &stats [[buffer(9)]], constant Shape &s [[buffer(11)]],
-                     uint id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                     uint2 pos [[thread_position_in_grid]], uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint id=pos.x+pos.y*groups.x*128u;
     if (simd_any(atomic_load_explicit(&stats.error,memory_order_relaxed)!=0)) return;
     Ellipse q={};
     if (id<s.n && ellipses[id].box.z) q=ellipses[id];
@@ -73,7 +74,8 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         // dominate the next round solely by covering the whole image.
         // Inverse covariance determinant <= 1 means the product of
         // filtered standard deviations is at least one square pixel.
-        float det=q.centerAB.z*q.colorC.w-q.centerAB.w*q.centerAB.w;
+        float det=q.centerAB.z<0 ? -q.centerAB.z*q.colorC.w :
+                  q.centerAB.z*q.colorC.w-q.centerAB.w*q.centerAB.w;
         bool resolved=n<=128 && det<=1.0f;
         float score=0, hits=prev.z;
         if (BSPLAT_SURFACE && s.geometry && residual<0) {
@@ -149,7 +151,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
     state.v[1].w=b2;
     moments[id]=state;
     float base=g.scaleBase.w;
-    uint seed=uint(g.color.w);
+    uint seed=s.geometry ? uint(g.color.w<0.0 ? 16777216-int(g.color.w) : int(g.color.w)) : 0u;
     bool planar=s.geometry && patches[2*seed+1].w>0;
     g.centerLogit.xyz-=(planar ? 0.012f : 0.04f)*exp(base)*step[0].xyz;
     g.centerLogit.w=clamp(g.centerLogit.w-0.045f*step[0].w,-7.0f,4.0f);

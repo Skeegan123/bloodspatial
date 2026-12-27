@@ -98,6 +98,7 @@ def check(args, root, degree):
     run(*resume, fixed / 'checkpoint.bspc', changed, '--steps', '701', '--max-splats', '512')
     result = report(changed)
     assert result.get('sh_degree', 0) == degree
+    assert result['planned_splats'] == 256 and result['max_splats'] == 512
     assert result['density'] == [] and result['loss'] == 'rgb_charbonnier_dssim'
     assert [s['loss'] for s in result['training_stages']] == ['rgb_charbonnier', result['loss']]
 

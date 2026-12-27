@@ -79,6 +79,12 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                 float2 d=float2(x,y+4*i)+0.5f-centerAB.xy;
                 float2 q=float2(dot(centerAB.zw,d),centerAB.w*d.x+colorC.w*d.y);
                 float r=dot(d,q);
+                if (centerAB.z<0) {
+                    float residual=d.y-centerAB.w*d.x;
+                    q.y=colorC.w*residual;
+                    q.x=-centerAB.z*d.x-centerAB.w*q.y;
+                    r=-centerAB.z*d.x*d.x+q.y*residual;
+                }
                 if (r>9.0f) continue;
                 float a=opacity*exp(-0.5f*r);
                 float weight=trans[i]*a;
@@ -161,12 +167,12 @@ kernel void tiles(device const Ellipse *ellipses [[buffer(1)]], device const uin
                   device const float *ranges [[buffer(15)]],
                   device const uint *target [[buffer(7)]], device float *rgb [[buffer(8)]],
                   device Stats &stats [[buffer(9)]], constant Shape &s [[buffer(11)]],
-                  uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                  uint2 coord [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // A gradient overflow in another tile still needs this tile's count.
     uint status=atomic_load_explicit(&stats.error,memory_order_relaxed);
     if (status && status!=4) return;
     uint w=s.w, h=s.h, nx=(w+7)/8;
-    uint2 coord=uint2(tile%nx,tile/nx);
+    uint tile=coord.y*nx+coord.x;
     uint x=8*coord.x+lane%8, y=8*coord.y+lane/8;
     Samples p={};
     bool geometry=s.geometry && s.rate>0;

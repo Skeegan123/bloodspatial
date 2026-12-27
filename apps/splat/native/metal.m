@@ -42,7 +42,9 @@ int bsplat_sh(uint32_t first,uint32_t upload,float *rest,size_t n,float *moments
     return 1;
 }
 
-int bsplat_probe(uint32_t requested, uint32_t policy) {
+int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n) {
+    if (!buffer || n!=1) return 0;
+    *buffer=0;
     // A failed session must not expose the last policy or its model.
     queue=nil;
     memset(&shape,0,sizeof(shape));
@@ -68,18 +70,20 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
         for (unsigned k=0;k<6;k++) {
             id<MTLFunction> fn = [library newFunctionWithName:names[k]];
             kernels[k] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-            if (!kernels[k] || kernels[k].threadExecutionWidth!=32) {
+            if (!kernels[k] || kernels[k].threadExecutionWidth!=32 || kernels[k].maxTotalThreadsPerThreadgroup<((k==1 || k==4) ? 32 : 128)) {
                 fprintf(stderr,"BloodSplat Metal initialization failed: %s\n",error.localizedDescription.UTF8String ?: "kernel unavailable");
                 return 0;
             }
         }
         queue=[device newCommandQueue];
-        return queue!=nil;
+        if (!queue) return 0;
+        *buffer=(uint32_t)MIN(device.maxBufferLength,UINT32_MAX);
+        return 1;
     }
 }
 
 static bool reserve(unsigned i, size_t bytes) {
-    if (bytes>device.maxBufferLength) {
+    if (!bytes || bytes>device.maxBufferLength) {
         fprintf(stderr,"BloodSplat Metal buffer %u needs %zu bytes, device limit %zu\n",
                 i,bytes,(size_t)device.maxBufferLength);
         return false;
@@ -97,12 +101,14 @@ static bool fitImage(unsigned i, size_t bytes) {
 }
 
 int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_t cap, const float *model, size_t n) {
-    if (!queue || !w || !h || w>1024 || h>1024 || !model || !n || n%16 || cap>BSPLAT_MAX_SPLATS || n>16*cap) return 0;
+    if (!queue || !bsplat_valid_dimensions(w,h) || !model || !n || n%16 || cap>BSPLAT_MAX_SPLATS || n>16*cap) return 0;
     @autoreleasepool {
         restoredRows=0;
         shape.w=w; shape.h=h; shape.n=(uint32_t)n/16;
-        if (!maxRefs || maxRefs>BSPLAT_MAX_REFERENCES || mode>3) return 0;
-        shape.limit=maxRefs;
+        if (!maxRefs || maxRefs>BSPLAT_MAX_REFERENCES || mode>3 ||
+            (size_t)cap*(mode ? 128 : 64)>device.maxBufferLength ||
+            (size_t)maxRefs*(mode ? 36 : 8)>device.maxBufferLength) return 0;
+        shape.limit=(uint32_t)MIN(maxRefs,device.maxBufferLength/8);
         training=mode!=0;
         shape.robust=mode>1 ? mode-1 : 0;
         maxActive=training ? cap : shape.n;
@@ -110,9 +116,9 @@ int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_
         shape.geometry=0;
         unsigned tiles=((w+7)/8)*((h+7)/8);
         shape.capacity=MIN(shape.limit,MAX(shape.capacity,MAX(1024,4*shape.n)));
-        shape.slots=MIN(shape.capacity,MAX(shape.slots,MAX(1024u,2*shape.n)));
-        if (!reserve(0,64*maxActive) || !reserve(1,48*maxActive) || !reserve(2,4*tiles) || !reserve(3,4*(tiles+1)) ||
-            !reserve(16,training ? 24*maxActive : 24) || !reserve(6,training ? 128*maxActive : 4) || !reserve(7,w*h*16) ||
+        shape.slots=(uint32_t)MIN(device.maxBufferLength/36,MIN(shape.capacity,MAX(shape.slots,MAX(1024u,2*shape.n))));
+        if (!reserve(0,64*maxActive) || !reserve(1,64*maxActive) || !reserve(2,4*tiles) || !reserve(3,4*(tiles+1)) ||
+            !reserve(16,training ? 24*maxActive : 24) || !reserve(6,training ? (size_t)128*maxActive : 4) || !reserve(7,w*h*16) ||
             !reserve(8,w*h*12) || !reserve(9,16) || !reserve(14,32) || !reserve(15,4) || !reserve(13,shape.collect ? 16*maxActive : 16)) return 0;
         if (!reserve(17,degree ? 4ull*maxActive*channels() : 4) ||
             !reserve(18,degree && training ? 4ull*maxActive*shHistory() : 8)) return 0;
@@ -124,7 +130,7 @@ int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_
         if (model!=buffers[0].contents) memcpy(buffers[0].contents,model,n*4);
         stagedRows=reloadedRows=0;
         if (shape.collect) memset(buffers[13].contents,0,16*maxActive);
-        if (training) memset(buffers[6].contents,0,128*shape.n);
+        if (training) memset(buffers[6].contents,0,(size_t)128*shape.n);
         return 1;
     }
 }
@@ -132,10 +138,10 @@ int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_
 int bsplat_surfaces(const float *rows, size_t n) {
     if (!training || !rows || n!=8*shape.n || !reserve(14,32*shape.n)) return 0;
     // Surface constraints are immutable. The spare color lane carries a
-    // seed index, exactly representable for up to a million Gaussians.
+    // seed index, exact through the final seed, independent of later growth.
     seedCount=shape.n;
     float *model=buffers[0].contents;
-    for (uint32_t i=0;i<seedCount;i++) model[16*i+15]=(float)i;
+    for (uint32_t i=0;i<seedCount;i++) model[16*i+15]=bsplat_seed(i);
     memcpy(buffers[14].contents,rows,n*4);
     shape.geometry=1;
     return 1;
@@ -159,7 +165,7 @@ int bsplat_state(uint32_t first, uint32_t active, uint32_t restore, float *rows,
         if (first!=restoredRows) return 0;
         if (shape.geometry) {
             for (size_t j=15;j<n;j+=16) {
-                double index=(double)rows[j];
+                double index=bsplat_seed_id(rows[j]);
                 if (!(index>=0 && index<seedCount && index==(uint32_t)index)) return 0;
             }
         }
@@ -263,13 +269,15 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         [enc setBuffer:buffers[18] offset:0 atIndex:18];
         [enc setBytes:camera length:4*nc atIndex:10];
         [enc setBytes:&shape length:sizeof(shape) atIndex:11];
-        unsigned groups=(shape.n+127)/128;
-        unsigned count[]={groups,1,groups,tiles,tiles,groups};
+        BSplatGrid grid=bsplat_grid(shape.n);
+        MTLSize rows=MTLSizeMake(grid.x,grid.y,1);
+        MTLSize image=MTLSizeMake((shape.w+7)/8,(shape.h+7)/8,1);
+        MTLSize count[]={rows,MTLSizeMake(1,1,1),rows,image,image,rows};
         unsigned width[]={128,32,128,128,32,128};
         for (unsigned k=0;k<(rate>0 ? 6 : 5);k++) {
             if (k) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc setComputePipelineState:kernels[k]];
-            [enc dispatchThreadgroups:MTLSizeMake(count[k],1,1) threadsPerThreadgroup:MTLSizeMake(width[k],1,1)];
+            [enc dispatchThreadgroups:count[k] threadsPerThreadgroup:MTLSizeMake(width[k],1,1)];
         }
         [enc endEncoding];
         [cmd commit];
@@ -282,7 +290,8 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         if (result[2]&8) return -2;
         if (result[2]==2 || result[2]==4) {
             bool refs=result[2]==2;
-            unsigned need=refs ? result[0] : result[3], ceiling=refs ? shape.limit : shape.capacity;
+            unsigned need=refs ? result[0] : result[3];
+            unsigned ceiling=refs ? shape.limit : (uint32_t)MIN(shape.capacity,device.maxBufferLength/36);
             uint32_t *capacity=refs ? &shape.capacity : &shape.slots;
             if (need<=*capacity || need>ceiling) return refs ? -2 : -1;
             *capacity=MIN(ceiling,need+MAX(1024u,need/8));
@@ -340,7 +349,8 @@ int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr
     if (shape.geometry) for (size_t i=0;i<n;i+=2) {
         if (slots[i]>=shape.n) return 0;
         float seed=model[16*slots[i]+15];
-        if (!(seed>=0 && seed<seedCount && seed==rows[16*i+15] && seed==rows[16*i+31])) return 0;
+        double index=bsplat_seed_id(seed);
+        if (!(index>=0 && index<seedCount && seed==rows[16*i+15] && seed==rows[16*i+31])) return 0;
     }
     uint8_t *moments=buffers[6].contents;
     for (size_t i=0;i<n;i++) {

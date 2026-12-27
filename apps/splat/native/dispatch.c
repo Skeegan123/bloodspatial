@@ -15,7 +15,9 @@ static BSplatSH colors;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
-int bsplat_probe(uint32_t requested, uint32_t policy) {
+int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n) {
+    if (!buffer || n!=1) return 0;
+    *buffer=0;
     gpu = NULL;
     transfer = NULL;
     colors = NULL;
@@ -28,7 +30,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
         fprintf(stderr, "Cannot load BloodSplat Vulkan plugin (Win32 %lu)\n", GetLastError());
         return 0;
     }
-    BSplatInit init = (BSplatInit)GetProcAddress(lib, "bsplat_vk_init_v1");
+    BSplatInit init = (BSplatInit)GetProcAddress(lib, "bsplat_vk_init_v2");
 #else
     const char *path = getenv("BSPLAT_VULKAN_LIBRARY");
     if (!path || path[0] != '/') return 0;
@@ -37,10 +39,10 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
         fprintf(stderr, "Cannot load BloodSplat Vulkan plugin: %s\n", dlerror());
         return 0;
     }
-    BSplatInit init = (BSplatInit)dlsym(lib, "bsplat_vk_init_v1");
+    BSplatInit init = (BSplatInit)dlsym(lib, "bsplat_vk_init_v2");
 #endif
     if (!init) {
-        fprintf(stderr, "BloodSplat Vulkan plugin does not export bsplat_vk_init_v1\n");
+        fprintf(stderr, "BloodSplat Vulkan plugin does not export bsplat_vk_init_v2\n");
         return 0;
     }
     if (policy & BSPLAT_DEGREE) {
@@ -54,7 +56,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
             return 0;
         }
     }
-    const BSplatDevice *api = init(policy);
+    const BSplatDevice *api = init(policy,buffer);
     if (!api && (policy & BSPLAT_LIMIT_STRETCH)) {
         fprintf(stderr, "BloodSplat Vulkan: cannot start with --limit-stretch. Check the device and rebuild older plugins.\n");
         return 0;

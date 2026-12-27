@@ -3,14 +3,12 @@
 BSPLAT_SHADER(
 using namespace metal;
 struct Gaussian { float4 centerLogit, scaleBase, spin, color; };
-// Rasterization gathers these 48 bytes in depth order. Keep the
-// world derivatives separate for Adam. At 1,024 pixels both exclusive
-// tile limits are at most 128, including the last partial tile.
+// 64-byte stride. An exclusive tile bound can reach 8192.
 struct Ellipse {
     float4 centerAB, colorC;
     float opacity, depth;
-    uchar4 box;
     uint first;
+    uint4 box;
 };
 struct Jacobian { packed_float3 du, dv; };
 struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit, limitStretch, bands; float lens[3]; };
@@ -84,9 +82,10 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
                     device const float *coefficients [[buffer(17)]],
                     device atomic_uint *counts [[buffer(2)]], device Stats &stats [[buffer(9)]],
                     constant float *c [[buffer(10)]], constant Shape &s [[buffer(11)]],
-                    uint id [[thread_position_in_grid]]) {
+                    uint2 pos [[thread_position_in_grid]], uint2 groups [[threadgroups_per_grid]]) {
+    uint id=pos.x+pos.y*groups.x*128u;
     if (id>=s.n) return;
-    ellipses[id].box=uchar4(0);
+    ellipses[id].box=uint4(0);
     Gaussian g=model[id];
     float3x3 rt=float3x3(float3(c[0],c[1],c[2]),float3(c[4],c[5],c[6]),float3(c[8],c[9],c[10]));
     float3 p=g.centerLogit.xyz*rt+float3(c[3],c[7],c[11]);
@@ -98,8 +97,12 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     float3x3 basis=axes(g);
     float3 x=u*basis, y=v*basis;
     float a=dot(x,x)+0.3f, b=dot(x,y), d=dot(y,y)+0.3f;
-    float det=a*d-b*b;
-    if (!(det>0 && isfinite(det))) {
+    // The stabilizer can vanish when two nearly collinear axes have
+    // large projections. Evaluate the Gram determinant before rounding.
+    float3 normal=cross(x,y);
+    float det=dot(normal,normal)+0.3f*(dot(x,x)+dot(y,y))+0.09f;
+    bool factored=det<0.001f*a*d;
+    if (!(det>0 && isfinite(det)) || (factored && a>8.507059173023462e37f)) {
         atomic_fetch_or_explicit(&stats.error,1u,memory_order_relaxed);
         return;
     }
@@ -124,7 +127,9 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     }
     uint first=base+offset;
     Ellipse q;
-    q.centerAB=float4(uv,d/det,-b/det);
+    // Negative first coefficient encodes a completed square.
+    float2 ab=factored ? float2(-1.0f/a,b/a) : float2(d/det,-b/det);
+    q.centerAB=float4(uv,ab);
     float3 color=g.color.xyz;
     if (BSPLAT_DEGREE && s.bands) {
         float3 ray=g.centerLogit.xyz-float3(s.lens[0],s.lens[1],s.lens[2]);
@@ -141,7 +146,7 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     q.colorC=float4(color,a/det);
     q.opacity=1/(1+exp(-g.centerLogit.w));
     q.depth=dot(p,p);
-    q.box=uchar4(uchar2(lo),uchar2(hi));
+    q.box=uint4(lo,hi);
     q.first=first;
     ellipses[id]=q;
     if (s.rate>0) jacobians[id]=Jacobian{u,v};
@@ -178,7 +183,7 @@ inline bool touches(Ellipse g, uint2 tile) {
     float2 lo=float2(tile*8)+0.5f-g.centerAB.xy, hi=lo+7.0f;
     float2 edge=clamp(float2(0),lo,hi);
     float a=g.centerAB.z, b=g.centerAB.w, c=g.colorC.w;
-    if (b*b>0.999f*a*c) return true;
+    if (a<0 || b*b>0.999f*a*c) return true;
     float2 other=clamp(-b*edge/float2(c,a),lo.yx,hi.yx);
     float2 e=edge*edge*float2(a,c)+2*b*edge*other+other*other*float2(c,a);
     return !(min(e.x,e.y)>9.01f);
@@ -187,10 +192,11 @@ inline bool touches(Ellipse g, uint2 tile) {
 kernel void scatter(device const Ellipse *ellipses [[buffer(1)]], device atomic_uint *cursor [[buffer(2)]],
                     device uint2 *refs [[buffer(4)]],
                     device Stats &stats [[buffer(9)]], constant Shape &s [[buffer(11)]],
-                    uint id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                    uint2 pos [[thread_position_in_grid]], uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint id=pos.x+pos.y*groups.x*128u;
     // Keep the entire SIMD group live even in the last padded block.
     if (simd_any(atomic_load_explicit(&stats.error,memory_order_relaxed)!=0)) return;
-    uchar4 box=id<s.n ? ellipses[id].box : uchar4(0);
+    uint4 box=id<s.n ? ellipses[id].box : uint4(0);
     uint nx=(s.w+7)/8;
     uint n=(uint(box.z)-box.x)*(uint(box.w)-box.y);
     if (n && n<=16) {
@@ -241,10 +247,11 @@ inline uint2 merge_lanes(uint2 a,uint lane,uint span) {
 }
 
 kernel void order(device const uint *ends [[buffer(2)]], device const uint *offsets [[buffer(3)]], device uint2 *refs [[buffer(4)]],
-                  device Stats &stats [[buffer(9)]], uint tile [[threadgroup_position_in_grid]],
+                  device Stats &stats [[buffer(9)]], uint2 coord [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
                   uint index [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],
                   uint width [[threads_per_threadgroup]]) {
     if (atomic_load_explicit(&stats.error,memory_order_relaxed)) return;
+    uint tile=coord.y*grid.x+coord.x;
     uint first=offsets[tile], n=ends[tile]-first;
     uint lane=group*32+index;
     device uint2 *list=refs+first;

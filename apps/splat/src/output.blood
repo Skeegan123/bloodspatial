@@ -78,7 +78,7 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             let _ = device_view(p,data,0.0,[],mut rendered,data.bands)?
             move rendered
         } else {
-            let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,sh.bands)?
+            let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,sh.bands,data.references)?
             let target = expand(p.target,w*h)
             let none = Vec.new<f32>()
             let r = spatial.splat.composite_parallel(t,target,false,.Squared,[],mut none,.Nearest)?
@@ -201,7 +201,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.field("size",o.size)
     w.field("backend_requested",o.backend)
     w.field("working_buffer_bytes",data.estimate)
-    w.field("reference_limit",spatial.splat.reference_budget(data.width,data.height,data.capacity))
+    w.field("reference_limit",data.references)
     w.field("cache_bytes",data.cache_bytes)
     if o.compact_cache { w.field("compressed_targets",data.compressed_targets) }
     w.field("cache_mib",o.cache_mib)
@@ -228,7 +228,10 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.field("limit",o.limit)
     let (n,links) = p.source.size()
     w.field("active",count)
-    w.field("max_splats",data.capacity)
+    w.field("max_splats",o.max_splats ?? std.num.min(n,o.limit))
+    w.field("planned_splats",data.capacity)
+    w.field("device_buffer_limit",data.buffer_limit)
+    w.field("scratch_budget_bytes",data.scratch_limit)
     w.field("initial_active",if o.action == "train" { std.num.min(n,o.limit) } else { count })
     w.key("density")
     w.begin_array()
@@ -273,7 +276,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.finish()
 }
 
-priv fn run(o: Options, state: Option<SavedSource> = .None) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+priv fn run(o: Options, state: Option<ResumeState> = .None) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
     fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
     let start = std.perf.now_ns()
     let p = spatial.storage.photographs(o.project,o.revision)?
@@ -291,16 +294,29 @@ priv fn run(o: Options, state: Option<SavedSource> = .None) needs { std.sys.Fs,D
     let bands = if o.model is .Some(path) {
         spatial.splatfile.model_bands(spatial.storage.absolute(path)?,p.record_hash,o.max_splats ?? count)?
     } else { spatial.splat.bands(o.sh_degree ?? 0)? }
-    let data = load(p,poses,o,count,bands)?
-    let timing = Timing { input_ms:ms(start) }
+    let capacity = if o.model is .Some(path) {
+        let size = std.sys.Fs.lstat(spatial.storage.absolute(path)?)?.len
+        spatial.splatfile.vertex_count(size,p.record_hash,o.max_splats ?? count,bands)?
+    } else {
+        let cap = o.max_splats ?? count
+        spatial.storage.require(cap >= count,"--max-splats below initial count. Reduce --limit.")?
+        if state is .Some(saved) {
+            spatial.storage.require(saved.seeds == count,"Checkpoint seed count differs from the selected solution")?
+            reachable(saved.active,cap,o.steps,saved.completed)
+        } else { reachable(count,cap,o.steps) }
+    }
     let phase = std.perf.now_ns()
     // Automatic checkpoints stay portable. An explicit GPU request
     // has to support optimizer state before preparing the images.
-    let backend = if checkpointing(o) && o.backend == "auto" { "cpu" } else { choose_backend(o,bands)? }
+    let (backend,buffer_limit) = if checkpointing(o) && o.backend == "auto" { ("cpu",0u64) } else { choose_backend(o,bands)? }
     if checkpointing(o) && backend != "cpu" {
         spatial.storage.require(Device.state_available() == 1,"GPU plugin lacks checkpoint support")?
     }
-    timing.device_ms = ms(phase)
+    let device_ms = ms(phase)
+    let gpu = backend != "cpu"
+    let live = if state is .Some(saved) { saved.active } else { count }
+    let data = load(p,poses,o,count,live,capacity,buffer_limit,backend == "metal",bands)?
+    let timing = Timing { input_ms:ms(start)-device_ms,device_ms }
     phase = std.perf.now_ns()
     let trusted = Vec.new<bool>()
     let scene = seeds(mut p.source,poses,mut data,count,o,mut trusted)?
@@ -331,7 +347,6 @@ priv fn run(o: Options, state: Option<SavedSource> = .None) needs { std.sys.Fs,D
     } else if o.limit_stretch && o.backend == "auto" && backend == "cpu" {
         std.sys.Stdio.eprintln("No GPU backend available for --limit-stretch. Training on CPU.")
     }
-    let gpu = backend != "cpu"
     phase = std.perf.now_ns()
     std.sys.Stdio.eprintln("${data.train.len()} train, ${data.eval.len()} held out, ${scene.len()} seeds")
     let trained = 0u64
@@ -342,26 +357,32 @@ priv fn run(o: Options, state: Option<SavedSource> = .None) needs { std.sys.Fs,D
     let publisher = Publisher { dir:dest.clone(),tag:o.checkpoint_tag.clone() }
     let sh = spatial.splat.Harmonics {}
     let ply = if o.model is .Some(path) {
-        spatial.storage.read_file(spatial.storage.absolute(path)?,spatial.splatfile.vertex_bytes(bands)*data.capacity+spatial.splatfile.HEADER_LIMIT)?
+        let size = spatial.splatfile.vertex_bytes(bands)*capacity+spatial.splatfile.header(p.record_hash,capacity,"",false,0.0,bands).len()+64
+        let bytes = spatial.storage.read_file(spatial.storage.absolute(path)?,size)?
+        spatial.storage.require(bytes.len() == size,"Changed Gaussian PLY length")?
+        move bytes
     } else {
         let initial_hash = {
             let raw = spatial.splatfile.encode(scene,p.record_hash,spatial.splat.Harmonics {
                 bands,rest:Vec.filled(count*bands.channels(),0.0f32)
             })?
             scene = []
-            let (loaded,coefficients) = spatial.splatfile.decode_harmonics(raw,p.record_hash,count,bands,reachable(count,data.capacity,o.steps))?
+            let (loaded,coefficients) = spatial.splatfile.decode_harmonics(raw,p.record_hash,count,bands,capacity)?
             scene = move loaded
             sh = move coefficients
+            if gpu {
+                // Device setup clears the initial SH rows. Drop the redundant
+                // host coefficients before packing and allocating device state.
+                sh.rest = []
+                upload_training(scene,data,o)?
+                if o.geometry { upload_surfaces(patches)? }
+            }
             std.sys.Fs.create_dir_mode(dest,0o700)?
             publisher.identity = std.sys.Fs.lstat(dest)?.file_id()
             spatial.storage.require(publisher.tag.is_none() || publisher.identity.is_some(),
                                     "Cannot identify the training output directory")?
             save("$dest/initial.ply",raw)?
             spatial.storage.digest(raw)
-        }
-        if gpu {
-            upload_training(scene,data,o)?
-            if o.geometry { upload_surfaces(patches)? }
         }
         check_publisher(publisher)?
         initial = .Some(evaluate(mut data,cache,scene,gpu,"$dest/initial",masks,initial_hash,sh)?)
