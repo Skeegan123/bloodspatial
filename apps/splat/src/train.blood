@@ -35,7 +35,7 @@ priv fn seeds(mut s: spatial.storage.InspectionSource, poses: [Option<spatial.ge
                 let p = lens.apply(pose.apply(center))
                 let distance = p.norm()
                 range += distance
-                if o.geometry && !withheld(o,obs.i) && obs.error_deg <= 0.18 && distance > 1e-10 {
+                if (o.geometry || o.balance_exposure) && !withheld(o,obs.i) && obs.error_deg <= 0.18 && distance > 1e-10 {
                     if o.min_child_px > 0.0 && sensor.differential(p) is .Some(pix) {
                         let u = pix.du.scale(data.width.to_f64()/sensor.width.to_f64())
                         let v = pix.dv.scale(data.height.to_f64()/sensor.height.to_f64())
@@ -56,6 +56,9 @@ priv fn seeds(mut s: spatial.storage.InspectionSource, poses: [Option<spatial.ge
                 let take = std.num.min(valid,RAYS_PER_SEED)
                 let seen = 0u64
                 let used = 0u64
+                let metered = 0u64
+                let sampler = scene.len()
+                let next_meter = if o.balance_exposure { meter_ordinal(mut sampler,0,valid,take) } else { valid }
                 for obs in a.obs {
                     if withheld(o,obs.i) || obs.error_deg > 0.18 { continue }
                     let j = lookup[obs.i*data.cameras.len()+obs.sensor]
@@ -64,9 +67,19 @@ priv fn seeds(mut s: spatial.storage.InspectionSource, poses: [Option<spatial.ge
                     let depth = point.norm()
                     if depth <= 1e-10 { continue }
                     seen += 1
-                    if seen-1 != used*valid/take { continue }
-                    used += 1
+                    let meter = seen-1 == next_meter
+                    let hint = o.geometry && seen-1 == used*valid/take
+                    if !meter && !hint { continue }
                     let local = obs.x-(obs.sensor*sensor.width).to_f64()
+                    if meter {
+                        data.photos[j].meters.push(Meter { track:scene.len().to_u32(),
+                            x:(local*data.width.to_f64()/sensor.width.to_f64()).to_f32(),
+                            y:(obs.y*data.height.to_f64()/sensor.height.to_f64()).to_f32() })
+                        metered += 1
+                        next_meter = meter_ordinal(mut sampler,metered,valid,take)
+                    }
+                    if !hint { continue }
+                    used += 1
                     let measured = spatial.geometry.Pixel { x:local,y:obs.y }
                     if o.surface {
                         if range_ray(sensor,point,depth,measured,data.width,data.height) is .Some(sample) {
@@ -179,9 +192,10 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     let h = data.height
     let geometry = o.geometry
     if state is .Some(path) {
-        log = load_state(path,profile,o,mut data,mut scene,mut states,mut sh,mut moments,mut history,mut patches,
+        let (steps,live) = load_state(path,profile,o,seeds,mut data,mut scene,mut states,mut sh,mut moments,mut history,mut patches,
                          mut evidence,mut density)?
-        active = scene.len()
+        log = move steps
+        active = live
         std.sys.Stdio.eprintln("Restored ${log.len()} steps and $active Gaussians")
     }
     if checkpointing(o) {
@@ -195,7 +209,8 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     // Increasing a horizon must never deactivate directional bands that
     // were already trained. Keep the original activation interval.
     let color_steps = if data.stages.is_empty() { o.steps } else { data.stages[0].horizon }
-    for i in log.len()..o.steps {
+    let start = log.len()
+    for i in start..o.steps {
         let j = data.schedule[i]
         let coverage: Option<u64> = .None
         let depth = if !pending.is_empty() {
@@ -207,7 +222,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             if move block is .Some(target) { data.photos[j].target = move target }
             move grid
         } else {
-            if !gpu || i == 0 || data.schedule[i-1] != j { restore(cache,mut data.photos[j])? }
+            if !gpu || i == start || data.schedule[i-1] != j { restore(cache,mut data.photos[j])? }
             if geometry { ranges(data.photos[j],w,h) } else { Vec.new<f32>() }
         }
         // The first shuffled epoch visits every scheduled photo exactly
@@ -244,7 +259,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             spatial.storage.require(total.is_finite(),"Nonfinite GPU training error")?
             (refs,changes,total)
         } else {
-            let target = expand(p.target,data.width*data.height)
+            let target = training_target(p,data.width*data.height)
             let bands = sh.bands.active(i,color_steps)
             let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,bands)?
             let raster = spatial.splat.composite_parallel(t,target,true,objective,depth,mut evidence,visibility(o,rate))?
@@ -287,7 +302,10 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
                                         split,recycled,active:changes.active,
                                         disputed:changes.disputed,disputed_recycled:changes.disputed_recycled })
             active = changes.active
-            if last && gpu { patches = []; history = [] }
+            if last && gpu {
+                patches = []
+                if !checkpointing(o) { history = [] }
+            }
             if !gpu || last || logits.len() != active {
                 logits = []
                 evidence = Vec.filled(if !gpu && !last { 4*active } else { 0 },0.0f32)
@@ -295,7 +313,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             std.sys.Stdio.eprintln("density $step: $active active, $split split, $recycled recycled")
         }
         if step < o.steps && (step == o.pause_after || (o.checkpoint_every > 0 && step%o.checkpoint_every == 0)) {
-            save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,scene,states,sh,moments,history,
+            save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,active,scene,states,sh,moments,history,
                        patches,evidence,log,density,data.supported_pixels,data.stages)?
             std.sys.Stdio.eprintln("Saved step $step to $dest/checkpoint.bspc")
             if step == o.pause_after { break }
@@ -307,7 +325,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     // A completed checkpoint can be reopened to recover an interrupted
     // evaluation or export without another optimizer step.
     if checkpointing(o) && log.len() == o.steps {
-        save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,scene,states,sh,moments,history,
+        save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,active,scene,states,sh,moments,history,
                    patches,evidence,log,density,data.supported_pixels,data.stages)?
         std.sys.Stdio.eprintln("Saved step ${o.steps} to $dest/checkpoint.bspc")
     }

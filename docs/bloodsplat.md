@@ -56,7 +56,7 @@ Previews and models may contain private information.
 The two snapshots are `initial.ply` and `model.ply`. Either works with
 `render`, which puts the replay in `final/` and scores the same held-out
 views. Use the same revision, size, split, cap and backend to reproduce a render.
-Leave `--detail`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
+Leave `--detail`, `--balance-exposure`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
 off the render command.
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
@@ -69,8 +69,11 @@ the directory and use a fresh output path for the next attempt.
 Use `--checkpoint` to keep the final training state. For a longer job,
 `--checkpoint-every N` also saves it every N steps. Each save replaces
 `checkpoint.bspc` atomically, so an interruption leaves the last successful
-save available. Checkpointing currently selects CPU training. An explicit
-Metal or Vulkan request fails before image preparation.
+save available. Automatic selection keeps checkpointed training on CPU.
+For GPU checkpoints, explicitly request `--backend metal` or
+`--backend vulkan` when starting the fit. Rebuild the Vulkan plugin
+with this version to include the optional checkpoint extension. An older
+plugin still works for ordinary training.
 
 For example, pause partway through a planned 1,500-step fit, then finish it
 in a new directory. The step numbers are absolute.
@@ -86,7 +89,11 @@ project and build to resume. BloodSplat reopens the saved revision, checks
 the source images and masks, verifies the checkpoint and restores the
 optimizer, directional coefficients, density history and view sequence.
 The output contains a new checkpoint. The previous directory stays intact.
-You can change memory, cache and output budgets on the new machine.
+You can change memory, cache and output budgets. A checkpoint resumes on
+its original backend. GPU state includes the current model, optimizer
+moments, per-Gaussian step counters and votes since the last split.
+Use the same device, drivers and build for repeatable results. Changing
+hardware or drivers can change floating-point results.
 If the last training step finished but scoring or export was interrupted,
 resume from that final checkpoint without changing either training budget.
 BloodSplat repeats evaluation and export with no further optimizer updates.
@@ -109,11 +116,13 @@ differ from a fit trained with the larger budget from step one.
 the full step history. The top-level loss describes the last stage.
 Timings cover the current invocation.
 
-Checkpoint files contain private scene data. Each active Gaussian uses
-344 bytes plus 64 for geometry, 24 for adaptive history, 16 while density
-votes are accumulating and up to 588 for degree-three color. Allow for the
-step log and for two copies during periodic replacement. The preflight
-includes these bytes in `--output-mib`. A PLY alone cannot resume training.
+Checkpoint files contain private scene data. CPU training uses 344 bytes
+per Gaussian plus 64 for geometry and up to 588 for degree-three color.
+GPU training uses 192 bytes per Gaussian and rebuilds the original surface
+constraints on resume. Both formats add 24 bytes for adaptive history and
+16 while density votes are accumulating. Allow for the step log and for
+two copies during periodic replacement. The preflight includes these bytes
+in `--output-mib`. A PLY alone cannot resume training.
 
 The [resume check](../benchmarks/check_splat_resume.py) terminates a
 masked room run between saves, resumes through a split and compares the
@@ -122,7 +131,45 @@ It also exercises a new revision, damaged input and refinement.
 
 ~~~sh
 python3 benchmarks/check_splat_resume.py "$out-resume-check"
+python3 benchmarks/check_splat_resume.py "$out-gpu-resume-check" --backend vulkan
 ~~~
+
+### Balance changes in camera exposure
+
+Try `--balance-exposure` when a doorway, window or lighting transition
+makes the same wall appear much brighter in some frames. Compare the
+same translated views with a normal fit. Leave it off for a steady capture
+or when the lighting change itself is important.
+
+~~~sh
+bin/bsplat train "$scene" "$out-balanced" --detail --balance-exposure
+~~~
+
+The trainer measures unmasked patches around landmarks shared by
+training photographs. It fits a common brightness for each landmark
+and a relative gain for each participating photograph, including each
+lens of a pair. This works in the input RGB encoding. It assumes a
+single brightness multiplier across each image and cannot undo clipped
+highlights, local tone mapping or changes in white balance. Tracks need
+two training rays with at least 1.5° of parallax and angular errors no
+greater than 0.18°. Small camera movements may leave too few such
+tracks for a correction. For long tracks, the trainer samples up to
+16 observations, varying the positions by landmark.
+
+The fit uses a robust loss on log brightness. The gain stays at one for
+weak measurements and for groups with at most 2% RMS variation in log
+gain. Other gains stay between approximately 0.67 and 1.49. The trainer
+divides training RGB by the gain and clips to the display range. It
+leaves the source, masks and held-out targets unchanged. With a GPU,
+corrected targets use an expanded floating-point upload.
+
+`run.json` records `training_gain` in the training photograph entries.
+The calibration uses all eligible training photographs, even if a short
+run stops before the end of its first epoch. Resuming uses the same
+recipe. Held-out PSNR still compares with the original photographs and
+can fall when their camera exposure differs from the balanced scene.
+The [paired exposure check](../benchmarks/check_splat_exposure.py)
+changes held-out brightness independently and resumes a partial epoch.
 
 ### View-dependent color with spherical harmonics
 
@@ -672,6 +719,7 @@ blocked by the threshold in the corresponding `density` round. Compare
 | `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
 | `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3 on CPU. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
+| `--balance-exposure` | off | Estimate relative brightness from shared training tracks before fitting. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
 | `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |

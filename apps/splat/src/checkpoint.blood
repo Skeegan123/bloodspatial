@@ -16,14 +16,18 @@ priv struct Recipe {
     size: u64, seed: u64, limit: u64, degree: u64,
     holdout: u64, offset: u64, holdout_width: u64,
     detail: bool, geometry: bool, surface: bool, clearance: bool,
-    limit_stretch: bool, min_child_px: f64
+    limit_stretch: bool, min_child_px: f64, balance_exposure: bool = false
 }
+
+// Older readers must reject a balanced state instead of silently
+// switching the targets back to raw exposures at the resume boundary.
+priv fn recipe_version(r: Recipe) -> u64 { if r.backend != "cpu" { 3 } else if r.balance_exposure { 2 } else { 1 } }
 
 priv fn recipe(o: Options,p: spatial.storage.Photographs,hash: str,backend: str) -> Recipe {
     Recipe { revision:p.revision,project_hash:p.record_hash.clone(),initial_hash:hash.clone(),backend:backend.clone(),
         size:o.size,seed:o.seed,limit:o.limit,degree:o.sh_degree ?? 0,holdout:o.holdout,offset:o.offset,holdout_width:o.holdout_width,
         detail:o.detail,geometry:o.geometry,surface:o.surface,clearance:o.clearance,limit_stretch:o.limit_stretch,
-        min_child_px:o.min_child_px }
+        min_child_px:o.min_child_px,balance_exposure:o.balance_exposure }
 }
 
 @derive(std.Json)
@@ -39,9 +43,11 @@ priv struct StateHeader {
     history: bool, evidence: bool, covered: u64, density: Density, stages: Vec<TrainingStage>, training: Vec<Step>
 }
 
-priv fn state_stride(geometry: bool,history: bool,evidence: bool,bands: spatial.splat.Bands) -> u64 {
-    spatial.splat.CPU_STATE_BYTES+12*bands.channels()+16*bands.degree()+(if geometry { 64u64 } else { 0u64 })+
-        (if history { spatial.splat.HISTORY_BYTES } else { 0u64 })+(if evidence { 16u64 } else { 0u64 })
+priv fn state_stride(gpu: bool,geometry: bool,history: bool,evidence: bool,bands: spatial.splat.Bands) -> u64 {
+    let bytes = if gpu { DEVICE_STATE_BYTES } else {
+        spatial.splat.CPU_STATE_BYTES+12*bands.channels()+16*bands.degree()+(if geometry { 64u64 } else { 0u64 })
+    }
+    bytes+(if history { spatial.splat.HISTORY_BYTES } else { 0u64 })+(if evidence { 16u64 } else { 0u64 })
 }
 
 priv fn checkpoint_allowance(o: Options,seeds: u64,capacity: u64,bands: spatial.splat.Bands) -> u64 {
@@ -49,7 +55,7 @@ priv fn checkpoint_allowance(o: Options,seeds: u64,capacity: u64,bands: spatial.
     let horizon = if o.pause_after == 0 { o.steps } else { o.pause_after }
     let peak = reachable(seeds,capacity,o.steps)
     let grows = adaptive(o,seeds)
-    let bytes = 4096+384*horizon+peak*state_stride(o.geometry,grows,grows,bands)
+    let bytes = 4096+384*horizon+peak*state_stride(o.backend == "metal" || o.backend == "vulkan",o.geometry,grows,grows,bands)
     if o.checkpoint_every > 0 && o.checkpoint_every < horizon { 2*bytes } else { bytes }
 }
 
@@ -71,26 +77,28 @@ priv fn read_surface(b: [u8]) -> spatial.splat.Surface fails { spatial.storage.I
     spatial.splat.Surface { anchor:spatial.geometry.v(x[0],x[1],x[2]),radius:x[3],normal:n,band:x[7] }
 }
 
-priv fn save_state(path: str,profile: Recipe,steps: u64,capacity: u64,seeds: u64,
+priv fn save_state(path: str,profile: Recipe,steps: u64,capacity: u64,seeds: u64,n: u64,
                    scene: [spatial.splat.Gaussian],states: [spatial.splat.Adam],
                    sh: spatial.splat.Harmonics,moments: spatial.splat.HarmonicAdam,history: [spatial.splat.History],
                    patches: [spatial.splat.Surface],evidence: [f32],log: [Step],density: Density,covered: u64,
                    stages: [TrainingStage])
-    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
-    let n = scene.len
-    spatial.storage.require(states.len == n && sh.rest.len() == n*sh.bands.channels() && (history.len == 0 || history.len == n) &&
-        (if profile.geometry { patches.len == n } else { patches.len == 0 }) &&
-        (evidence.len == 0 || evidence.len == 4*n),"Inconsistent checkpoint state")?
+    needs { std.sys.Fs,Device } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let gpu = profile.backend != "cpu"
+    let collect = history.len > 0 && log.len < last_window(steps)/100*100
+    spatial.storage.require(n > 0 && n <= capacity && (history.len == 0 || history.len == n) &&
+        (gpu || (scene.len == n && states.len == n && sh.rest.len() == n*sh.bands.channels() &&
+        patches.len == (if profile.geometry { n } else { 0u64 }) &&
+        evidence.len == (if collect { 4*n } else { 0u64 }))),"Inconsistent checkpoint state")?
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field("version",1u64)
+    w.field("version",recipe_version(profile))
     w.field("recipe",profile)
     w.field("horizon",steps)
     w.field("capacity",capacity)
     w.field("seeds",seeds)
     w.field("active",n)
     w.field("history",history.len > 0)
-    w.field("evidence",evidence.len > 0)
+    w.field("evidence",collect)
     w.field("covered",covered)
     w.field("density",density)
     w.field("stages",stages.to_vec())
@@ -109,19 +117,31 @@ priv fn save_state(path: str,profile: Recipe,steps: u64,capacity: u64,seeds: u64
         file.write_all(metadata)?
         hash.update(head)
         hash.update(metadata)
-        let row = state_stride(profile.geometry,history.len > 0,evidence.len > 0,sh.bands)
+        let row = state_stride(gpu,profile.geometry,history.len > 0,collect,sh.bands)
         let block = std.bytes.Bytes.with_capacity(STATE_BLOCK*row)
         let first = 0u64
         while first < n {
             let end = std.num.min(first+STATE_BLOCK,n)
             block.clear()
+            let b = DeviceBlock {}
+            if gpu {
+                b = device_block(end-first,collect)
+                transfer_state(mut b,first,n,false)?
+                validate_device(b,seeds,profile.geometry)?
+            }
             for j in first..end {
-                spatial.splat.store_cpu(mut block,scene[j],states[j])
-                if profile.degree > 0 { spatial.splat.store_harmonics(mut block,sh,moments,j) }
-                if profile.geometry { write_surface(mut block,patches[j]) }
+                if gpu { store_device(mut block,b,j-first) }
+                else {
+                    spatial.splat.store_cpu(mut block,scene[j],states[j])
+                    if profile.degree > 0 { spatial.splat.store_harmonics(mut block,sh,moments,j) }
+                    if profile.geometry { write_surface(mut block,patches[j]) }
+                }
                 if history.len > 0 { spatial.splat.store_history(mut block,history[j]) }
-                if evidence.len > 0 {
-                    for k in 0..4u64 { block.push_u32_le(evidence[4*j+k].to_bits()) }
+                if collect {
+                    for k in 0..4u64 {
+                        let v = if gpu { b.votes[4*(j-first)+k] } else { evidence[4*j+k] }
+                        block.push_u32_le(v.to_bits())
+                    }
                 }
             }
             spatial.storage.require(block.len() == row*(end-first),"Incomplete checkpoint rows")?
@@ -180,7 +200,7 @@ priv fn validate_rounds(h: StateHeader) fails { spatial.storage.Invalid } {
 priv fn validate_saved(h: StateHeader,context: Recipe,o: Options,data: Dataset,seeds: u64) -> u64
     fails { spatial.storage.Invalid } {
     let done = h.training.len()
-    spatial.storage.require(h.version == 1 && std.json.encode(h.recipe) == std.json.encode(context) &&
+    spatial.storage.require(h.version == recipe_version(context) && std.json.encode(h.recipe) == std.json.encode(context) &&
         h.seeds == seeds,"Checkpoint uses another project, input, backend or training configuration")?
     validate_budgets(done,h.horizon,h.capacity,o.steps,data.capacity,o.pause_after)?
     spatial.storage.require(h.capacity >= seeds && h.active >= seeds && h.active <= h.capacity &&
@@ -231,12 +251,12 @@ priv fn read_header(fd: std.os.Fd,stamp: std.sys.Stat) -> (Vec<u8>,Vec<u8>,State
     (move pre,move raw,move h)
 }
 
-priv fn load_state(path: str,profile: Recipe,o: Options,mut data: Dataset,
+priv fn load_state(path: str,profile: Recipe,o: Options,seeds: u64,mut data: Dataset,
                    mut scene: Vec<spatial.splat.Gaussian>,mut states: Vec<spatial.splat.Adam>,
                    mut sh: spatial.splat.Harmonics,mut moments: spatial.splat.HarmonicAdam,
                    mut history: Vec<spatial.splat.History>,mut patches: Vec<spatial.splat.Surface>,
-                   mut evidence: Vec<f32>,mut density: Density) -> Vec<Step>
-    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
+                   mut evidence: Vec<f32>,mut density: Density) -> (Vec<Step>,u64)
+    needs { std.sys.Fs,Device } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
     let input = spatial.storage.absolute(path)?
     spatial.storage.check_dir(spatial.storage.project_parent(input))?
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
@@ -244,38 +264,44 @@ priv fn load_state(path: str,profile: Recipe,o: Options,mut data: Dataset,
     let stamp = std.sys.Fs.stat_fd(fd)?
     let (pre,raw,h) = read_header(fd,stamp)?
     let len = raw.len()
-    let seeds = scene.len()
+    let gpu = profile.backend != "cpu"
     let scheduled = validate_saved(h,profile,o,data,seeds)?
-    let stride = state_stride(profile.geometry,h.history,h.evidence,sh.bands)
+    let stride = state_stride(gpu,profile.geometry,h.history,h.evidence,sh.bands)
     spatial.storage.require(stamp.len == 16+len+stride*h.active+32,"Truncated or extended training state")?
     let hash = std.crypto.Sha256.new()
     hash.update(pre)
     hash.update(raw)
     let done = h.training.len()
     sh.rest.clear()
-    scene = Vec.with_capacity<spatial.splat.Gaussian>(h.active)
-    states = Vec.with_capacity<spatial.splat.Adam>(h.active)
-    if profile.geometry { patches = Vec.with_capacity<spatial.splat.Surface>(h.active) }
+    if !gpu {
+        scene = Vec.with_capacity<spatial.splat.Gaussian>(h.active)
+        states = Vec.with_capacity<spatial.splat.Adam>(h.active)
+        if profile.geometry { patches = Vec.with_capacity<spatial.splat.Surface>(h.active) }
+    }
     if h.history { history = Vec.with_capacity<spatial.splat.History>(h.active) }
     let more = adaptive(o,seeds) && done < last_window(o.steps)/100*100
-    evidence = Vec.filled(if more { 4*h.active } else { 0u64 },0.0f32)
+    evidence = Vec.filled(if more && !gpu { 4*h.active } else { 0u64 },0.0f32)
     let first = 0u64
     while first < h.active {
         let rows = std.num.min(STATE_BLOCK,h.active-first)
         let block = std.sys.Fs.read_exact_at(fd,16+len+first*stride,rows*stride)?
         hash.update(block)
+        let b = if gpu { device_block(rows,more) } else { DeviceBlock {} }
         for j in 0..rows {
             let row = block.view_of()[j*stride..(j+1)*stride]
-            let at = spatial.splat.CPU_STATE_BYTES
-            let (g,a) = spatial.splat.restore_cpu(row[..at])?
-            scene.push(move g)
-            states.push(move a)
+            let at = if gpu { DEVICE_STATE_BYTES } else { spatial.splat.CPU_STATE_BYTES }
+            if gpu { read_device(mut b,row,j) }
+            else {
+                let (g,a) = spatial.splat.restore_cpu(row[..at])?
+                scene.push(move g)
+                states.push(move a)
+            }
             if profile.degree > 0 {
                 let width = 12*sh.bands.channels()+16*sh.bands.degree()
                 spatial.splat.restore_harmonics(row[at..at+width],mut sh,mut moments,first+j)?
                 at += width
             }
-            if profile.geometry {
+            if profile.geometry && !gpu {
                 patches.push(read_surface(row[at..at+64])?)
                 at += 64
             }
@@ -287,9 +313,16 @@ priv fn load_state(path: str,profile: Recipe,o: Options,mut data: Dataset,
                 for k in 0..4u64 {
                     let x = std.f32.from_bits(std.bytes.load_u32_le(row,at+4*k))
                     spatial.storage.require(x.is_finite(),"Invalid checkpoint density votes")?
-                    evidence[4*(first+j)+k] = x
+                    if gpu { b.votes[4*j+k] = x }
+                    else { evidence[4*(first+j)+k] = x }
                 }
             }
+        }
+        // The device is idle until every block and the file digest pass.
+        // On failure the entire training session is discarded.
+        if gpu {
+            validate_device(b,seeds,profile.geometry)?
+            transfer_state(mut b,first,h.active,true)?
         }
         first += rows
     }
@@ -300,5 +333,5 @@ priv fn load_state(path: str,profile: Recipe,o: Options,mut data: Dataset,
     density = move h.density
     data.supported_pixels = h.covered
     data.scheduled_pixels = scheduled
-    move h.training
+    (move h.training,h.active)
 }
