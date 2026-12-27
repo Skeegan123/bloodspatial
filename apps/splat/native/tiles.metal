@@ -11,6 +11,10 @@ inline float4 sample_target(device const uint *data, uint i, constant Shape &s) 
     ulong block=(ulong(data[at]) | (ulong(data[at+1])<<32))>>(offset%32);
     uint mask=(1u<<s.bits)-1;
     uint3 rgb=uint3(uint(block),uint(block>>s.bits),uint(block>>(2*s.bits)))&mask;
+    if (s.denominator&0x80000000u) {
+        uint3 code=rgb+(s.denominator&0x7fffffffu);
+        return float4(as_type<float3>(uint3(data[code.x],data[code.y],data[code.z])),1);
+    }
     return float4(float3(rgb)/float(s.denominator),1);
 }
 
