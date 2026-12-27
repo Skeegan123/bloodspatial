@@ -3,6 +3,7 @@
 #include "device.h"
 #include "harmonics.h"
 #include <math.h>
+#include <stdlib.h>
 
 #define BSPLAT_SHADER(...) @#__VA_ARGS__
 #define BSPLAT_EXPAND(...) BSPLAT_SHADER(__VA_ARGS__)
@@ -147,7 +148,10 @@ int bsplat_surfaces(const float *rows, size_t n) {
     return 1;
 }
 
-int bsplat_exposure_table_available(void) { return 0; }
+int bsplat_exposure_table_available(void) {
+    const char *setting=getenv("BSPLAT_EXPOSURE_TABLE");
+    return queue && (!setting || (setting[0]=='1' && !setting[1]));
+}
 int bsplat_state_available(void) { return queue != nil; }
 
 // All steps and reads complete synchronously. In particular, do not use
@@ -230,6 +234,9 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
     } else if (countRanges) return 0;
     shape.rate=rate;
     shape.bits=bits;
+    const uint32_t flag=0x80000000u;
+    const bool table=(denom&flag)!=0;
+    denom&=~flag;
     shape.denominator=denom;
     if (bits) {
         if (!packed || !(bits==8 || bits==10 || bits==12 || bits==16) || !denom || denom>=(1u<<bits) ||
@@ -237,15 +244,25 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         uint32_t valid=0;
         for (unsigned k=0;k<(pixels+31)/32;k++) {
             if (packed[2*k]!=valid) return 0;
+            if (k+1==(pixels+31)/32 && pixels%32 && (packed[2*k+1]>>(pixels%32))) return 0;
             valid+=__builtin_popcount(packed[2*k+1]);
         }
         if (valid>pixels || np!=2*((pixels+31)/32)+(valid*3*bits+31)/32+1) return 0;
-        // Size for every bin valid, including the trailing lookahead word.
-        unsigned words=2*((pixels+31)/32)+(pixels*3*bits+31)/32+1;
+        if (table) {
+            if (!target || nt!=(1u<<bits) || np+nt>4*pixels) return 0;
+            for (size_t j=0;j<nt;j++) if (!(target[j]>=0 && target[j]<=1)) return 0;
+            // The shader needs the offset past the packed lookahead word.
+            shape.denominator=flag|(uint32_t)np;
+        }
+        // Leave space for the same format on every mask, including
+        // alternating corrected and unit-gain photographs.
+        unsigned words=2*((pixels+31)/32)+(pixels*3*bits+31)/32+1+(1u<<bits);
         if (!fitImage(7,4*MIN(words,4*pixels))) return 0;
-        memcpy(buffers[7].contents,packed,np*4);
+        uint32_t *data=buffers[7].contents;
+        memcpy(data,packed,np*4);
+        if (table) memcpy(data+np,target,nt*4);
     } else {
-        if (!target || nt!=4*pixels || !fitImage(7,nt*4)) return 0;
+        if (table || !target || nt!=4*pixels || !fitImage(7,nt*4)) return 0;
         memcpy(buffers[7].contents,target,nt*4);
     }
     // Initial scoring writes RGB. Training only writes one loss per tile.
