@@ -16,6 +16,8 @@ priv struct ViewerOptions {
     output_mib: u64
     @cli.Command(default:"0",help:"Smooth fine splats at this training-pixel sigma (0 to 2, needs adjacent run.json)")
     filter_px: f64
+    @cli.Command(help:"Use named WGS 84 rig positions from this JSON file instead of the ground estimate")
+    anchors: Option<str>
 }
 
 // Ground stores row-major axes and a point in the original world frame.
@@ -31,8 +33,10 @@ priv fn viewer_frame(ground: str) -> spatial.geometry.Pose fails { std.json.Bad,
 // The default rigid transform keeps DC, normals, logit and log scales
 // bit for bit. Optional filtering uses the original world coordinates.
 priv fn orient_vertices(mut data: std.bytes.Bytes, start: u64, frame: spatial.geometry.Pose,
-                        filter: Option<ViewerFilter> = .None, bands: spatial.splat.Bands = spatial.splat.dc())
+                        filter: Option<ViewerFilter> = .None, bands: spatial.splat.Bands = spatial.splat.dc(),
+                        scale: f64 = 1.0, tolerance: Option<f64> = .None)
     fails { spatial.storage.Invalid,spatial.splat.Invalid } {
+    let log_scale = scale.ln()
     let turn = spatial.splat.rotation_from_matrix(frame.r)
     let rotation = spatial.splat.band_rotation(bands,frame.r)
     let n = bands.channels()
@@ -51,9 +55,19 @@ priv fn orient_vertices(mut data: std.bytes.Bytes, start: u64, frame: spatial.ge
             let ratio = f.report.sigma_px/f.report.focal_px
             spatial.splat.smooth_footprint(mut g,f.samples.distance_squared(g.center)*ratio*ratio)?
             data.put_u32_le(tail+36,g.logit.to_f32().to_bits())
-            for j in 0..3u64 { data.put_u32_le(tail+40+4*j,g.log_scale.at(j).to_f32().to_bits()) }
         }
-        let p = frame.apply(g.center)
+        if scale != 1.0 || filter.is_some() {
+            for j in 0..3u64 {
+                let v = (g.log_scale.at(j)+log_scale).to_f32()
+                spatial.storage.require(v.abs() < 30.0f32,"Scale exceeds the viewer format")?
+                data.put_u32_le(tail+40+4*j,v.to_bits())
+            }
+        }
+        let p = frame.r.apply(g.center).scale(scale).add(frame.t)
+        if tolerance is .Some(limit) {
+            let saved = spatial.geometry.v(p.x.to_f32().to_f64(),p.y.to_f32().to_f64(),p.z.to_f32().to_f64())
+            spatial.storage.require(saved.sub(p).norm() <= limit,"PLY loses precision. Use an origin near the site.")?
+        }
         let q = turn.compose(g.rotation)
         spatial.storage.require(p.finite() && p.x.abs() < 1e12 && p.y.abs() < 1e12 && p.z.abs() < 1e12,
                                 "Invalid viewer center")?
@@ -70,6 +84,8 @@ priv struct ViewerReport {
     source_sha256: str, viewer_sha256: str, count: u64
     viewer_from_world: Vec<f64>
     filter: Option<FilterReport>
+    @std.Json(omit_empty)
+    georeference: Option<Georeference> = .None
 }
 
 priv fn viewer_matrix(frame: spatial.geometry.Pose) -> Vec<f64> {
@@ -86,7 +102,12 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
     let _ = spatial.storage.inspection_destination(p.original,dest)?
     spatial.storage.check_dir(spatial.storage.project_parent(dest))?
-    let frame = viewer_frame(p.source.ground()?)?
+    let registration: Option<Registration> = if o.anchors is .Some(path) {
+        .Some(register_viewer(p,path)?)
+    } else { .None }
+    let frame = if registration is .Some(value) { value.frame } else { viewer_frame(p.source.ground()?)? }
+    let scale = if registration is .Some(value) { value.report.meters_per_unit } else { 1.0f64 }
+    let tolerance: Option<f64> = if registration is .Some(value) { .Some(value.report.tolerance_m) } else { .None }
     let cap = spatial.splat.MAX_SPLATS
     let budget = o.output_mib*1048576
     let input = spatial.storage.absolute(o.model)?
@@ -99,7 +120,7 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     let source = spatial.storage.digest(data)
     let filter: Option<ViewerFilter> = if o.filter_px == 0.0 { .None }
         else { .Some(viewer_filter(p,input,source,o.filter_px)?) }
-    orient_vertices(mut data,start,frame,filter,bands)?
+    orient_vertices(mut data,start,frame,filter,bands,scale,tolerance)?
     let count = size/spatial.splatfile.vertex_bytes(bands)
     let body = data.view_of()[start..]
     let prefix = spatial.splatfile.header(p.record_hash,count,spatial.storage.digest(body),true,o.filter_px,bands)
@@ -107,9 +128,11 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     hash.update(prefix)
     hash.update(body)
     let report = std.json.encode(ViewerReport {
-        format:"bloodsplat-viewer-y-down",version:1,revision:p.revision,revision_sha256:p.record_hash.clone(),
+        format:"bloodsplat-viewer-y-down",version:if registration.is_some() { 2u64 } else { 1u64 },
+        revision:p.revision,revision_sha256:p.record_hash.clone(),
         solution_sha256:p.solution.clone(),source_sha256:move source,viewer_sha256:std.enc.hex_32(hash.finish()),
-        count,viewer_from_world:viewer_matrix(frame),
+        count,viewer_from_world:viewer_matrix(spatial.geometry.Pose {r:frame.r.scale(scale),t:frame.t}),
+        georeference:if move registration is .Some(value) { .Some(move value.report) } else { .None },
         filter:if filter is .Some(f) { .Some(f.report.clone()) } else { .None }
     })
     spatial.storage.require(prefix.len()+size+report.len() <= budget,"Viewer export exceeds output budget")?

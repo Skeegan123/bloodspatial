@@ -316,9 +316,71 @@ before exporting the viewer copy.
 
 `viewer.json` records both file hashes and the revision. The row-major
 3 by 4 matrix `viewer_from_world` maps a project point `[x, y, z, 1]`
-to the PLY before the viewer's import transform. For its rotation R
+to the PLY before the viewer's import transform. For a floor-aligned file with rotation R
 and translation t, map a viewer-file point v back with `Rᵀ (v - t)`.
 An interrupted directory without this record is incomplete.
+
+### Place a model using known camera positions
+
+If you know the WGS 84 positions of several **rig centers**, you can export
+the Gaussian scene in local metres. The original project and model stay
+unchanged. The position file replaces floor alignment for this export.
+
+Both pose and anchor files can reveal a private site. Store them outside
+the checkout. Choose a fresh directory and create `anchors.json` there
+using the example below before running the export.
+
+~~~sh
+site="$HOME/BloodSpatial/Projects/scene-control"
+mkdir -m 700 "$site"
+bin/bsfm spatial poses "$scene" --revision 1 > "$site/poses.json"
+bin/bsplat export "$scene" "$out-site" --revision 1 --model "$out/model.ply" --anchors "$site/anchors.json"
+~~~
+
+Use `revision_sha256` from the matching training `run.json` and the exact
+registered `views[].name` values from `poses.json`. The sample below shows
+the file structure. Replace its coordinates, names, digest and tolerance
+with your own. Supply at least three well-separated controls forming a
+triangle. For independent validation, mark extra observations as checks.
+
+~~~json
+{
+  "version": 1,
+  "revision_sha256": "replace-with-the-training-revision-digest",
+  "origin": {"latitude_deg": 46.2, "longitude_deg": -121.456, "height_m": 49.3},
+  "max_error_m": 0.2,
+  "positions": [
+    {"frame": "frame-00000000", "position": {"latitude_deg": 46.2, "longitude_deg": -121.456, "height_m": 51.2}},
+    {"frame": "frame-00000025", "position": {"latitude_deg": 46.2, "longitude_deg": -121.4558, "height_m": 51.3}},
+    {"frame": "frame-00000070", "position": {"latitude_deg": 46.2001, "longitude_deg": -121.456, "height_m": 51.1}},
+    {"frame": "frame-00000100", "position": {"latitude_deg": 46.2001, "longitude_deg": -121.4558, "height_m": 51.1}, "check": true}
+  ]
+}
+~~~
+
+Use [WGS 84 ellipsoidal height](https://epsg.io/4979) in metres. Convert
+relative or sea-level altitudes first. Match positions to the exposure
+clock and account for the offset between the antenna and the rig center.
+The command reads only supplied coordinates. It does not infer GPS from
+video, EXIF or an external log.
+
+The exporter fits one proper rotation, translation and positive scale
+with equal weight for each control. Checks contribute only to validation.
+Any control or check beyond `max_error_m` stops the export. Choose a nearby
+origin so rounding PLY positions to 32-bit floats remains within tolerance.
+The fit cannot correct local drift. Its errors describe agreement with the
+supplied coordinates and cannot establish survey accuracy.
+
+The PLY axes are east, down and north, in that order. For geographic
+exports `viewer.json` has version 2. The `georeference` object records
+the origin, input hash, scale, per-frame residuals and separate control
+and check errors. Its row-major `enu_from_world` maps project points
+`[x, y, z, 1]` to [local east, north and up](https://proj.org/en/stable/operations/conversions/topocentric.html).
+Both 3 by 4 matrices include scale. For a matrix with linear part A
+and offset t, the inverse maps v to `Aᵀ (v - t) / meters_per_unit²`.
+The exporter also rescales Gaussian widths and rotates directional color.
+Keep the sidecar with the PLY for alignment, and treat its location as
+private when sharing.
 
 ### Filter fine splats for close views
 
