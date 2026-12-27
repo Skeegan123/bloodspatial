@@ -1,0 +1,100 @@
+namespace spatial.x5
+
+priv fn display_clock(count: u64) -> Stream {
+    Stream { index:2, width:128, height:64, num:1, den:30, ticks:[i.to_i64()-7 for i in 0..count] }
+}
+
+test "X5 inspection compares all displayed raw shutters independently of exposure duration and selection" {
+    provide { std.sys.MemFs } {
+        for (spacing,vary,expected) in [(33333u64,false,-5i64),(33333,true,-5),(33666,false,4990)] {
+            std.sys.Fs.write("/clip",motion_clip(0,spacing,vary))?
+            let motion = read_motion_with_clock("/clip",16,[display_clock(16)])?
+            let report = std.json.Cursor.new(summary(motion))
+            let drift: ClockDrift = report.field("shutter_minus_pts")?.decode()?
+            assert drift.stream == 2 && drift.end_us == expected
+            assert drift.max_abs_us == expected.unsigned_abs()
+            let ordinary = read_motion("/clip",16)?
+            assert !summary(ordinary).contains("shutter_minus_pts")
+            assert select(motion,12)? == select(ordinary,12)?
+            assert frames(motion,[0,6,15])? == frames(ordinary,[0,6,15])?
+        }
+    }
+}
+
+test "X5 drift restarts at each segment's first displayed tick and retains interior extrema" {
+    let first = std.i64.MAX-500000
+    let clock = MotionClock { first_us:first, delay_s:0.0, fps:30 }
+    let data = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        data.push_u64_le(first.to_u64()+i*33333)
+        data.push_u64_le(0.002f64.to_bits())
+    }
+    let stream = display_clock(16)
+    stream.num = 1001
+    stream.den = 30000
+    for origin in [-42000i64,9007199254740993] {
+        stream.ticks = [origin+i.to_i64() for i in 0..16u64]
+        let (_,.Some(drift)) = exposure_times(data,clock,16,[stream.clone()])? else { assert false; return }
+        assert drift.end_us == -505
+    }
+    stream.num = 33333
+    stream.den = 1000000
+    let (_,.Some(exact)) = exposure_times(data,clock,16,[stream.clone()])? else { assert false; return }
+    assert exact.end_us == 0 && exact.max_abs_us == 0
+    stream.num = 1
+    stream.den = 30000
+    stream.ticks = [1000*i.to_i64() for i in 0..16u64]
+    stream.ticks[6] -= 91
+    let (_,.Some(drift)) = exposure_times(data,clock,16,[stream])? else { assert false; return }
+    // At display 6, shutter 199998 us minus PTS 196966 2/3 us rounds to +3031 us.
+    assert drift.end_us == -5 && drift.max_abs_us == 3031
+}
+
+test "X5 clock comparison ignores valid trailing shutters but rejects repeats and IMU gaps" {
+    provide { std.sys.MemFs } {
+        let clip = motion_clip(0)
+        std.sys.Fs.write("/clip",clip)?
+        let motion = read_motion_with_clock("/clip",13,[display_clock(13)])?
+        let .Some(drift) = motion.drift else { assert false; return }
+        assert drift.end_us == -4 && drift.max_abs_us == 4
+        let last = 515u64*20+6+16*16
+        let previous = std.bytes.load_u64_le(clip,last-16)
+        std.bytes.store_u64_le_slice(mut clip,last,previous)
+        std.sys.Fs.write("/clip",clip)?
+        let repeated: Option<Motion> = try read_motion_with_clock("/clip",13,[display_clock(13)])
+        assert repeated.is_none()
+        let gap = motion_clip(0)
+        // Exactly one 2 ms gap, after the last displayed exposure.
+        std.bytes.store_u64_le_slice(mut gap,514*20,1510000)
+        std.sys.Fs.write("/clip",gap)?
+        let broken: Option<Motion> = try read_motion_with_clock("/clip",16,[display_clock(16)])
+        assert broken.is_none()
+    }
+}
+
+test "X5 unavailable and overflowing display clocks never invalidate accepted motion or report partial drift" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip",motion_clip(0))?
+        assert read_motion_with_clock("/clip",16,[display_clock(15)])?.drift.is_none()
+        let stream = display_clock(16)
+        stream.den = 0
+        assert read_motion_with_clock("/clip",16,[stream.clone()])?.drift.is_none()
+        stream.den = 30
+        stream.num = std.u64.MAX
+        assert read_motion_with_clock("/clip",16,[stream.clone()])?.drift.is_none()
+        stream.num = std.u64.MAX/2
+        stream.den = 2*stream.num
+        assert display_us(stream,15) == .Some(7500000)
+        stream.num = 1
+        stream.den = 30
+        stream.ticks[15] = stream.ticks[14]
+        assert read_motion_with_clock("/clip",16,[stream.clone()])?.drift.is_none()
+        stream.ticks[15] = std.i64.MAX-1
+        assert read_motion_with_clock("/clip",16,[stream.clone()])?.drift.is_none()
+        stream.ticks = [0,20000000000001]
+        stream.den = 1000000
+        assert display_us(stream,1) == .Some(20000000000001)
+        stream.den = 1
+        assert display_us(stream,1).is_none()
+    }
+}
