@@ -438,6 +438,71 @@ The exporter also rescales Gaussian widths and rotates directional color.
 Keep the sidecar with the PLY for alignment, and treat its location as
 private when sharing.
 
+### Align another visit to a building
+
+Export a second visit into the same coordinates as the first visit's
+ordinary level `viewer.ply`. Only the reference revision needs a reliable
+floor. Keep the tie file private and choose a new output directory outside
+both projects and their photographs. Use these two options together
+without `--anchors`.
+
+~~~sh
+bin/bsplat export "$visit" "$aligned" --revision 2 --model "$out/model.ply" \
+  --reference "$first" --ties "$site/ties.json"
+~~~
+
+For each visit, use `bsfm spatial poses PROJECT --revision N` to find
+registered `views[].name` keys and zero-based sensor indices. Copy the
+record digest at `history[N]` in that project's `project.json`.
+`--revision` selects the source and `reference_revision` selects the first
+visit, even if that project has newer edits.
+
+This example shows one fitting feature. Add at least two more to form
+a wide triangle, then add an independent feature with `"check": true`.
+Choose permanent details across the site. Identical doorways can give
+a convincing but incorrect match.
+
+~~~json
+{
+  "version": 1,
+  "source_revision_sha256": "replace-with-visit-record-digest",
+  "reference_revision": 1,
+  "reference_revision_sha256": "replace-with-first-record-digest",
+  "max_error": 0.03,
+  "ties": [
+    {
+      "name": "north window sill, left corner",
+      "source": [{"frame":"hall-12","sensor":0,"x":821.5,"y":506.5},
+                 {"frame":"hall-19","sensor":1,"x":309.5,"y":481.5}],
+      "reference": [{"frame":"entry-2","sensor":1,"x":430.5,"y":561.5},
+                    {"frame":"entry-8","sensor":1,"x":751.5,"y":522.5}]
+    }
+  ]
+}
+~~~
+
+Use original, unrotated lens images. The first pixel center is
+`(0.5, 0.5)`, x right and y down. Each feature needs 2–32 distinct
+frame and sensor pairs **per visit**, including two rays between 2° and
+178° apart. Each triangulated position must reproject within two pixels
+of every click in its visit and within four pixels when mapped into the
+other visit. Use unique names for 4–256 features (1 MiB file limit).
+A pixel in a lens image may belong to only one feature, even when
+clicks use different subpixel coordinates. Choose a positive
+`max_error` in reference units and keep features
+farther apart than that distance in both visits.
+
+The fit uses one positive scale, rotation and translation. Checks have
+no weight in the fit. Any feature exceeding `max_error` stops export.
+Distances use the reference project's units, which may have unknown
+physical scale. Version 3 of `viewer.json` records the scaled
+`viewer_from_world` matrix and an `alignment` object with the reference
+revision, file hash, `reference_from_world` matrix, scale, per-feature
+errors and separate fitting and check RMS errors. `transfer_max_px` is
+the largest reprojection error across visits in either direction.
+The sidecar includes feature names. Check them for private site details
+before sharing it.
+
 ### Filter fine splats for close views
 
 Try this if small, opaque dots sparkle as you move closer to a wall.

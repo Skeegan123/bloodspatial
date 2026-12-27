@@ -1,0 +1,141 @@
+namespace bsplat
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TieObservation { frame: str, sensor: u64, x: f64, y: f64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Tie {
+    name: str, source: Vec<TieObservation>, reference: Vec<TieObservation>, check: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TieFile {
+    version: u64, source_revision_sha256: str, reference_revision: u64, reference_revision_sha256: str
+    max_error: f64, ties: Vec<Tie>
+}
+
+@derive(std.Json)
+priv struct TieError {
+    name: str, check: bool, error: f64, source_max_px: f64, reference_max_px: f64, transfer_max_px: f64
+}
+
+@derive(std.Json)
+priv struct TieReport {
+    file_sha256: str, reference_revision: u64, reference_revision_sha256: str, reference_solution_sha256: str
+    reference_units_per_unit: f64, reference_from_world: Vec<f64>
+    controls: u64, checks: u64, tolerance: f64, rms: f64, check_rms: f64, residuals: Vec<TieError>
+}
+
+priv struct TieRig {
+    frames: Map<str,u64>, poses: Vec<Option<spatial.geometry.Pose>>, sensors: Vec<spatial.camera.Sensor>
+}
+
+priv fn tie_rig(p: spatial.storage.Photographs) -> TieRig fails { std.json.Bad,spatial.storage.Invalid } {
+    let header = std.json.Cursor.new(p.source.header)
+    let spec = header.field("sensors")?.decode<Vec<Calibration>>()?
+    let w = header.field("width")?.as_u64()?/spec.len()
+    let h = header.field("height")?.as_u64()?
+    let frames = Map.new<str,u64>()
+    let rows = header.field("views")?
+    while rows.next_elem()? is .Some(row) { frames.insert(row.field("name")?.as_str()?,frames.len()) }
+    TieRig { frames:move frames,poses:p.source.poses()?,sensors:[camera(c,w,h)? for c in spec] }
+}
+
+priv struct TieFit {
+    transform: spatial.geometry.CenterFit, controls: u64, rms: f64, check_rms: f64, residuals: Vec<TieError>
+}
+
+// Fit only controls. Every observation, including every check, must agree
+// with both triangulations transported into its own project coordinates.
+priv fn fit_ties(source: TieRig, reference: TieRig, ties: [Tie], tolerance: f64) -> TieFit
+    fails { spatial.storage.Invalid } {
+    spatial.storage.require(tolerance.is_finite() && tolerance > 0.0,"Expected a positive max_error in reference units")?
+    spatial.storage.require(ties.len >= 4 && ties.len <= 256,"Expected 4 to 256 named ties")?
+    let names = Set.new<str>()
+    let seen_source = Set.new<TiePixel>()
+    let seen_reference = Set.new<TiePixel>()
+    let source_points = Vec.new<TiePoint>()
+    let reference_points = Vec.new<TiePoint>()
+    let x = Vec.new<spatial.geometry.V3>()
+    let y = Vec.new<spatial.geometry.V3>()
+    for item in ties {
+        spatial.storage.require(!item.name.trim().is_empty() && names.insert(item.name.clone()),
+                                "Empty or repeated tie name: ${item.name}")?
+        let p = triangulate_tie(source,item.source,mut seen_source,"Source ${item.name}")?
+        let q = triangulate_tie(reference,item.reference,mut seen_reference,"Reference ${item.name}")?
+        if !item.check {
+            x.push(p.xyz)
+            y.push(q.xyz)
+        }
+        source_points.push(move p)
+        reference_points.push(move q)
+    }
+    let checks = ties.len-x.len()
+    spatial.storage.require(checks > 0,"Mark at least one independent tie as a check")?
+    let .Some(fit) = spatial.geometry.fit_centers(x,y) else {
+        fail spatial.storage.Invalid { message:"Use at least three well-separated, non-collinear fitting ties" }
+    }
+    let residuals = Vec.new<TieError>()
+    let sum = 0.0f64
+    let held = 0.0f64
+    for i in 0..ties.len {
+        let item = ties[i]
+        let p = source_points[i]
+        let q = reference_points[i]
+        for j in 0..i {
+            spatial.storage.require(p.xyz.sub(source_points[j].xyz).norm()*fit.scale > tolerance &&
+                                    q.xyz.sub(reference_points[j].xyz).norm() > tolerance,
+                                    "Ties ${item.name} and ${ties[j].name} must be farther apart than max_error")?
+        }
+        let forward = fit.apply(p.xyz)
+        let inverse = fit.r.transpose().apply(q.xyz.sub(fit.t)).scale(1.0/fit.scale)
+        let error = forward.sub(q.xyz).norm()
+        spatial.storage.require(error <= tolerance,"Tie ${item.name} differs by $error reference units, above max_error")?
+        // A transferred feature carries click error from both visits.
+        let limit = 2.0*TIE_PIXEL_LIMIT
+        let back = tie_reprojection(source,p.views,inverse,"Source ${item.name}",limit)?
+        let across = tie_reprojection(reference,q.views,forward,"Reference ${item.name}",limit)?
+        if item.check { held += error*error } else { sum += error*error }
+        residuals.push(TieError { name:item.name.clone(),check:item.check,error,source_max_px:p.max_px,
+                                  reference_max_px:q.max_px,transfer_max_px:back.max(across) })
+    }
+    TieFit { transform:fit,controls:x.len(),rms:(sum/x.len().to_f64()).sqrt(),
+             check_rms:(held/checks.to_f64()).sqrt(),residuals:move residuals }
+}
+
+// The reference viewer frame is already in reference units. Its translation
+// must be added after the source-to-reference scale and rotation.
+priv fn tie_frame(level: spatial.geometry.Pose, fit: spatial.geometry.CenterFit) -> spatial.geometry.Pose {
+    spatial.geometry.Pose { r:level.r.mul(fit.r),t:level.apply(fit.t) }
+}
+
+priv fn align_viewer(p: spatial.storage.Photographs, project: str, path: str, dest: str) -> ViewerPlacement
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid,std.json.Bad } {
+    let bytes = spatial.storage.read_file(spatial.storage.absolute(path)?,1048576)?
+    let input = std.json.decode_bytes<TieFile>(bytes) catch {
+        std.json.Bad { field,at,expected,.. } => fail spatial.storage.Invalid {
+            message:"Invalid tie file at $at, ${field ?? "value"} expected $expected" },
+    }
+    spatial.storage.require(input.version == 1,"Expected a version 1 tie file")?
+    spatial.storage.require(input.source_revision_sha256 == p.record_hash,"Tie file refers to a different source revision")?
+    let target = spatial.storage.photographs(project,.Some(input.reference_revision))?
+    spatial.storage.require(input.reference_revision_sha256 == target.record_hash,
+                            "Tie file refers to a different reference revision")?
+    let _ = spatial.storage.inspection_destination(target.source.root,dest)?
+    let _ = spatial.storage.inspection_destination(target.original,dest)?
+    let level = viewer_frame(target.source.ground()?)?
+    let result = fit_ties(tie_rig(p)?,tie_rig(target)?,input.ties,input.max_error)?
+    let fit = result.transform
+    let report = TieReport {
+        file_sha256:spatial.storage.digest(bytes),reference_revision:target.revision,
+        reference_revision_sha256:target.record_hash.clone(),reference_solution_sha256:target.solution.clone(),
+        reference_units_per_unit:fit.scale,
+        reference_from_world:viewer_matrix(spatial.geometry.Pose { r:fit.r.scale(fit.scale),t:fit.t }),
+        controls:result.controls,checks:input.ties.len()-result.controls,tolerance:input.max_error,
+        rms:result.rms,check_rms:result.check_rms,residuals:move result.residuals
+    }
+    ViewerPlacement { frame:tie_frame(level,fit),scale:fit.scale,tolerance:.Some(input.max_error),alignment:.Some(move report) }
+}
