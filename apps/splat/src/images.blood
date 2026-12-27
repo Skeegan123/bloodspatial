@@ -354,16 +354,33 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
     }
 }
 
-// Extra decoding scratch is released before projection. Preview images
-// and reference buffers coexist and must fit together.
+@derive(Copy)
+priv struct ReferenceBytes { peak: u64 = 0, preview: u64 = 0 }
+
+// CPU scoring only keeps u32 tile indices. Vulkan training retains
+// 48-byte gradients alongside 8-byte references during the initial
+// score. Metal allocates gradients only at a positive rate and drops
+// them at finish. Both replay paths need at most 48 placeholder bytes.
+priv fn reference_bytes(references: u64, training: bool, buffer: u64, metal: bool) -> ReferenceBytes {
+    let preview = if buffer == 0 || references == 0 { 4*references }
+                  else if training && !metal { 56*references }
+                  else { 8*references+48 }
+    ReferenceBytes { peak:64*references,preview }
+}
+
+// Keep the same reservation for decoding, training and the sky mask
+// file limit. Only the references live during scoring compete with the
+// pending images for that space. Render one view at a time.
 priv fn batches(workers: u64, source: u64, pixels: u64, held: u64, base: u64, spare: u64,
-                projected: u64 = 0) -> (u64,u64,u64) {
+                tiles: ReferenceBytes = ReferenceBytes {}) -> (u64,u64,u64) {
     let width = std.num.min(12u64,workers)
     // The base estimate already includes scratch for one full preview.
     let preview = std.num.min(std.num.min(6u64,workers),std.num.min(held,std.num.max(1u64,1048576/pixels)))
     let decode = std.num.min(std.num.min(width,std.num.max(1u64,12582912/source)),base+spare/(20*source))
-    let write = std.num.min(std.num.min(width,held),preview+(spare-projected)/(96*pixels))
-    let extra = std.num.max((decode-base)*20*source,projected+(write-preview)*96*pixels)
+    let limit = std.num.min(width,held)
+    let reserved = std.num.min(limit-preview,(spare-tiles.peak)/(96*pixels))
+    let extra = std.num.max((decode-base)*20*source,tiles.peak+reserved*96*pixels)
+    let write = std.num.min(limit,preview+(extra-tiles.preview)/(96*pixels))
     (decode,write,extra)
 }
 
@@ -493,7 +510,8 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         "Need at least ${(minimum+1048575)/1048576} MiB for $capacity splats and $floor tile references. Increase --memory-mib or reduce --size, --cache-mib or splats.")?
     let available = budget-estimate
     let references = spatial.splat.reference_budget(w,h,capacity,std.num.min(device,available/64))
-    let (batch,preview_batch,extra) = batches(workers,sw*sh,w*h,held,base,available,64*references)
+    let tiles = reference_bytes(references,training,buffer_limit,metal)
+    let (batch,preview_batch,extra) = batches(workers,sw*sh,w*h,held,base,available,tiles)
     estimate += extra
     let snapshots = if training { (count+capacity)*spatial.splatfile.vertex_bytes(bands)+o.steps*192 } else { 0u64 }
     let export_bytes = snapshots+held*(12*w*h+4096)+registered*1024+65536
