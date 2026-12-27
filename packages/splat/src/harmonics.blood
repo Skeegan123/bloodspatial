@@ -1,0 +1,147 @@
+namespace spatial.splat
+
+/// Real spherical harmonics through degree three. DC stays in Gaussian.rgb.
+/// Each additional band has 2l+1 terms ordered by increasing m.
+@derive(Copy)
+pub struct Bands { priv degree: u64 = 0 }
+
+pub fn dc() -> Bands { Bands {} }
+
+pub fn bands(degree: u64) -> Bands fails { Invalid } {
+    if degree > 3 { fail Invalid { message:"Expected SH degree 0 through 3" } }
+    Bands { degree }
+}
+
+pub fn Bands.degree(b: Bands) -> u64 { b.degree }
+pub fn Bands.terms(b: Bands) -> u64 { b.degree*(b.degree+2) }
+pub fn Bands.channels(b: Bands) -> u64 { 3*b.terms() }
+
+/// Completed steps between band activations, or zero for immediate activation.
+pub fn Bands.interval(b: Bands, steps: u64) -> u64 {
+    if b.degree == 0 { 0 } else { std.num.min(1000u64,steps/(2*b.degree)) }
+}
+
+pub fn Bands.active(b: Bands, completed: u64, steps: u64) -> Bands {
+    let interval = b.interval(steps)
+    if interval == 0 { return b }
+    Bands { degree:std.num.min(b.degree,completed/interval) }
+}
+
+/// The trainer bounds each directional parameter in project coordinates.
+/// A rotated viewer copy may redistribute magnitude within a band.
+pub const MAX_SH_COEFFICIENT: f64 = 2.0
+
+/// Flat channel-major f_rest values within each slot, including inactive bands.
+pub struct Harmonics {
+    pub bands: Bands = Bands {}, pub rest: Vec<f32> = []
+}
+
+pub fn Harmonics.validate(sh: Harmonics, count: u64, active: Bands) fails { Invalid } {
+    if count > MAX_SPLATS || sh.bands.degree < active.degree || sh.rest.len() != count*sh.bands.channels() {
+        fail Invalid { message:"Invalid SH dimensions" }
+    }
+}
+
+// Condon–Shortley phase, orthonormal on the unit sphere. Use z² in
+// place of 1-x²-y². The normalization pullback removes radial derivatives.
+priv const C1: f64 = 0.4886025119029199
+priv const C2A: f64 = 1.0925484305920792
+priv const C2B: f64 = 0.31539156525252005
+priv const C3A: f64 = -0.5900435899266435
+priv const C3B: f64 = 2.890611442640554
+priv const C3C: f64 = -0.4570457994644658
+priv const C3D: f64 = 0.3731763325901154
+
+priv fn basis(d: spatial.geometry.V3) -> [f64;15] {
+    let (x,y,z) = (d.x,d.y,d.z)
+    let (xx,yy,zz) = (x*x,y*y,z*z)
+    [-C1*y,C1*z,-C1*x,
+     C2A*x*y,-C2A*y*z,C2B*(3.0*zz-1.0),-C2A*x*z,0.5*C2A*(xx-yy),
+     C3A*y*(3.0*xx-yy),C3B*x*y*z,C3C*y*(5.0*zz-1.0),C3D*z*(5.0*zz-3.0),
+     C3C*x*(5.0*zz-1.0),0.5*C3B*z*(xx-yy),C3A*x*(xx-3.0*yy)]
+}
+
+priv fn basis_gradient(d: spatial.geometry.V3, w: [f64;15]) -> spatial.geometry.V3 {
+    let (x,y,z) = (d.x,d.y,d.z)
+    let (xx,yy,zz) = (x*x,y*y,z*z)
+    spatial.geometry.v(
+        -C1*w[2]+C2A*(y*w[3]-z*w[6]+x*w[7])+C3A*(6.0*x*y*w[8]+3.0*(xx-yy)*w[14])+
+        C3B*z*(y*w[9]+x*w[13])+C3C*(5.0*zz-1.0)*w[12],
+        -C1*w[0]+C2A*(x*w[3]-z*w[4]-y*w[7])+C3A*(3.0*(xx-yy)*w[8]-6.0*x*y*w[14])+
+        C3B*z*(x*w[9]-y*w[13])+C3C*(5.0*zz-1.0)*w[10],
+        C1*w[1]-C2A*(y*w[4]+x*w[6])+6.0*C2B*z*w[5]+C3B*(x*y*w[9]+0.5*(xx-yy)*w[13])+
+        10.0*C3C*z*(y*w[10]+x*w[12])+C3D*(15.0*zz-3.0)*w[11])
+}
+
+priv fn sightline(center: spatial.geometry.V3, lens: spatial.geometry.V3)
+    -> (spatial.geometry.V3,f64) fails { Invalid } {
+    let v = center.sub(lens)
+    let r = v.norm()
+    if !(r > 0.0 && r.is_finite()) { fail Invalid { message:"Undefined SH sightline" } }
+    (v.scale(1.0/r),r)
+}
+
+priv fn radiance(rgb: spatial.geometry.V3, sh: Harmonics, id: u64, active: Bands, y: [f64;15])
+    -> [f64;3] fails { Invalid } {
+    let color = [rgb.x,rgb.y,rgb.z]
+    for c in 0..3u64 {
+        let start = (3*id+c)*sh.bands.terms()
+        for j in 0..active.terms() { color[c] += y[j]*sh.rest[start+j].to_f64() }
+        if !color[c].to_f32().is_finite() { fail Invalid { message:"Nonfinite SH color" } }
+    }
+    color
+}
+
+priv fn shade(g: Gaussian, sh: Harmonics, id: u64, active: Bands, lens: spatial.geometry.V3)
+    -> spatial.geometry.V3 fails { Invalid } {
+    let (d,_) = sightline(g.center,lens)?
+    let rgb = radiance(g.rgb,sh,id,active,basis(d))?
+    spatial.geometry.v(rgb[0].max(0.0),rgb[1].max(0.0),rgb[2].max(0.0))
+}
+
+// Integrate Y(R d) Y(d)^T separately within each band. The 26-point
+// degree-seven sphere rule is exact for every product through l=3.
+// Matrix rows map world coefficients to file coefficients, so
+// evaluating the file at R d reproduces the original color at d.
+pub struct BandRotation { priv bands: Bands, priv matrix: Vec<f64> }
+
+pub fn band_rotation(b: Bands, r: spatial.geometry.M3) -> BandRotation {
+    let n = b.terms()
+    let matrix = Vec.filled(n*n,0.0f64)
+    if n != 0 {
+        for index in 0..27u64 {
+            let v = spatial.geometry.v((index%3).to_f64()-1.0,((index/3)%3).to_f64()-1.0,(index/9).to_f64()-1.0)
+            let k = v.dot(v)
+            if k == 0.0 { continue }
+            let weight = if k == 1.0 { 1.0/21.0 } else if k == 2.0 { 4.0/105.0 } else { 9.0/280.0 }
+            let d = v.scale(1.0/k.sqrt())
+            let src = basis(d)
+            let dst = basis(r.apply(d))
+            for l in 1..(b.degree+1) {
+                let start = l*l-1
+                let end = l*(l+2)
+                for i in start..end {
+                    for j in start..end { matrix[i*n+j] += 4.0*std.f64.PI*weight*dst[i]*src[j] }
+                }
+            }
+        }
+    }
+    BandRotation { bands:b,matrix:move matrix }
+}
+
+pub fn BandRotation.apply(turn: BandRotation, src: [f32], mut dst: [f32]) fails { Invalid } {
+    let n = turn.bands.terms()
+    if src.len != 3*n || dst.len != 3*n { fail Invalid { message:"Invalid SH rotation dimensions" } }
+    for l in 1..(turn.bands.degree+1) {
+        let start = l*l-1
+        let end = l*(l+2)
+        for c in 0..3u64 {
+            for i in start..end {
+                let sum = 0.0f64
+                for j in start..end { sum += turn.matrix[i*n+j]*src[c*n+j].to_f64() }
+                if !sum.to_f32().is_finite() { fail Invalid { message:"Nonfinite rotated SH" } }
+                dst[c*n+i] = sum.to_f32()
+            }
+        }
+    }
+}

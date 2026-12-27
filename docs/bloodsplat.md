@@ -64,6 +64,115 @@ A stopped run can leave partial images, a private staging file or even
 `model.ply` if publication finished just before the interruption. Inspect
 the directory and use a fresh output path for the next attempt.
 
+### View-dependent color with spherical harmonics
+
+Use `--sh-degree 1` to learn smooth changes in color as the camera moves.
+Try degrees 2 or 3 for finer angular variation when many views see the
+same surface. Compare with a degree-zero fit using the same split, seed,
+steps and backend. A better fit to training photographs can hide geometry
+errors or extrapolate poorly to new angles.
+
+~~~sh
+bin/bsplat train "$scene" "$out-sh" --sh-degree 1 --steps 2400 --backend cpu
+bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
+bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
+~~~
+
+The default degree is zero. Positive degrees currently use the CPU for
+training and replay. Automatic selection announces this on stderr.
+Explicit Metal and Vulkan requests fail before creating output. Render
+and export infer the degree from the model. Pass `--sh-degree` only to
+`train`. Both snapshots store the full set of coefficients, starting at
+zero for all terms above DC.
+
+* The direction is the unit vector from the individual lens center to
+  the Gaussian center in world coordinates. The real orthonormal basis
+  uses the 3DGS ordering, increasing degree and then order from −l to l.
+  The first three directional terms are √(3/4π) times (−y, z, −x).
+  Add their weighted sum and any higher bands to the DC color. Clamp
+  negative channels to zero before compositing. Values above one remain
+  in the floating-point loss and are clipped when writing previews.
+* The derivative includes the change of direction as the center moves.
+  The optimizer uses an Adam step of 0.003 times the current rate for
+  directional coefficients, bounded to [−2, 2]. Each band has its own
+  update clock per Gaussian. Both children of a split inherit the parent
+  coefficients and start with fresh moments and clocks, including when
+  reusing a weak slot.
+* For degree L above zero, add one band every
+  `min(1000, floor(steps / (2 L)))` completed steps. An interval of
+  zero enables all bands immediately. For example, degree 3 at 2,400
+  steps enables the bands at steps 401, 801 and 1,201. Check
+  `sh_degree` and the one-based `sh_activation_steps` in the training
+  report. Replay always evaluates the full stored degree.
+* In a binary PLY the extra float32 fields run from `f_rest_0` through
+  `f_rest_8`, `f_rest_23` or `f_rest_44` between the three DC fields
+  and opacity. All red terms precede all green terms, then blue.
+  BloodSplat accepts its own revision-bound snapshots with the exact
+  property list and checksum. A viewer must support the exported degree
+  to reproduce the directional color.
+
+| Degree | PLY bytes per vertex | Extra training bytes per reachable slot | Extra replay bytes per allowed slot |
+| --- | ---: | ---: | ---: |
+| 0 | 68 | 0 | 0 |
+| 1 | 104 | 124 | 72 |
+| 2 | 164 | 320 | 192 |
+| 3 | 248 | 588 | 360 |
+
+Training reserves directional values and Adam state up to the last
+possible split. Replay budgets for the PLY and decoded coefficients.
+Allow for both snapshots when setting the training output budget.
+
+### Check directional color
+
+Build both CLIs and use the [independent scoring dependencies](../tools/ci/requirements.txt).
+Run the [SH check](../benchmarks/check_splat_sh.py) in a new directory.
+Omit `--room` for the short test. To include Fountain, add
+`--fountain "$control/pinhole"` with `control` set to the output of the
+[public fixture check](../benchmarks/README.md#bloodsplat-check) run with
+`--fountain`.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py splat-sh --reserve-gib 1 --create) || exit 1
+python3 benchmarks/check_splat_sh.py "$study/check" --room
+~~~
+
+The short test imports one known Gaussian and 72 pinhole poses around it.
+Each scene varies the three color channels with one Legendre polynomial
+applied along the three world axes. Only 60 views enter the track and
+optimizer. On Linux CPU at 2,400 steps, each fit exceeded the required
+6 dB gain over degree zero on the 12 unseen views. SciPy evaluated the
+saved coefficients independently at those directions. The peak color
+error includes opacity and uses unit RGB.
+
+| Signal and fitted degree | Degree-zero PSNR | Fitted PSNR | Peak RGB RMSE |
+| --- | ---: | ---: | ---: |
+| 1 | 41.54 dB | 72.60 dB | 0.00036 |
+| 2 | 43.94 dB | 72.96 dB | 0.00061 |
+| 3 | 44.62 dB | 72.01 dB | 0.00112 |
+
+The black background makes the absolute PSNR high. These synthetic
+signals test angular response and coefficient order. Changing only the
+held-out colors and forcing the target cache to disk preserved the
+degree-three training history and vertex bytes.
+
+The optional controls use 1,024 seeds, a cap of 1,150, 700 steps, seed
+3571 and `--detail --geometry --surface --clearance`. Both fits reached
+1,076 splats and replayed their previews and masks byte for byte.
+The masked room scored six lens images at 80 × 80. The five-photo
+Fountain project scored one at 120 × 80.
+
+| CPU fixture | Degree-zero PSNR | Degree-three PSNR |
+| --- | ---: | ---: |
+| Generated room | 32.6851 dB | 32.7701 dB |
+| Fountain | 22.3277 dB | 22.5300 dB |
+
+**The gain did not transfer to the six translated room views.** Using
+the [independent pinhole renderer](../benchmarks/README.md#translated-view-geometry)
+and evaluating each direction in project axes, PSNR fell from 19.6879
+to 19.5004 dB. Depth cost rose from 0.1623 to 0.1643 m and holes from
+12.91% to 13.75%. Early opacity fell from 14.12% to 13.74%. These are
+single small fits. Check both appearance and coverage away from the route.
+
 ### Export a level copy for a viewer
 
 The training and replay files use the solved project coordinates. If the
@@ -84,8 +193,12 @@ The default `--output-mib 512` covers the PLY and its completion record.
 The floor origin maps to zero in the same units. In floor coordinates
 the file stores `(X, -Z, Y)`. A half turn about Z on import brings the
 floor normal to positive Y. The export rotates the centers and all
-three Gaussian axes together. By default, color, opacity and scale bytes stay
-unchanged. Use `model.ply` or `initial.ply` for project replay.
+three Gaussian axes together. It rotates each spherical harmonic band
+so the color along a world direction d is preserved along the exported
+direction R d. A 26-point sphere quadrature integrates the products of
+basis functions exactly through degree 3 before float32 rounding.
+By default, DC color, opacity and scale bytes stay unchanged.
+Use `model.ply` or `initial.ply` for project replay.
 Leveling an existing model leaves its streaks in place. To constrain
 their shape, retrain with [`--limit-stretch`](#limit-single-axis-stretch)
 before exporting the viewer copy.
@@ -198,8 +311,9 @@ bin/bsplat render "$scene" "$fit-replay" --model "$fit/model.ply" \
 
 Pass the same cap on replay so the reader admits the trained model
 and uses the same tile budget. Without a cap the reader accepts up to
-the number of initial seeds selected by `--limit`. The PLY layout is
-unchanged. It stores a scene for rendering, without optimizer history.
+the number of initial seeds selected by `--limit`. Growth leaves the
+chosen PLY layout unchanged. It stores a scene for rendering, without
+optimizer history.
 
 The following rules also apply to `--geometry`. Adding `--surface`
 lets [visibility affect split and recycling decisions](#growth-with-geometry).
@@ -496,6 +610,7 @@ blocked by the threshold in the corresponding `density` round. Compare
 | `--holdout-width` | 1 | Reserve this many consecutive positions starting at the offset. The block must fit within the period and leave a training position. |
 | `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 1,000,000. |
 | `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
+| `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3 on CPU. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
@@ -564,8 +679,8 @@ Excess targets go into a private file beside the output directory.
 The file is unlinked before the first pixel is written. Its space is
 released when the process exits, even on interruption. Reads verify each
 block's length and SHA-256. Allow room for this scratch space in addition
-to the export budget. Each PLY uses 68 bytes per Gaussian plus its
-header. Reduce `--size` first if a long walk exceeds a
+to the export budget. A degree-zero PLY uses 68 bytes per Gaussian
+plus its header. Reduce `--size` first if a long walk exceeds a
 budget. Each image can use up to 2,097,152 ellipse-to-tile references,
 or 4,194,304 above 262,144 output pixels. The larger ceiling adds 128 MiB
 to the preflight estimate. Above a 300,000-Gaussian cap, allow 16 times
@@ -654,8 +769,8 @@ update counts, backend, budgets, model hashes and per-view scores.
 `cache_bytes` and `temporary_target_bytes` count retained and spilled
 payloads at preparation. `timing` gives milliseconds per stage, including
 device setup. Training steps record bounding-box tile references before
-empty corners are culled. The PLY is binary little-endian with 17 float32
-values per vertex in standard order.
+empty corners are culled. The binary little-endian PLY has 17 float32
+values per vertex at degree zero.
 After XYZ and zero normals come SH DC RGB, opacity logit, three natural log
 standard deviations and a local-to-world unit quaternion in wxyz order.
 DC is (RGB − 0.5) / 0.28209479177387814. The reader requires the emitted
@@ -1280,8 +1395,8 @@ backend fixed when comparing surface fits.
 
 ## Remaining limits
 
-Color is view-independent. Splits refine existing support and can leave
-holes where no seed projects. A higher cap alone does not guarantee
+GPU training and replay use degree zero. Splits refine existing support
+and can leave holes where no seed projects. A higher cap alone does not guarantee
 better detail or coverage. The renderer currently
 replays saved cameras. Studio integration and free-camera viewing are
 future work.

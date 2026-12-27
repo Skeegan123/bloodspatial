@@ -58,7 +58,7 @@ priv fn write_preview(rgb: [f32], photo: Photo, dir: str, masks: str, w: u64, h:
 }
 
 priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [spatial.splat.Gaussian], gpu: bool, dir: str, masks: str,
-                 hash: str) -> Evaluation needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+                 hash: str, sh: spatial.splat.Harmonics = spatial.splat.Harmonics {}) -> Evaluation needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
     fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
     std.sys.Fs.create_dir_mode(dir,0o700)?
     if !masks.is_empty() { std.sys.Fs.create_dir_mode(masks,0o700)? }
@@ -78,7 +78,7 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             let _ = device_view(p,data,0.0,[],mut rendered)?
             move rendered
         } else {
-            let t = spatial.splat.project_bounded(scene,p.pose,data.cameras[p.lens],w,h,data.capacity)?
+            let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,sh.bands)?
             let target = expand(p.target,w*h)
             let r = spatial.splat.raster(t,target,false)?
             move r.rgb
@@ -160,6 +160,14 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     if structural { w.field("dssim_weight",0.2f64) }
     w.field("metric","rgb_mse")
     w.field("detail",o.detail)
+    if data.bands.degree() > 0 {
+        w.field("sh_degree",data.bands.degree())
+        if o.action == "train" {
+            let interval = data.bands.interval(o.steps)
+            let enabled = [1+l*interval for l in 1..(data.bands.degree()+1)]
+            w.field("sh_activation_steps",enabled)
+        }
+    }
     if o.limit_stretch { w.field("max_major_to_middle",spatial.splat.MAX_MAJOR_TO_MIDDLE) }
     if o.min_child_px > 0.0 {
         w.field("min_child_px",o.min_child_px)
@@ -268,7 +276,10 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     let (n,_) = p.source.size()
     let count = std.num.min(n,o.limit)
     spatial.storage.require(count > 0,"No saved landmarks")?
-    let data = load(p,poses,o,count)?
+    let bands = if o.model is .Some(path) {
+        model_bands(spatial.storage.absolute(path)?,p.record_hash,o.max_splats ?? count)?
+    } else { spatial.splat.bands(o.sh_degree ?? 0)? }
+    let data = load(p,poses,o,count,bands)?
     let timing = Timing { input_ms:ms(start) }
     let phase = std.perf.now_ns()
     let trusted = Vec.new<bool>()
@@ -293,8 +304,10 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     if empty > 0 { std.sys.Stdio.eprintln("Skipping $empty masked training views with no valid pixels") }
     timing.photos_ms = ms(phase)
     phase = std.perf.now_ns()
-    let backend = choose_backend(o)?
-    if o.limit_stretch && o.backend == "auto" && backend == "cpu" {
+    let backend = choose_backend(o,bands)?
+    if bands.degree() > 0 && o.backend == "auto" {
+        std.sys.Stdio.eprintln("SH degree ${bands.degree()} selected the CPU backend.")
+    } else if o.limit_stretch && o.backend == "auto" && backend == "cpu" {
         std.sys.Stdio.eprintln("No GPU backend available for --limit-stretch. Training on CPU.")
     }
     let gpu = backend != "cpu"
@@ -306,13 +319,18 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     let log = Vec.new<Step>()
     let density = Density {}
     let masks = "$dest/masks"
+    let sh = spatial.splat.Harmonics {}
     let ply = if o.model is .Some(path) {
-        spatial.storage.read_file(spatial.storage.absolute(path)?,BYTES*data.capacity+1024)?
+        spatial.storage.read_file(spatial.storage.absolute(path)?,vertex_bytes(bands)*data.capacity+HEADER_LIMIT)?
     } else {
         let initial_hash = {
-            let raw = encode(scene,p.record_hash)?
+            let raw = encode(scene,p.record_hash,spatial.splat.Harmonics {
+                bands,rest:Vec.filled(count*bands.channels(),0.0f32)
+            })?
             scene = []
-            scene = decode(raw,p.record_hash,count)?
+            let (loaded,coefficients) = decode_harmonics(raw,p.record_hash,count,bands,reachable(count,data.capacity,o.steps))?
+            scene = move loaded
+            sh = move coefficients
             std.sys.Fs.create_dir_mode(dest,0o700)?
             save("$dest/initial.ply",raw)?
             spatial.storage.digest(raw)
@@ -321,11 +339,11 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
             upload_training(scene,data,o)?
             if o.geometry { upload_surfaces(patches)? }
         }
-        initial = .Some(evaluate(mut data,cache,scene,gpu,"$dest/initial",masks,initial_hash)?)
+        initial = .Some(evaluate(mut data,cache,scene,gpu,"$dest/initial",masks,initial_hash,sh)?)
         masks = ""
         timing.initial_ms = ms(phase)
         phase = std.perf.now_ns()
-        let (steps,active) = train(mut scene,mut data,cache,o,gpu,mut density,mut patches)?
+        let (steps,active) = train(mut scene,mut sh,mut data,cache,o,gpu,mut density,mut patches)?
         log = move steps
         for j in data.train {
             data.photos[j].target = Target {}
@@ -342,16 +360,19 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
         phase = std.perf.now_ns()
         let changed = for item in log { if item.updated > 0 { break true } } else { false }
         spatial.storage.require(changed,"No Gaussian received a training update")?
-        if gpu { std.bytes.Bytes.new() } else { encode(scene,p.record_hash)? }
+        if gpu { std.bytes.Bytes.new() } else { encode(scene,p.record_hash,sh)? }
     }
     scene = []
+    sh = spatial.splat.Harmonics {}
     let (result,final_count) = if gpu && o.model.is_none() {
         let scored = score_export(mut data,cache,trained,p.record_hash,dest)?
         (move scored,trained)
     } else {
         let (hash,active) = {
             let model = if gpu { decode_model(ply,p.record_hash,data.capacity)? } else {
-                scene = decode(ply,p.record_hash,data.capacity)?
+                let (loaded,coefficients) = decode_harmonics(ply,p.record_hash,data.capacity,bands,0)?
+                scene = move loaded
+                sh = move coefficients
                 Vec.new<f32>()
             }
             let digest = spatial.storage.digest(ply)
@@ -362,7 +383,7 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
             if gpu { upload_model(model,data,0)? }
             (move digest,if gpu { model.len()/16 } else { scene.len() })
         }
-        let scored = evaluate(mut data,cache,scene,gpu,"$dest/final",masks,hash)?
+        let scored = evaluate(mut data,cache,scene,gpu,"$dest/final",masks,hash,sh)?
         (move scored,active)
     }
     timing.final_ms = ms(phase)

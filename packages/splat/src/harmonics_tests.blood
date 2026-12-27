@@ -1,0 +1,178 @@
+namespace spatial.splat
+
+priv fn colors(b: Bands, count: u64) -> Harmonics {
+    let rest = Vec.new<f32>()
+    for i in 0..(count*b.channels()) { rest.push(((i*13%19).to_f32()-9.0f32)*0.008f32) }
+    Harmonics { bands:b,rest:move rest }
+}
+
+test "splat SH projection uses the individual lens to center in world coordinates" {
+    let sh = Harmonics { bands:bands(1)?,rest:[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0] }
+    let pose = spatial.geometry.Pose { r:spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,0.5*std.f64.PI)),
+                                        t:spatial.geometry.v(0.0,0.25,0.0) }
+    let sensor = pinhole()
+    sensor.sensor_from_rig.t = spatial.geometry.v(0.25,0.0,0.0)
+    let g = spot(2.0,0.5)
+    g.center = spatial.geometry.v(0.25,0.5,2.0)
+    let t = project_harmonics([g.clone()],pose,sensor,8,8,1,sh,sh.bands)?
+    let s = 0.4886025119029199/4.3125f64.sqrt()
+    assert (t.screen[6].to_f64()-(0.5-0.25*s)).abs() < 1e-7
+    assert (t.screen[7].to_f64()-(0.2+2.0*s)).abs() < 1e-7
+    assert (t.screen[8].to_f64()-(0.5-0.5*s)).abs() < 1e-7
+    let undefined: Option<spatial.geometry.V3> = try shade(g,sh,0,sh.bands,g.center)
+    let excess: Option<Bands> = try bands(4)
+    assert undefined.is_none() && excess.is_none()
+    let invalid: Option<Tiles> = try project_harmonics([g],pose,sensor,8,8,1,sh,bands(2)?)
+    assert invalid.is_none()
+}
+
+test "splat SH all coefficient and normalized sightline derivatives match finite differences" {
+    let g = spot(2.0,0.6)
+    let lens = spatial.geometry.v(-0.6,0.41,-0.15)
+    let force = spatial.geometry.v(0.37,-0.81,0.49)
+    for degree in 1..4u64 {
+        let b = bands(degree)?
+        let sh = colors(b,1)
+        let grad = [0.0f64;13]
+        for c in 0..3u64 { grad[10+c] = force.at(c) }
+        let y = harmonic_pullback(g,sh,0,b,lens,mut grad)?
+        for c in 0..3u64 {
+            let offset = spatial.geometry.identity().row(c).scale(1e-5)
+            let a = shade(g,sh,0,b,lens.sub(offset))?
+            let z = shade(g,sh,0,b,lens.add(offset))?
+            assert (grad[c]-force.dot(a.sub(z))/2e-5).abs() < 1e-9
+            for j in 0..b.terms() {
+                let k = c*b.terms()+j
+                let x = sh.rest[k]
+                let hi = x+0.001f32
+                let lo = x-0.001f32
+                sh.rest[k] = hi
+                let plus = shade(g,sh,0,b,lens)?
+                sh.rest[k] = lo
+                let minus = shade(g,sh,0,b,lens)?
+                sh.rest[k] = x
+                let diff = force.dot(plus.sub(minus))/(hi.to_f64()-lo.to_f64())
+                assert (y[j]*grad[10+c]-diff).abs() < 1e-9
+            }
+        }
+    }
+}
+
+test "splat SH negative radiance has zero derivative and invalid coefficients fail" {
+    let sh = colors(bands(1)?,1)
+    let g = spot(2.0,0.5)
+    let eye = origin().t
+    sh.rest[1] = -2.0
+    sh.rest[4] = 2.0
+    let rgb = shade(g,sh,0,sh.bands,eye)?
+    assert rgb.x == 0.0 && rgb.y > 1.0
+    let grad = [0.0f64;13]
+    grad[10] = 1.0
+    let _ = harmonic_pullback(g,sh,0,sh.bands,eye,mut grad)?
+    assert grad[10] == 0.0 && grad[0] == 0.0 && grad[1] == 0.0 && grad[2] == 0.0
+    sh.rest[1] = std.f32.from_bits(0x7fc00000)
+    let bad: Option<spatial.geometry.V3> = try shade(g,sh,0,sh.bands,eye)
+    assert bad.is_none()
+}
+
+test "splat SH rotation preserves every band for general and near half turns" {
+    for degree in 1..4u64 {
+        let b = bands(degree)?
+        let sh = colors(b,1)
+        let out = colors(b,1)
+        for w in [0.0f64,0.013,0.93] {
+            let r = Rotation { w,v:spatial.geometry.v(0.31,-0.44,0.17) }.unit().axes()
+            let rotation = band_rotation(b,r)
+            rotation.apply(sh.rest,mut out.rest)?
+            for i in 1..20u64 {
+                let p = spatial.geometry.v((i%3).to_f64()-1.2,(i%5).to_f64()-1.9,(i%7).to_f64()-3.3)
+                let d = p.scale(1.0/p.norm())
+                let a = radiance(origin().t,sh,0,b,basis(d))?
+                let z = radiance(origin().t,out,0,b,basis(r.apply(d)))?
+                for c in 0..3u64 { assert (a[c]-z[c]).abs() < 1e-7 }
+            }
+        }
+    }
+}
+
+test "splat SH progressive clocks and masked views retain optimizer state" {
+    let b = bands(3)?
+    assert b.active(0,1).degree() == 3 && b.active(999,15000).degree() == 0
+    assert b.active(1000,15000).degree() == 1 && b.active(3000,15000).degree() == 3
+    let sh = colors(b,1)
+    let moments = harmonic_optimizer(b,1)?
+    let scene = [spot(2.0,0.5)]
+    let states = [optimizer(scene[0])]
+    let target = Vec.filled(256,0.0f32)
+    target[36*4+3] = 1.0
+    let before = sh.rest.clone()
+    let t = project_harmonics(scene,origin(),pinhole(),8,8,1,sh,b.active(1,6))?
+    let r = raster(t,target,true)?
+    assert optimize_harmonics(mut scene,mut states,t,r.gradient,1.0,[],false,mut sh,mut moments)? == 1
+    assert moments.clocks[0][0] == 0.9 && moments.clocks[1][0] == 1.0
+    assert sh.rest[1] < before[1]
+    for k in 0..45u64 { if k%15 >= 3 { assert sh.rest[k] == before[k] } }
+    let after = sh.rest.clone()
+    let m = moments.moments.clone()
+    let clocks = moments.clocks.clone()
+    target[36*4+3] = 0.0
+    let tiles = project_harmonics(scene,origin(),pinhole(),8,8,1,sh,b.active(2,6))?
+    let masked = raster(tiles,target,true)?
+    assert optimize_harmonics(mut scene,mut states,tiles,masked.gradient,1.0,[],false,mut sh,mut moments)? == 0
+    assert sh.rest == after && moments.moments == m && moments.clocks == clocks
+}
+
+test "splat SH splits reset only children when appending and recycling" {
+    let b = bands(2)?
+    let sh = colors(b,4)
+    let moments = harmonic_optimizer(b,5)?
+    for m in mut moments.moments { m = [0.1,0.2] }
+    for clock in mut moments.clocks { clock = [0.9,0.999] }
+    let changes = Plan { parents:[0,1],destinations:[2,4],eligible:2,weak:1,recycled:1,active:5 }
+    let before = sh.rest.clone()
+    refine_harmonics(mut sh,mut moments,changes)?
+    for id in 0..5u64 {
+        let src = if id == 2 { 0u64 } else if id == 4 { 1u64 } else { id }
+        for j in 0..b.channels() {
+            let k = id*b.channels()+j
+            assert sh.rest[k] == before[src*b.channels()+j]
+            assert moments.moments[k][0] == (if id == 3 { 0.1f32 } else { 0.0f32 })
+        }
+        for l in 0..b.degree() {
+            assert moments.clocks[2*id+l][0] == (if id == 3 { 0.9f64 } else { 1.0f64 })
+        }
+    }
+}
+
+test "splat SH Adam reduces composited tile gradients and rejects overflow" {
+    let b = bands(3)?
+    let sh = colors(b,2)
+    let moments = harmonic_optimizer(b,2)?
+    let scene = [spot(2.0,0.5),spot(3.0,0.4)]
+    let states = [optimizer(g) for g in scene]
+    let camera = pinhole()
+    camera.sensor_from_rig.t = spatial.geometry.v(0.5,0.1,0.0)
+    let t = project_harmonics(scene,origin(),camera,16,16,2,sh,b)?
+    let target = Vec.filled(16*16*4,0.0f32)
+    for i in 0..(16*16u64) { target[i*4+3] = 1.0 }
+    let r = raster(t,target,true)?
+    assert t.indices.len() > 2
+    // Central difference for the blue l=3, m=0 coefficient behind a
+    // translucent foreground. The objective is half the summed RGB error².
+    let k = 45+30+11u64
+    let initial = sh.rest[k]
+    let loss = [0.0f64;2]
+    for j in 0..2u64 {
+        sh.rest[k] = if j == 0 { initial-0.001f32 } else { initial+0.001f32 }
+        let shifted = project_harmonics(scene,origin(),camera,16,16,2,sh,b)?
+        let image = raster(shifted,target,false)?
+        for x in image.rgb { loss[j] += 0.5*x.to_f64()*x.to_f64() }
+    }
+    sh.rest[k] = initial
+    let diff = (loss[1]-loss[0])/0.002
+    assert optimize_harmonics(mut scene,mut states,t,r.gradient,1.0,[],false,mut sh,mut moments)? == 2
+    assert diff > 0.01 && (moments.moments[k][0].to_f64()-0.1*diff).abs() < 1e-5
+    r.gradient[8] = 1e30f32
+    let overflow = try optimize_harmonics(mut scene,mut states,t,r.gradient,1.0,[],false,mut sh,mut moments)
+    assert overflow.is_err()
+}

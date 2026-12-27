@@ -1,0 +1,92 @@
+namespace bsplat
+
+test "splat SH degree is a training option and never overrides replay" {
+    let ok = cli.parse<Options>(["train","project","new","--sh-degree","3"])?
+    validate(ok)?
+    assert ok.sh_degree == .Some(3)
+    let invalid = cli.parse<Options>(["train","project","new","--sh-degree","4"])?
+    let replay = cli.parse<Options>(["render","project","new","--model","fit.ply","--sh-degree","0"])?
+    let high: Option<()> = try validate(invalid)
+    let override: Option<()> = try validate(replay)
+    assert high.is_none() && override.is_none()
+}
+
+test "splat SH binary layout stays canonical and partial or reordered bands fail closed" {
+    let g = spatial.splat.seed(spatial.geometry.v(1.0,-0.2,2.0),spatial.geometry.v(0.5,0.2,0.8),0.5)
+    let record = spatial.storage.digest([0u8])
+    let scene = [g.clone(),g.clone()]
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/out",0o700)?
+        for degree in 0..4u64 {
+            let bands = spatial.splat.bands(degree)?
+            let n = bands.channels()
+            let sh = spatial.splat.Harmonics { bands,rest:[i.to_f32()/100.0f32 for i in 0..(2*n)] }
+            let data = encode(scene,record,sh)?
+            let start = data.len()-2*vertex_bytes(bands)
+            assert start < HEADER_LIMIT
+            let path = "/out/$degree.ply"
+            save(path,data)?
+            assert model_bands(path,record,2)?.degree() == degree
+            let small: Option<spatial.splat.Bands> = try model_bands(path,record,1)
+            assert small.is_none()
+            let (decoded,coeffs) = decode_harmonics(data,record,2,bands,3)?
+            assert coeffs.rest == sh.rest && decoded.len() == 2
+            assert decoded[1].rotation.w == 1.0 && decoded[1].logit == -1.25
+            if degree == 0 {
+                assert std.bytes.eq(data,encode(scene,record)?)
+                continue
+            }
+            let dc: Option<Vec<f32>> = try decode_model(data,record,2)
+            assert dc.is_none()
+            let head = std.text.from_utf8_slice(data.view_of()[..start]) ?? ""
+            assert head.contains("property float f_dc_2\nproperty float f_rest_0\nproperty float f_rest_1\n")
+            assert head.contains("property float f_rest_${n-1}\nproperty float opacity\n")
+            let body = data.view_of()[start..]
+            for j in 0..n {
+                assert read_coefficient(body,vertex_bytes(bands)+36+4*j)? == sh.rest[n+j]
+            }
+            let shortened: Option<[u8]> = try checked_vertices(data.view_of()[..data.len()-4],record,2,bands)
+            assert shortened.is_none()
+            let reordered = std.bytes.Bytes.new()
+            reordered.push_str(head.replace("f_rest_1\n","f_rest_0\n"))
+            reordered.push_bytes(body)
+            let bad: Option<[u8]> = try checked_vertices(reordered,record,2,bands)
+            assert bad.is_none()
+            // Valid header and fresh digest, but the last SH coefficient
+            // or the following scale is nonfinite.
+            for offset in [36+4*(n-1),40+4*n] {
+                let invalid = std.bytes.Bytes.new()
+                invalid.push_bytes(body)
+                invalid.put_u32_le(vertex_bytes(bands)+offset,0x7fc00000)
+                let file = std.bytes.Bytes.new()
+                file.push_str(header(record,2,spatial.storage.digest(invalid),false,0.0,bands))
+                file.push_bytes(invalid)
+                let nan = try decode_harmonics(file,record,2,bands,0)
+                assert nan.is_err()
+            }
+        }
+    }
+}
+
+test "splat SH viewer conversion rotates directional terms and keeps DC opacity and scales" {
+    let frame = viewer_frame("{\"r\":[1,0,0,0,1,0,0,0,1],\"origin\":[2,4,8]}")?
+    let g = spatial.splat.seed(spatial.geometry.v(3.0,7.0,10.0),spatial.geometry.v(0.5,0.2,0.8),0.4)
+    let bands = spatial.splat.bands(1)?
+    let sh = spatial.splat.Harmonics { bands,rest:[0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0] }
+    let data = encode([g],"abc",sh)?
+    let at = data.len()-vertex_bytes(bands)
+    let dc = data.view_of()[at+12..at+36].to_vec()
+    let tail = at+4*bands.channels()
+    let shape = data.view_of()[tail+36..tail+52].to_vec()
+    orient_vertices(mut data,at,frame,.None,bands)?
+    let out = read_vertex(data,at,bands)?
+    assert out.center.sub(spatial.geometry.v(1.0,-2.0,3.0)).norm() < 1e-6
+    assert data.view_of()[at+12..at+36].to_vec() == dc
+    assert data.view_of()[tail+36..tail+52].to_vec() == shape
+    for c in 0..3u64 {
+        let k = at+36+12*c
+        assert read_coefficient(data,k)? == sh.rest[3*c+1]
+        assert read_coefficient(data,k+4)? == -sh.rest[3*c]
+        assert read_coefficient(data,k+8)? == sh.rest[3*c+2]
+    }
+}
