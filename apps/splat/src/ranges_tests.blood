@@ -1,0 +1,128 @@
+namespace bsplat
+
+// Decode like the two pixels per Vulkan lane, independently of range_slot.
+// Compare bits, including zero padding, and verify the exact upload length.
+priv fn check_range_pages(dense: [f32], pages: [f32], w: u64, h: u64) {
+    let columns = (w+7)/8
+    let tiles = columns*((h+7)/8)
+    let next = tiles
+    assert dense.len == w*h && pages.len < dense.len
+    for tile in 0..tiles {
+        let page = pages[tile].to_bits().to_u64()
+        if page != 0 { assert page == next; next += 64 }
+        for lane in 0..32u64 {
+            for half in 0..2u64 {
+                let x = 8*(tile%columns)+lane%8
+                let y = 8*(tile/columns)+lane/8+4*half
+                let expected = if x < w && y < h { dense[y*w+x] } else { 0.0f32 }
+                let actual = if page == 0 { 0.0f32 } else { pages[page+lane+32*half] }
+                assert actual.to_bits() == expected.to_bits()
+            }
+        }
+    }
+    assert next == pages.len
+}
+
+test "splat range pages preserve minima, exact centres, masked spans and partial edge tiles" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let w = 1025u64
+    let h = 65u64
+    let i = 7*w+7
+    let field = Vec.filled(w*h,255u8)
+    field[i-w] = 0
+    let im = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:Vec.filled(4*w*h,255u8) }
+    im.pixels[4*(i+3)] = 0
+    let (target,_) = compact(im,[],field,w,h)
+    let p = Photo { slot:0,lens:0,pose,rays:[
+        Ray { pixel:i.to_u32(),range:6.0 },
+        Ray { pixel:i.to_u32(),range:4.0,step_x:64,step_y:37 },
+        Ray { pixel:(i+1).to_u32(),range:4.125,step_x:128,step_y:83 },
+        Ray { pixel:(i-w).to_u32(),range:2.0 },
+        Ray { pixel:0,range:1.0 },
+        Ray { pixel:(w*h-1).to_u32(),range:5.0,step_x:255,step_y:255 }] }
+    support_ranges(mut p.rays,target,w,h)
+    let dense = ranges(p,w,h)
+    let pages = ranges(p,w,h,true)
+    check_range_pages(dense,pages,w,h)
+    assert dense[i] == 4.0 && dense[i+1] == 4.125 && dense[i+2] == 3.875
+    assert dense[i+3] == 0.0 && dense[i-w] == 0.0 && dense[w*h-1] == 5.0
+    assert range_coverage(target,pages,w,h) == covered_samples(target,dense)
+    finish_ranges(mut p)
+    assert p.range_counts.measured == 6 && p.range_counts.accepted == 4
+}
+
+test "splat range pages count the valid nearest union once on resident and spilled prefetch" {
+    provide { std.sys.MemFs } {
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+        let w = 769u64
+        let h = 89u64
+        let i = 7*w+7
+        let field = Vec.filled(w*h,255u8)
+        field[i-1] = 0
+        let im = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:Vec.filled(4*w*h,255u8) }
+        let (target,_) = compact(im,[],field,w,h)
+        let p = Photo { slot:0,lens:0,pose,nearest:[
+            Measurement { pixel:(i-1).to_u32(),range:0.5 },Measurement { pixel:i.to_u32(),range:4.0 },
+            Measurement { pixel:(i+1).to_u32(),range:2.0 },Measurement { pixel:(i+1).to_u32(),range:3.0 },
+            Measurement { pixel:(w*h-1).to_u32(),range:1.0 }] }
+        prepare_nearest(mut p,target,w,h,true)
+        let dense = ranges(p,w,h)
+        let pages = ranges(p,w,h,true)
+        check_range_pages(dense,pages,w,h)
+        // A 6x5 union with one masked sample, plus the clipped 3x3 corner.
+        assert covered_samples(target,dense) == 38
+        assert range_coverage(Target { fractional:expand(target,w*h) },pages,w,h) == 38
+        let bytes = std.bytes.Bytes.new()
+        for word in target.words { bytes.push_u32_le(word) }
+        let stored = Stored { at:0,bytes:bytes.len(),checksum:spatial.storage.digest(bytes) }
+        std.sys.Fs.write("/target",std.bytes.Bytes.into_vec(move bytes))?
+        let reader = std.sys.Fs.open("/target",.ReadNonBlockNoFollow)?
+        let cache = std.sync.Mutex.new(CacheFiles { writer:.None,reader:.Some(move reader) })
+        defer close_cache(move cache)
+        p.target = move target
+        let .Ok(local) = ahead(cache,p,w,h,true,true,true) else { assert false; return }
+        assert local.block.is_none() && local.covered == .Some(38) && local.grid == pages
+        p.stored = .Some(.Disk { block:move stored })
+        release(mut p)
+        let .Ok(next) = ahead(cache,p,w,h,true,true,true) else { assert false; return }
+        assert next.block.is_some() && next.covered == local.covered && next.grid == pages
+        let .Ok(later) = ahead(cache,p,w,h,true,false,true) else { assert false; return }
+        assert later.covered.is_none() && later.grid == pages
+        p.stored = .Some(.Disk { block:Stored { at:0,bytes:4,checksum:"wrong" } })
+        assert ahead(cache,p,w,h,true,true,true).is_err()
+    }
+}
+
+test "splat range pages keep empty geometry distinct from disabled, small and dense views" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let p = Photo { slot:0,lens:0,pose }
+    let empty = ranges(p,256,256,true)
+    assert empty.len() == 1024 && range_coverage(Target {},empty,256,256) == 0
+    check_range_pages(ranges(p,256,256),empty,256,256)
+    provide { std.sys.MemFs } {
+        let cache = open_cache("/",false)?
+        defer close_cache(move cache)
+        let .Ok(off) = ahead(cache,p,256,256,false,true,true) else { assert false; return }
+        assert off.grid.is_empty() && off.covered.is_none()
+    }
+    assert ranges(p,255,257,true).len() == 65535
+    // At half the dense byte count the layout still pays for its directory.
+    for i in 0..496u64 {
+        p.nearest.push(Measurement { pixel:((i/32)*8*256+(i%32)*8).to_u32(),range:2.0 })
+    }
+    assert ranges(p,256,256,true).len() == 32768
+    p.nearest.push(Measurement { pixel:65535,range:3.0 })
+    assert ranges(p,256,256,true) == ranges(p,256,256)
+}
+
+test "splat range pages measure the 3840 square upload for 4096 isolated surface hints" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let p = Photo { slot:0,lens:0,pose }
+    // Each prepared 11x11 support crosses four tiles. No two hints share one.
+    for j in 0..4096u64 {
+        let pixel = (8+56*(j/64))*3840+8+56*(j%64)
+        p.rays.push(Ray { pixel:pixel.to_u32(),range:3.0,step_x:64,step_y:32,rows:[85;11] })
+    }
+    let pages = ranges(p,3840,3840,true)
+    assert pages.len()*4 == 5115904 && 10*pages.len() < 3840u64*3840
+}

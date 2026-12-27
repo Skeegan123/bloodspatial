@@ -77,5 +77,12 @@ static inline int bsplat_state_shape(uint32_t first, uint32_t active, uint32_t r
 // moments per coefficient and two accumulated weights per band.
 typedef int (*BSplatSH)(uint32_t, uint32_t, float *, size_t, float *, size_t);
 
+// Optional bsplat_vk_range_pages_v1, called after a successful surfaces
+// upload. On success, step also accepts a shorter Bounds slice. Its first
+// ceil(w/8)*ceil(h/8) words are u32 offsets from the start of the slice.
+// Zero means the tile has no measurements. Nonzero offsets address
+// consecutive 64-float pages in tile order, indexed by x+8*y within a page.
+typedef int (*BSplatRangePages)(void);
+
 typedef const BSplatDevice *(*BSplatInit)(uint32_t, uint32_t *);
 #endif

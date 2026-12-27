@@ -57,7 +57,7 @@ layout(std430, binding=13) readonly buffer Planes { vec4 patches[]; };
 #ifdef UPDATE_MODEL
 layout(std430, binding=14) buffer BandMoments { vec2 history[]; };
 #else
-layout(std430, binding=14) readonly buffer Bounds { float ranges[]; };
+layout(std430, binding=14) readonly buffer Bounds { uint ranges[]; };
 #endif
 
 // Project, scatter, optimize and all density edits use 128 lanes per

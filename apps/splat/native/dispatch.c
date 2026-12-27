@@ -12,6 +12,7 @@
 static const BSplatDevice *gpu;
 static BSplatState transfer;
 static BSplatSH colors;
+static BSplatRangePages range_pages;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
@@ -21,6 +22,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
     gpu = NULL;
     transfer = NULL;
     colors = NULL;
+    range_pages = NULL;
     if ((requested != 0 && requested != 2) || !bsplat_valid_policy(policy)) return 0;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
@@ -69,6 +71,15 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
 #else
     transfer = (BSplatState)dlsym(lib, "bsplat_vk_state_v1");
 #endif
+    const char *pages = getenv("BSPLAT_VULKAN_RANGE_PAGES");
+    // New plugins negotiate per-view layout. Set BSPLAT_VULKAN_RANGE_PAGES=0 for dense uploads.
+    if (!pages || (pages[0]=='1' && !pages[1])) {
+#ifdef _WIN32
+        range_pages = (BSplatRangePages)GetProcAddress(lib, "bsplat_vk_range_pages_v1");
+#else
+        range_pages = (BSplatRangePages)dlsym(lib, "bsplat_vk_range_pages_v1");
+#endif
+    }
     gpu = api;
     return 2;
 }
@@ -88,7 +99,8 @@ int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t c
     return gpu && gpu->load(w, h, mode, refs, cap, model, n);
 }
 int bsplat_surfaces(const float *rows, size_t n) {
-    return gpu && gpu->surfaces(rows, n);
+    if (!gpu || gpu->surfaces(rows, n)!=1) return 0;
+    return range_pages && range_pages()==1 ? 2 : 1;
 }
 int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
                 const uint32_t *packed, size_t np, uint32_t bits, uint32_t denom, float rate,
