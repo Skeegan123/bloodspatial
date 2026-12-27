@@ -89,8 +89,11 @@ def replay(args, project, out, options, stage='final'):
     source = out/('model.ply' if stage == 'final' else 'initial.ply')
     dest = out.parent/f'{out.name}-{stage}-replay'
     report = json.loads((out/'run.json').read_bytes())
-    run(args.bsplat, 'render', project, dest, *options, '--model', source)
+    # Automatic replay must infer directional color from the PLY.
+    backend = ['--backend', args.backend] if args.backend != 'auto' and '--backend' not in options else []
+    run(args.bsplat, 'render', project, dest, *options, *backend, '--model', source)
     actual = json.loads((dest/'run.json').read_bytes())
+    assert actual['backend'] == report['backend']
     assert actual['final'] == report[stage] and actual['final']['model_sha256'] == digest(source)
     assert actual.get('sh_degree', 0) == report.get('sh_degree', 0)
     assert snapshot(dest/'masks') == snapshot(out/'masks')
@@ -99,14 +102,17 @@ def replay(args, project, out, options, stage='final'):
 
 def fit(args, project, out, degree, options, training):
     before = snapshot(project)
-    result = subprocess.run([args.bsplat, 'train', project, out, *options, *training,
+    chosen = args.backend if degree else 'cpu'
+    backend = ['--backend', chosen] if chosen != 'auto' and '--backend' not in options else []
+    result = subprocess.run([args.bsplat, 'train', project, out, *options, *backend, *training,
                              '--sh-degree', str(degree)], text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr)
     report = json.loads((out/'run.json').read_bytes())
-    assert report.get('sh_degree', 0) == degree and report['backend'] == 'cpu'
+    assert report.get('sh_degree', 0) == degree and report['backend'] == ('cpu' if chosen == 'auto' else chosen)
     if degree:
-        assert 'selected the CPU backend' in result.stderr
+        if chosen == 'auto':
+            assert 'selected the CPU backend' in result.stderr
         assert len(report['sh_activation_steps']) == degree
         assert not vertices(out/'initial.ply', degree)[:, 9:-8].any()
         assert vertices(out/'model.ply', degree)[:, 9:-8].any()
@@ -154,10 +160,12 @@ def reject(args, project, root, options):
     source = root/'fit/model.ply'
     render = [args.bsplat, 'render', project, dest, *options]
     train = [args.bsplat, 'train', project, dest, *options]
+    devices = json.loads(run(args.bsplat, '--devices'))
     for backend in ('vulkan', 'metal'):
-        # Reject unsupported devices before checking input and cache budgets.
-        run(*train, '--backend', backend, '--sh-degree', '1', '--memory-mib', '1', reject='Use --backend cpu')
-        run(*render, '--model', source, '--backend', backend, reject='Use --backend cpu')
+        # A missing explicit device must never drop directional terms.
+        if not devices[backend]:
+            run(*train, '--backend', backend, '--sh-degree', '1', reject='not available')
+            run(*render, '--model', source, '--backend', backend, reject='not available')
     run(*render, '--model', source, '--sh-degree', '0', reject='training only')
     run(*train, '--sh-degree', '4', reject='--sh-degree')
     run(*train, '--sh-degree', '3', '--max-splats', '5000', '--output-mib', '1', reject='--output-mib')
@@ -258,6 +266,8 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     parser.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
+    parser.add_argument('--backend', choices=('auto', 'cpu', 'vulkan', 'metal'), default='auto',
+                        help='Fit and replay directional models with this backend. DC control uses CPU.')
     parser.add_argument('--room', action='store_true', help='Solve a masked room and check translated views and export')
     parser.add_argument('--fountain', type=Path, help='Solved five-image Fountain project')
     check(parser.parse_args())

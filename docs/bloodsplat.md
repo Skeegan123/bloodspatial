@@ -135,8 +135,9 @@ Timings cover the current invocation.
 
 Checkpoint files contain private scene data. CPU training uses 344 bytes
 per Gaussian plus 64 for geometry and up to 588 for degree-three color.
-GPU training uses 192 bytes per Gaussian and rebuilds the original surface
-constraints on resume. Both formats add 24 bytes for adaptive history and
+GPU checkpoints use 192 bytes per Gaussian plus 116, 304 or 564 bytes
+for directional color at degree 1, 2 or 3. Resume rebuilds the original surface
+constraints. Both formats add 24 bytes for adaptive history and
 16 while density votes are accumulating. Allow for the step log and for
 two copies during periodic replacement. The preflight includes these bytes
 in `--output-mib`. A PLY alone cannot resume training.
@@ -144,7 +145,9 @@ in `--output-mib`. A PLY alone cannot resume training.
 The [resume check](../benchmarks/check_splat_resume.py) terminates a
 masked room run between saves, resumes through a split and compares the
 model, held-out images, losses and density rounds to uninterrupted training.
-It also exercises a new revision, damaged input and refinement.
+It also exercises a new revision, damaged input and refinement. On GPU,
+it repeats the check for degrees zero and three, including a transfer
+whose last block contains one Gaussian.
 
 ~~~sh
 python3 benchmarks/check_splat_resume.py "$out-resume-check"
@@ -202,10 +205,12 @@ bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
 bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
 ~~~
 
-The default degree is zero. Positive degrees currently use the CPU for
-training and replay. Automatic selection announces this on stderr.
-Explicit Metal and Vulkan requests fail before creating output. Render
-and export infer the degree from the model. Pass `--sh-degree` only to
+The default degree is zero. When fitting or replaying directional color,
+automatic selection uses the CPU and announces this on stderr. Choose
+`--backend metal` or `--backend vulkan` to keep the color and optimizer
+state on the GPU. Rebuild the Vulkan plugin to use directional color.
+An incompatible plugin fails before training. Render and export infer
+the degree from the model. Pass `--sh-degree` only to
 `train`. Both snapshots store the full set of coefficients, starting at
 zero for all terms above DC.
 
@@ -242,8 +247,11 @@ zero for all terms above DC.
 | 2 | 164 | 320 | 192 |
 | 3 | 248 | 588 | 360 |
 
-Training reserves directional values and Adam state up to the last
-possible split. Replay budgets for the PLY and decoded coefficients.
+These are the working budget allowances. Training reserves directional
+values and Adam state up to the last possible split. GPU clocks store
+the accumulated weights in float32, saving eight bytes per band relative
+to the CPU trainer. The device keeps the coefficients and moments across
+steps. Only the final model and requested checkpoints transfer them. Replay budgets for the PLY and decoded coefficients.
 Allow for both snapshots when setting the training output budget.
 
 ### Check directional color
@@ -796,7 +804,7 @@ blocked by the threshold in the corresponding `density` round. Compare
 | `--holdout-width` | 1 | Reserve this many consecutive positions starting at the offset. The block must fit within the period and leave a training position. |
 | `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 1,000,000. |
 | `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
-| `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3 on CPU. |
+| `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3. Automatic selection uses CPU for these degrees. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
 | `--balance-exposure` | off | Estimate relative brightness from shared training tracks before fitting. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
@@ -1589,8 +1597,7 @@ backend fixed when comparing surface fits.
 
 ## Remaining limits
 
-GPU training and replay use degree zero. Splits refine existing support
-and can leave holes where no seed projects. A higher cap alone does not guarantee
-better detail or coverage. The renderer currently
-replays saved cameras. Studio integration and free-camera viewing are
-future work.
+Splits refine existing support and can leave holes where no seed projects.
+A higher cap alone does not guarantee better detail or coverage. The CLI
+renderer replays saved cameras. Use [Studio](../apps/studio/README.md)
+to inspect a model from other viewpoints.

@@ -4,6 +4,7 @@ BSPLAT_SHADER(
 struct Moments { float4 m[4], v[4]; };
 kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse *ellipses [[buffer(1)]],
                      device const Jacobian *jacobians [[buffer(16)]],
+                     device float *coefficients [[buffer(17)]], device float2 *history [[buffer(18)]],
                      device const uint2 *refs [[buffer(4)]],
                      device const Gradient *gradient [[buffer(5)]], device Moments *moments [[buffer(6)]],
                      device const float2 *partial [[buffer(12)]], device float4 *evidence [[buffer(13)]],
@@ -99,7 +100,39 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         scale[i]=dot(force,axis);
         turn+=cross(axis,force);
     }
-    float4 grad[4]={float4(u*a.x+v*a.y,b.z),float4(scale,0),float4(turn,0),float4(color,0)};
+    float3 center=u*a.x+v*a.y;
+    if (BSPLAT_DEGREE && s.bands) {
+        color=select(color,float3(0),q.colorC.xyz<0.0f);
+        float3 ray=g.centerLogit.xyz-float3(s.lens[0],s.lens[1],s.lens[2]);
+        float r=length(ray);
+        float3 d=ray/r, force=0;
+        float4 values[15];
+        basisSH(d,values);
+        uint offset=id*(channels+BSPLAT_DEGREE);
+        for (uint l=1;l<=s.bands;l++) {
+            uint k=offset+channels+l-1;
+            float2 clock=float2(0.9f,0.999f)*history[k]+float2(0.1f,0.001f);
+            history[k]=clock;
+            for (uint c=0;c<3;c++) {
+                for (uint j=l*l-1;j<l*(l+2);j++) {
+                    uint term=c*terms+j, slot=id*channels+term;
+                    float value=coefficients[slot];
+                    force+=values[j].yzw*(color[c]*value);
+                    float grad=color[c]*values[j].x;
+                    float2 m=float2(0.9f,0.999f)*history[offset+term]+float2(0.1f*grad,0.001f*grad*grad);
+                    float delta=(s.rate/clock.x)*m.x/(sqrt(m.y/clock.y)+1e-8f);
+                    if (!isfinite(delta) || !isfinite(m.y)) {
+                        atomic_fetch_or_explicit(&stats.error,16u,memory_order_relaxed);
+                        return;
+                    }
+                    coefficients[slot]=clamp(value-0.003f*delta,-2.0f,2.0f);
+                    history[offset+term]=m;
+                }
+            }
+        }
+        center+=(force-d*dot(d,force))/r;
+    }
+    float4 grad[4]={float4(center,b.z),float4(scale,0),float4(turn,0),float4(color,0)};
     Moments state=moments[id];
     float b1=0.9f*state.m[1].w+0.1f, b2=0.999f*state.v[1].w+0.001f;
     float4 step[4];

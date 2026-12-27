@@ -3,6 +3,7 @@ namespace bsplat
 extern service Device {
     fn probe(requested: u32, policy: u32) -> i32 = "bsplat_probe"
     fn load(w: u32, h: u32, mode: u32, limit: u32, capacity: u32, model: [f32]) -> i32 = "bsplat_load"
+    fn harmonics(first: u32,upload: u32,mut rest: [f32],mut history: [f32]) -> i32 = "bsplat_sh"
     fn surfaces(rows: [f32]) -> i32 = "bsplat_surfaces"
     fn finish(count: u32) -> i32 = "bsplat_finish"
     fn model_block(first: u32, upload: u32, mut rows: [f32]) -> i32 = "bsplat_model_block"
@@ -33,26 +34,19 @@ priv fn devices() -> Devices needs { Device } {
 
 // Negotiate the optional shape constraint during probing. Older plugins
 // reject the new policy instead of silently fitting unconstrained splats.
-priv fn device_policy(o: Options) -> u32 {
+priv fn device_policy(o: Options,bands: spatial.splat.Bands = spatial.splat.dc()) -> u32 {
     let policy = match visibility(o) {
         .Nearest => 0u32,
         .Surface => 1u32,
         .Clearance { .. } => 2u32,
     }
-    if o.limit_stretch { policy | 4u32 } else { policy }
-}
-
-// The current native device ABI transports only DC. Check this before
-// allocating training data. Defer the device probe until it is needed.
-priv fn require_color_backend(o: Options, bands: spatial.splat.Bands) fails { spatial.storage.Invalid } {
-    spatial.storage.require(bands.degree() == 0 || o.backend == "auto" || o.backend == "cpu",
-        "SH degree ${bands.degree()} is unavailable on ${o.backend}. Use --backend cpu.")?
+    policy | (if o.limit_stretch { 4u32 } else { 0u32 }) | (bands.degree().to_u32() << 3)
 }
 
 priv fn choose_backend(o: Options, bands: spatial.splat.Bands) -> str needs { Device } fails { spatial.storage.Invalid } {
-    if bands.degree() > 0 || o.backend == "cpu" { return "cpu" }
+    if (bands.degree() > 0 && o.backend == "auto") || o.backend == "cpu" { return "cpu" }
     let requested = if o.backend == "metal" { 1u32 } else if o.backend == "vulkan" { 2u32 } else { 0u32 }
-    let found = Device.probe(requested,device_policy(o))
+    let found = Device.probe(requested,device_policy(o,bands))
     let backend = backend_name(found)
     spatial.storage.require(o.backend == "auto" || backend == o.backend,"${o.backend} not available")?
     move backend
@@ -89,17 +83,19 @@ priv fn upload_model(model: [f32], data: Dataset, mode: u32, steps: u64 = 0) nee
     spatial.storage.require(ok == 1,"Cannot allocate GPU scene")?
 }
 
-priv fn unpack_vertices(mut model: Vec<f32>, body: [u8]) fails { spatial.storage.Invalid } {
-    for i in 0..(body.len/spatial.splatfile.BYTES) {
-        let g = spatial.splatfile.read_vertex(body,i*spatial.splatfile.BYTES)?
+priv fn unpack_vertices(mut model: Vec<f32>, body: [u8],bands: spatial.splat.Bands = spatial.splat.dc()) fails { spatial.storage.Invalid } {
+    let bytes = spatial.splatfile.vertex_bytes(bands)
+    for i in 0..(body.len/bytes) {
+        let g = spatial.splatfile.read_vertex(body,i*bytes,bands)?
         pack_gaussian(mut model,g,g.log_scale.x)
     }
 }
 
-priv fn decode_model(data: [u8], record: str, limit: u64) -> Vec<f32> fails { spatial.storage.Invalid } {
-    let body = spatial.splatfile.checked_vertices(data,record,limit)?
-    let model = Vec.with_capacity<f32>(16*(body.len/spatial.splatfile.BYTES))
-    unpack_vertices(mut model,body)?
+priv fn decode_model(data: [u8], record: str, limit: u64,bands: spatial.splat.Bands = spatial.splat.dc())
+    -> Vec<f32> fails { spatial.storage.Invalid } {
+    let body = spatial.splatfile.checked_vertices(data,record,limit,bands)?
+    let model = Vec.with_capacity<f32>(16*(body.len/spatial.splatfile.vertex_bytes(bands)))
+    unpack_vertices(mut model,body,bands)?
     move model
 }
 
@@ -142,13 +138,13 @@ priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surf
     spatial.storage.require(Device.replace(ids,rows,changes.active.to_u32()) == 1,"Cannot apply density changes")?
 }
 
-priv fn projection(p: Photo, data: Dataset) -> Vec<f32> fails { spatial.storage.Invalid } {
+priv fn projection(p: Photo, data: Dataset,active: spatial.splat.Bands) -> Vec<f32> fails { spatial.storage.Invalid } {
     let camera = data.cameras[p.lens]
     let r = camera.sensor_from_rig.r.mul(p.pose.r)
     let t = camera.sensor_from_rig.apply(p.pose.t)
     let sx = data.width.to_f64()/camera.width.to_f64()
     let sy = data.height.to_f64()/camera.height.to_f64()
-    let params = Vec.with_capacity<f32>(31)
+    let params = Vec.with_capacity<f32>(if data.bands.degree() > 0 { 35u64 } else { 31u64 })
     for i in 0..3u64 {
         let v = r.row(i)
         for x in [v.x,v.y,v.z,t.at(i)] { params.push(x.to_f32()) }
@@ -164,15 +160,20 @@ priv fn projection(p: Photo, data: Dataset) -> Vec<f32> fails { spatial.storage.
         },
         .Equirectangular => fail spatial.storage.Invalid { message:"Expected separate lens photographs" },
     }
+    if data.bands.degree() > 0 {
+        let lens = r.transpose().apply(t).scale(-1.0)
+        params.push(active.degree().to_f32())
+        for x in [lens.x,lens.y,lens.z] { params.push(x.to_f32()) }
+    }
     for x in params { spatial.storage.require(x.is_finite(),"Invalid GPU calibration or pose")? }
     move params
 }
 
-priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: [f32])
+priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: [f32],active: spatial.splat.Bands)
     -> (u64,u64) needs { Device } fails { spatial.storage.Invalid } {
     let stats: [u32;2] = [0;2]
     let t = p.target
-    let camera = projection(p,data)?
+    let camera = projection(p,data,active)?
     let ok = if p.gain == 1.0 || t.bits == 0 {
         Device.step(camera,t.fractional,t.words,t.bits.to_u32(),
                     t.denominator.to_u32(),rate.to_f32(),ranges,mut rgb,mut stats)

@@ -21,9 +21,13 @@ inline void check(VkResult result, const char *operation) {
 #define VK_CHECK(expr) check((expr),#expr)
 
 enum Binding {
-    Model, Projections, Bins, References, Gradients, History, Transfers, Targets,
-    Render, Counts, Frame, Derivatives, Scores, Planes, Bounds, BindingCount
+    Model, Projections, Bins, References, Gradients, History, Coefficients, Targets,
+    Render, Counts, Frame, Derivatives, Scores, Planes, Bounds, BandMoments, Transfers, BufferCount
 };
+// Rasterization reads measured ranges. Optimization and density edits
+// use that same slot for SH moments. Keeping two sets preserves the
+// original 15-storage-buffer limit and camera arithmetic.
+constexpr uint32_t BindingCount=Bounds+1;
 enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, LateTiles, KernelCount };
 
 struct Buffer {
@@ -46,10 +50,11 @@ class Compute {
     VkFence fence{};
     VkDescriptorPool descriptors{};
     VkDescriptorSetLayout layout{};
-    VkDescriptorSet set{};
+    VkDescriptorSet sets[2]{};
+    VkDescriptorSet bound{};
     VkPipelineLayout pipelineLayout{};
     VkPipeline pipelines[KernelCount]{};
-    Buffer buffers[BindingCount]{};
+    Buffer buffers[BufferCount]{};
     VkDeviceSize peakBytes{};
     VkQueryPool queries{};
     double elapsed[KernelCount]{};
@@ -150,7 +155,8 @@ class Compute {
         // Keep the extra ray moments out of the ordinary tile kernel.
         const VkSpecializationMapEntry entry{0,0,sizeof(phase)};
         const VkSpecializationInfo mode{1,&entry,sizeof(phase),&phase};
-        if (index==Tiles || index==LateTiles) pipe.stage.pSpecializationInfo=&mode;
+        if (index==Tiles || index==LateTiles || index==Project || index==Optimize || index==Edit)
+            pipe.stage.pSpecializationInfo=&mode;
         pipe.layout=pipelineLayout;
         VkResult result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&pipe,nullptr,&pipelines[index]);
         vkDestroyShaderModule(device,module,nullptr);
@@ -192,7 +198,7 @@ public:
         if (instance) vkDestroyInstance(instance,nullptr);
     }
 
-    void init(bool clearance) {
+    void init(bool clearance, uint32_t degree) {
         select();
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex=family;
@@ -210,9 +216,9 @@ public:
         li.bindingCount=BindingCount;
         li.pBindings=slots;
         VK_CHECK(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
-        VkDescriptorPoolSize count{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,BindingCount};
+        VkDescriptorPoolSize count{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2*BindingCount};
         VkDescriptorPoolCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        di.maxSets=1;
+        di.maxSets=2;
         di.poolSizeCount=1;
         di.pPoolSizes=&count;
         VK_CHECK(vkCreateDescriptorPool(device,&di,nullptr,&descriptors));
@@ -220,20 +226,21 @@ public:
         si.descriptorPool=descriptors;
         si.descriptorSetCount=1;
         si.pSetLayouts=&layout;
-        VK_CHECK(vkAllocateDescriptorSets(device,&si,&set));
+        for (auto &set:sets) VK_CHECK(vkAllocateDescriptorSets(device,&si,&set));
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount=1;
         pl.pSetLayouts=&layout;
         VK_CHECK(vkCreatePipelineLayout(device,&pl,nullptr,&pipelineLayout));
-        pipeline(Project,projectCode);
+        pipeline(Project,projectCode,degree);
         pipeline(Scan,scanCode);
         pipeline(Scatter,scatterCode);
         pipeline(Order,orderCode);
         // Only late clearance steps need both prefix sums for layer separation.
-        pipeline(Tiles,tilesCode,clearance ? 1u : 0u);
-        if (clearance) pipeline(LateTiles,tilesCode,2);
-        pipeline(Optimize,optimizeCode);
-        pipeline(Edit,editCode);
+        const uint32_t color=degree ? 4u : 0u;
+        pipeline(Tiles,tilesCode,color | (clearance ? 1u : 0u));
+        if (clearance) pipeline(LateTiles,tilesCode,color | 2u);
+        pipeline(Optimize,optimizeCode,degree);
+        pipeline(Edit,editCode,degree);
         const char *profile=std::getenv("BSPLAT_VULKAN_PROFILE");
         if (profile && !std::strcmp(profile,"1") && timestampBits) {
             VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -280,12 +287,15 @@ public:
         if (index==Transfers) VK_CHECK(vkMapMemory(device,b.memory,0,VK_WHOLE_SIZE,0,&b.mapping));
         VkDescriptorBufferInfo info{b.handle,0,bytes};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet=set;
-        write.dstBinding=index;
+        write.dstBinding=index==BandMoments ? Bounds : index;
         write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         write.descriptorCount=1;
         write.pBufferInfo=&info;
-        vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        for (uint32_t i=0;i<2;i++) {
+            if (index==Transfers || (index==Bounds && i==1) || (index==BandMoments && i==0)) continue;
+            write.dstSet=sets[i];
+            vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        }
         VkDeviceSize total=0;
         for (const auto &buffer:buffers) total+=buffer.bytes;
         peakBytes=std::max(peakBytes,total);
@@ -309,7 +319,7 @@ public:
         VK_CHECK(vkBeginCommandBuffer(cmd,&info));
         dispatchCount=0;
         if (queries) vkCmdResetQueryPool(cmd,queries,0,2*KernelCount);
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,&set,0,nullptr);
+        bound=VK_NULL_HANDLE;
         barrier();
     }
 
@@ -324,6 +334,11 @@ public:
 
     void dispatch(Kernel k, uint32_t groups) {
         barrier();
+        VkDescriptorSet set=sets[k==Optimize || k==Edit ? 1 : 0];
+        if (bound!=set) {
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,&set,0,nullptr);
+            bound=set;
+        }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[k]);
         if (queries) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount);
         vkCmdDispatch(cmd,groups,1,1);

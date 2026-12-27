@@ -24,10 +24,12 @@ typedef struct {
 } BSplatDevice;
 
 // The low two bits select nearest (0), surface (1) or clearance (2).
-// Bit 2 limits stretch. Fail closed at probe time on any other bits.
+// Bit 2 limits stretch. Bits 3 and 4 select the stored SH degree. Fail closed at probe time on any other bits.
 #define BSPLAT_LIMIT_STRETCH 4u
+#define BSPLAT_DEGREE 24u
+#define BSPLAT_MODEL_BLOCK 4096u
 static inline int bsplat_valid_policy(uint32_t policy) {
-    return (policy & ~BSPLAT_LIMIT_STRETCH) <= 2u;
+    return (policy & ~(BSPLAT_LIMIT_STRETCH | BSPLAT_DEGREE)) <= 2u;
 }
 // Optional checkpoint extension. Lengths count floats. A read never
 // clears density votes or ends training. Restoration writes contiguous
@@ -39,6 +41,11 @@ static inline int bsplat_state_shape(uint32_t first, uint32_t active, uint32_t r
     return restore<=1 && active && active<=cap && first<active && (restore ? active>=live : active==live) &&
            n && n%16==0 && n/16<=active-first && nm==2*n && (!nv || (collect && nv==n/4));
 }
+
+// Optional SH extension. Model blocks carry just the channel-major PLY
+// coefficients. Training blocks additionally contain interleaved Adam
+// moments per coefficient and two accumulated weights per band.
+typedef int (*BSplatSH)(uint32_t, uint32_t, float *, size_t, float *, size_t);
 
 typedef const BSplatDevice *(*BSplatInit)(uint32_t);
 #endif
