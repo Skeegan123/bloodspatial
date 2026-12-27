@@ -1,0 +1,190 @@
+#version 450
+#include "view.glsl"
+#include "../depth.h"
+BST_DEPTH_KEY(vec3,precise)
+#include "../support.h"
+BST_SUPPORT(vec3,vec4)
+#include "../../../splat/native/harmonics.h"
+
+layout(local_size_x=256) in;
+struct Row { vec4 center, x, y, z; };
+layout(std430,binding=0) readonly buffer Model { vec4 rows[]; };
+layout(std430,binding=1) readonly buffer Harmonics { float sh[]; };
+layout(constant_id=0) const uint degree=0;
+const uint terms=degree*(degree+2);
+shared uint work;
+
+void basis(vec3 d,out vec4 p[15]) { BSPLAT_SH_BASIS(vec4) }
+
+vec3 shade(uint i, vec3 ray, vec3 rgb) {
+    if (degree==0) return rgb;
+    vec4 p[15];
+    basis(normalize(ray),p);
+    for (uint c=0;c<3;c++)
+        for (uint j=0;j<terms;j++)
+            rgb[c]+=p[j].x*sh[(3*i+c)*terms+j];
+    return max(rgb,vec3(0));
+}
+
+float energy(vec2 d,vec2 ab,float c) {
+    float e=d.y-ab.y*d.x;
+    return ab.x<0 ? -ab.x*d.x*d.x+c*e*e :
+           dot(vec2(ab.x*d.x+ab.y*d.y,ab.y*d.x+c*d.y),d);
+}
+
+uint project(uint i,inout uint index) {
+    uint stride=uint(view.low.w),base=i*stride;
+    vec4 center=rows[base];
+    vec3 eye=vec3(view.right.w,view.down.w,view.forward.w);
+    vec3 low=stride==5 ? rows[base+4].xyz : vec3(0);
+    precise vec3 ray=(center.xyz-eye)+(low-view.low.xyz);
+    // Squared distance is invariant under camera rotation. Compute it
+    // before the rotation to preserve ties as the viewer turns.
+    float distance2=dot(ray,ray);
+    if (distance2<dot(eye,eye)*1e-18) { atomicOr(s.error,4); return culled; }
+    vec3 p=ray*mat3(view.right.xyz,view.down.xyz,view.forward.xyz)+view.residual.xyz;
+    // A rounded extrinsic can have a nonzero R*eye+t. The CPU sorts
+    // that geometry in camera space. Rigid views keep rotation-stable ties.
+    if (view.residual.w!=0 || dot(view.residual.xyz,view.residual.xyz)>1e-20) distance2=dot(p,p);
+    if (isinf(distance2) || isnan(distance2)) { atomicOr(s.error,4); return culled; }
+    // With a large origin and a rounded pose the residual may be as
+    // large as the eye-relative point. Compensating that key needs f64.
+    if (dot(view.residual.xyz,view.residual.xyz)>0.0001f*distance2) {
+        atomicOr(s.error,4);
+        return culled;
+    }
+    if (!(distance2>1e-24 && p.z>=sqrt(distance2)*2.67948966e-8) || center.w==0) return culled;
+    vec2 size=vec2(view.size), offset=p.xy/p.z;
+    vec2 uv=size*0.5+view.focal*offset;
+    Row g=Row(center,rows[base+1],rows[base+2],rows[base+3]);
+    mat3 axes=mat3(g.x.xyz,g.y.xyz,g.z.xyz);
+    bool outside=any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,size));
+    // At the viewport boundary, rounding the center can switch on the
+    // depth-support test for an entire visible layer. Resolve ties on CPU.
+    float epsilon=4e-6*max(max(size.x,size.y),view.focal);
+    bool edge=all(greaterThanEqual(uv,vec2(-epsilon))) &&
+              all(lessThanEqual(uv,size+epsilon)) &&
+              any(lessThanEqual(min(uv,size-uv),vec2(epsilon)));
+    bool uncertain=false;
+    vec3 axisZ=view.forward.xyz*axes;
+    if (outside || edge) {
+        // Include the size of the original axes when the dot product
+        // cancels, along with split eye and model rounding at large origins.
+        float axis2=dot(g.x.xyz,g.x.xyz)+dot(g.y.xyz,g.y.xyz)+dot(g.z.xyz,g.z.xyz);
+        float positionError=1e-6f*(length(ray)+length(view.residual.xyz))+
+                            2e-7f*(length(low)+length(view.low.xyz))+2e-15f*length(eye);
+        float error=positionError+3e-6f*sqrt(axis2);
+        // The reference sphere test can admit a slightly long forward row.
+        if (view.residual.w!=0) error+=7e-6f*p.z;
+        float sigma=length(axisZ);
+        float gap=3*sigma-p.z;
+        if (!edge && gap>error) return culled;
+        uncertain=gap>=-error;
+        if (sigma>=0.12f*p.z) {
+            // At full correction, a separating side of the padded image
+            // cone excludes the whole ellipsoid, even at grazing depth.
+            vec2 r=(0.5f*size+1.14316767f)/view.focal;
+            vec2 beyond=abs(p.xy)-p.z*r;
+            if (beyond.x>3*length((sign(p.x)*view.right.xyz-r.x*view.forward.xyz)*axes)+4*error*(1+r.x) ||
+                beyond.y>3*length((sign(p.y)*view.down.xyz-r.y*view.forward.xyz)*axes)+4*error*(1+r.y)) return culled;
+        }
+        // The reference tests the unrounded center at the half-pixel
+        // resolution limit. Never flip a whole layer on a rounded tie.
+        float extent=max(abs(uv.x),abs(uv.y));
+        if (abs(extent-8388608.0f)*p.z <= 4*p.z+(view.focal+8421376.0f)*positionError) {
+            atomicOr(s.error,4);
+            return culled;
+        }
+        if (extent>=8388608.0f) return culled;
+    }
+    float k=view.focal/p.z;
+    vec3 x=(k*(view.right.xyz-offset.x*view.forward.xyz))*axes;
+    vec3 y=(k*(view.down.xyz-offset.y*view.forward.xyz))*axes;
+    vec2 variance=vec2(dot(x,x),dot(y,y))+0.3;
+    float xy=dot(x,y);
+    // Expand the Gram determinant so a very thin ellipse keeps the
+    // 0.3 pixel variance. Complete the square in the eccentric case.
+    vec3 normal=cross(x,y);
+    float det=dot(normal,normal)+0.3*(dot(x,x)+dot(y,y))+0.09;
+    bool factored=det<0.001*variance.x*variance.y;
+    if (!(det>0) || isinf(det) || (factored && variance.x>8.50705917e37)) {
+        atomicOr(s.error,4);
+        return culled;
+    }
+    vec2 ab=factored ? vec2(-1/variance.x,xy/variance.x) : vec2(variance.y,-xy)/det;
+    float c=variance.x/det;
+    if (outside) {
+        // The packed inverse can move a distant tangent by whole pixels.
+        float inverseDet=factored ? -ab.x*c : ab.x*c-ab.y*ab.y;
+        float a=factored ? c*ab.y*ab.y-ab.x : ab.x;
+        if (inverseDet>0) {
+            variance=vec2(c,a)/inverseDet;
+            xy=(factored ? c*ab.y : -ab.y)/inverseDet;
+        }
+    }
+    if (uncertain) {
+        // Check both facing sides of the pixel-center rectangle before
+        // sending a whole frame to the CPU for a grazing projection.
+        vec2 lo=0.5-uv, hi=size-0.5-uv;
+        vec2 side=clamp(vec2(0),lo,hi);
+        vec2 other=clamp(side*xy/variance,lo.yx,hi.yx);
+        if (energy(vec2(side.x,other.x),ab,c)>9.01 &&
+            energy(vec2(other.y,side.y),ab,c)>9.01) return culled;
+        atomicOr(s.error,4);
+        return culled;
+    }
+    // Round the quad outwards. Leave the three-sigma decision to the
+    // fragment at the actual pixel center, including either tangent.
+    vec2 radius=3*sqrt(variance);
+    vec2 lo=floor(max(uv-radius,vec2(0))), hi=ceil(min(uv+radius,size));
+    if (any(lessThanEqual(hi,lo))) return culled;
+    uvec2 cells=(uvec2(hi-lo)+3)/4;
+    atomicAdd(work,cells.x*cells.y);
+    vec3 rgb=shade(i,ray,vec3(g.x.w,g.y.w,g.z.w));
+    if (any(isinf(rgb)) || any(isnan(rgb))) { atomicOr(s.error,1); return culled; }
+    // Store exactly the rectangle charged to the work budget. The host
+    // limits either dimension to 65535 including the exclusive edge.
+    uvec2 bounds=uvec2(lo)|(uvec2(hi)<<16);
+    vec4 support=raySupport(x,y,axisZ/p.z,normal,det);
+    if (any(isnan(support)) || any(isinf(support))) { atomicOr(s.error,4); return culled; }
+    sprites[i]=Sprite(vec4(uv,ab),vec4(rgb,c),bounds,center.w,support);
+    // The low parts are rounded independently. Their error can move
+    // adjacent depth keys into a tie at a distant world origin.
+    if (dot(abs(ray),abs(low)+abs(view.low.xyz))>0.125f*distance2) {
+        atomicOr(s.error,4);
+        return culled;
+    }
+    // |R*ray+c|^2 = |ray|^2 + ray'(R'R-I)*ray + c'(2*p-c).
+    float extra=dot(view.residual.xyz,2*p-view.residual.xyz);
+    // Even sub-threshold metric terms can decide an adjacent depth tie.
+    extra+=dot(ray*ray,view.metric.xyz)+dot(ray*ray.yzx,vec3(view.metric.w,view.crossTerms));
+    vec3 k2=depthKey(center.xyz,eye,low,view.low.xyz,view.residual.xyz,view.residual.w,extra);
+    uint key=floatBitsToUint(k2.x);
+    // The two bin boundaries have different spacing at powers of two.
+    float midpoint=min(0.5f*(k2.x-uintBitsToFloat(key-1))+k2.y,
+                   0.5f*(uintBitsToFloat(key+1)-k2.x)-k2.y);
+    if (view.count>1 && !(k2.z<k2.x*5.9e-8f)) {
+        atomicOr(s.error,4);
+        return culled;
+    }
+    if (midpoint<=k2.z) index|=0x80000000u;
+    return key;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (gl_LocalInvocationIndex==0) work=0;
+    barrier();
+    if (i<view.count) {
+        uint index=i;
+        uint key=project(i,index);
+        keys[i]=uvec2(key,index);
+    }
+    barrier();
+    // Bound fragment work before issuing a draw. The host pixel limit
+    // bounds a group's sum. Latch the first crossing even on later wrap.
+    if (gl_LocalInvocationIndex==0 && work>0) {
+        uint old=atomicAdd(s.work,work);
+        if (old>view.budget || work>view.budget-old) atomicOr(s.error,2);
+    }
+}
