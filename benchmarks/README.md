@@ -357,7 +357,10 @@ to the renderer. The maximum center error must stay below 0.1% of path
 span and the maximum rotation error below 0.1° in each group.
 
 `--failures` uses separate copies for a wrong interval, a wrong interval
-with genuine endpoints and a worker killed during a landmark write.
+with genuine endpoints, a failed section join and a worker killed during
+a landmark write. The join fixture replays both fitted section reports
+with the second section's overlapping poses reversed. Both sections
+register locally, but the shared interval must fail even after both retries.
 Each case checks that the manifest stays unchanged, scratch is clean and
 the prior revision still verifies. Another copy checks that masks on
 an inserted camera appear in the plan before acceptance and that a

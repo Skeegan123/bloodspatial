@@ -212,8 +212,10 @@ After a mask edit, repeat `bin/bsfm spatial solve runs/new-walk/project --thread
 For more than 256 positions, run `bin/bsfm spatial solve "$scene" --threads 8 --plan`.
 The `connection` field shows the weakest local cut saved by the nearest
 solved revision on this branch (`changes.prior`). It is null without a
-saved minimum or if accepted cameras were removed. To inspect another
-connection, add `--cut N`. This reads the accepted tracks and counts
+saved minimum. Removing or reordering an accepted exposure, or changing
+its clock or pixels on restoration, also leaves `connection` null and
+prevents selecting a cut. To inspect another connection, add `--cut N`.
+This reads the accepted tracks and counts
 three-view tracks crossing the cut in steps of at most 12 slots.
 Only planning accepts `--cut`.
 

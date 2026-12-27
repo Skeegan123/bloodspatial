@@ -191,6 +191,65 @@ def repeated_room(scene, out, binary, settings, original, *, mixed):
         return row
 
 
+def failed_join(out, binary, settings, original):
+    """Replay the fitted sections with contradictory camera order in their shared interval."""
+    with TemporaryDirectory(dir=out) as d:
+        tmp = Path(d)
+        project = tmp/"project"
+        shutil.copytree(out/"project", project, ignore=shutil.ignore_patterns("cache"))
+        manifest = digest(project/"project.json")
+        with Project(project) as p:
+            left, right = p.archive(4).header["walk"]["sections"]
+            requests = p.revision(4)["walk_plan"]["requests"]
+            files = [str(out/"project"/"cache"/(requests[s["section_key"]]["hash"]+".sec")) for s in (left, right)]
+        overlap = dict(start=right["start"], count=left["start"]+left["count"]-right["start"])
+        # Keep the actual local reports and landmark streams. Force the same
+        # conflict on both wider retries, before fusion or insertion checks.
+        wrapper = tmp/"conflicting-worker"
+        wrapper.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+dest = Path(sys.argv[4])
+if sys.argv[1] != "rig" or not dest.resolve().is_relative_to(Path({str(project/'scratch')!r})):
+    sys.exit(1)
+section = int(dest.name.split("-")[1])
+data = Path({files!r}[section]).read_bytes()
+end = data.index(b',"points":[')
+report = json.loads(data[:end]+b'}}')
+report.update(cache_enabled=False, pair_window=int(sys.argv[sys.argv.index("--window")+1]))
+if section == 1:
+    shared = report["views"][:{overlap["count"]}]
+    for view, (r, t) in zip(shared, [(v["r"], v["t"]) for v in reversed(shared)], strict=True):
+        view.update(r=r, t=t)
+dest.mkdir()
+with (dest/"run.json").open("xb") as f:
+    f.write(json.dumps(report, separators=(",", ":")).encode()[:-1])
+    f.write(memoryview(data)[end:])
+""")
+        wrapper.chmod(0o700)
+        row = run_stage(binary, tmp, "join", "solve", "--revision", "3", *settings, "--fresh", "--binary", wrapper)
+        evidence = json.loads((tmp/"join.json").read_bytes())
+        require(row["exit_code"] == 2 and evidence["status"] == "rejected"
+                and evidence["reason"] == "Inconsistent section overlap after retries"
+                and evidence["failed_overlap"] == overlap and not evidence.get("failed_fusion")
+                and not evidence.get("insertion_support"), "Wrong overlap rejection")
+        sections, retries = evidence["sections"], evidence["retries"]
+        starts = sorted(s["start"] for s in retries)
+        require(len(sections) == 2 and all(s["accepted"] for s in sections)
+                and starts == [left["start"], right["start"]]
+                and all(s["registered"] == s["count"] for s in sections+retries)
+                and all(s["wide"] and not s["accepted"] and s["reason"] == "Replacement failed its neighbors"
+                        for s in retries), "Expected two local fits and two failed replacements")
+        require(digest(project/"project.json") == manifest and not list((project/"scratch").iterdir()),
+                "Failed join changed history or left scratch behind")
+        with Project(project) as p:
+            require(snapshot(p, 1)[1] == original, "Lost the accepted solution after a failed join")
+        measure(binary, tmp, "verify-join", "verify")
+        print("Rejection", evidence["reason"], overlap, flush=True)
+        row.update(failed_overlap=overlap, retry_starts=starts)
+        return row
+
+
 def interrupted(out, binary, settings, original):
     """Interrupt a disposable worker between opening a new shard and finishing it."""
     project = out/"project"
@@ -306,6 +365,7 @@ def replay(scene, out, binary, threads, failures):
                 "Replaced an accepted revision or solved different inputs")
         incremental, fresh = snapshot(p, 4), snapshot(p, 5)
     if failures:
+        stages["join"] = failed_join(out, binary, settings, first[1])
         stages["remasked"] = edit_after_repair(out, binary, settings)
     slots = np.arange(COUNT)*room.STEP
     truth = dict(zip(map(int, slots), zip(*room.path("loop", COUNT)), strict=True))
@@ -345,7 +405,7 @@ if __name__ == "__main__":
     parser.add_argument("--scene", type=Path, help="Reuse an existing generated, clocked 269-position room")
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--threads", type=int, default=min(os.cpu_count() or 1, 8))
-    parser.add_argument("--failures", action="store_true", help="Test the wrong room and a partial worker write")
+    parser.add_argument("--failures", action="store_true", help="Test wrong rooms, a failed join and a partial worker write")
     args = parser.parse_args()
     require(0 < args.threads <= min(64, os.cpu_count() or 1), "Invalid thread count")
     os.environ.update(BLOOD_THREADS=str(args.threads), OPENBLAS_NUM_THREADS="1")

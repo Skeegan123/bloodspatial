@@ -208,11 +208,11 @@ priv fn count_bridge_tracks(mut bridges: OmissionBridges, point: Landmark) {
 // An interrupted walk can have an omit revision but no solved ancestor.
 // Check the selected parent chain even for a retry that now fits one rig.
 // Old Python revisions may record only the absolute frame and a reason.
-priv fn omission_bridges(p: Project, s: Snapshot, header: str) -> OmissionBridges
+priv fn omitted_frames(p: Project, start: u64, ancestor: u64) -> Set<u64>
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let omitted = Set.new<u64>()
-    let id = s.rev.id
-    while id > 0 {
+    let id = start
+    while id != ancestor {
         let (text,rev) = revision(p,id)?
         if rev.kind == "omit" {
             let rows = std.json.Cursor.new(text).field("omitted")?
@@ -221,6 +221,12 @@ priv fn omission_bridges(p: Project, s: Snapshot, header: str) -> OmissionBridge
         let .Some(parent) = rev.parent else { fail Invalid { message:"Missing omission ancestry" } }
         id = parent
     }
+    move omitted
+}
+
+priv fn omission_bridges(p: Project, s: Snapshot, header: str) -> OmissionBridges
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let omitted = omitted_frames(p,s.rev.id,0)?
     if omitted.is_empty() { return OmissionBridges {} }
 
     // Insertions can move either neighbor or restore the omitted exposure.
@@ -322,7 +328,8 @@ pub fn walk_insertions(job: WalkJob) -> Vec<u64> needs { std.sys.Fs }
             if data.opt_field("checked_insertions")? is .Some(rows) { checked = rows.decode<Vec<u64>>()? }
         }
         if inserted || !checked.is_empty() {
-            for slot in diff_capture(job,rev,false,checked)?.inserted { let _ = slots.insert(slot) }
+            let (edits,_) = diff_capture(job,rev,false,checked)?
+            for slot in edits.inserted { let _ = slots.insert(slot) }
         }
         if accepted { break }
         let .Some(parent) = rev.parent else { break }
@@ -338,40 +345,74 @@ pub fn walk_insertions(job: WalkJob) -> Vec<u64> needs { std.sys.Fs }
 /// there is none. Slots refer to the edited capture and start at zero.
 pub fn walk_changes(job: WalkJob) -> WalkChanges needs { std.sys.Fs }
     fails { std.sys.IoError, std.json.Bad, Invalid } {
-    if prior_solution(job)? is .Some((_,rev)) { return diff_capture(job,rev,true,[])? }
-    let changes = diff_capture(job,initial_import(job)?,true,[])?
-    changes.prior = .None
+    let (changes,_) = walk_preview(job)?
     move changes
 }
 
-priv fn diff_capture(job: WalkJob, rev: Revision, include_masks: bool, checked: [u64]) -> WalkChanges needs { std.sys.Fs }
+/// Map accepted slots to current slots only when every paired measurement
+/// survives in order. A restoration is an edit even if its measurements agree.
+pub fn walk_preview(job: WalkJob) -> (WalkChanges,Vec<u64>) needs { std.sys.Fs }
     fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if prior_solution(job)? is .Some((_,rev)) { return diff_capture(job,rev,true,[])? }
+    let (changes,_) = diff_capture(job,initial_import(job)?,true,[])?
+    changes.prior = .None
+    (move changes,[])
+}
+
+priv fn compared_capture(text: str) -> SavedCapture fails { std.json.Bad, Invalid } {
+    let cap = std.json.decode<SavedCapture>(text)?
+    validate_rig(cap.spec)?
+    validate_lenses(cap.spec,cap.lenses)?
+    move cap
+}
+
+priv fn diff_capture(job: WalkJob, rev: Revision, preview: bool, checked: [u64]) -> (WalkChanges,Vec<u64>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let result = WalkChanges { prior:.Some(rev.id) }
-    if rev.id == job.id && checked.is_empty() { return move result }
-    let old = capture_ids(record(job.root,rev.capture)?)?
-    let current = capture_ids(job.capture)?
+    let current = compared_capture(job.capture)?
+    if rev.id == job.id && checked.is_empty() {
+        return (move result,[i for i in 0..current.lenses.len()])
+    }
+    let old = compared_capture(record(job.root,rev.capture)?)?
     let prior = Set.new<u64>()
     for k in checked {
-        require(k < old.len(),"Invalid prior insertion slot")?
+        require(k < old.lenses.len(),"Invalid prior insertion slot")?
         let _ = prior.insert(k)
     }
-    let before = if include_masks { std.json.decode<Map<str,str>>(record(job.root,rev.constraints)?)? }
+    let omitted = if preview { omitted_frames(open_project(job.root)?,job.id,rev.id)? } else { Set.new<u64>() }
+    let before = if preview { std.json.decode<Map<str,str>>(record(job.root,rev.constraints)?)? }
                  else { Map.new<str,str>() }
-    let after = if include_masks { std.json.decode<Map<str,str>>(job.constraints)? } else { Map.new<str,str>() }
+    let after = if preview { std.json.decode<Map<str,str>>(job.constraints)? } else { Map.new<str,str>() }
     let inherited = Map.new<str,u64>()
-    for k in 0..old.len() { inherited.insert(old[k][0].clone(),k) }
-    for i in 0..current.len() {
-        if inherited.lookup(current[i][0]) is .Some(k) {
-            require(old[k] == current[i],"Changed inherited lens order")?
-            if prior.contains(k) { result.inserted.push(i) }
+    for k in 0..old.lenses.len() { inherited.insert(old.lenses[k][0].id.clone(),k) }
+    let slots: Vec<u64> = []
+    let matches = true
+    for i in 0..current.lenses.len() {
+        let row = current.lenses[i]
+        if inherited.lookup(row[0].id) is .Some(k) {
+            let original = old.lenses[k]
+            require(original.len() == row.len(),"Changed inherited lens count")?
+            for j in 0..row.len() {
+                let a = original[j]
+                let b = row[j]
+                require(a.id == b.id,"Changed inherited lens order")?
+                if preview && (a.pts != b.pts || a.time_base != b.time_base || !old.hashes.contains(a.image) ||
+                               old.hashes.lookup(a.image) != current.hashes.lookup(b.image)) { matches = false }
+            }
+            if preview {
+                if k != slots.len() { matches = false }
+                slots.push(i)
+            }
+            if prior.contains(k) || (row[0].frame is .Some(frame) && omitted.contains(frame)) { result.inserted.push(i) }
         } else { result.inserted.push(i) }
-        if !include_masks { continue }
-        for lens in 0..current[i].len() {
-            let id = current[i][lens]
+        if !preview { continue }
+        for lens in 0..row.len() {
+            let id = row[lens].id
             if before.lookup(id) != after.lookup(id) { result.changed_masks.push(ChangedMask { slot:i,lens }) }
         }
     }
-    move result
+    if !matches || slots.len() != old.lenses.len() { slots.clear() }
+    (move result,move slots)
 }
 
 pub fn published_walk(job: WalkJob, text: str) -> Archive
