@@ -1,0 +1,72 @@
+namespace spatial.storage
+
+test "geometry masks bind every original name and lens and recheck even equivalent PNGs" {
+    provide { std.sys.MemFs } {
+        let rig = """
+            {"width":32,"height":32,"sensors":[{},{}],"frames":[
+            {"name":"frame-0080","images":["a","b"]},{"name":"frame-0160","images":["c","d"]}]}
+            """
+        assert pin_geometry_masks("",rig)?.is_none()
+        std.sys.Fs.create_dir("/sky")?
+        let white = mask_png(32,32,Vec.filled(1024u64,255u8))
+        for name in ["frame-0080-0","frame-0080-1","frame-0160-0","1-1"] {
+            std.sys.Fs.write_atomic("/sky/$name.png",white)?
+        }
+        let missing: Option<Option<GeometryMasks>> = try pin_geometry_masks("/sky",rig)
+        assert missing.is_none()
+        let last = "/sky/frame-0160-1.png"
+        std.sys.Fs.write_atomic(last,white)?
+        let .Some(layer) = pin_geometry_masks("/sky",rig)? else { assert false; return }
+        verify_geometry_masks(layer)?
+        assert geometry_pixels(layer,"frame-0160",1,32,32)? == Vec.filled(1024u64,255u8)
+        let wrong_size: Option<Vec<u8>> = try geometry_pixels(layer,"frame-0160",1,16,64)
+        let escape: Option<Option<GeometryMasks>> = try pin_geometry_masks("/sky",rig.replace("frame-0080","../sky/frame-0080"))
+        assert wrong_size.is_none() && escape.is_none()
+        let key = digest(white)
+        std.sys.Fs.create_dir("/masks")?
+        let masked = rig.replace("\"a\",\"b\"]","\"a\",\"b\"],\"masks\":[\"$key.png\",\"$key.png\"]")
+        std.sys.Fs.write_atomic("/masks/$key.png",white)?
+        assert pin_geometry_masks("/sky",masked,"/masks",true)?.is_some()
+        std.sys.Fs.write_atomic("/masks/$key.png",keyed_mask(255))?
+        let swapped: Option<Option<GeometryMasks>> = try pin_geometry_masks("/sky",masked,"/masks",true)
+        assert swapped.is_none()
+        // Same decoded pixels, different source bytes. A new solve may select them.
+        std.sys.Fs.write_atomic(last,keyed_mask(255))?
+        let stale: Option<Vec<u8>> = try geometry_pixels(layer,"frame-0160",1,32,32)
+        let stale_layer: Option<()> = try verify_geometry_masks(layer)
+        assert stale.is_none() && stale_layer.is_none()
+        let .Some(changed) = pin_geometry_masks("/sky",rig)? else { assert false; return }
+        assert changed.sha256 != layer.sha256
+        assert geometry_pixels(changed,"frame-0160",1,32,32)? == Vec.filled(1024u64,255u8)
+        std.sys.Fs.write_atomic(last,keyed_mask(0))?
+        let .Some(alpha) = pin_geometry_masks("/sky",rig)? else { assert false; return }
+        let transparent: Option<Vec<u8>> = try geometry_pixels(alpha,"frame-0160",1,32,32)
+        assert transparent.is_none()
+        std.sys.Fs.remove(last)?
+        let removed: Option<()> = try verify_geometry_masks(alpha)
+        assert removed.is_none()
+    }
+}
+
+test "a rig retry must acknowledge exactly the requested geometry masks without saving a directory" {
+    let key = digest("masks")
+    let layer = GeometryMasks { dir:"/private/sky",sha256:key.clone(),files:Map.new() }
+    let o = SolveOptions { binary:"",threads:1,geometry_masks:layer.dir.clone() }
+    let header = """
+        {"registered":16,"suspect_scale":false,"pair_window":5,"cache_enabled":true,"backend":"cpu",
+         "seed":3571,"features_reused":0,"pairs_reused":0,"lens_features_reused":0,
+         "lens_pairs_reused":0,"cache_write_failures":0,"pairs":[]}
+        """
+    let a = Archive { key:"",version:1,positions:16,lenses:2,header:header.clone(),summary:"",ground:"",crossing:"",chunks:[],count:1 }
+    let missing: Option<str> = try solve_lineage(a,o,"",true,false,.None,.Some(layer.clone()))
+    assert missing.is_none()
+    a.header = "{\"geometry_masks_sha256\":\"$key\",${header[1..header.len()]}"
+    let text = solve_lineage(a,o,"",true,true,.None,.Some(layer.clone()))?
+    let settings = std.json.Cursor.new(text).field("settings")?
+    assert settings.field("geometry_masks_sha256")?.as_str()? == key
+    assert settings.field("roll_retry")?.as_bool()? && !text.contains(layer.dir)
+    let unexpected: Option<str> = try solve_lineage(a,SolveOptions {binary:"",threads:1},"",true,false,.None)
+    layer.sha256 = digest("changed")
+    let wrong: Option<str> = try solve_lineage(a,o,"",true,true,.None,.Some(layer))
+    assert unexpected.is_none() && wrong.is_none()
+}
