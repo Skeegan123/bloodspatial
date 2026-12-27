@@ -1,0 +1,88 @@
+namespace bsfm
+
+test "live tracking coalesces snapshots throughout a long walk and reserves the tail for flush" {
+    let out = TrackingPreview { total:40000 }
+    assert !tracking_preview_due(out,1,0,0)
+    assert tracking_preview_due(out,TEMPORAL_WINDOW,0,0)
+    assert tracking_preview_due(out,3,1,0)
+    out.published = 3
+    assert !tracking_preview_due(out,4,2,500000000)
+    assert !tracking_preview_due(out,200,198,499999999)
+    assert tracking_preview_due(out,200,198,500000000)
+    let writes = 0u64
+    for n in 4..out.total {
+        let now = n*10000000
+        if tracking_preview_due(out,n,n-2,now) {
+            out.published = n
+            out.last_ns = now
+            writes += 1
+        }
+    }
+    assert writes <= 512 && out.published > 39900
+    assert !tracking_preview_due(out,out.total,out.total-2,out.last_ns+1000000000)
+}
+
+test "live tracking preserves absolute frames, missing poses and the independent selection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let plan = Selection { source:spatial.storage.digest("recording"),binary_sha256:spatial.storage.digest("binary"),
+            calibration_sha256:spatial.storage.digest("rig"),selected:[30,31],poses:1,views:[Preview { frame:30 },
+            Preview { frame:31,state:"bootstrap",submap:.Some(30),span:.Some(31),key:true,
+                      r:rows(spatial.geometry.identity()),t:[-1.0,0.5,0.0],inliers:80 }] }
+        let out = TrackingPreview {}
+        update_tracking_preview(mut out,plan)
+        assert std.sys.Fs.list("/")?.is_empty()
+        std.sys.write_text("/recording","original")?
+        out = TrackingPreview { path:"/tracking-preview.json",total:TRACKING_PREVIEW_ROWS+2,
+                                source:"/recording",original:.Some(std.sys.Fs.stat("/recording")?) }
+        update_tracking_preview(mut out,plan)
+        let first = std.sys.Fs.read_text(out.path)?
+        let header = std.json.Cursor.new(first)
+        assert header.field("version")?.as_u64()? == 2 && header.field("status")?.as_str()? == "tracking"
+        assert header.field("tracking")?.as_str()? == "Tracking" && header.field("selected")?.decode<Vec<u64>>()?.is_empty()
+        assert header.field("source")?.as_str()? == plan.source && header.field("binary_sha256")?.as_str()? == plan.binary_sha256
+        assert header.field("calibration_sha256")?.as_str()? == plan.calibration_sha256
+        let v = header.field("views")?.index(1)?
+        assert v.field("key")?.as_bool()? && v.field("inliers")?.as_u64()? == 80 && v.field("frame")?.as_u64()? == 31
+        assert v.field("submap")?.as_u64()? == 30 && v.field("span")?.as_u64()? == 31
+        assert v.field("r")?.decode<Vec<f64>>()? == plan.views[1].r && v.field("t")?.decode<Vec<f64>>()? == plan.views[1].t
+        assert v.get_field("lenses")?.is_none() && v.get_field("checks")?.is_none()
+        for i in 2..out.total {
+            plan.views.push(Preview { frame:30+i,state:"lost",mapping:false,decision:"tracking only" })
+        }
+        update_tracking_preview(mut out,plan)
+        assert std.sys.Fs.read_text(out.path)? == first
+        update_tracking_preview(mut out,plan,true)
+        let tail = std.json.decode<Selection>(std.sys.Fs.read_text(out.path)?)?
+        assert tail.views.len() == TRACKING_PREVIEW_ROWS && tail.views[0].frame == 32
+        let last = tail.views[tail.views.len()-1]
+        assert last.frame == 29+out.total && last.state == "lost" && !last.mapping && !last.reliable
+        assert last.r.is_empty() && last.t.is_empty() && last.submap.is_none() && last.decision == "tracking only"
+        assert plan.selected == [30,31] && plan.views.len() == out.total && std.sys.Fs.list("/")?.len() == 2
+    }
+}
+
+test "live tracking leaves the last snapshot intact when the recording changes before flush" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("/recording","original")?
+        let out = TrackingPreview { path:"/preview",total:TEMPORAL_WINDOW+1,
+                                    source:"/recording",original:.Some(std.sys.Fs.stat("/recording")?) }
+        let plan = Selection { views:[Preview { frame:i } for i in 0..TEMPORAL_WINDOW] }
+        update_tracking_preview(mut out,plan)
+        let first = std.sys.Fs.read_text("/preview")?
+        std.sys.Fs.write_atomic("/recording","replacement")?
+        plan.views.push(Preview { frame:TEMPORAL_WINDOW })
+        update_tracking_preview(mut out,plan,true)
+        assert out.path.is_empty() && out.published == TEMPORAL_WINDOW && std.sys.Fs.read_text("/preview")? == first
+    }
+}
+
+test "live tracking disables a failed optional write without disturbing the destination" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.create_dir("/blocked")?
+        std.sys.write_text("/blocked/old","preserve")?
+        let out = TrackingPreview { path:"/blocked",total:2,source:"/blocked/old",original:.Some(std.sys.Fs.stat("/blocked/old")?) }
+        update_tracking_preview(mut out,Selection { views:[Preview { frame:20 }] },true)
+        assert out.path.is_empty() && out.published == 0
+        assert std.sys.Fs.read_text("/blocked/old")? == "preserve" && std.sys.Fs.list("/")?.len() == 1
+    }
+}
