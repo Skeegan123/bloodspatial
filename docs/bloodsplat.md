@@ -87,6 +87,9 @@ the source images and masks, verifies the checkpoint and restores the
 optimizer, directional coefficients, density history and view sequence.
 The output contains a new checkpoint. The previous directory stays intact.
 You can change memory, cache and output budgets on the new machine.
+If the last training step finished but scoring or export was interrupted,
+resume from that final checkpoint without changing either training budget.
+BloodSplat repeats evaluation and export with no further optimizer updates.
 
 To refine a finished model, increase the total steps. You can also increase
 the Gaussian budget. A budget allows growth at future density rounds and
@@ -102,8 +105,9 @@ either budget starts a refinement stage. Completed steps retain their old
 loss, learning rates and split decisions. Future steps use the new horizon
 and capacity, with the original SH activation interval. The result can
 differ from a fit trained with the larger budget from step one.
-`run.json` records the restart step, training stages and full loss history.
-Timings describe the current invocation.
+`run.json` records the restart step, each stage's loss and budgets, and
+the full step history. The top-level loss describes the last stage.
+Timings cover the current invocation.
 
 Checkpoint files contain private scene data. Each active Gaussian uses
 344 bytes plus 64 for geometry, 24 for adaptive history, 16 while density

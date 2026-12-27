@@ -20,19 +20,18 @@ def checkpoint(path):
     return json.loads(data[16:16+size])
 
 
-def interrupted(command, path):
-    # Terminate after the second atomic replacement, mid density window.
+def interrupted(command, path, stop):
     with subprocess.Popen([*command, path, '--checkpoint-every', '237'],
                           stderr=subprocess.PIPE, text=True) as child:
         try:
             for line in child.stderr:
-                if line.startswith('Saved step 474 to '):
+                if line.startswith(f'Saved step {stop} to '):
                     break
             else:
-                raise AssertionError('did not reach second save')
+                raise AssertionError(f'did not reach step {stop}')
         finally:
             child.terminate()
-    assert child.returncode and len(checkpoint(path)['training']) == 474
+    assert child.returncode and len(checkpoint(path)['training']) == stop
     assert not (path / 'run.json').exists() and not (path / 'model.ply').exists()
 
 
@@ -57,16 +56,29 @@ def check(args):
                '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', '3']
     base, stop, split, end = (root / name for name in ('base', 'stopped', 'split', 'end'))
     run(*command, base)
-    interrupted(command, stop)
+    interrupted(command, stop, 474)
     before = snapshot(stop)
     resume = [args.bsplat, 'resume', project, '--from']
     source = stop / 'checkpoint.bspc'
     run(*resume, source, split, '--pause-after', '500', '--cache-mib', '0')
     assert checkpoint(split)['active'] > 1536 and not (split / 'run.json').exists()
-    run(*resume, split / 'checkpoint.bspc', end)
+    last = root / 'last'
+    interrupted([*resume, split / 'checkpoint.bspc'], last, 700)
+    run(*resume, last / 'checkpoint.bspc', end)
     compare(base, end)
-    assert report(end)['resumed_at'] == 500
+    assert report(end)['resumed_at'] == 700
+    assert checkpoint(last) == checkpoint(end)
     assert snapshot(stop) == before and snapshot(project) == original
+
+    # There are no split rounds left at 701 steps. The final stage still
+    # uses the structural loss when the capacity increases.
+    fixed, changed = root / 'fixed', root / 'changed'
+    run(args.bsplat, 'train', project, fixed, '--limit', '256', '--size', '32', '--detail',
+        '--steps', '700', '--checkpoint')
+    run(*resume, fixed / 'checkpoint.bspc', changed, '--steps', '701', '--max-splats', '512')
+    result = report(changed)
+    assert result['density'] == [] and result['loss'] == 'rgb_charbonnier_dssim'
+    assert [s['loss'] for s in result['training_stages']] == ['rgb_charbonnier', result['loss']]
 
     reject = root / 'reject'
     run(*resume, source, reject, '--steps', '699', reject='training budget')
@@ -92,7 +104,8 @@ def check(args):
     assert old['revision_sha256'] == new['revision_sha256']
     assert new['training'][:700] == old['training']
     assert 1600 < new['active'] <= 1900 and new['steps'] == 1100
-    assert new['training_stages'][-1] == dict(completed=700, horizon=1100, capacity=1900)
+    assert new['training_stages'][-1] == dict(completed=700, horizon=1100, capacity=1900,
+                                             loss='rgb_charbonnier_dssim')
     photo = photos / spec['frames'][1]['images'][0]
     initial = photo.read_bytes()
     try:
