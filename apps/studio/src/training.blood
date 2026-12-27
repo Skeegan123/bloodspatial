@@ -44,6 +44,37 @@ priv fn fit_options(current:spatial.session.Training,old:SavedFit,e:Command,edge
     move f
 }
 
+// Use registered lens images in the original camera order. A checkpoint
+// retains its exact split, even when resuming after the last training step.
+priv fn training_views(mut f:spatial.session.Training,cameras:[spatial.inspection.Camera],lenses:u64,
+                       saved:Option<Foreground>) {
+    let split=Foreground {holdout:8,offset:4,holdout_width:1}
+    if !f.resume.is_empty() {
+        let .Some(old)=saved else {return}
+        if !valid_holdout(old.holdout,old.offset,old.holdout_width) {return}
+        split=old.clone()
+    }
+    let count=0u64
+    let last=0u64
+    let held=0u64
+    for i in 0..cameras.len {
+        if !cameras[i].registered {continue}
+        if held_out(i,split.holdout,split.offset,split.holdout_width) {held+=1}
+        count+=1
+        last=i
+    }
+    if f.resume.is_empty() {
+        // On short or partial solves, reserve only the last registered rig.
+        let fallback=held==0 || count-held<2
+        f.holdout=if count<2 {0u64} else if fallback {cameras.len} else {split.holdout}
+        f.offset=if fallback {last} else {split.offset}
+        f.single_position=count==2
+        if fallback {held=std.num.min(count,1u64)}
+    }
+    f.held_views=held*lenses
+    f.train_views=(count-held)*lenses
+}
+
 priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
     let f=fit_options(a.settings.training,a.checkpoint,e,std.num.max(a.session.width,a.session.height))?
     if f.resume.is_empty() || e.value=="resume" {
@@ -51,38 +82,11 @@ priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
         let scene=a.scene[0]
         f.revision=scene.revision
         f.record_hash=scene.record_hash.clone()
-        if f.resume.is_empty() {
-            // Preserve the CLI split whenever it contains both kinds of
-            // registered views. Otherwise reserve the last registered rig.
-            let last=0u64
-            let count=0u64
-            let held=0u64
-            for i in 0..scene.cameras.len() {
-                if !scene.cameras[i].registered {continue}
-                if i%8==4 {held+=1}
-                count+=1
-                last=i
-            }
-            let fallback=held==0 || count-held<2
-            f.holdout=if count<2 {0u64} else if fallback {scene.cameras.len()} else {8u64}
-            f.offset=if fallback {last} else {4u64}
-            f.single_position=count==2
-            let n=if fallback {std.num.min(count,1u64)} else {held}
-            f.held_views=n*a.session.lenses
-            f.train_views=(count-n)*a.session.lenses
-        } else if a.checkpoint.foreground is .Some(split) {
-            if valid_holdout(split.holdout,split.offset,split.holdout_width) {
-                for i in 0..scene.cameras.len() {
-                    if !scene.cameras[i].registered {continue}
-                    if held_out(i,split.holdout,split.offset,split.holdout_width) {
-                        f.held_views+=a.session.lenses
-                    } else {f.train_views+=a.session.lenses}
-                }
-            }
-        }
+        training_views(mut f,scene.cameras,a.session.lenses,a.checkpoint.foreground)
     }
     f.trainer=a.trainer.clone()
     f.parent=if a.training_root.is_empty() {a.output.clone()} else {a.training_root.clone()}
+    if e.advanced is .Some(expanded) {a.screen.training_advanced=expanded}
     if e.value=="resume" {a.settings.backend=a.checkpoint.backend.clone()}
     else if a.settings.kind==.Train && (e.value=="train" || (!e.preset.is_empty() && !a.settings.training.resume.is_empty())) {
         a.settings.backend=a.fit_backend.clone()
@@ -98,6 +102,13 @@ priv fn allow_temp(mut f:spatial.session.Training,sw:u64,sh:u64,shown:u64) fails
         return
     }
     fail spatial.storage.Invalid {message:"The storage estimate changed. Check the new amount."}
+}
+
+// Round a displayed upper bound up, including when just over a whole GiB.
+priv fn disk_size(mib:u64) -> str {
+    if mib<1024 {return "${number(mib)} MiB"}
+    let tenths=(mib*10+1023)/1024
+    "${number(tenths/10)}.${tenths%10} GiB"
 }
 
 priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
@@ -117,56 +128,70 @@ priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
             let text=if i==0 {"Preview"} else if i==1 {"Balanced"} else {"Detail"}
             button(mut u,box(22.0+i.to_f64()*(width+5.0),y+20.0,width,31.0),text,"preset",name,chosen)
         }
-        y+=80.0
-        field(mut u,a,w,y,"pixels","Long edge · px",f.size)
-        y+=38.0
+        y+=72.0
     } else {
         heading("Continue revision $id",y,w)
-        label("Step ${number(f.saved_steps)}    ·    ${f.size} px    ·    ${a.settings.backend}",22.0,y+26.0,w-44.0,12.0,INK)
-        y+=68.0
+        label("Saved at step ${number(f.saved_steps)}",22.0,y+30.0,w-44.0,13.0,DIM)
+        y+=56.0
     }
-    field(mut u,a,w,y,"steps","Total steps",f.steps)
-    field(mut u,a,w,y+38.0,"capacity","Max splats",f.capacity)
-    y+=76.0
+    let device=match a.settings.backend {"metal"=>"Metal","vulkan"=>"Vulkan","cpu"=>"CPU",_=>"Auto (GPU preferred)"}
+    label("${number(f.steps)} steps  ·  ${number(f.capacity)} splats max",22.0,y,w-44.0,13.0,INK,1)
+    label("${f.size} px  ·  $device",22.0,y+21.0,w-44.0,13.0,DIM)
+    y+=42.0
+    let storage=spatial.session.temp_disk(f,a.session.width,a.session.height)
+    if storage is .Some(disk) {
+        let mode=if f.scratch==0 {"Disk (auto)"} else {"Disk"}
+        label("$mode  ·  up to ${disk_size(disk.mib+disk.output_mib)} total",22.0,y,w-44.0,13.0,DIM)
+        y+=21.0
+    }
     let problem:Option<str> = if pending(a) {.Some("Save or discard the mask first.")} else {spatial.session.problem(a.session,a.settings)}
     let title=if fresh {"Train revision $id"} else if f.saved_steps==f.steps {"Finish export"}
               else if f.saved_steps<f.horizon {"Resume training"} else {"Refine model"}
-    if fresh && f.single_position {
-        y=wrapped("One training position. Geometry constraints and exposure balancing are off.",y,w,GOLD)+16.0
-    }
-    let storage=spatial.session.temp_disk(f,a.session.width,a.session.height)
     if problem is .Some(issue) {y=wrapped(issue,y,w,GOLD)}
-    else {button(mut u,box(22.0,y-10.0,w-44.0,38.0),title,"start","",false,0,true);y+=53.0}
-    y=wrapped(if a.training_root.is_empty() {"Saves a new folder beside the project."} else {"Saves a new run in the selected folder."},y,w,DIM)
-    heading("Resources",y+16.0,w)
-    y+=54.0
-    field(mut u,a,w,y,"fit-memory","Memory · MiB",f.memory)
-    field(mut u,a,w,y+38.0,"scratch","Temp disk · MiB",f.scratch)
-    y+=66.0
-    if storage is .Some(disk) {
-        if !disk.fits && disk.mib<1000000000 {
-            button(mut u,box(22.0,y,w-44.0,32.0),"Allow ${number(disk.mib)} MiB","allow-temp","",false,disk.mib)
-            y+=48.0
-        } else {
-            let hint=if disk.mib==0 {"All target images fit in cache."}
-                     else {"Up to ${number(disk.mib)} MiB of temporary images."}
-            y=wrapped(hint,y,w,INK)
-        }
+    else {button(mut u,box(22.0,y-3.0,w-44.0,38.0),title,"start","",false,0,true);y+=44.0}
+    let expanded=a.screen.training_advanced
+    button(mut u,box(22.0,y,w-44.0,32.0),if expanded {"Hide advanced settings"} else {"Advanced settings"},"training-advanced")
+    y+=42.0
+    if fresh && f.single_position {
+        y=wrapped("One training position. Geometry constraints and exposure balancing are off.",y+13.0,w,GOLD)
     }
-    y=wrapped("0 uses the memory budget. Outputs need extra disk space.",y,w,DIM)+12.0
-    field(mut u,a,w,y,"interval","Save every",f.interval)
-    field(mut u,a,w,y+38.0,"threads","CPU threads",a.settings.threads)
-    y+=70.0
+    if !expanded {return y}
+    y+=15.0
+    field(mut u,a,w,y,"steps","Total steps",f.steps)
+    field(mut u,a,w,y+38.0,"capacity","Max splats",f.capacity)
+    y+=76.0
     if fresh {
-        button(mut u,box(22.0,y,w-44.0,32.0),"Backend    ${a.settings.backend}  ⌄","pop","backend")
-        y+=55.0
+        field(mut u,a,w,y,"pixels","Long edge · px",f.size)
+        button(mut u,box(22.0,y+24.0,w-44.0,32.0),"Backend    ${a.settings.backend}  ⌄","pop","backend")
+        y+=80.0
         if a.settings.backend=="auto" {
-            y=wrapped("Auto prefers a compatible GPU. Choose CPU for portable checkpoints.",y,w,DIM)+12.0
+            y=wrapped("Choose CPU for portable checkpoints.",y,w,DIM)+12.0
         }
         field(mut u,a,w,y,"degree","SH degree · 0–3",f.degree)
-        if !f.single_position {button(mut u,box(22.0,y+27.0,w-44.0,32.0),"Balance exposure","balance","",f.exposure)}
-        y+=76.0
+        y+=25.0
+        if !f.single_position {
+            button(mut u,box(22.0,y,w-44.0,32.0),"Balance exposure","balance","",f.exposure)
+            y+=41.0
+        }
+        y+=13.0
     }
+    field(mut u,a,w,y,"interval","Save every",f.interval)
+    field(mut u,a,w,y+38.0,"threads","CPU threads",a.settings.threads)
+    y+=76.0
+    field(mut u,a,w,y,"fit-memory","Memory · MiB",f.memory)
+    field(mut u,a,w,y+38.0,"scratch","Temp limit · MiB",f.scratch)
+    y+=68.0
+    if storage is .Some(disk) {
+        if !disk.fits && disk.mib<1000000000 {
+            button(mut u,box(22.0,y-6.0,w-44.0,32.0),"Allow ${number(disk.mib)} MiB","allow-temp","",false,disk.mib)
+            y+=45.0
+        }
+        metric("Temporary files",if disk.mib==0 {"None"} else {"Up to ${disk_size(disk.mib)}"},y,w)
+        metric("Output files","Up to ${disk_size(disk.output_mib)}",y+24.0,w)
+        y+=52.0
+    }
+    y=wrapped("Set 0 for automatic temp space.",y,w,DIM)
+    y=wrapped(if a.training_root.is_empty() {"Saves beside the project."} else {"Saves in the selected folder."},y,w,DIM)
     y+10.0
 }
 

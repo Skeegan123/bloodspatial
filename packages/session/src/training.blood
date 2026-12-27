@@ -7,7 +7,7 @@ pub struct Training {
     pub steps: u64 = 1500, pub capacity: u64 = 250000, pub size: u64 = 320
     pub interval: u64 = 200, pub degree: u64 = 0, pub exposure: bool = false
     pub memory: u64 = 2048, pub revision: Option<u64> = .None
-    /// Temporary target files in MiB. At zero, all targets must fit the memory budget.
+    /// Temporary target files in MiB. Zero sizes the allowance from the selected views.
     pub scratch: u64 = 0
     pub resume: str = "", pub digest: str = "", pub saved_steps: u64 = 0, pub horizon: u64 = 0, pub saved_capacity: u64 = 0
     pub parent: str = "", pub trainer: str = ""
@@ -18,25 +18,37 @@ pub struct Training {
     pub train_views: u64 = 0, pub held_views: u64 = 0
 }
 
-/// Upper bound for temporary image data alone. An explicit disk limit
-/// applies to spill only. With no limit selected the trainer also checks
-/// all targets, including resident ones, against the memory allowance.
+/// Upper bounds for temporary targets and exported files. An explicit
+/// temporary limit applies only to spill, never to checkpoints or images.
 @derive(Copy)
-pub struct TempDisk { pub mib: u64, pub fits: bool }
+pub struct TempDisk { pub mib: u64, pub output_mib: u64, pub fits: bool }
+
+priv fn seed_limit(f: Training) -> u64 { std.num.min(150000u64,f.capacity) }
 
 pub fn temp_disk(f: Training, sw: u64, sh: u64) -> Option<TempDisk> {
     if f.train_views == 0 || f.held_views == 0 || f.train_views > 4294967295 ||
        f.held_views > 4294967295-f.train_views || f.memory > std.u64.MAX/1048576 ||
+       f.steps > 100000 || f.capacity > spatial.splat.MAX_SPLATS ||
        !spatial.splat.valid_dimensions(sw,sh) || f.size < 16 || f.size > std.num.max(sw,sh) {
         return .None
     }
+    let .Ok(bands) = try spatial.splat.bands(f.degree) else { return .None }
     let (w,h) = spatial.splat.target_dimensions(sw,sh,f.size)
     let bytes = spatial.splat.target_grid(sw,sh,w,h).bytes
     let all = (std.num.min(f.steps,f.train_views)+f.held_views)*bytes
     let temp = spatial.splat.scratch_bytes(all,(f.memory/4)*1048576,bytes)
     let mib = (temp+1048575)/1048576
-    let fits = if f.scratch == 0 { all <= f.memory*1048576 } else { mib <= f.scratch }
-    .Some(TempDisk { mib,fits })
+    // Bound bsplat's export preflight before device selection and growth.
+    // A resumed recipe may have seeded up to its entire Gaussian budget.
+    let seeds = if f.resume.is_empty() { seed_limit(f) } else { f.capacity }
+    let models = (seeds+f.capacity)*spatial.splatfile.vertex_bytes(bands)+f.steps*192
+    let images = f.held_views*(12*w*h+4096)+(f.train_views+f.held_views)*1024+65536
+    // CPU rows with geometry and split history also cover the GPU layout.
+    // Atomic replacement can briefly keep two checkpoints on disk.
+    let stride = spatial.splatfile.state_stride(false,true,true,true,bands)
+    let checkpoint = 4096+384*f.steps+f.capacity*stride
+    let output = models+images+if f.interval < f.steps { 2*checkpoint } else { checkpoint }
+    .Some(TempDisk { mib,output_mib:(output+1048575)/1048576,fits:f.scratch == 0 || mib <= f.scratch })
 }
 
 priv fn training_problem(s: Session,o: Settings) -> Option<str> {
@@ -88,7 +100,7 @@ priv fn training_problem(s: Session,o: Settings) -> Option<str> {
         }
     }
     if temp_disk(f,s.width,s.height) is .Some(disk) && !disk.fits {
-        return .Some("Increase Temp disk to ${disk.mib} MiB.")
+        return .Some("Temp limit too low. In Advanced, set 0 or ${disk.mib} MiB.")
     }
     .None
 }
@@ -101,7 +113,7 @@ priv fn training_args(s: Session,o: Settings,dest: str) -> Vec<str> {
         let backend = if o.backend == "auto" { "prefer-gpu" } else { o.backend.clone() }
         args.append_move(["--revision","${f.revision ?? 0}","--revision-digest",f.record_hash.clone(),
             "--holdout","${f.holdout}","--offset","${f.offset}","--size","${f.size}",
-            "--limit","${std.num.min(150000u64,f.capacity)}","--backend",move backend,
+            "--limit","${seed_limit(f)}","--backend",move backend,
             "--detail","--limit-stretch","--checkpoint"])
         if !f.single_position { args.append_move(["--geometry","--surface","--clearance"]) }
         if f.degree > 0 { args.append_move(["--sh-degree","${f.degree}"]) }
@@ -110,10 +122,16 @@ priv fn training_args(s: Session,o: Settings,dest: str) -> Vec<str> {
         // Resume inherits cameras, loss, backend, SH and seed from the state.
         args.append_move(["--from",f.resume.clone(),"--from-digest",f.digest.clone()])
     }
+    let scratch = f.scratch
+    let output = f.memory
+    if temp_disk(f,s.width,s.height) is .Some(disk) {
+        if scratch == 0 { scratch = disk.mib }
+        output = disk.output_mib
+    }
     args.append_move(["--steps","${f.steps}","--max-splats","${f.capacity}",
         "--checkpoint-every","${f.interval}","--memory-mib","${f.memory}",
-        "--cache-mib","${f.memory/4}","--output-mib","${f.memory}"])
-    if f.scratch > 0 { args.append_move(["--scratch-mib","${f.scratch}"]) }
+        "--cache-mib","${f.memory/4}","--output-mib","$output"])
+    if scratch > 0 { args.append_move(["--scratch-mib","$scratch"]) }
     move args
 }
 
