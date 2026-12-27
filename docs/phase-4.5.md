@@ -29,15 +29,15 @@ the sparse stage with the same working images. The timing comparison excludes vi
 
 ~~~sh
 blood build --release bsfm.main -o bin/bsfm
-BLOOD_THREADS=8 python3 tools/insta360.py "$VIDEO" runs/x5-default --every 16 --limit 256 --mask-people
+BLOOD_THREADS=8 python3 tools/insta360.py "$VIDEO" runs/x5-default --every 16 --limit 256 --mask-people --backend cpu
 python3 tools/evaluate/rig.py runs/x5-default/result/run.json
 python3 apps/studio/pack.py runs/x5-default/result --masks runs/x5-default/frames/masks
 for workers in 1 8; do
-  BLOOD_THREADS=$workers bin/bsfm rig runs/x5-default/rig.json runs/x5-default/frames "runs/x5-$workers" --window 5
+  BLOOD_THREADS=$workers bin/bsfm rig runs/x5-default/rig.json runs/x5-default/frames "runs/x5-$workers" --window 5 --backend cpu
 done
 cmp runs/x5-1/cloud.ply runs/x5-8/cloud.ply
 python3 -c 'import json,sys; print(json.dumps(dict(json.load(sys.stdin),raw_tracks=True)))' < runs/x5-default/rig.json > runs/x5-default/raw.json
-BLOOD_THREADS=8 bin/bsfm rig runs/x5-default/raw.json runs/x5-default/frames runs/x5-raw --window 5
+BLOOD_THREADS=8 bin/bsfm rig runs/x5-default/raw.json runs/x5-default/frames runs/x5-raw --window 5 --backend cpu
 python3 tools/evaluate/rig.py runs/x5-raw/run.json
 python3 tools/evaluate/insp.py --compare-raw
 ~~~
@@ -96,7 +96,10 @@ Tested on an Apple M4 Pro, macOS 27.2.1, Blood 0.0.19 release build, working tre
 - Both eight-frame X5 and AIST samples registered 8/8. The unstable sequence retained its scale warning at 4/8, fully masked images registered 0/3, and missing or malformed masks failed. The 16-frame bare rig default matched an explicit window of 15 byte for byte.
 - The five-view perspective Fountain cloud matched Phase 4 byte for byte. `python3 tools/evaluate/replay.py` passed cold and cached runs, invalidation, cancellation and output preservation. Offline browser checks passed for Studio, the scale warning, masks, floor patches, common point filters and mobile width.
 
-Mapping remained the largest CPU cost. The raw replay isolates the effect
-of landmark filtering. [Phase 4.6](phase-4.6.md) examined weakly textured
+Mapping remained the largest CPU cost. The raw replay here measured the
+effect of landmark filtering in Phase 4.5. Current raw mode also disables
+adaptive detection, patch alignment and revisit refinement, so a replay on
+the current CLI measures their combined effect.
+[Phase 4.6](phase-4.6.md) examined weakly textured
 surfaces and long-gap pose consistency. The long-gap result still needed
 validation on another walk.
