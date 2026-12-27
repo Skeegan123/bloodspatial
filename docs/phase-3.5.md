@@ -1,6 +1,6 @@
 # Phase 3.5 review
 
-**All cameras registered on all three fixtures.** The five-photo model grew from 3,921 to 13,423 sparse points. Of those, 7,896 appear in at least three photos, close to COLMAP's 7,749. COLMAP retains more points through all five views and has smaller errors in the worst 5% of observations. Stop here for review before any Phase 4 work.
+**All cameras registered on all three fixtures.** On the five photos, the model grew from 3,921 sparse points in [Phase 3](phase-3.md) to 13,423 in Phase 3.5. Of those, 7,896 appear in at least three photos, close to COLMAP's 7,749. COLMAP retains more points through all five views and has smaller errors in the worst 5% of observations.
 
 ## How much of the scene survived?
 
@@ -38,11 +38,12 @@ Errors use the withheld EPFL camera poses and independent reprojection of the sa
 
 Blood's median improved on all three inputs. On longer tracks COLMAP still has a lower median on the two larger sets. Low error can hide missing data. With a black mask on the middle fountain photo, Blood returned status 3, registered 4/5 and the median fell to 0.082 px. The scorer correctly failed that reconstruction.
 
-The serial Blood solver checks every image pair. Going from five to eleven images increased pair count from 10 to 55 and matching time from 0.26 to 2.85 seconds. Weak overlap can trigger a full descriptor search. The current implementation keeps resized photos, grayscale buffers and feature sets in memory. Eleven real views exercise these costs but say little about long walks. All inputs use a shared calibrated perspective camera and mostly upright images. No GPU, 360° or repair behavior was tested.
+The serial Blood solver checks every image pair. Going from five to eleven images increased pair count from 10 to 55 and matching time from 0.26 to 2.85 seconds. Weak overlap can trigger a full descriptor search. The Phase 3.5 implementation kept resized photos, grayscale buffers and feature sets in memory. Eleven real views exercise these costs but say little about long walks. All inputs use a shared calibrated perspective camera and mostly upright images. No GPU, 360° or repair behavior was tested.
 
 ## Reproduce
 
-Follow the [release build instructions](../README.md#reproduce-the-five-photo-run). Use NumPy, Python 3.10 or newer and a new output directory per command. The [benchmark runner](../tools/evaluate/benchmark.py) checks image hashes before timing and stores commands, logs, poses, scores, executable hash and medians. Add `--dataset fountain-p11` for a quick single-scene run. One trial is the default. With multiple trials, directory 0 is an excluded warm-up.
+The reported build used Blood 0.0.19. For a new comparison, follow the
+[release build instructions](../README.md#build) for the current workspace. Use NumPy, Python 3.10 or newer and a new output directory per command. The [benchmark runner](../tools/evaluate/benchmark.py) checks image hashes before timing and stores commands, logs, poses, scores, executable hash and medians. Add `--dataset fountain-p11` for a quick single-scene run. One trial is the default. With multiple trials, directory 0 is an excluded warm-up.
 
 ```sh
 python3 datasets/fetch.py
@@ -60,4 +61,8 @@ The measurements above are medians of three separate warm-file trials on a 14-co
 
 The baseline used binaries built from the working tree on base `90da9ad`. All nine Blood tests passed in default and release builds. Workspace check and lint completed with the same advisory output as Phase 3. Three release replays produced byte-identical PLYs per input on this machine.
 
-**Next decision.** Inspect the longer tracks and large residuals in Studio. The clearest remaining accuracy issue is the high-error tail. Before making claims about long sequences, measure candidate pair selection on a walk with limited overlap. Keep a short exhaustive reference to detect lost connections. No Phase 4 or 5 work has started.
+The main accuracy limitation was the high-error tail. Studio overlays
+help identify long tracks and locate large residuals. Pair selection on long walks
+with limited overlap still needed a short exhaustive reference to detect
+lost connections. [Phase 4](phase-4.md#incremental-edits) compared a
+smaller window with exhaustive matching on Fountain.

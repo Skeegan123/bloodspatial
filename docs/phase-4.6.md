@@ -30,7 +30,7 @@ The low group gained 389 occupied cells, but only 1.36% of that group now has th
 
 ## Long-distance consistency
 
-The private walk uses the same 256 masked X5 pairs at 1024 pixels per lens as [Phase 4.5](phase-4.5.md). The local window still covers the next five times. Phase 4.6 additionally searched 109 possible revisits and used 2,453 track ties across 31 pairs. The earlier COLMAP and Spirula timings used only local pairs and are not equivalent workloads.
+The walk uses the same 256 masked X5 pairs at 1024 pixels per lens as [Phase 4.5](phase-4.5.md). The local window still covers the next five times. Phase 4.6 additionally searched 109 possible revisits and used 2,453 track ties across 31 pairs. The earlier COLMAP and Spirula timings used only local pairs and are not equivalent workloads.
 
 The [pose scorer](../tools/evaluate/pose_pairs.py) uses the previously matched lens bearings and excludes any frame pair offered to either mapper, across all lenses. None of the 349 evaluation pairs were offered. The score is the median or 90th percentile across pairs of each pair's median angular Sampson error. Smaller is better. The images are shared, and these measurements cannot establish absolute pose accuracy.
 
@@ -60,11 +60,11 @@ The aggregate measurements use an Apple M4 Pro on macOS 27.2.1, Blood 0.0.19 rel
 
 The 4.6 row uses medians from 27.68, 28.22 and 28.24 seconds. Automatic dispatch chose 14 threads and took 27.64 seconds. All four clouds matched byte for byte. All 256 times registered with support from both lenses. All 503,804 kept observations fell on allowed pixels. The CLI grew from 2,027,521 to 2,077,265 bytes.
 
-A four-corner trial took 30.68 seconds and reached 674 strict low-texture cells versus 653 with two. It would also admit more weak detections on the way into pose estimation. I kept the two-corner budget. On the short X5 sample, adaptive detection cost 36 three-frame tracks and two strict tracks. Short rigs retain the original default. High detail remains available for deliberate denser runs.
+A four-corner trial took 30.68 seconds and reached 674 strict low-texture cells versus 653 with two. It would also admit more weak detections on the way into pose estimation. The default budget was set to two corners. On the short X5 sample, adaptive detection cost 36 three-frame tracks and two strict tracks. Short rigs retain the original default. High detail remains available for deliberate denser runs.
 
 ## Reproduce
 
-Use new output directories. The real X5 footage, masks, model files and bearing archive remain private. To reproduce the independent synthetic check with NumPy, Pillow and SciPy installed, run the following from the project root.
+Use new output directories. The X5 footage, masks, model files and bearing archive are unavailable in the repository. To reproduce the independent synthetic check with NumPy, Pillow and SciPy installed, run the following from the project root.
 
 ~~~sh
 mkdir -p bin
@@ -88,7 +88,7 @@ done
 python3 apps/studio/pack.py runs/walk-46/result --masks runs/walk-46/frames/masks
 ~~~
 
-The pose check requires a separate, precomputed archive for the same images. Its schema is described in [pose_pairs.py](../tools/evaluate/pose_pairs.py). For the X5 evaluation we used extra COLMAP correspondences at gaps of 7 and 12, plus both sensor combinations at multiples of eight frames separated by at least 24. The fitted thin-prism model converts pixels to unit directions. Keep forward rays with sensor z above 0.05 inside the 450-pixel central radius and require 40 valid correspondences. Supply all compared runs as exclusions to ensure a shared evaluation set.
+The pose check requires a separate, precomputed archive for the same images. Its schema is described in [pose_pairs.py](../tools/evaluate/pose_pairs.py). The X5 evaluation used extra COLMAP correspondences at gaps of 7 and 12, plus both sensor combinations at multiples of eight frames separated by at least 24. The fitted thin-prism model converts pixels to unit directions. Keep forward rays with sensor z above 0.05 inside the 450-pixel central radius and require 40 valid correspondences. Supply all compared runs as exclusions to ensure a shared evaluation set.
 
 ~~~sh
 for run in local result; do
@@ -103,4 +103,6 @@ The second clip uses the [AIST source](../datasets/walk.py) with 96 frames from 
 
 All 21 tests passed in debug and release. Checks, lint and release build passed, with the previous 31 lint advisories unchanged. The new tests cover faint corners near masked and blank areas, and two visits with indistinguishable central views but incompatible neighboring depths. The existing perspective, cache, synthetic INSP and failure checks passed. The short X5, AIST and unstable clouds matched Phase 4.5 byte for byte. The unstable sample still warns about scale and the fully masked input registers zero frames.
 
-Pause for review before Phase 5. It would be useful to evaluate a second real loop with independent camera references and repeated rooms before trusting automatic ties on a new site.
+Validation on a second real loop with repeated rooms and independent
+camera references remained open. [Phase 5](phase-5.md) tested a different
+failure case by removing a contiguous section from a connected walk.

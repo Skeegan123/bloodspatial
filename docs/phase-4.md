@@ -1,6 +1,6 @@
 # Phase 4 review
 
-**Both initial sequences registered 8/8 frames.** The X5 run uses two original video streams. A separate indoor walk uses stitched panoramas. A [longer X5 evaluation](#longer-x5-walk) tests person exclusion and low-contrast surfaces. None of these walks have surveyed reference poses. Phase 5 has not started.
+**Both initial sequences registered 8/8 frames.** The X5 run uses two original video streams. A separate indoor walk uses stitched panoramas. A [longer X5 evaluation](#longer-x5-walk) tests person exclusion and low-contrast surfaces. None of these walks have surveyed reference poses.
 
 ## What more points mean
 
@@ -37,7 +37,9 @@ done
 
 ## Incremental edits
 
-Run the [release build](../README.md#reproduce-the-five-photo-run) and fetch the fixtures first.
+The original measurements used Blood 0.0.19. For a comparison with the
+current build, [build the CLI](../README.md#build) and
+[fetch the five photos](../README.md#reproduce-the-five-photo-run) first.
 
 ```sh
 python3 tools/evaluate/replay.py
@@ -48,7 +50,7 @@ bin/bsfm datasets/fountain-11.json datasets/local/fountain-11/images runs/nearby
 python3 tools/evaluate/score.py runs/nearby/run.json --dataset fountain-11 -o runs/nearby/scores.json
 ```
 
-The optional perspective cache keys features by input bytes, mask, working dimensions and a version. Each ordered pair key includes filenames, both feature keys, calibration, a stable seed and its own version. The seed now follows names through a middle insertion. This accounts for small changes from Phase 3.5. Bump the corresponding version in [cache.blood](../apps/cli/src/cache.blood) when those algorithms change. A digest and bounds checks catch corrupt entries. Use private local storage, since cache contents are derived from photos. The run manifest is published atomically after previews and PLY. A fresh directory without a manifest is incomplete.
+The optional perspective cache keys features by input bytes, mask, working dimensions and a version. Each ordered pair key includes filenames, both feature keys, calibration, a stable seed and its own version. In Phase 4 the seed followed filenames through a middle insertion. This accounts for small changes from Phase 3.5. Changing an algorithm requires updating its version in [cache.blood](../apps/cli/src/cache.blood) to invalidate old entries. A digest and bounds checks catch corrupt entries. Use private local storage, since cache contents are derived from photos. The run manifest is published atomically after previews and PLY. A fresh directory without a manifest is incomplete.
 
 | Change | Feature sets reused | Pair jobs reused | Result |
 | --- | ---: | ---: | --- |
@@ -63,7 +65,10 @@ All three perspective fixtures passed the independent reference checks. On fount
 
 ## Rig inputs
 
-The settings below describe the Phase 4 baseline. [Phase 4.6](phase-4.6.md) adds adaptive detection and optional return-visit matching outside the local window on long walks. In [Phase 4.5](phase-4.5.md), the CLI defaults to a five-frame window above 64 frames and refines landmarks after mapping. Use `"raw_tracks": true` in a rig manifest or pass `--raw-tracks` to the X5 helper to reproduce the previous output with the same window.
+The settings below describe the Phase 4 baseline. [Phase 4.5](phase-4.5.md)
+introduced a default five-frame window above 64 frames and landmark
+refinement after mapping. [Phase 4.6](phase-4.6.md) added adaptive detection
+and optional return-visit matching outside the local window on long walks. Use `"raw_tracks": true` in a rig manifest or pass `--raw-tracks` to the X5 helper to reproduce the previous output with the same window.
 
 `bin/bsfm rig CONFIG IMAGE_DIR NEW_RUN [--window N]` accepts 2–256 ordered frames. Above 64 frames, specify a window of 1–63 to bound matching. Shorter inputs still default to all pairs. File names are unique basenames. Supply one image per sensor at the declared per-sensor resolution, in sensor order. For a small side-by-side JPEG the optional `layout: "insp"` selects a single image per frame with two square sensors. Use the [X5 importer](../tools/insta360.py) for the full camera workflow.
 
@@ -82,7 +87,7 @@ An optional frame field `"masks":["front.png","rear.png"]` names one grayscale P
 
 Each sensor may provide a row-major rotation `r` and translation `t` mapping rig to sensor, defaulting to identity. With center C in the rig frame, t = −R C. A frame pose maps world to rig. The axes point right, down and forward. Pixel centers start at (0.5, 0.5). Equidistant fisheyes use `f`, `cx`, `cy` in pixels and `max_angle_deg` measured from the optical axis. The Mei model uses `fx`, `fy`, `cx`, `cy`, `xi`, 13 V6 coefficients in `d`, and the same angular limit. A panorama wraps horizontally. Reported observations use the joined preview's coordinates and a zero-based sensor index. Angular errors are in degrees. The threshold controls robust estimation and can be exceeded in final projections.
 
-The solver matches each sensor across time. Each track contributes at most one observation per rig frame. A sensor group seeds an essential matrix from bearings. Other sensors constrain relative scale where observable. Triangulation and joint angular refinement use the individual sensor origins. There is no cross-lens feature matching, synchronization by IMU, rolling-shutter compensation, rig mask editing or loop closure yet.
+The solver matches each sensor across time. Each track contributes at most one observation per rig frame. A sensor group seeds an essential matrix from bearings. Other sensors constrain relative scale where observable. Triangulation and joint angular refinement use the individual sensor origins. Phase 4 did not include cross-lens feature matching, synchronization by IMU, rolling-shutter compensation, rig mask editing or loop closure.
 
 ## Replay the 360° runs
 
@@ -114,19 +119,19 @@ Both lenses contributed throughout the successful X5 run, with 7,880 and 8,030 o
 
 The [Insta360 format guide](https://onlinemanual.insta360.com/x5/en-us/operating-tutorials/storage/fileformat) and [Orbis X5 format notes](https://github.com/Schabo/orbis-reframe/blob/main/docs/formats/insta360-x5.md) guided the importer. It reads the type-1 metadata record from a version 3 trailer and requires the X5 model, a known square sensor window and V6 calibration. Photos use left then right. Supported video uses reversed blocks as signaled by field 80. Focal lengths scale with the crop, principal points with the sensor size. The model assumes bare lenses, a 96° half angle and uses the calibrated axial separation, ignoring small lateral offsets. Guarded profiles and mixes of different photo calibrations are rejected. Do not use stitched exports.
 
-Camera-original X5 photos remain unverified. The public photo link returned 404. The [synthetic replay](../tools/evaluate/insp.py) requires NumPy, SciPy, Pillow and FFmpeg. Run `python3 tools/evaluate/insp.py` after building. It creates a textured room with two different lens intrinsics and no distortion, four translated and rotated poses, and minimal metadata. The textures are upscaled to exercise actual container sizes. The 18 MP path decodes in Blood. The pinned image library limits a single raster to 67,108,864 pixels before scaled JPEG decoding, so the 72 MP path uses FFmpeg to split and resize the original into two lens PNGs.
+Camera-original X5 photos were unverified in this study. The public photo link returned 404. The [synthetic replay](../tools/evaluate/insp.py) requires NumPy, SciPy, Pillow and FFmpeg. Run `python3 tools/evaluate/insp.py` after building. It creates a textured room with two different lens intrinsics and no distortion, four translated and rotated poses, and minimal metadata. The textures are upscaled to exercise actual container sizes. The 18 MP path decodes in Blood. The pinned image library limits a single raster to 67,108,864 pixels before scaled JPEG decoding, so the 72 MP path uses FFmpeg to split and resize the original into two lens PNGs.
 
-Both paths registered 4/4, with worst relative rotation errors of 0.108° and 0.116°. Worst center errors after fitting one scale were 0.0012 m and 0.0016 m. Scale corrections were **3.46× and 4.24×**. Treat saved clouds as arbitrary scale. The most useful next input is a short overlapping X5 INSP sequence with a known distance and a turn.
+Both paths registered 4/4, with worst relative rotation errors of 0.108° and 0.116°. Worst center errors after fitting one scale were 0.0012 m and 0.0016 m. Scale corrections were **3.46× and 4.24×**. Treat saved clouds as arbitrary scale. A short overlapping X5 INSP sequence with a known distance and a turn would provide a scale check on camera originals.
 
 ## Initial checkpoint
 
 Working tree on base `90da9ad`, Blood 0.0.19, Apple M4 Pro, macOS 27.2.1, serial CPU solver, seed 3571. The release executable measured 1,743,953 bytes with SHA-256 `612056a65f99b0253849302478add9204ebcd6c83bf50ba39cfe33cc4cadbee4`. The single-trial perspective measurements are regression checks only. Rig stage times exclude the Python importer, FFmpeg and Studio packaging.
 
-All 14 tests passed in default and release modes. Workspace check, lint and the release CLI build succeeded with the same 31 advisory diagnostics as before. Offline Studio checks covered perspective, panorama, paired lenses, partial registration, support filters, overlay counts and narrow screens. Hold for review before doorway repair.
+All 14 tests passed in default and release modes. Workspace check, lint and the release CLI build succeeded with the same 31 advisory diagnostics as before. Offline Studio checks covered perspective, panorama, paired lenses, partial registration, support filters, overlay counts and narrow screens.
 
 ## Longer X5 walk
 
-A private 68-second X5 video provided two synchronized 2880 × 2880 streams at 60000/1001 fps. Sample frames 0 through 4080 every 16 frames and keep 1024 × 1024 pixels per lens. The video, masks and outputs stay outside Git. On macOS with Swift installed, reproduce the workflow with a new output folder and a suitable original clip.
+A 68-second X5 video provided two synchronized 2880 × 2880 streams at 60000/1001 fps. Sample frames 0 through 4080 every 16 frames and keep 1024 × 1024 pixels per lens. The original video, masks and outputs are unavailable in the repository. On macOS with Swift installed, reproduce the workflow with a new output folder and a suitable original clip.
 
 ```sh
 python3 tools/insta360.py "$VIDEO" runs/long-x5 --every 16 --limit 256 --size 1024 --window 5 --mask-people --high-detail
@@ -154,4 +159,4 @@ Six manually selected floor patches in the first 64 pairs had 312 observations o
 
 Working tree on base `90da9ad`, Blood 0.0.19, Apple M4 Pro, macOS 27.2.1, serial solver, seed 3571. Release CLI size 1,760,529 bytes, SHA-256 `f5a29523785b155fff57485599cb540a0b5f72c4e18e8050094160af017d0fb4`. The window-5 replay reproduced the PLY byte for byte in 149.0 seconds with peak process RSS 1.49 GiB. Import and masking were measured separately at about 45 and 34 seconds respectively. Mask timing includes 16 extra diagnostic pairs. These single runs exclude Studio packaging and do not establish end-to-end performance. The offline Studio file was 327 MiB.
 
-All 15 Blood tests passed in both modes. Check, lint and the release build succeeded with the same 31 advisories. The initial two 8-frame replays and the intentionally unstable selection reproduced the original counts and scale warning behavior. A fully excluded sequence produced zero points. Mismatched, missing and incomplete masks failed. Offline Studio verified the masked walk and an unmasked panorama, including mask inspection and 3+ view filtering. Evaluate more captures with known distances and low-texture areas before treating coverage as accuracy. Hold for review before Phase 5.
+All 15 Blood tests passed in both modes. Check, lint and the release build succeeded with the same 31 advisories. The initial two 8-frame replays and the intentionally unstable selection reproduced the original counts and scale warning behavior. A fully excluded sequence produced zero points. Mismatched, missing and incomplete masks failed. Offline Studio verified the masked walk and an unmasked panorama, including mask inspection and 3+ view filtering. Coverage alone cannot establish accuracy without more captures with known distances and low-texture areas. [Phase 4.5](phase-4.5.md#known-room) checked point distances in a rendered room.
