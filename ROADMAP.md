@@ -33,7 +33,7 @@ before changing a default.
   [PR #13](https://github.com/Skeegan123/bloodspatial/pull/13) closed [issue #7](https://github.com/Skeegan123/bloodspatial/issues/7) for CPU reconstruction.
   Optional Vulkan plugins support [descriptor matching](apps/cli/native/README.md#vulkan)
   and [BloodSplat training and replay](docs/bloodsplat.md#vulkan-on-windows-and-linux).
-  Standalone Studio runs on macOS and [Linux with GTK 3](apps/studio/README.md). The Windows CLI workflow excludes video preparation.
+  [Standalone Studio](apps/studio/README.md) runs on macOS, Linux with GTK 3 and Windows x64. The Windows CLI workflow excludes video preparation.
 
 Longer-term directions include better interchange with other renderers,
 multi-visit alignment, and merging ground and drone captures.

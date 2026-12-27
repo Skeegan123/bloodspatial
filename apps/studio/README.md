@@ -2,7 +2,7 @@
 
 Use Studio to inspect a saved reconstruction, adjust masks and run a new solve. You can keep inspecting the previous result while a job is running.
 
-## Native app on macOS and Linux
+## Native desktop app
 
 Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.22 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
 
@@ -24,6 +24,19 @@ On Linux, let the compiler wrapper find GTK with pkg-config. It forwards other C
 STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-cc.sh" \
   blood build --release --opt 3 --lto full studio.main -o bin/studio
 ~~~
+
+On x64 Windows, first follow the [Windows build steps](../../docs/workflows.md#windows-x86-64)
+to prepare the compiler, `bin/bsfm.exe` and OpenBLAS. In that developer shell
+build the Win32 host with the system GDI+ library.
+
+~~~powershell
+blood build --release --opt 3 --lto full studio.main -o bin/studio.exe
+.\bin\studio.exe runs\scene
+~~~
+
+Keep the solver beside the application or pass its path with `--binary`.
+A legacy project keeps a small `.project.lock` file on Windows. Closing
+Studio releases the lock. The file can stay in the project.
 
 Open a project from a graphical session, or write a screenshot in a fresh directory without a display.
 

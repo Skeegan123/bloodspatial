@@ -1,6 +1,6 @@
 # 6N.5 · Native Studio on macOS
 
-[Build and open Studio](../apps/studio/README.md#native-app-on-macos-and-linux) with the same Blood 0.0.19 toolchain as the CLI. The app opens a prepared rig or project directly, renders the saved reconstruction, edits masks and starts the native solver. It runs without a server, Python, Node or a Swift application. Keep the [earlier browser workflow](../apps/studio/README.md#python-and-browser-reference) available on separate copies for comparison.
+[Build and open Studio](../apps/studio/README.md#native-desktop-app) with the same Blood 0.0.19 toolchain as the CLI. The app opens a prepared rig or project directly, renders the saved reconstruction, edits masks and starts the native solver. It runs without a server, Python, Node or a Swift application. Keep the [earlier browser workflow](../apps/studio/README.md#python-and-browser-reference) available on separate copies for comparison.
 
 ## What changed
 
@@ -13,7 +13,7 @@ Versioned projects support long walks and solve again from edited masks. Gap rep
 
 ## Replay without opening a window
 
-Build the two executables as in the [guide](../apps/studio/README.md#native-app-on-macos-and-linux). Use a new output directory for each replay. The memory host uses the app's draw and command paths. It writes `preview.png`, `studio.png`, any named snapshots and `report.json`. Scripts can write actual revisions and launch jobs. Use disposable copies and protect screenshots like the source photos.
+Build the two executables as in the [guide](../apps/studio/README.md#native-desktop-app). Use a new output directory for each replay. The memory host uses the app's draw and command paths. It writes `preview.png`, `studio.png`, any named snapshots and `report.json`. Scripts can write actual revisions and launch jobs. Use disposable copies and protect screenshots like the source photos.
 
 ~~~sh
 bin/studio runs/scene --smoke runs/inspect --size 1440x900

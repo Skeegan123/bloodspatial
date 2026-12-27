@@ -1,0 +1,359 @@
+// One UI thread. GDI+ draws into the same top-down bitmap for paint and --smoke.
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <windowsx.h>
+#include <commdlg.h>
+#include <gdiplus.h>
+#include <psapi.h>
+#include <stdint.h>
+#include <math.h>
+
+using namespace Gdiplus;
+
+static HWND window;
+static ULONG_PTR token;
+static bool closing, dragging, lost;
+static POINT last;
+static BITMAPINFO info;
+static BYTE *bits;
+static Bitmap *bitmap;
+static Graphics *pen;
+static GraphicsState clips[16];
+static unsigned depth;
+
+static RECT frame(int w, int h, UINT dpi) {
+    RECT r = {0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96)};
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    return r;
+}
+
+static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE:
+        closing = true; // Blood may prompt for unsaved edits or a running job.
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (dragging) { dragging = false; lost = true; }
+        return 0;
+    case WM_GETMINMAXINFO: {
+        RECT r = frame(800, 540, GetDpiForWindow(hwnd));
+        ((MINMAXINFO *)lp)->ptMinTrackSize = {r.right-r.left, r.bottom-r.top};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        RECT r = *(RECT *)lp;
+        SetWindowPos(hwnd, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (bitmap && !pen) {
+            int w = info.bmiHeader.biWidth, h = -info.bmiHeader.biHeight;
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            // The viewport may cap the backing resolution on large displays.
+            // Keep the shown image and logical pointer coordinates aligned.
+            if (client.right == w && client.bottom == h)
+                SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, bits, &info, DIB_RGB_COLORS);
+            else if (client.right && client.bottom)
+                StretchDIBits(dc, 0, 0, client.right, client.bottom, 0, 0, w, h, bits, &info, DIB_RGB_COLORS, SRCCOPY);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+extern "C" {
+void bst_close() {
+    if (window) DestroyWindow(window);
+    window = nullptr;
+    delete pen; pen = nullptr;
+    delete bitmap; bitmap = nullptr;
+    free(bits); bits = nullptr;
+    if (token) GdiplusShutdown(token);
+    token = 0;
+}
+
+int32_t bst_open(double w, double h, uint32_t mode) {
+    if (mode) SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    GdiplusStartupInput startup;
+    if (GdiplusStartup(&token, &startup, nullptr) != Ok) return 0;
+    if (!mode) return 1;
+    closing = dragging = lost = false;
+    WNDCLASSW wc = {};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = dispatch;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"BloodSpatialStudio";
+    if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        window = CreateWindowExW(0, wc.lpszClassName, L"BloodSpatial Studio", WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, wc.hInstance, nullptr);
+    }
+    if (!window) { bst_close(); return 0; }
+    RECT r = frame((int)w, (int)h, GetDpiForWindow(window));
+    MONITORINFO m = {sizeof(m)};
+    GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
+    RECT a = m.rcWork;
+    int width = min(r.right-r.left, a.right-a.left), height = min(r.bottom-r.top, a.bottom-a.top);
+    SetWindowPos(window, nullptr, a.left+(a.right-a.left-width)/2, a.top+(a.bottom-a.top-height)/2,
+                 width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (mode == 1) ShowWindow(window, SW_SHOW);
+    return 1;
+}
+
+uint64_t bst_peak() {
+    PROCESS_MEMORY_COUNTERS counters;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) ? counters.PeakWorkingSetSize : 0;
+}
+
+// The shared event contract uses Mac virtual codes for navigation only.
+static unsigned navigation(WPARAM key) {
+    switch (key) {
+    case VK_ESCAPE: return 53;
+    case VK_RETURN: return 36;
+    case VK_TAB: return 48;
+    case VK_BACK: return 51;
+    case VK_LEFT: return 123;
+    case VK_RIGHT: return 124;
+    case VK_DOWN: return 125;
+    case VK_UP: return 126;
+    default: return 0;
+    }
+}
+
+static unsigned input(const MSG &m, double *v) {
+    WPARAM flags = m.wParam;
+    bool alt = GetKeyState(VK_MENU) < 0;
+    if (m.message == WM_KEYDOWN) {
+        BYTE keys[256] = {};
+        GetKeyboardState(keys);
+        v[4] = (keys[VK_SHIFT] >> 7) + 4*(keys[VK_CONTROL] >> 7) + 8*alt;
+        v[7] = navigation(flags);
+        // Ctrl+Q and Ctrl+Z need letters, not control characters.
+        keys[VK_CONTROL] = keys[VK_LCONTROL] = keys[VK_RCONTROL] = 0;
+        WCHAR ch[8];
+        if (ToUnicode((UINT)flags, (m.lParam >> 16) & 255, keys, ch, 8, 4) == 1)
+            v[8] = ch[0] >= 'A' && ch[0] <= 'Z' ? ch[0]+32 : ch[0];
+        return 7;
+    }
+    if (m.message < WM_MOUSEMOVE || m.message > WM_MOUSEHWHEEL) return 0;
+    POINT p = {GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)};
+    v[4] = !!(flags & MK_SHIFT) + 4*!!(flags & MK_CONTROL) + 8*alt;
+    unsigned kind;
+    switch (m.message) {
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        ScreenToClient(window, &p);
+        if (m.message == WM_MOUSEWHEEL) v[3] = 40.0*GET_WHEEL_DELTA_WPARAM(flags)/WHEEL_DELTA;
+        else v[2] = -40.0*GET_WHEEL_DELTA_WPARAM(flags)/WHEEL_DELTA;
+        kind = 5;
+        if (m.message == WM_MOUSEWHEEL && (flags & MK_CONTROL)) {
+            kind = 6;
+            v[3] *= 0.003;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        kind = dragging ? 3 : 4;
+        last = p;
+        break;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK:
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+        // Win32 assigns consecutive down/up/double-click triples for L, R, M.
+        unsigned button = m.message - WM_LBUTTONDOWN;
+        v[5] = button/3;
+        kind = button%3 == 1 ? 2 : 1;
+        if (kind == 1) {
+            v[6] = button%3 == 2 ? 2 : 1;
+            SetCapture(window);
+            dragging = true;
+            last = p;
+        } else {
+            dragging = false;
+            if (GetCapture() == window) ReleaseCapture();
+        }
+        break;
+    }
+    default: return 0;
+    }
+    double scale = GetDpiForWindow(window)/96.0;
+    v[0] = p.x/scale; v[1] = p.y/scale;
+    return kind;
+}
+
+uint32_t bst_next(double *out, size_t n, uint32_t wait) {
+    if (!window || !out || n < 12) return 9;
+    memset(out, 0, 12*sizeof(double));
+    if (wait && !closing && !lost)
+        MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    unsigned kind = 0;
+    MSG m;
+    for (int i=0; i<32 && !closing && !lost && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
+        if (m.message == WM_QUIT) { closing = true; break; }
+        if (m.hwnd == window && (kind = input(m, out))) break;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    RECT r;
+    GetClientRect(window, &r);
+    double scale = GetDpiForWindow(window)/96.0;
+    // Blood truncates logical size * scale to allocate the physical surface.
+    out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
+    if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
+    if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
+    if (closing) { closing = false; return 9; }
+    if (lost) {
+        lost = false;
+        out[0] = last.x/scale; out[1] = last.y/scale;
+        return 2;
+    }
+    return kind;
+}
+
+int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
+    if (!token || pen || !w || !h || w>INT_MAX/4 || h>INT_MAX || !isfinite(scale) || scale<=0) return 0;
+    BITMAPINFOHEADER &b = info.bmiHeader;
+    if (!bitmap || (int)w != b.biWidth || -(int)h != b.biHeight) {
+        delete bitmap; bitmap = nullptr;
+        free(bits);
+        bits = (BYTE *)calloc((size_t)w*h, 4);
+        if (!bits) return 0;
+        b.biSize = sizeof(b); b.biPlanes = 1; b.biBitCount = 32;
+        b.biWidth = w; b.biHeight = -(int)h; b.biCompression = BI_RGB;
+        bitmap = new Bitmap(w, h, 4*w, PixelFormat32bppPARGB, bits);
+        if (!bitmap || bitmap->GetLastStatus() != Ok) { delete bitmap; bitmap = nullptr; return 0; }
+    }
+    pen = new Graphics(bitmap);
+    if (!pen || pen->GetLastStatus() != Ok) { delete pen; pen = nullptr; return 0; }
+    pen->SetPageUnit(UnitPixel);
+    pen->ScaleTransform((REAL)scale, (REAL)scale);
+    pen->SetPixelOffsetMode(PixelOffsetModeHalf);
+    pen->SetSmoothingMode(SmoothingModeAntiAlias);
+    pen->SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    depth = 0;
+    return 1;
+}
+
+void bst_end() {
+    delete pen; pen = nullptr;
+    if (window) {
+        InvalidateRect(window, nullptr, FALSE);
+        UpdateWindow(window);
+    }
+}
+
+// The little-endian Blood raster and decoded photos both use RGBA bytes.
+static void swap_rb(BYTE *dst, const BYTE *src, size_t n) {
+    for (size_t i=0; i<n; i+=4) {
+        dst[i] = src[i+2]; dst[i+1] = src[i+1]; dst[i+2] = src[i]; dst[i+3] = src[i+3];
+    }
+}
+
+void bst_capture(uint8_t *out, size_t n) {
+    if (out && bitmap && !pen && n == (size_t)info.bmiHeader.biWidth*(-info.bmiHeader.biHeight)*4)
+        swap_rb(out, bits, n);
+}
+
+void bst_shape(uint32_t op, double x, double y, double w, double h, double r, uint32_t c) {
+    RectF rect((REAL)x, (REAL)y, (REAL)w, (REAL)h);
+    if (op == 3) {
+        if (depth < _countof(clips)) {
+            clips[depth] = pen->Save();
+            pen->SetClip(rect, CombineModeIntersect);
+        }
+        ++depth;
+        return;
+    }
+    if (op == 4) {
+        if (depth && --depth < _countof(clips)) pen->Restore(clips[depth]);
+        return;
+    }
+    if (op == 2) {
+        Pen stroke(Color(c), (REAL)r);
+        stroke.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        pen->DrawLine(&stroke, (REAL)x, (REAL)y, (REAL)w, (REAL)h);
+        return;
+    }
+    if (w<=0 || h<=0) return;
+    SolidBrush brush{Color(c)};
+    if (op == 1) pen->FillEllipse(&brush, rect);
+    else if (r<=0) pen->FillRectangle(&brush, rect);
+    else {
+        REAL d = (REAL)min(2*r, min(w,h));
+        GraphicsPath path;
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.GetRight()-d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.GetRight()-d, rect.GetBottom()-d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.GetBottom()-d, d, d, 90, 90);
+        path.CloseFigure();
+        pen->FillPath(&brush, &path);
+    }
+}
+
+void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double px, uint32_t style, uint32_t c) {
+    if (!p || !n || n>INT_MAX || w<=0 || px<=0) return;
+    WCHAR *s = (WCHAR *)malloc(n*sizeof(WCHAR));
+    if (!s) return;
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)p, (int)n, s, (int)n);
+    if (count) {
+        const WCHAR *face = style&32 ? L"Consolas" : style&2 ? L"Segoe UI Semibold" : L"Segoe UI";
+        Font font(face, (REAL)px, FontStyleRegular, UnitPixel);
+        StringFormat fmt(StringFormatFlagsNoWrap);
+        fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+        fmt.SetAlignment(style&4 ? StringAlignmentCenter : style&8 ? StringAlignmentFar : StringAlignmentNear);
+        fmt.SetLineAlignment(StringAlignmentCenter);
+        SolidBrush brush{Color(c)};
+        RectF box((REAL)x, (REAL)(y-px), (REAL)w, (REAL)(2*px));
+        pen->DrawString(s, count, &font, box, &fmt, &brush);
+    }
+    free(s);
+}
+
+void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (!p || !sw || !sh || sw>INT_MAX/4 || sh>INT_MAX || n!=(size_t)sw*sh*4 || w<=0 || h<=0) return;
+    BYTE *data = (BYTE *)malloc(n);
+    if (!data) return;
+    swap_rb(data, p, n);
+    {
+        Bitmap src(sw, sh, 4*sw, PixelFormat32bppARGB, data);
+        pen->SetInterpolationMode(w>=sw ? InterpolationModeNearestNeighbor : InterpolationModeBilinear);
+        pen->DrawImage(&src, RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h), 0, 0, (REAL)sw, (REAL)sh, UnitPixel);
+    }
+    free(data);
+}
+
+void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p, n*4, sw, sh, x, y, w, h);
+}
+
+static uint64_t choose(uint8_t *out, size_t n, bool save) {
+    if (!window) return 0;
+    WCHAR path[32768] = {};
+    if (save) wcscpy_s(path, L"landmarks.ply");
+    OPENFILENAMEW dialog = {sizeof(dialog)};
+    dialog.hwndOwner = window;
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = _countof(path);
+    dialog.lpstrFilter = save
+        ? L"PLY files (*.ply)\0*.ply\0All files\0*.*\0"
+        : L"BloodSplat models (*.ply, *.bspc)\0*.ply;*.bspc\0All files\0*.*\0";
+    dialog.lpstrDefExt = L"ply";
+    dialog.lpstrTitle = save ? L"Save landmarks" : L"Open splats";
+    dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
+                   (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_HIDEREADONLY);
+    if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) return 0;
+    int len = (int)wcslen(path);
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, nullptr, 0, nullptr, nullptr);
+    if (size && out && (size_t)size<=n)
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, (char *)out, size, nullptr, nullptr);
+    return size;
+}
+
+uint64_t bst_save(uint8_t *out, size_t n) { return choose(out, n, true); }
+uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
+}
