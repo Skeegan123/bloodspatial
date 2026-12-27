@@ -170,6 +170,79 @@ priv fn sort_depth(mut order: [u64]) {
     depth_pass(scratch,mut order,56)
 }
 
+priv struct TileRun { offsets: Vec<u32>, indices: Vec<u32> }
+
+// One u32 per reference across all runs, plus a cursor per tile per run.
+// The merge releases the 16 bytes of keys and spans per visible sprite
+// before allocating the second index. Cap extra array storage at 64 MiB
+// above the serial scatter and avoid scanning a sparse grid per worker.
+priv fn tile_lanes(count: u64, total: u64, tiles: u64, workers: u64) -> u64 {
+    let lanes = std.num.min(std.num.min(workers,8),count/16384)
+    if lanes < 2 || total < tiles*lanes { return 1 }
+    let extra = 4*lanes*(tiles+1)+4*total-std.num.min(4*total,16*count)
+    if extra > 64*1048576 { 1 } else { lanes }
+}
+
+priv fn tile_run(order: [u64], spans: [[u16;4]], nx: u64, tiles: u64) -> TileRun {
+    let offsets = Vec.filled(tiles+1,0u32)
+    for i in 0..order.len {
+        // A single run can count the spans in contiguous input order.
+        let j = if order.len == spans.len { i } else { order[i] & 0xffffffff }
+        let a = spans[j]
+        for row in a[2].to_u64()..a[3].to_u64() {
+            for col in a[0].to_u64()..a[1].to_u64() { offsets[row*nx+col+1] += 1 }
+        }
+    }
+    // Slot k+1 starts at the first entry of tile k and finishes at its
+    // exclusive end, leaving the leading zero and the offsets in place.
+    let size = 0u32
+    for k in 1..offsets.len() {
+        let count = offsets[k]
+        offsets[k] = size
+        size += count
+    }
+    let indices = Vec.filled(size.to_u64(),0u32)
+    for key in order {
+        let j = key & 0xffffffff
+        let a = spans[j]
+        for row in a[2].to_u64()..a[3].to_u64() {
+            for col in a[0].to_u64()..a[1].to_u64() {
+                let k = row*nx+col+1
+                indices[offsets[k].to_u64()] = j.to_u32()
+                offsets[k] += 1
+            }
+        }
+    }
+    TileRun { offsets:move offsets,indices:move indices }
+}
+
+priv fn tile_runs(move order: Vec<u64>, move spans: Vec<[u16;4]>, nx: u64, tiles: u64, lanes: u64)
+    -> Vec<TileRun> needs { std.tasks.Tasks } {
+    let jobs = [i for i in 0..lanes]
+    std.tasks.par_map(jobs) { i =>
+        let first = i*order.len()/lanes
+        let last = (i+1)*order.len()/lanes
+        tile_run(order[first..last],spans,nx,tiles)
+    }
+}
+
+// par_map returns consecutive depth ranges in input order. Concatenating
+// their segments within each tile preserves the original order of ties.
+priv fn merge_tiles(runs: [TileRun], total: u64) -> TileRun requires runs.len > 0 {
+    let offsets = Vec.with_capacity<u32>(runs[0].offsets.len())
+    let indices = Vec.with_capacity<u32>(total)
+    offsets.push(0)
+    for k in 1..runs[0].offsets.len() {
+        for run in runs {
+            let start = run.offsets[k-1].to_u64()
+            let end = run.offsets[k].to_u64()
+            if end > start { indices.items.copy_from_slice(indices.len(),run.indices,start,end-start) }
+        }
+        offsets.push(indices.len().to_u32())
+    }
+    TileRun { offsets:move offsets,indices:move indices }
+}
+
 priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
                 width: u64, height: u64, focal: f64) -> Picture
     needs { std.tasks.Tasks } fails { Invalid } {
@@ -206,16 +279,12 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
     }
     let nx = (width+TILE-1)/TILE
     let ny = (height+TILE-1)/TILE
-    let cursor = Vec.filled(nx*ny+1,0u32)
     let screen = Vec.with_capacity<f32>(STRIDE*count)
     let order = Vec.with_capacity<u64>(count)
     let spans = Vec.with_capacity<[u16;4]>(count)
     // Collect in input order so the original row breaks depth ties.
     for values in move parts {
         for a in values {
-            for row in a.top.to_u64()..a.bottom.to_u64() {
-                for col in a.left.to_u64()..a.right.to_u64() { cursor[row*nx+col+1] += 1 }
-            }
             order.push((a.depth.to_u64() << 32) | spans.len())
             spans.push([a.left,a.right,a.top,a.bottom])
             for c in a.values { screen.push(c) }
@@ -223,19 +292,12 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
     }
     // Release the sort scratch before allocating the tile index.
     sort_depth(mut order)
-    for i in 1..cursor.len() { cursor[i] += cursor[i-1] }
-    let offsets = cursor.clone()
-    let indices = Vec.filled(total,0u32)
-    for key in order {
-        let j = key & 0xffffffff
-        let a = spans[j]
-        for row in a[2].to_u64()..a[3].to_u64() {
-            for col in a[0].to_u64()..a[1].to_u64() {
-                let k = row*nx+col
-                indices[cursor[k].to_u64()] = j.to_u32()
-                cursor[k] += 1
-            }
-        }
+    let lanes = tile_lanes(count,total,nx*ny,std.tasks.Tasks.width())
+    let bins = if lanes == 1 {
+        tile_run(order,spans,nx,nx*ny)
+    } else {
+        let runs = tile_runs(move order,move spans,nx,nx*ny,lanes)
+        merge_tiles(runs,total)
     }
-    Picture { width,screen:move screen,offsets:move offsets,indices:move indices }
+    Picture { width,screen:move screen,offsets:move bins.offsets,indices:move bins.indices }
 }
