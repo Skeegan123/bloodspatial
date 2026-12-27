@@ -70,6 +70,19 @@ the directory and use a fresh output path for the next attempt.
 
 ### Pause, resume and refine a fit
 
+You can also [train and continue a fit in Studio](../apps/studio/README.md#train-and-refine-a-model).
+The Studio launcher passes `--from-digest` on resume to identify the exact
+save selected in the viewer. This optional value is the final 32 bytes of
+the checkpoint encoded as lowercase hexadecimal.
+
+For a separate process that needs to track its own output, Studio passes
+`--checkpoint-tag` with a fresh 64-character lowercase hex identifier.
+The trainer writes `checkpoint.bspc.job` alongside the unchanged checkpoint
+format. Its three lines contain the tag, the incoming digest and the previous
+digest (initially empty). The receipt precedes the checkpoint rename so
+both sides of an interrupted save can be identified. A normal exit uses the
+incoming digest. Standalone inspection and resume need only the checkpoint.
+
 Use `--checkpoint` to keep the final training state. For a longer job,
 `--checkpoint-every N` also saves it every N steps. Each save replaces
 `checkpoint.bspc` atomically, so an interruption leaves the last successful

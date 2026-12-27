@@ -1,0 +1,99 @@
+namespace spatial.session
+
+test "Studio binds training to the selected solve and pins the saved generation on resume" {
+    let s = Session { format:.Versioned,root:"/scene",name:"scene",binary:"",width:32,height:32,lenses:2,
+        frames:[],history:Vec.filled(8,"key"),gap:Gap { first:0,last:0,overlap:3 },solution:.Some(7),input:4,
+        solutions:[Solution { id:7,label:"Solved",input:4,location:.Run { path:"/run" } }] }
+    let o = Settings { kind:.Train,threads:1,input:4,training:Training { revision:.Some(7),record_hash:"key",degree:2,size:32 } }
+    assert training_problem(s,o).is_none()
+    o.backend = "vulkan"
+    assert training_problem(s,o).is_some()
+    o.backend = "auto"
+    let fresh = training_args(s,o,"/out")
+    assert fresh[0] == "train" && fresh[3] == "--revision" && fresh[4] == "7"
+    assert fresh[5] == "--revision-digest" && fresh[6] == "key"
+    assert fresh.contains("--geometry")
+    o.training.single_position = true
+    assert !training_args(s,o,"/out").contains("--geometry")
+    o.training.single_position = false
+    s.history[7] = "replaced"
+    assert training_problem(s,o).is_some()
+    s.history[7] = "key"
+    s.input = 6
+    o.input = 6
+    assert training_problem(s,o).is_some()
+    s.input = 4
+    o.input = 4
+    o.training.resume = "partial.bspc"
+    o.training.saved_steps = 413
+    o.training.horizon = 1000
+    o.training.saved_capacity = 50000
+    assert training_problem(s,o).is_some()
+    o.training.digest = std.text.join(Vec.filled(64,"b"),"")
+    assert training_problem(s,o).is_none()
+    let resume = training_args(s,o,"/out")
+    assert resume[0] == "resume" && resume[5] == "--from-digest" && resume[6] == o.training.digest
+    o.training.capacity = 45000
+    assert training_problem(s,o).is_some()
+    o.training.capacity = 50000
+    o.training.steps = 900
+    assert training_problem(s,o).is_some()
+    o.training.steps = 100000
+    o.training.saved_steps = 100000
+    o.training.horizon = 100000
+    assert training_problem(s,o).is_none()
+    o.training.capacity += 1
+    assert training_problem(s,o).is_some()
+}
+
+test "Studio progress includes a committed step between periodic trainer lines" {
+    let job = Job { id:1,settings:Settings { kind:.Train },status:.Running,stage:"Training" }
+    let rays = 0u64
+    accept_line(mut job,"Training",24,mut rays,"step 384/1500 train MSE 0.038, 800 updates")
+    assert job.saved_step == 0 && job.progress[0].done == 384
+    accept_line(mut job,"Training",24,mut rays,"Saved step 411 to some folder/checkpoint.bspc")
+    accept_line(mut job,"Training",24,mut rays,"Saved step 999999 to bad")
+    assert job.saved_step == 411 && job.progress[0].done == 411 && job.progress.len() == 1
+}
+
+test "two Studio sessions reserve distinct outputs and cannot adopt a replaced folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/scene")?
+        std.sys.Fs.create_dir("/photos")?
+        let s = Session { format:.Versioned,root:"/scene",images:"/photos",name:"scene",binary:"",width:32,height:32,
+            lenses:2,frames:[],gap:Gap { first:0,last:0,overlap:3 } }
+        let f = Training { parent:"/" }
+        let (a,id) = training_output(s,f)?
+        let (b,other) = training_output(s,f)?
+        assert a != b && id != other
+        std.sys.Fs.create_dir(b)?
+        let data = std.text.join(Vec.filled(48,"s"),"")
+        let current = std.text.to_hex(Vec.filled(32,115u8))
+        let previous = spatial.storage.digest("previous")
+        let next = spatial.storage.digest("pending")
+        std.sys.write_text("$b/checkpoint.bspc",data)?
+        std.sys.write_text("$b/checkpoint.bspc.job","ours\n$current\n")?
+        let j = Job { id:1,settings:Settings { kind:.Train },status:.Cancelled,stage:"Cancelled",
+                      output:b.clone(),reservation:.Some(other),checkpoint_tag:"ours" }
+        assert checkpoint_marker(j,true)? == current
+        std.sys.write_text("$b/checkpoint.bspc.job","ours\n$next\n$current")?
+        assert checkpoint_marker(j,false)? == current
+        assert !current_training_save(j,previous,false)?
+        let unfinished: Option<str> = try checkpoint_marker(j,true)
+        assert unfinished.is_none()
+        std.sys.write_text("$b/checkpoint.bspc.job","theirs\n$current\n$previous")?
+        let different: Option<str> = try checkpoint_marker(j,false)
+        assert different.is_none()
+        std.sys.write_text("$b/checkpoint.bspc.job","ours\n$current\n$previous")?
+        j.output = a.clone()
+        j.reservation = .Some(id)
+        let first = spatial.storage.project_parent(a)
+        std.sys.Fs.rename(first,"/old")?
+        std.sys.Fs.rename(spatial.storage.project_parent(b),first)?
+        let foreign: Option<str> = try checkpoint_marker(j,true)
+        assert foreign.is_none()
+        f.parent = s.images.clone()
+        let refused: Option<(str,std.sys.FileId)> = try training_output(s,f)
+        assert refused.is_none() && std.sys.Fs.list("/photos")?.is_empty()
+    }
+}

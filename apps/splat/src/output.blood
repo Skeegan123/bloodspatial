@@ -273,10 +273,13 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.finish()
 }
 
-priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+priv fn run(o: Options, state: Option<SavedSource> = .None) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
     fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
     let start = std.perf.now_ns()
     let p = spatial.storage.photographs(o.project,o.revision)?
+    if o.revision_digest is .Some(expected) {
+        spatial.storage.require(p.record_hash == expected,"Project revision changed. Reopen the solution before training.")?
+    }
     let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
     let _ = spatial.storage.inspection_destination(p.original,dest)?
     let parent = spatial.storage.project_parent(dest)
@@ -337,6 +340,7 @@ priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,st
     let log = Vec.new<Step>()
     let density = Density {}
     let masks = "$dest/masks"
+    let publisher = Publisher { dir:dest.clone(),tag:o.checkpoint_tag.clone() }
     let sh = spatial.splat.Harmonics {}
     let ply = if o.model is .Some(path) {
         spatial.storage.read_file(spatial.storage.absolute(path)?,spatial.splatfile.vertex_bytes(bands)*data.capacity+spatial.splatfile.HEADER_LIMIT)?
@@ -350,6 +354,9 @@ priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,st
             scene = move loaded
             sh = move coefficients
             std.sys.Fs.create_dir_mode(dest,0o700)?
+            publisher.identity = std.sys.Fs.lstat(dest)?.file_id()
+            spatial.storage.require(publisher.tag.is_none() || publisher.identity.is_some(),
+                                    "Cannot identify the training output directory")?
             save("$dest/initial.ply",raw)?
             spatial.storage.digest(raw)
         }
@@ -357,12 +364,13 @@ priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,st
             upload_training(scene,data,o)?
             if o.geometry { upload_surfaces(patches)? }
         }
+        check_publisher(publisher)?
         initial = .Some(evaluate(mut data,cache,scene,gpu,"$dest/initial",masks,initial_hash,sh)?)
         masks = ""
         timing.initial_ms = ms(phase)
         phase = std.perf.now_ns()
         let (steps,active) = train(mut scene,mut sh,mut data,cache,o,gpu,mut density,mut patches,
-                                   recipe(o,p,initial_hash,backend),dest,state)?
+                                   recipe(o,p,initial_hash,backend),mut publisher,state)?
         if o.pause_after > 0 {
             std.sys.Stdio.write_out("$dest/checkpoint.bspc\n")?
             return
@@ -387,6 +395,7 @@ priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,st
     }
     scene = []
     sh = spatial.splat.Harmonics {}
+    check_publisher(publisher)?
     let (result,final_count) = if gpu && o.model.is_none() {
         let scored = score_export(mut data,cache,trained,p.record_hash,dest)?
         (move scored,trained)
@@ -413,6 +422,7 @@ priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,st
     let text = report(o,p,data,backend,final_count,log,density,initial,result,start,timing,supports,planes)
     // The final model only becomes visible after all scored images have
     // been published. An interrupted directory has no completion record.
+    check_publisher(publisher)?
     if !gpu && o.model.is_none() { save("$dest/model.ply",ply)? }
     save("$dest/run.json",text)?
     std.sys.Stdio.write_out("$dest/run.json\n")?

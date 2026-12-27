@@ -53,12 +53,28 @@ priv fn read_surface(b: [u8]) -> spatial.splat.Surface fails { spatial.storage.I
     spatial.splat.Surface { anchor:spatial.geometry.v(x[0],x[1],x[2]),radius:x[3],normal:n,band:x[7] }
 }
 
-priv fn save_state(path: str,profile: spatial.splatfile.Recipe,steps: u64,capacity: u64,seeds: u64,n: u64,
+// A run can outlive its original folder name. Refuse to replace a
+// checkpoint in a different directory that appeared at the same path.
+priv struct Publisher {
+    dir: str, tag: Option<str>, identity: Option<std.sys.FileId> = .None, previous: str = ""
+}
+
+priv fn check_publisher(out: Publisher)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    if out.identity.is_none() { return }
+    spatial.storage.check_dir(out.dir)?
+    spatial.storage.require(std.sys.Fs.lstat(out.dir)?.file_id() == out.identity,
+                            "The training output directory was replaced")?
+}
+
+priv fn save_state(mut out: Publisher,profile: spatial.splatfile.Recipe,steps: u64,capacity: u64,seeds: u64,n: u64,
                    scene: [spatial.splat.Gaussian],states: [spatial.splat.Adam],
                    sh: spatial.splat.Harmonics,moments: spatial.splat.HarmonicAdam,history: [spatial.splat.History],
                    patches: [spatial.splat.Surface],evidence: [f32],log: [Step],density: Density,covered: u64,
                    stages: [TrainingStage])
     needs { std.sys.Fs,Device } fails { std.sys.IoError,spatial.storage.Invalid } {
+    check_publisher(out)?
+    let path = "${out.dir}/checkpoint.bspc"
     let gpu = profile.backend != "cpu"
     let collect = history.len > 0 && log.len < last_window(steps)/100*100
     spatial.storage.require(n > 0 && n <= capacity && (history.len == 0 || history.len == n) &&
@@ -125,7 +141,17 @@ priv fn save_state(path: str,profile: spatial.splatfile.Recipe,steps: u64,capaci
             hash.update(block)
             first = end
         }
-        file.write_all(hash.finish())?
+        let digest = hash.finish()
+        file.write_all(digest)?
+        // Publish the receipt first. If interrupted between the two
+        // renames, the previous file is still this job's last good save.
+        check_publisher(out)?
+        if out.tag is .Some(key) {
+            let next = std.enc.hex_32(digest)
+            std.sys.Fs.write_atomic("$path.job","$key\n$next\n${out.previous}")?
+            out.previous = move next
+            check_publisher(out)?
+        }
     }
     file.commit()?
 }
@@ -222,17 +248,18 @@ priv fn read_header(fd: std.os.Fd,stamp: std.sys.Stat) -> (Vec<u8>,Vec<u8>,State
     (move pre,move raw,move h)
 }
 
-priv fn load_state(path: str,profile: spatial.splatfile.Recipe,o: Options,seeds: u64,mut data: Dataset,
+priv fn load_state(source: SavedSource,profile: spatial.splatfile.Recipe,o: Options,seeds: u64,mut data: Dataset,
                    mut scene: Vec<spatial.splat.Gaussian>,mut states: Vec<spatial.splat.Adam>,
                    mut sh: spatial.splat.Harmonics,mut moments: spatial.splat.HarmonicAdam,
                    mut history: Vec<spatial.splat.History>,mut patches: Vec<spatial.splat.Surface>,
                    mut evidence: Vec<f32>,mut density: Density) -> (Vec<Step>,u64)
     needs { std.sys.Fs,Device } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
-    let input = spatial.storage.absolute(path)?
+    let input = spatial.storage.absolute(source.path)?
     spatial.storage.check_dir(spatial.storage.project_parent(input))?
     let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
     let stamp = std.sys.Fs.stat_fd(fd)?
+    check_generation(fd,stamp,source.expected)?
     let (pre,raw,h) = read_header(fd,stamp)?
     let len = raw.len()
     let gpu = profile.backend != "cpu"
