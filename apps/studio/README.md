@@ -48,6 +48,44 @@ Omit `--run DIR` to start unsolved. Optional `--left DIR` and `--right DIR` prov
 
 To move a versioned project, close Studio and run `bsfm spatial localize PROJECT`, then `bsfm spatial verify PROJECT`. Reopen the whole [localized project](../../docs/project-storage.md) from its new directory. Studio checks each photo against the selected capture when it reads it. Legacy sessions still use their original paths.
 
+### Inspect a Gaussian model
+
+Open the solution menu and choose **Open Gaussian PLY…** or start with a
+[BloodSplat training result](../../docs/bloodsplat.md). Select the same solved
+revision you trained. Both `initial.ply` and `model.ply` work.
+
+~~~sh
+bin/studio "$HOME/BloodSpatial/Projects/scene" --revision 1 \
+  --model "$HOME/BloodSpatial/Projects/scene-splat/model.ply"
+~~~
+
+**Frame** places the eye at the selected lens and shows a rectilinear
+70° field of view along the longer edge. It shows a portion of a fisheye
+photograph. Drag to look around, Shift-drag to move sideways or vertically,
+and scroll to move forward or back. Select another thumbnail or switch lenses
+to jump to that view. Press **0** to return to the recorded pose. Motion is
+in reconstruction units. There is no collision model.
+
+**Orbit** uses the cloud’s pivot, pan and zoom to view the whole scene.
+It is the fallback for a frame without a solved pose. **Cloud** brings back
+the point filters and inspection controls. Press **P** to pick a landmark.
+The Export menu always writes sparse points. Changing solutions unloads the
+Gaussian model.
+
+The CPU preview supports directional color up to SH degree 3. It renders up to
+320 pixels on the long edge during movement and up to 960 when still. These are
+interactive samples. Large close-ups retry at motion resolution if the
+first draw fails. Use `bsplat render` to score a fit on withheld lens photos.
+Studio checks the exact revision and vertex digest before showing a model.
+It rejects transformed viewer exports and unrelated PLY layouts. Set
+`--model-mib` to change the 2,048 MiB allowance for reading and decoding one
+model. The displayed scene, project, working buffers and window use additional
+memory. A model already open stays loaded while Studio checks a replacement.
+
+For an offline inspection add `--smoke NEW_DIR`. The optional `--script FILE`
+accepts `cloud`, `splats`, `frame-view` and `overview` alongside the existing
+navigation commands. Frame and lens indices in scripts start at zero.
+
 ### Inspect and edit
 
 - **Move.** Left or middle drag orbits. Right drag or Shift plus drag pans. Scroll or pinch zooms around the pointer. Double-click a point to center it. Use **F** to include outliers, **0** to reset, the layers button for top view and **Z** for focus. Arrows orbit when the cloud has focus and step through frames outside it. Press **Esc** to back out.
