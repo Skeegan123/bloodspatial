@@ -27,6 +27,26 @@ static double textScale;
 static GraphicsState clips[16];
 static unsigned depth;
 
+enum class LabelFace { Semibold, Primary, Alternate, Generic };
+struct LabelFont {
+    LabelFace face;
+    bool mono;
+    int weight;
+    REAL em, height;
+    Font *font;
+};
+static LabelFont fonts[32];
+static unsigned nextFont;
+static REAL textDpi;
+
+static void clear_fonts() {
+    for (LabelFont &entry : fonts) {
+        delete entry.font;
+        entry = {};
+    }
+    nextFont = 0;
+}
+
 static RECT frame(int w, int h, UINT dpi) {
     RECT r = {0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
@@ -50,7 +70,11 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ((MINMAXINFO *)lp)->ptMinTrackSize = {r.right-r.left, r.bottom-r.top};
         return 0;
     }
+    case WM_FONTCHANGE:
+        clear_fonts();
+        break;
     case WM_DPICHANGED: {
+        clear_fonts();
         RECT r = *(RECT *)lp;
         SetWindowPos(hwnd, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
@@ -83,6 +107,7 @@ void bst_close() {
     if (window) DestroyWindow(window);
     window = nullptr;
     delete pen; pen = nullptr;
+    clear_fonts();
     delete bitmap; bitmap = nullptr;
     free(bits); bits = nullptr;
     if (token) GdiplusShutdown(token);
@@ -261,9 +286,11 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
 }
 
 int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
-    if (!token || pen || !w || !h || w>INT_MAX/4 || h>INT_MAX || !isfinite(scale) || scale<=0) return 0;
+    if (!token || pen || !w || !h || w>INT_MAX/4 || h>INT_MAX || w>SIZE_MAX/4/h ||
+        !isfinite(scale) || scale<=0) return 0;
     BITMAPINFOHEADER &b = info.bmiHeader;
     if (!bitmap || (int)w != b.biWidth || -(int)h != b.biHeight) {
+        clear_fonts();
         delete bitmap; bitmap = nullptr;
         free(bits);
         bits = (BYTE *)calloc((size_t)w*h, 4);
@@ -281,6 +308,10 @@ int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
     pen->SetSmoothingMode(SmoothingModeAntiAlias);
     // Grayscale hinting also works for captures and stretched backing images.
     pen->SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    // Each frame has a fresh Graphics. Labels use pixel units and an identity transform.
+    REAL dpi = pen->GetDpiY();
+    if (textScale != scale || textDpi != dpi || !(dpi>0)) clear_fonts();
+    textDpi = dpi;
     textScale = scale;
     depth = 0;
     return 1;
@@ -342,6 +373,47 @@ void bst_shape(uint32_t op, double x, double y, double w, double h, double r, ui
     }
 }
 
+static const LabelFont *label_font(LabelFace face, bool mono, int weight, REAL em) {
+    for (const LabelFont &entry : fonts) {
+        if (entry.em == em && entry.face == face && entry.mono == mono && entry.weight == weight)
+            return entry.font ? &entry : nullptr;
+    }
+
+    // Font(name, ...) can silently substitute a regular generic sans face.
+    bool missing = false;
+    auto create = [&](const FontFamily *family) -> Font * {
+        if (!family) return nullptr;
+        if (family->IsAvailable() && family->IsStyleAvailable(weight))
+            return new Font(family, em, weight, UnitPixel);
+        Status status = family->GetLastStatus();
+        missing = status == Ok || status == FontFamilyNotFound || status == FontStyleNotFound;
+        return nullptr;
+    };
+    Font *font;
+    if (face == LabelFace::Generic) {
+        font = create(mono ? FontFamily::GenericMonospace() : FontFamily::GenericSansSerif());
+    } else {
+        const WCHAR *name = mono ? L"Consolas" : L"Segoe UI";
+        if (face == LabelFace::Semibold) name = L"Segoe UI Semibold";
+        if (face == LabelFace::Alternate) name = mono ? L"Liberation Mono" : L"Liberation Sans";
+        FontFamily family(name);
+        font = create(&family);
+    }
+    if (!font && !missing) return nullptr;
+    REAL height = 0;
+    if (font) {
+        REAL line = font->IsAvailable() ? font->GetHeight(pen) : 0;
+        if (font->GetLastStatus()!=Ok || !(line>0)) { delete font; return nullptr; }
+        height = ceilf(line)+2;
+    }
+    // Remember absent families too, especially on Wine, but retry transient errors.
+    LabelFont &entry = fonts[nextFont];
+    nextFont = (nextFont+1)%_countof(fonts);
+    delete entry.font;
+    entry = {face, mono, weight, em, height, font};
+    return font ? &entry : nullptr;
+}
+
 static void draw_label(const WCHAR *s, int count, double x, double y, double w, double px, uint32_t style, uint32_t c) {
     REAL left = (REAL)round(x*textScale), width = (REAL)round((x+w)*textScale)-left;
     REAL em = (REAL)round(px*textScale);
@@ -354,34 +426,22 @@ static void draw_label(const WCHAR *s, int count, double x, double y, double w, 
     fmt.SetAlignment(style&4 ? StringAlignmentCenter : style&8 ? StringAlignmentFar : StringAlignmentNear);
     fmt.SetLineAlignment(StringAlignmentCenter);
     SolidBrush brush{Color(c)};
-    auto draw = [&](const FontFamily *family, int weight) {
-        if (!family || !family->IsAvailable() || !family->IsStyleAvailable(weight)) return false;
-        Font font(family, em, weight, UnitPixel);
-        if (!font.IsAvailable()) return false;
-        REAL line = font.GetHeight(pen);
-        if (font.GetLastStatus()!=Ok || !(line>0)) return false;
-        REAL height = ceilf(line)+2;
-        RectF box(left, (REAL)round(y*textScale-height/2), width, height);
-        return pen->DrawString(s, count, &font, box, &fmt, &brush) == Ok;
+    bool mono = style&32, emphasized = style&3;
+    auto draw = [&](LabelFace face, int weight) {
+        const LabelFont *entry = label_font(face, mono, weight, em);
+        if (!entry) return false;
+        RectF box(left, (REAL)round(y*textScale-entry->height/2), width, entry->height);
+        return pen->DrawString(s, count, entry->font, box, &fmt, &brush) == Ok;
     };
 
     // Static Segoe UI has no Medium. Use the Semibold face for both weights.
-    // Font(name, ...) can silently substitute a regular generic sans face.
-    bool mono = style&32, emphasized = style&3;
-    if (emphasized && !mono) {
-        FontFamily semibold(L"Segoe UI Semibold");
-        if (draw(&semibold, FontStyleRegular)) return;
-    }
-    FontFamily family(mono ? L"Consolas" : L"Segoe UI");
+    if (emphasized && !mono && draw(LabelFace::Semibold, FontStyleRegular)) return;
     int weight = emphasized ? FontStyleBold : FontStyleRegular;
-    if (draw(&family, weight)) return;
+    if (draw(LabelFace::Primary, weight)) return;
     // Wine's generic Tahoma Bold can widen spacing without thickening strokes.
-    FontFamily alternate(mono ? L"Liberation Mono" : L"Liberation Sans");
-    if (draw(&alternate, weight)) return;
-    const FontFamily *fallback = mono ? FontFamily::GenericMonospace() : FontFamily::GenericSansSerif();
-    if (draw(fallback, weight) || !emphasized) return;
-    if (draw(&family, FontStyleRegular) || draw(&alternate, FontStyleRegular)) return;
-    draw(fallback, FontStyleRegular);
+    if (draw(LabelFace::Alternate, weight) || draw(LabelFace::Generic, weight) || !emphasized) return;
+    if (draw(LabelFace::Primary, FontStyleRegular) || draw(LabelFace::Alternate, FontStyleRegular)) return;
+    draw(LabelFace::Generic, FontStyleRegular);
 }
 
 void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double px, uint32_t style, uint32_t c) {
@@ -400,28 +460,46 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
     free(s);
 }
 
-static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h, int filtered) {
-    if (!p || !sw || !sh || sw>INT_MAX/4 || sh>INT_MAX || n!=(size_t)sw*sh*4 || w<=0 || h<=0) return;
+// spatial.splat.preview guarantees opaque RGBA, so the channel swap alone
+// produces premultiplied pixels. The bitmap and preview both start at the top.
+static bool copy_preview(const BYTE *p, uint32_t sw, uint32_t sh, double left, double top) {
+    const BITMAPINFOHEADER &b = info.bmiHeader;
+    if (!(left>=0 && top>=0 && left+sw<=b.biWidth && top+sh<=-b.biHeight) ||
+        left!=floor(left) || top!=floor(top)) return false;
+    pen->Flush(FlushIntentionSync);
+    if (pen->GetLastStatus()!=Ok) return false;
+    size_t stride = (size_t)b.biWidth*4, rowBytes = (size_t)sw*4;
+    BYTE *dst = bits+(size_t)top*stride+(size_t)left*4;
+    for (size_t row=0; row<sh; ++row)
+        swap_rb(dst+row*stride, p+row*rowBytes, rowBytes);
+    return true;
+}
+
+static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h, bool preview) {
+    if (!pen || !p || !sw || !sh || sw>INT_MAX/4 || sh>INT_MAX || sw>SIZE_MAX/4/sh ||
+        n!=(size_t)sw*sh*4 || w<=0 || h<=0) return;
+    if (preview && !depth && w*textScale==sw && h*textScale==sh &&
+        copy_preview(p, sw, sh, x*textScale, y*textScale)) return;
     BYTE *data = (BYTE *)malloc(n);
     if (!data) return;
     swap_rb(data, p, n);
     {
         Bitmap src(sw, sh, 4*sw, PixelFormat32bppARGB, data);
-        pen->SetInterpolationMode(!filtered && w>=sw ? InterpolationModeNearestNeighbor : InterpolationModeBilinear);
+        pen->SetInterpolationMode(!preview && w>=sw ? InterpolationModeNearestNeighbor : InterpolationModeBilinear);
         // Extend the last pixel instead of blending a transparent border.
         ImageAttributes edge;
-        if (filtered) edge.SetWrapMode(WrapModeTileFlipXY);
-        pen->DrawImage(&src, RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h), 0, 0, (REAL)sw, (REAL)sh, UnitPixel, filtered ? &edge : nullptr);
+        if (preview) edge.SetWrapMode(WrapModeTileFlipXY);
+        pen->DrawImage(&src, RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h), 0, 0, (REAL)sw, (REAL)sh, UnitPixel, preview ? &edge : nullptr);
     }
     free(data);
 }
 
 void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
-    draw_pixels(p,n,sw,sh,x,y,w,h,0);
+    draw_pixels(p,n,sw,sh,x,y,w,h,false);
 }
 
 void bst_preview(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
-    if (n<=SIZE_MAX/4) draw_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h,1);
+    if (n<=SIZE_MAX/4) draw_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h,true);
 }
 
 void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
