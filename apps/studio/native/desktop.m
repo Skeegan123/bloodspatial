@@ -29,15 +29,22 @@ static NSString *utf8(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+static void start_app(BOOL probe) {
+    static BOOL launched;
+    if (launched) return;
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:probe ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching];
+    launched = YES;
+}
+
 int32_t bst_open(double w, double h, uint32_t mode) {
     @autoreleasepool {
         closed = false;
         space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!mode) return 1;
-        [NSApplication sharedApplication];
         BOOL probe = mode == 2;
-        [NSApp setActivationPolicy:probe ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
-        [NSApp finishLaunching];
+        start_app(probe);
         NSSize room = NSScreen.mainScreen.visibleFrame.size;
         NSRect rect = NSMakeRect(0, 0, MIN(w,room.width-12), MIN(h,room.height-44));
         NSUInteger flags = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -321,5 +328,39 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
         NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
         if (data.length <= n) memcpy(out, data.bytes, data.length);
         return data.length;
+    }
+}
+
+uint64_t bst_choose_project(uint8_t *out, size_t n) {
+    @autoreleasepool {
+        if (!out || !n) return UINT64_MAX;
+        start_app(NO);
+        [NSApp activateIgnoringOtherApps:YES];
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        if (!panel) return UINT64_MAX;
+        panel.message = @"Open solved BloodSpatial project";
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.canCreateDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        NSModalResponse result = [panel runModal];
+        if (result == NSModalResponseCancel) return 0;
+        if (result != NSModalResponseOK || !panel.URL.isFileURL) return UINT64_MAX;
+        NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data.length) return UINT64_MAX;
+        if (data.length <= n) memcpy(out, data.bytes, data.length);
+        return data.length;
+    }
+}
+
+void bst_startup_error(const uint8_t *message, size_t n) {
+    @autoreleasepool {
+        if (!message || !n) return;
+        start_app(NO);
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"BloodSpatial Studio";
+        alert.informativeText = utf8(message,n);
+        [alert runModal];
     }
 }
