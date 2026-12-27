@@ -1,0 +1,93 @@
+namespace bsfm
+
+priv const MOBILESEG_SIDE: u64 = 512
+priv const ADE20K_CLASSES: u64 = 150
+
+@derive(Copy)
+priv struct SemanticTap { lo: u64, hi: u64, weight: f32 }
+
+// Map output centers to source texel indices, replicating the edge on upsampling.
+priv fn semantic_tap(i: u64, w: u64, side: u64) -> SemanticTap {
+    let p = std.num.clamp((i.to_f64()+0.5)*w.to_f64()/side.to_f64()-0.5,0.0,(w-1).to_f64())
+    let lo = p.to_u64()
+    SemanticTap { lo,hi:std.num.min(lo+1,w-1),weight:(p-lo.to_f64()).to_f32() }
+}
+
+@inline
+priv fn semantic_rgb(rgba: [u8], i: u64, neutral: [f32;3]) -> [f32;3] {
+    if rgba[i+3] == 0 { return neutral }
+    [rgba[i].to_f32(),rgba[i+1].to_f32(),rgba[i+2].to_f32()]
+}
+
+priv fn semantic_resize(rgba: [u8], w: u64, side: u64, mut tensor: [f32])
+    fails { spatial.storage.Invalid }
+    requires w > 0 && w <= 3840 && side > 0 && side <= MOBILESEG_SIDE {
+    let area = side*side
+    spatial.storage.require(rgba.len() == 4*w*w && tensor.len() == 3*area,"Invalid semantic input buffer size")?
+    let mean: [f32;3] = [0.485,0.456,0.406]
+    let deviation: [f32;3] = [0.229,0.224,0.225]
+    // Substitute the channel means before interpolation so hidden RGB never bleeds into the lens.
+    let neutral: [f32;3] = [mean[0]*255.0,mean[1]*255.0,mean[2]*255.0]
+    let axis = [semantic_tap(i,w,side) for i in 0..side]
+    for y in 0..side {
+        let v = axis[y]
+        for x in 0..side {
+            let u = axis[x]
+            let a = semantic_rgb(rgba,4*(v.lo*w+u.lo),neutral)
+            let b = semantic_rgb(rgba,4*(v.lo*w+u.hi),neutral)
+            let c = semantic_rgb(rgba,4*(v.hi*w+u.lo),neutral)
+            let d = semantic_rgb(rgba,4*(v.hi*w+u.hi),neutral)
+            for k in 0..3u64 {
+                let top = a[k]+u.weight*(b[k]-a[k])
+                let bottom = c[k]+u.weight*(d[k]-c[k])
+                let value = top+v.weight*(bottom-top)
+                tensor[k*area+y*side+x] = (value/255.0-mean[k])/deviation[k]
+            }
+        }
+    }
+}
+
+// PP-MobileSeg expects one square lens as contiguous normalized RGB planes.
+priv fn semantic_input(im: image.Image, mut tensor: [f32]) fails { spatial.storage.Invalid } {
+    spatial.storage.require(im.w == im.h && im.w >= 256 && im.w <= 3840,"Invalid semantic lens dimensions")?
+    semantic_resize(im.pixels,im.w.to_u64(),MOBILESEG_SIDE,mut tensor)?
+}
+
+priv fn semantic_argmax(logits: [f32], side: u64) -> (Vec<u8>,Vec<u8>) fails { spatial.storage.Invalid }
+    requires side > 0 && side <= MOBILESEG_SIDE {
+    let area = side*side
+    spatial.storage.require(logits.len() == ADE20K_CLASSES*area,"Invalid semantic logits size")?
+    let best = Vec.filled(area,std.f32.NEG_INFINITY)
+    let person = Vec.filled(area,0u8)
+    let sky = Vec.filled(area,0u8)
+    let person_label = 12u64
+    let sky_label = 2u64
+    // A target must beat every earlier class, but may tie the final maximum.
+    for label in 0..ADE20K_CLASSES {
+        let scores = logits[label*area..(label+1)*area]
+        if label == sky_label {
+            for i in 0..area { sky[i] = if scores[i] > best[i] { 255 } else { 0 } }
+        }
+        if label == person_label {
+            for i in 0..area { person[i] = if scores[i] > best[i] { 255 } else { 0 } }
+        }
+        // Reduce validity over the plane so the score loop can vectorize.
+        let valid = true
+        for i in 0..area {
+            let score = scores[i]
+            valid = score.is_finite() && valid
+            best[i] = if score > best[i] { score } else { best[i] }
+        }
+        if !valid { fail spatial.storage.Invalid { message:"Nonfinite semantic logit" } }
+    }
+    for i in 0..area {
+        if logits[sky_label*area+i] < best[i] { sky[i] = 0 }
+        if logits[person_label*area+i] < best[i] { person[i] = 0 }
+    }
+    (move person,move sky)
+}
+
+// ADE20K person, then sky. Both use 255 for membership, before any mask inversion or padding.
+priv fn semantic_planes(logits: [f32]) -> (Vec<u8>,Vec<u8>) fails { spatial.storage.Invalid } {
+    semantic_argmax(logits,MOBILESEG_SIDE)?
+}
