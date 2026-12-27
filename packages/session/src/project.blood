@@ -21,10 +21,16 @@ priv fn last_name(path: str) -> str {
 
 priv fn solver_path(path: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
-    let binary = if path.is_empty() { "${std.path.parent(std.sys.Process.self_path()?) ?? ""}/bsfm" } else { path.clone() }
+    let windows = std.path.host_flavor() == .Windows
+    let binary = if path.is_empty() {
+        let folder = spatial.storage.project_parent(std.sys.Process.self_path()?)
+        std.path.join_in(std.path.host_flavor(),folder,if windows {"bsfm.exe"} else {"bsfm"})
+    } else { path.clone() }
     binary = spatial.storage.absolute(binary)?
     let info = std.sys.Fs.stat(binary)?
-    need(info.kind == .File && info.mode%2+(info.mode/8)%2+(info.mode/64)%2 > 0,"Select an executable bsfm binary")?
+    let executable = if windows { std.text.ascii_lower_str(binary).ends_with(".exe") }
+                     else { info.mode%2+(info.mode/8)%2+(info.mode/64)%2 > 0 }
+    need(info.kind == .File && executable,"Select an executable bsfm binary")?
     move binary
 }
 
@@ -130,7 +136,15 @@ priv fn open_legacy(mut s: Session, o: Options) -> Control
         s.solutions.push(Solution { id:0, label:s.name.clone(), input:0, location:.Run { path:s.initial.clone() } })
     }
     spatial.storage.make_parents(s.root)?
-    let lock = spatial.storage.walk_lock(s.root)?
+    let path = "${s.root}/studio.json"
+    let existing = std.sys.Fs.exists(path)?
+    // Only the first Windows open creates a persistent file. Recognize
+    // the source before doing so, then read the live index under lock.
+    if existing && std.path.host_flavor() == .Windows && !std.sys.Fs.exists("${s.root}/.project.lock")? {
+        let data = spatial.storage.read_file(path,33554432)?
+        check_index(data,s.inputs[0].fingerprint)?
+    }
+    let lock = spatial.storage.legacy_lock(s.root,existing)?
     {
         errdefer std.sys.close_quiet(move lock)
         load_index(mut s,o)?
@@ -138,18 +152,28 @@ priv fn open_legacy(mut s: Session, o: Options) -> Control
     Control { lock:.Some(move lock), child:.None, work:Work { line:std.bytes.Bytes.new() }, scratch:"" }
 }
 
+priv fn check_index(data: [u8], source: str)
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let docs = std.json.Cursor.new(data)
+    let .Some(index) = docs.next_doc()? else { fail spatial.storage.Invalid { message:"Missing Studio index" } }
+    need(index.field("version")?.as_u64()? == 1 && index.field("source")?.as_str()? == source,
+         "Source changed or incompatible project. Use a new project directory.")?
+    let jobs = index.field("jobs")?
+    let _ = jobs.next_elem()?
+    need(docs.at_end(),"Trailing Studio index data")?
+}
+
 priv fn load_index(mut s: Session, o: Options)
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let path = "${s.root}/studio.json"
     if std.sys.Fs.exists(path)? {
         let data = spatial.storage.read_file(path,33554432)?
+        check_index(data,s.inputs[0].fingerprint)?
         let index = std.json.Cursor.new(data)
-        need(index.field("version")?.as_u64()? == 1 && index.field("source")?.as_str()? == s.inputs[0].fingerprint,
-             "Source changed or incompatible project. Use a new project directory.")?
         if o.name.is_empty() { s.name = index.str_or("name",s.name)? }
         read_jobs(mut s,index)?
     } else {
-        need(std.sys.Fs.list(s.root)?.is_empty(),"Select an empty directory or a Studio project")?
+        spatial.storage.check_empty_legacy(s.root)?
     }
     let characters: u64 = 0
     for _ in s.name.chars() { characters += 1 }

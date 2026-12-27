@@ -39,7 +39,7 @@ mkdir -p bin runs
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 ```
 
-The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS and GTK 3 on Linux.
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
 
 ### Windows x86-64
 
@@ -47,7 +47,8 @@ The native `bsfm.exe` CLI supports calibrated still photos and prepared
 rigs. The Windows smoke test covers a generated room, importing a project
 and verifying its lock. For training and replay, see
 [BloodSplat on Windows](bloodsplat.md#vulkan-on-windows-and-linux).
-Studio and video preparation are outside this Windows workflow.
+[Build Studio](../apps/studio/README.md#native-desktop-app) to inspect a solution or
+a trained model. This Windows workflow starts with prepared images.
 
 Install Git, Visual Studio 2022 Build Tools with **Desktop development with C++**
 and a Windows SDK, and x64 LLVM with Clang and LLD on PATH (tested with
