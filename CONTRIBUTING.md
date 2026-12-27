@@ -39,20 +39,35 @@ sh tools/ci/verify.sh --unit
 
 [CI](.github/workflows/checks.yml) checks public paths and local Markdown
 links on pull requests and pushes to `main`. Markdown-only changes skip builds.
-Other changes run the command above on Ubuntu. It checks the lock, runs Blood
-checks, tests and lint, builds development versions of `bsfm` and `bsplat`,
-probes `bsplat --devices` without a plugin and runs Python unit tests.
+For an ordinary Blood-only PR, Ubuntu checks the lock, checks and lints the
+workspace and runs tests reaching the changed files with `--all-reaching`.
+An empty selection runs the full Blood suite. To replay a focused check
+without installing the Python scoring packages, give it paths from the root.
+
+```sh
+sh tools/ci/verify.sh --focused packages/splat/src/project.blood
+```
+
+Code pushes to `main`, changes to either CLI entry point, source deletions,
+renames and changes outside the [focused scope](tools/ci/check-scope.sh)
+run `--unit` on Ubuntu. This runs all Blood tests, builds development versions
+of `bsfm` and `bsplat`, probes both with `--devices` without a plugin and
+runs the independent Python unit tests.
 
 Changes to Studio, native adapters, project storage, platform bindings, package manifests,
 the lockfile or CI also build both CLIs on
-[Windows](docs/workflows.md#windows-x86-64) and Apple silicon, plus Studio
-on Apple silicon, in parallel with Linux. Both platforms run `bsfm --devices`
-and `bsplat --devices` without requiring a GPU. Windows also runs the
-storage tests. When the offline Metal compiler is available the Apple
-job checks all three shader policies. The optional
+[Windows](docs/workflows.md#windows-x86-64) in parallel with Linux. Windows
+runs the storage tests and probes both CLIs without requiring a GPU.
+The existing required check named `macOS arm64` runs on Ubuntu and reports
+the combined result of the selected jobs.
+
+Use **Checks → Run workflow** for the hosted Apple silicon build. This
+always runs Linux and Windows checks too. The Apple job builds both CLIs
+and Studio, probes devices and checks all three shader policies when the
+offline Metal compiler is available. Test affected adapters locally before
+merging. The optional
 [Vulkan trainer](docs/bloodsplat.md#vulkan-on-windows-and-linux) needs a
-separate build and a hardware check. The existing
-required check named `macOS arm64` reports the combined result of the selected jobs.
+separate build and a hardware check.
 
 ### Optional reconstruction checks
 
