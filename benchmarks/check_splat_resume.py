@@ -51,11 +51,15 @@ def check(args):
     run(args.bsfm, 'spatial', 'init', project, photos / 'masked.json', photos)
     run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
     original = snapshot(project)
-    command = [args.bsplat, 'train', project, '--backend', 'cpu', '--size', '80', '--limit', '1536',
+    command = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80', '--limit', '1536',
                '--max-splats', '1600', '--steps', '700', '--geometry', '--detail', '--surface',
-               '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', '3']
+               '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', '3' if args.backend == 'cpu' else '0']
     base, stop, split, end = (root / name for name in ('base', 'stopped', 'split', 'end'))
     run(*command, base)
+    uninterrupted = root / 'uninterrupted'
+    run(*command, uninterrupted, '--checkpoint-every', '237')
+    compare(base, uninterrupted)
+    assert checkpoint(uninterrupted)['recipe']['backend'] == args.backend
     interrupted(command, stop, 474)
     before = snapshot(stop)
     resume = [args.bsplat, 'resume', project, '--from']
@@ -68,12 +72,26 @@ def check(args):
     compare(base, end)
     assert report(end)['resumed_at'] == 700
     assert checkpoint(last) == checkpoint(end)
+    assert digest(end / 'checkpoint.bspc') == digest(uninterrupted / 'checkpoint.bspc')
     assert snapshot(stop) == before and snapshot(project) == original
+
+    if args.backend != 'cpu':
+        # Cross two 2,048-row transfers, with a single Gaussian in the
+        # last block. This also exercises a fit without geometry or growth.
+        large, paused, restored = (root / name for name in ('large', 'paused', 'restored'))
+        short = [args.bsplat, 'train', project, '--backend', args.backend,
+                 '--limit', '4097', '--steps', '17', '--size', '64', '--checkpoint']
+        run(*short, large)
+        run(*short, paused, '--pause-after', '9')
+        assert checkpoint(paused)['active'] == 4097
+        run(*resume, paused / 'checkpoint.bspc', restored, '--cache-mib', '0')
+        for name in ('checkpoint.bspc', 'model.ply'):
+            assert digest(large / name) == digest(restored / name), name
 
     # There are no split rounds left at 701 steps. The final stage still
     # uses the structural loss when the capacity increases.
     fixed, changed = root / 'fixed', root / 'changed'
-    run(args.bsplat, 'train', project, fixed, '--limit', '256', '--size', '32', '--detail',
+    run(args.bsplat, 'train', project, fixed, '--backend', args.backend, '--limit', '256', '--size', '32', '--detail',
         '--steps', '700', '--checkpoint')
     run(*resume, fixed / 'checkpoint.bspc', changed, '--steps', '701', '--max-splats', '512')
     result = report(changed)
@@ -122,4 +140,5 @@ if __name__ == '__main__':
     cli.add_argument('output', type=Path)
     cli.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     cli.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
+    cli.add_argument('--backend', choices=('cpu', 'metal', 'vulkan'), default='cpu')
     check(cli.parse_args())

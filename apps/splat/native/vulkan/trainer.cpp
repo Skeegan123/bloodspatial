@@ -34,7 +34,7 @@ bool finite(const float *p, size_t n) {
 struct Session {
     Compute gpu;
     Shape shape{};
-    uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{};
+    uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{}, restored{};
     bool training{};
     std::vector<uint32_t> ancestry;
 
@@ -336,6 +336,55 @@ int modelBlock(uint32_t first, uint32_t upload, float *rows, size_t n) {
     });
 }
 } // namespace
+
+// Called only between synchronous steps. Keep the ordinary plugin ABI
+// usable without the state extension and only stage the requested block.
+API int bsplat_vk_state_v1(uint32_t first, uint32_t active, uint32_t restore, float *rows, size_t n,
+                           float *adam, size_t nm, float *votes, size_t nv) {
+    return invoke([&](Session &a) {
+        auto &s=a.shape;
+        auto &gpu=a.gpu;
+        require(a.training && rows && adam && (!nv || votes) &&
+                bsplat_state_shape(first,active,restore,n,nm,nv,s.n,a.cap,s.collect),
+                "invalid training state transfer");
+        const size_t m=4*n, v=m+4*nm, bytes=v+4*nv;
+        gpu.ensure(Transfers,bytes);
+        if (!restore) {
+            gpu.begin();
+            gpu.copy(Model,Transfers,m,64ull*first);
+            gpu.copy(History,Transfers,4*nm,128ull*first,m);
+            if (nv) gpu.copy(Scores,Transfers,4*nv,16ull*first,v);
+            gpu.submit();
+            std::memcpy(rows,gpu.host(),m);
+            std::memcpy(adam,gpu.host()+m,4*nm);
+            if (nv) std::memcpy(votes,gpu.host()+v,4*nv);
+        } else {
+            require(first==a.restored && finite(rows,n) && finite(adam,nm) && finite(votes,nv),
+                    "invalid restoration sequence or nonfinite state");
+            if (s.geometry) {
+                for (size_t j=0;j<n/16;j++) {
+                    double id=double(rows[16*j+15]);
+                    require(id>=0 && id<a.seeds && id==uint32_t(id),"lost constraint lineage");
+                    a.ancestry[first+j]=uint32_t(id);
+                }
+            }
+            std::memcpy(gpu.host(),rows,m);
+            std::memcpy(gpu.host()+m,adam,4*nm);
+            if (nv) std::memcpy(gpu.host()+v,votes,4*nv);
+            gpu.begin();
+            gpu.copy(Transfers,Model,m,0,64ull*first);
+            gpu.copy(Transfers,History,4*nm,m,128ull*first);
+            if (nv) gpu.copy(Transfers,Scores,4*nv,v,16ull*first);
+            gpu.submit();
+            a.restored+=uint32_t(n/16);
+            if (active==a.restored) {
+                s.n=active;
+                s.collect=nv!=0;
+            }
+        }
+        return 1;
+    });
+}
 
 API const BSplatDevice *bsplat_vk_init_v1(uint32_t policy) {
     static const BSplatDevice api{load,surfaces,step,window,gather,replace,finish,modelBlock,[]{session.reset();}};

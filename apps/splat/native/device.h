@@ -29,5 +29,16 @@ typedef struct {
 static inline int bsplat_valid_policy(uint32_t policy) {
     return (policy & ~BSPLAT_LIMIT_STRETCH) <= 2u;
 }
+// Optional checkpoint extension. Lengths count floats. A read never
+// clears density votes or ends training. Restoration writes contiguous
+// blocks after a fresh load and before submitting any optimizer steps.
+typedef int (*BSplatState)(uint32_t, uint32_t, uint32_t, float *, size_t, float *, size_t, float *, size_t);
+
+static inline int bsplat_state_shape(uint32_t first, uint32_t active, uint32_t restore,
+                                     size_t n, size_t nm, size_t nv, uint32_t live, uint32_t cap, uint32_t collect) {
+    return restore<=1 && active && active<=cap && first<active && (restore ? active>=live : active==live) &&
+           n && n%16==0 && n/16<=active-first && nm==2*n && (!nv || (collect && nv==n/4));
+}
+
 typedef const BSplatDevice *(*BSplatInit)(uint32_t);
 #endif
