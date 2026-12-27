@@ -1,0 +1,141 @@
+namespace studio
+
+priv struct Follow {
+    screen:Screen, orbit:spatial.viewport.Orbit, dirty:bool = true, framed:bool = true
+    raster:spatial.viewport.Raster
+    plan:Vec<spatial.inspection.WalkPreview> = [], files:WalkStamp = WalkStamp {}
+    breaks:Vec<bool> = []
+    cameras:Vec<spatial.inspection.Camera> = [], origin:Option<u64> = .None
+    live:bool = true, selected:u64 = 0, lens:u64 = 0
+    media:bool = false, show_mask:bool = true, picture:Photos = Photos {}
+    pw:u64 = 0, ph:u64 = 0, lens_note:str = "", stage:str = "Waiting for tracking"
+    poses:u64 = 0, keys:u64 = 0, picks:u64 = 0, home:bool = false
+}
+
+priv fn follow_home(mut w:Follow) {
+    w.orbit=spatial.viewport.frame([],w.cameras,.None,true)
+    if w.home {w.orbit=spatial.viewport.top(w.orbit,[],w.cameras)}
+    w.framed=true
+    w.dirty=true
+}
+
+priv fn clear_lens(mut w:Follow) {
+    w.picture=Photos {}
+    w.lens_note=""
+    w.pw=0
+    w.ph=0
+    w.screen.wide=false
+    w.dirty=true
+}
+
+priv fn follow_select(mut w:Follow,row:u64,refresh:bool=false) {
+    let plan=w.plan[0]
+    let id=std.num.min(row,plan.frames.len()-1)
+    if !refresh && id==w.selected {return}
+    let origin=plan.frames[id].submap
+    if origin.is_none() {
+        // An unlocalized exposure has no center. Leave it off the path,
+        // showing the last occupied submap or the next available one.
+        let i=id
+        while i>0 && origin.is_none() {i-=1;origin=plan.frames[i].submap}
+        i=id
+        while i+1<plan.frames.len() && origin.is_none() {i+=1;origin=plan.frames[i].submap}
+    }
+    let reset=origin!=w.origin
+    if refresh || reset {
+        w.origin=origin
+        w.cameras=plan.cameras.clone()
+        w.breaks=Vec.filled(w.cameras.len(),false)
+        for i in 0..w.cameras.len() {
+            // Relocalization can begin a new continuous span even if no
+            // intermediate lost exposure was published.
+            if i>0 && (plan.frames[i].span!=plan.frames[i-1].span || plan.frames[i].state=="recovered") {
+                w.breaks[i]=true
+            }
+            if plan.frames[i].submap!=origin {w.cameras[i].registered=false}
+        }
+    }
+    w.selected=id
+    if reset || (refresh && w.framed) {follow_home(mut w)}
+    clear_lens(mut w)
+}
+
+// Retain the original display number as the rolling window moves. A dropped
+// frame is replaced by the first remaining exposure, never by its old index.
+priv fn walk_slot(frames:[spatial.inspection.WalkFrame],source:u64) -> u64 {
+    let lo=0u64
+    let hi=frames.len
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if frames[mid].frame<source {lo=mid+1} else {hi=mid}
+    }
+    std.num.min(lo,frames.len-1)
+}
+
+priv fn apply_walk(mut w:Follow,move u:WalkUpdate) {
+    if u.frame is .Some(id) {
+        if u.files==w.files && !w.plan.is_empty() && w.plan[0].frames[w.selected].frame==id && u.lens==w.lens {
+            w.picture=move u.photo
+            w.pw=u.width
+            w.ph=u.height
+            w.lens_note=u.message.clone()
+            w.dirty=true
+        }
+        return
+    }
+    w.files=u.files.clone()
+    w.media=false
+    w.dirty=true
+    if u.plan.is_empty() {
+        clear_lens(mut w)
+        w.stage=u.message.clone()
+        return
+    }
+    let p=u.plan[0]
+    let chosen=0u64
+    let first=w.plan.is_empty()
+    if !first {
+        let old=w.plan[0]
+        if p.source!=old.source || p.binary_sha256!=old.binary_sha256 ||
+           p.calibration_sha256!=old.calibration_sha256 || (old.status!="tracking" && p.status=="tracking") {
+            w.stage="Walk changed · reopen to follow"
+            clear_lens(mut w)
+            return
+        }
+        chosen=walk_slot(p.frames,old.frames[w.selected].frame)
+    }
+    if p.status=="tracking" && w.live {
+        chosen=p.frames.len()-1
+    } else if first && !p.selected.is_empty() {
+        chosen=walk_slot(p.frames,p.selected[0])
+        for i in 0..p.frames.len() {
+            if p.frames[i].selected && p.cameras[i].registered {chosen=i;break}
+        }
+    }
+    w.poses=0
+    w.keys=0
+    for i in 0..p.frames.len() {
+        if p.frames[i].key {w.keys+=1}
+        if p.cameras[i].registered {w.poses+=1}
+    }
+    w.picks=p.selected.len()
+    w.stage=u.stage.clone()
+    w.media=u.media
+    w.plan=move u.plan
+    follow_select(mut w,chosen,true)
+}
+
+priv fn walk_request(w:Follow,files:WalkStamp) -> Option<WalkRequest> {
+    if files!=w.files {
+        if files.selection.is_some() || files.progress.is_some() || files.report.is_some() {
+            return .Some(WalkRequest {files:files.clone()})
+        }
+        return .None
+    }
+    if !w.media || w.plan.is_empty() || w.pw!=0 || !w.lens_note.is_empty() {return .None}
+    let p=w.plan[0]
+    let frame=p.frames[w.selected]
+    if !frame.selected {return .None}
+    .Some(WalkRequest {files:files.clone(),frame:.Some(frame.frame),lens:w.lens,
+        ids:p.selected.clone(),lenses:frame.lenses.clone(),source:p.source.clone(),binary:p.binary_sha256.clone()})
+}

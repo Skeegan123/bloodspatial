@@ -1,0 +1,143 @@
+namespace studio
+
+// A walk publishes a rolling tracker sample, then a selection and a report.
+// Never mix the current photo with a previous attempt or another selection.
+@derive(std.Eq)
+priv struct WalkStamp {
+    selection:Option<std.sys.Stat> = .None, progress:Option<std.sys.Stat> = .None
+    report:Option<std.sys.Stat> = .None
+}
+
+priv fn walk_stat(dir:str) -> WalkStamp needs {std.sys.Fs} {
+    let selection:Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/keyframes.json")
+    let progress:Option<std.sys.Stat> = if selection.is_some() {.None} else {try std.sys.Fs.lstat("$dir/tracking-preview.json")}
+    WalkStamp {selection,progress,report:try std.sys.Fs.lstat("$dir/measurements.json")}
+}
+
+@derive(std.Json)
+priv struct WalkPreparation { preparation_version:u64 }
+
+@derive(std.Json)
+priv struct WalkAttempt { positions:u64, error:str }
+
+@derive(std.Json)
+priv struct WalkReport {
+    status:str, binary_sha256:str, selected:Vec<u64> = []
+    keyframes:bool = false, initial:u64 = 0, measured:u64 = 0, attempts:Vec<WalkAttempt> = []
+    preparation:Option<WalkPreparation> = .None
+}
+
+priv struct WalkRequest {
+    files:WalkStamp, frame:Option<u64> = .None, lens:u64 = 0, ids:Vec<u64> = []
+    source:str = "", binary:str = "", lenses:Vec<spatial.storage.LensSample> = []
+}
+
+priv struct WalkUpdate {
+    files:WalkStamp, frame:Option<u64> = .None, lens:u64 = 0
+    plan:Vec<spatial.inspection.WalkPreview> = [], message:str = ""
+    photo:Photos = Photos {}, width:u64 = 0, height:u64 = 0
+    stage:str = "", media:bool = false
+}
+
+// Measurements count planned exposures before extraction. Only a published
+// receipt plus a matching attempt can authorize an image request. The tracker
+// records retries and failures first, possibly before the report is replaced.
+priv fn walk_phase(status:str,m:WalkReport,same:bool) -> (str,bool) {
+    if status=="rejected" {return ("Reconstruction rejected",false)}
+    if m.status=="rejected" {
+        if status!="tracking" && !same {return ("Waiting for matching results",false)}
+        return ("Reconstruction rejected",false)
+    }
+    if status=="tracking" {
+        if m.status=="incomplete" {return (if m.selected.is_empty() {"Tracking"} else {"Preparing images"},false)}
+        return ("Waiting for matching results",false)
+    }
+    if status=="retry" {return ("Preparing retry",false)}
+    if !same {return ("Waiting for matching results",false)}
+    if status=="preview only" {
+        if m.status=="preview only" {return ("Preview complete",false)}
+        if m.status=="incomplete" && m.measured==0 {return ("Finalizing preview",false)}
+        return ("Waiting for matching results",false)
+    }
+    let n=m.attempts.len()
+    let valid=n>0 && m.attempts[n-1].positions==m.selected.len() && m.attempts[n-1].error.is_empty()
+    let ready=if m.preparation is .Some(proof) {proof.preparation_version==2 && m.measured>0} else {false}
+    if status=="accepted" {
+        if m.status=="tracked" {return ("Tracking complete",false)}
+        if m.status=="incomplete" {return ("Finalizing",false)}
+        if m.status!="accepted" || !valid {return ("Waiting for matching results",false)}
+        if n>1 {return ("Accepted after retry",false)}
+        return ("Reconstruction accepted",ready)
+    }
+    if m.status!="incomplete" {return ("Waiting for matching results",false)}
+    if n>1 {return ("Mapping retry",false)}
+    if !ready {return ("Preparing images",false)}
+    if status=="selected" && n==0 {return ("Images prepared",true)}
+    ("Mapping started",valid && status=="incomplete")
+}
+
+priv fn walk_aligned(row:spatial.inspection.WalkPreview,info:WalkReport) -> bool {
+    if info.attempts.len()!=row.attempts || info.initial!=row.selected.len() {return false}
+    if row.attempts==0 {return info.selected==row.selected}
+    info.attempts[0].positions==info.initial && row.outcome==row.status &&
+        row.last_frames==info.selected && (row.attempts>1 || info.selected==row.selected)
+}
+
+priv fn walk_report(dir:str) -> WalkReport
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let m=std.json.decode_bytes<WalkReport>(spatial.storage.read_file("$dir/measurements.json",8*1024*1024)?)?
+    need(m.keyframes && spatial.storage.valid_key(m.binary_sha256),"Expected a keyframe walk")?
+    move m
+}
+
+priv fn read_walk(dir:str,r:WalkRequest) -> WalkUpdate
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let u=WalkUpdate {files:r.files.clone(),frame:r.frame,lens:r.lens}
+    if r.frame is .Some(id) {
+        let m=spatial.storage.walk_media(dir,id,r.lens,r.ids,r.binary,r.source,r.lenses)?
+        need(m.width>0 && m.height>0 && m.width<=3840 && m.height<=3840,"Invalid lens dimensions")?
+        let image=decode_photo(m.photo,m.width*m.height) catch {
+            _ => fail spatial.storage.Invalid {message:"Could not decode lens"}
+        }
+        need(image.w.to_u64()==m.width && image.h.to_u64()==m.height,"Lens dimensions changed")?
+        u.width=m.width
+        u.height=m.height
+        u.photo.pixels=move image.pixels
+        if !m.mask.is_empty() {
+            u.photo.masks.push(spatial.storage.mask_pixels(m.mask,m.width,m.height)?)
+            tint(mut u.photo)
+        }
+    } else if r.files.selection.is_none() && r.files.progress.is_none() {
+        let m=walk_report(dir)?
+        u.message=if m.status=="rejected" {"Reconstruction rejected"} else {"Waiting for a camera path"}
+    } else {
+        let final_plan=r.files.selection.is_some()
+        let path=if final_plan {"$dir/keyframes.json"} else {"$dir/tracking-preview.json"}
+        let row=spatial.inspection.walk_preview(spatial.storage.read_file(path,spatial.inspection.WALK_PREVIEW_BYTES)?)?
+        need(final_plan==(row.status!="tracking"),"Wrong tracking publication")?
+        u.stage=match row.status {
+            "rejected" => "Reconstruction rejected",
+            "retry" => "Preparing retry",
+            "tracking" => "Tracking",
+            "preview only" => "Preview complete",
+            _ => "Frames selected",
+        }
+        if r.files.report.is_some() {
+            let info=walk_report(dir)?
+            need(info.binary_sha256==row.binary_sha256,"Walk identity changed")?
+            let (stage,media)=walk_phase(row.status,info,walk_aligned(row,info))
+            u.stage=move stage
+            u.media=media
+        }
+        u.plan.push(move row)
+    }
+    need(walk_stat(dir)==r.files,"Walk updated while loading")?
+    move u
+}
+
+priv fn walk_update(dir:str,r:WalkRequest) -> WalkUpdate needs {std.sys.Fs} {
+    let next:Option<WalkUpdate> = try read_walk(dir,r)
+    if move next is .Some(value) {return move value}
+    WalkUpdate {files:r.files.clone(),frame:r.frame,lens:r.lens,
+        message:if r.frame.is_some() {"Lens unavailable or changed"} else {"Waiting for a valid walk snapshot"}}
+}

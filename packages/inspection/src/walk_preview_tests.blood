@@ -1,0 +1,110 @@
+namespace spatial.inspection
+
+priv fn walk_snapshot(rows: str, picks: str, live: bool = false) -> str {
+    let status = if live { "tracking" } else { "selected" }
+    let tracking = if live { "Tracking" } else { "independent submaps" }
+    let video = spatial.storage.digest("recording")
+    let solver = spatial.storage.digest("solver")
+    let rig = spatial.storage.digest("rig")
+    let fields = "{'version':2,'source':'$video','binary_sha256':'$solver','calibration_sha256':'$rig',"
+    fields.push("'tracking':'$tracking','status':'$status','selected':[$picks],'views':[$rows]}")
+    fields.replace("'","\"")
+}
+
+priv fn walk_rows() -> str {
+    """
+    {"frame":41,"state":"waiting","key":true,"submap":null,"r":[],"t":[],
+     "inliers":0,"decision":"endpoint","reliable":false},
+    {"frame":43,"state":"bootstrap","key":true,"submap":41,"span":43,"r":[0,-1,0,1,0,0,0,0,1],"t":[3,-2,-4],
+     "inliers":64,"decision":"tracking only","reliable":false,"checks":[{"key":41,"inliers":55}]},
+    {"frame":44,"state":"tracked","key":false,"submap":41,"span":43,"r":[0,-1,0,1,0,0,0,0,1],"t":[3,-2,-4],
+     "inliers":51,"decision":"overlap","reliable":true,"mapping":false,"visual_t":[0,0,0]},
+    {"frame":46,"state":"lost","key":false,"submap":null,"r":[],"t":[],
+     "inliers":0,"decision":"uncertain","reliable":false},
+    {"frame":48,"state":"bootstrap","key":true,"submap":46,"span":48,"r":[1,0,0,0,1,0,0,0,1],"t":[1,0,0],
+     "inliers":70,"decision":"endpoint","reliable":false}
+    """
+}
+
+test "walk cameras preserve world to rig poses, steady flow, gaps and independent origins" {
+    let p = walk_preview(walk_snapshot(walk_rows(),"41,44,46,48"))?
+    assert p.frames.len() == 5 && p.cameras.len() == 5 && p.selected == [41,44,46,48]
+    assert p.source == spatial.storage.digest("recording") && p.binary_sha256 == spatial.storage.digest("solver")
+    assert p.calibration_sha256 == spatial.storage.digest("rig") && p.tracking == "independent submaps" && p.status == "selected"
+    assert p.frames[1].key && !p.frames[1].selected && !p.frames[1].reliable && p.cameras[1].registered
+    let flow = p.frames[2]
+    assert flow.frame == 44 && flow.selected && !flow.key && !flow.mapping && flow.reliable
+    assert flow.inliers == 51 && flow.state == "tracked" && flow.decision == "overlap"
+    assert flow.submap == .Some(41) && flow.span == .Some(43) && p.cameras[2].registered
+    for i in [1u64,2] {
+        let pose = p.cameras[i].pose
+        let center = pose.center()
+        assert center.x == 2.0 && center.y == 3.0 && center.z == 4.0
+        let point = pose.apply(spatial.geometry.v(3.0,5.0,9.0))
+        assert point.x == -2.0 && point.y == 1.0 && point.z == 5.0
+    }
+    assert !p.cameras[0].registered && !p.cameras[3].registered && p.frames[3].submap.is_none()
+    assert p.frames[4].submap == .Some(46) && p.cameras[4].registered && p.cameras[4].pose.center().x == -1.0
+}
+
+test "live tracking can start away from zero without poses or selection decisions" {
+    let row = """
+    {"frame":504,"r":[],"t":[],"state":"waiting","submap":null,"key":true,"inliers":0,"decision":"","reliable":false}
+    """
+    let pending = walk_preview(walk_snapshot(row,"",true))?
+    assert pending.tracking == "Tracking" && pending.status == "tracking" && pending.selected.is_empty()
+    assert pending.frames[0].frame == 504 && pending.frames[0].key && !pending.frames[0].selected && !pending.cameras[0].registered
+    let live = walk_preview(walk_snapshot(walk_rows().replace(r#""span":43,"#,r#""keep":true,"#),"",true))?
+    assert live.cameras[1].registered && live.frames[1].span.is_none() && !live.frames[1].selected
+    assert live.cameras[2].registered && !live.frames[2].selected
+}
+
+priv fn refused_walk(data: str) -> bool {
+    let bad: Option<WalkPreview> = try walk_preview(data)
+    bad.is_none()
+}
+
+test "walk picks must be an ordered unique subset of ordered source IDs" {
+    let rows = walk_rows()
+    for picks in ["41,44,44","43,41","41,42","41,49","0,1",""] {
+        assert refused_walk(walk_snapshot(rows,picks))
+    }
+    for frame in ["44","45","100000000"] {
+        assert refused_walk(walk_snapshot(rows.replace(r#""frame":43"#,"\"frame\":$frame"),"41,48"))
+    }
+}
+
+test "partial snapshots, ambiguous fields and malformed camera pairs are refused" {
+    let doc = walk_snapshot(walk_rows(),"41,48")
+    assert refused_walk(doc.replace(r#""status":"selected""#,r#""status":"unknown""#))
+    assert refused_walk(doc[..doc.len()-1]) && refused_walk("$doc {}")
+    assert refused_walk(doc.replace(r#""version":2"#,r#""version":1"#))
+    assert refused_walk(doc.replace(r#""version":2,"#,""))
+    assert refused_walk(doc.replace(r#""version":2"#,r#""version":2,"versi\u006fn":2"#))
+    assert refused_walk(doc.replace(spatial.storage.digest("rig"),"invalid"))
+    assert refused_walk(doc.replace(r#""frame":43"#,r#""frame":42,"frame":43"#))
+    assert refused_walk(doc.replace(r#""r":[],"#,""))
+    assert refused_walk(doc.replace(r#""state":"tracked""#,r#""state":"lost""#))
+    assert refused_walk(doc.replace("[3,-2,-4]","[]"))
+    assert refused_walk(doc.replace("[3,-2,-4]","[1e200,0,0]"))
+    assert refused_walk(doc.replace("[0,-1,0,1,0,0,0,0,1]","[0,-1,0,1,0,0,0,0,-1]"))
+    assert refused_walk(doc.replace(r#""submap":41"#,r#""submap":null"#))
+    assert refused_walk(doc.replace(r#""submap":41"#,r#""submap":48"#))
+    assert refused_walk(doc.replace(r#""t":[]"#,r#""t":[0,0,0]"#))
+    let live = walk_snapshot(walk_rows(),"",true)
+    assert refused_walk(live.replace(r#""selected":[],"#,""))
+    let padding = " "
+    for _ in 0..16u64 { padding = "$padding$padding" }
+    assert refused_walk(doc.replace("[3,-2,-4]","[$padding 3,-2,-4]"))
+}
+
+test "a walk retry can insert untracked frames without relabeling the initial path" {
+    let doc = walk_snapshot(walk_rows(),"41,48")
+    let rounds = r#""attempts":[{"frames":[41,48],"status":"retry"},{"frames":[42,48],"status":"accepted"}],"selected":"#
+    let report = doc.replace(r#""selected":"#,rounds)
+    let p = walk_preview(report)?
+    assert p.attempts == 2 && p.outcome == "accepted" && p.last_frames == [42,48]
+    assert p.selected == [41,48] && p.frames[0].selected
+    assert refused_walk(report.replace(r#""frames":[41,48]"#,r#""frames":[43,48]"#))
+    assert refused_walk(report.replace("[42,48]","[42,42]"))
+}

@@ -1,0 +1,127 @@
+namespace spatial.storage
+
+/// Original encoded PNGs for one lens. An empty mask means the walk ran without masking.
+pub struct WalkMedia {
+    pub photo: Vec<u8>, pub mask: Vec<u8>, pub width: u64, pub height: u64
+}
+
+@derive(std.Json)
+priv struct MediaAttempt { positions: u64, error: str }
+
+@derive(std.Json)
+priv struct MediaPreparation {
+    preparation_version: u64, png_manifest_sha256: str, lens_size: u64
+    frames: u64, start: u64, mask_mode: Option<str>, decoder: str
+}
+
+@derive(std.Json)
+priv struct MediaMeasurements {
+    slam: bool, keyframes: bool, preview_only: bool = false, status: str, binary_sha256: str
+    initial: u64, measured: u64, masks: u64, selected: Vec<u64>, source_frames: u64
+    attempts: Vec<MediaAttempt>, preparation: MediaPreparation
+}
+
+@derive(std.Json)
+priv struct MediaManifest {
+    version: u64, legacy_frames: Vec<u64>, sha256: Map<str,str>
+}
+
+// The walk republishes the exact preparation report after checking the original
+// video and solver. Its top-level preparation always describes the first selection.
+priv fn media_preparation(root: str, frame: u64, selected: [u64], binary: str) -> MediaPreparation
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let data = read_file("$root/measurements.json",8*1024*1024)?
+    let m = std.json.decode_bytes<MediaMeasurements>(data)?
+    let n = selected.len
+    require(m.slam && m.keyframes && !m.preview_only && m.binary_sha256 == binary &&
+            (m.status == "incomplete" || m.status == "accepted") && m.attempts.len() <= 1 &&
+            (if m.attempts.is_empty() { m.status == "incomplete" }
+             else { m.attempts[0].positions == n && m.attempts[0].error.is_empty() }),
+            "Expected the initial keyframe walk attempt")?
+    require(n >= 2 && n == m.initial && n == m.measured && selected.eq(m.selected) &&
+            m.selected.contains(frame) && selected[n-1] < m.source_frames && m.source_frames <= 100000000,
+            "Prepared walk selection changed")?
+    let p = move m.preparation
+    require(p.preparation_version == 2 && p.lens_size > 0 && p.lens_size <= 3840 && p.frames == n && p.start == selected[0] &&
+            (p.decoder == "cpu" || p.decoder == "videotoolbox") &&
+            (p.mask_mode.is_none() && m.masks == 0 || p.mask_mode == .Some("x5") && m.masks == 2*n),
+            "Inconsistent walk preparation")?
+    let published = read_file("$root/prepared/preparation.json",65536)?
+    require(std.json.Cursor.new(data).field("preparation")?.raw()?.eq(published.view_of()),
+            "Walk preparation changed")?
+    move p
+}
+
+priv fn media_manifest(dir: str, p: MediaPreparation, selected: [u64], source: str,
+                       frame: u64, expected: [LensSample]) -> MediaManifest
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let limit = std.num.min(META_LIMIT,65536+512*selected.len)
+    let data = read_file("$dir/png-manifest.json",limit)?
+    require(digest(data) == p.png_manifest_sha256,"Changed walk PNG manifest")?
+    let table = std.json.decode_bytes<MediaManifest>(data)?
+    let masked = p.mask_mode.is_some()
+    let recipe = std.json.Cursor.new(data).field("recipe")?
+    let decode = recipe.field("decode")?
+    let mode: Option<str> = if recipe.opt_field("masks")? is .Some(mask) {
+        .Some(mask.field("mode")?.as_str()?)
+    } else { .None }
+    require(table.version == 2 && table.legacy_frames.is_empty() && mode == p.mask_mode &&
+            decode.field("side")?.as_u64()? == p.lens_size && decode.field("decoder")?.as_str()? == p.decoder &&
+            table.sha256.len() == selected.len*(if masked { 4 } else { 2 }),"Unexpected walk PNG recipe")?
+    let rig = std.json.decode_bytes<PreparedRig>(read_file("$dir/rig.json",limit)?)?
+    validate_rig(rig)?
+    require(rig.sensors.len() == 2 && rig.width == p.lens_size && rig.height == p.lens_size &&
+            rig.frames.len() == selected.len,"Inconsistent prepared lens dimensions or frame count")?
+    let rows = sidecar_samples(rig,read_file("$dir/source-frames.json",limit)?)?
+    validate_lenses(rig,rows)?
+    require(rows[0][0].source == source,"Prepared walk recording changed")?
+    for i in 0..selected.len {
+        if selected[i] == frame {
+            require(expected.eq(rows[i]),"Prepared lens clocks disagree with the walk preview")?
+        }
+        let row = rig.frames[i]
+        require((i == 0 || selected[i-1] < selected[i]) && row.name == video_name(selected[i]) &&
+                (if masked { row.masks == row.images } else { row.masks.is_empty() }),
+                "Inconsistent prepared frame or mask order")?
+        for name in row.images {
+            require(valid_key(table.sha256.get(name) ?? "") && (!masked || valid_key(table.sha256.get("masks/$name") ?? "")),
+                    "Missing walk PNG digest")?
+        }
+    }
+    move table
+}
+
+priv fn media_png(dir: str, table: MediaManifest, name: str, side: u64, mask: bool) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let leaf = if mask { "masks/$name" } else { name.clone() }
+    let data = read_file("$dir/frames/$leaf",side*side*4+65536)?
+    let bytes = data.view_of()
+    require(table.sha256.get_view(leaf) == .Some(digest(bytes)) && bytes.len >= 45 &&
+            std.bytes.starts_with(bytes,b"\x89PNG\r\n\x1a\n") && std.bytes.ends_with(bytes,b"IEND\xae\x42\x60\x82") &&
+            bytes[24] == 8 && bytes[25] == (if mask { 0u8 } else { 2u8 }),"Changed or invalid walk PNG")?
+    let header = image.inspect(bytes,photo_caps(bytes,side*side)) catch {
+        _ => fail Invalid { message:"Invalid walk PNG header" }
+    }
+    require(header.w.to_u64() == side && header.h.to_u64() == side,"Walk PNG dimensions changed")?
+    data.into_vec()
+}
+
+/// Read one original display index from the initial keyframe selection, including
+/// coverage supplements. Pass the selection, solver digest and source fingerprint
+/// and both encoded lens clocks from the same preview. Only the chosen walk directory supplies paths.
+pub fn walk_media(root: str, frame: u64, lens: u64, selected: [u64], binary: str, source: str,
+                  expected: [LensSample]) -> WalkMedia
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    require(lens < 2 && valid_key(binary) && valid_key(source),"Invalid walk lens or identity")?
+    let path = absolute(root)?
+    let stamp = std.sys.Fs.lstat("$path/measurements.json")?
+    let prep = media_preparation(path,frame,selected,binary)?
+    let dir = "$path/prepared"
+    let table = media_manifest(dir,prep,selected,source,frame,expected)?
+    let side = prep.lens_size
+    let name = "${video_name(frame)}-$lens.png"
+    let photo = media_png(dir,table,name,side,false)?
+    let mask = if prep.mask_mode.is_some() { media_png(dir,table,name,side,true)? } else { [] }
+    require(std.sys.Fs.lstat("$path/measurements.json")? == stamp,"Walk changed while reading media")?
+    WalkMedia { photo:move photo,mask:move mask,width:side,height:side }
+}

@@ -1,0 +1,156 @@
+namespace spatial.inspection
+
+/// Source display numbers identify exposures, map origins and continuous spans.
+/// A tracker key and an exposure selected for reconstruction are independent.
+pub struct WalkFrame {
+    pub frame: u64, pub submap: Option<u64>, pub key: bool, pub selected: bool
+    pub inliers: u64, pub state: str, pub reliable: bool, pub decision: str
+    pub lenses: Vec<spatial.storage.LensSample> = []
+    pub mapping: bool = true, pub span: Option<u64> = .None
+}
+
+/// Each camera belongs to the frame at the same index. Its provisional transform
+/// maps world to rig (R X + t), with center -Rᵀt in that submap's own units.
+/// Only registered cameras in the same submap share a coordinate system.
+pub struct WalkPreview {
+    pub frames: Vec<WalkFrame>, pub cameras: Vec<Camera>, pub selected: Vec<u64>
+    pub attempts: u64 = 0, pub last_frames: Vec<u64> = [], pub outcome: str = ""
+    pub calibration_sha256: str, pub binary_sha256: str
+    /// The recording's insv/v1 fingerprint.
+    pub source: str, pub tracking: str, pub status: str = ""
+}
+
+pub const WALK_PREVIEW_BYTES: u64 = 128*1024*1024
+priv const WALK_PREVIEW_ROWS: u64 = 131072
+
+@derive(std.Json)
+priv struct WalkView {
+    frame: u64, submap: Option<u64>, key: bool
+    inliers: u64, state: str, reliable: bool, decision: str
+    lenses: Vec<spatial.storage.LensSample> = []
+    mapping: bool = true, span: Option<u64> = .None, r: Vec<f64>, t: Vec<f64>
+}
+
+priv fn walk_camera(v: WalkView) -> Camera fails { spatial.storage.Invalid } {
+    if v.state == "waiting" || v.state == "lost" {
+        spatial.storage.require(v.r.is_empty() && v.t.is_empty() && v.submap.is_none() &&
+                                v.span.is_none() && !v.reliable,"Unexpected pose on an unlocalized exposure")?
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+        return Camera { pose,registered:false }
+    }
+    spatial.storage.require(v.state == "bootstrap" || v.state == "tracked" || v.state == "recovered",
+                            "Unknown walk tracking state")?
+    let .Some(origin) = v.submap else { fail spatial.storage.Invalid { message:"Missing walk submap" } }
+    let span = v.span ?? v.frame
+    spatial.storage.require(origin <= span && span <= v.frame,"Invalid walk origin or span")?
+    let pose = spatial.storage.archive_pose(v.r,v.t)?
+    spatial.storage.require(pose.center().norm().is_finite(),"Invalid walk camera center")?
+    Camera { pose,registered:true }
+}
+
+priv fn walk_views(mut p: std.json.Pull, mut preview: WalkPreview) fails { std.json.Bad, spatial.storage.Invalid } {
+    p.enter_array()?
+    while p.next_elem_kind()?.is_some() {
+        let n = preview.frames.len()
+        spatial.storage.require(n < WALK_PREVIEW_ROWS,"Too many walk exposures")?
+        // Bound even a malformed pose array before decoding. The derived reader
+        // skips match checks and other per-exposure diagnostics.
+        let raw = p.read_raw()?
+        spatial.storage.require(raw.len <= 65536,"Oversized walk exposure")?
+        let v = std.json.decode_bytes<WalkView>(raw)?
+        // X5 display IDs have eight digits. A tracker update is bounded by
+        // spatial.sfm.SLAM_RAYS even when using optical flow.
+        spatial.storage.require(v.frame < 100000000 && (n == 0 || preview.frames[n-1].frame < v.frame),
+                                "Invalid or unordered walk exposure")?
+        spatial.storage.require(v.lenses.len() <= 2 && v.inliers <= 3200 && v.decision.len() <= 256,"Invalid walk evidence")?
+        preview.cameras.push(walk_camera(v)?)
+        preview.frames.push(WalkFrame { frame:v.frame,submap:v.submap,key:v.key,selected:false,
+            inliers:v.inliers,state:move v.state,reliable:v.reliable,decision:move v.decision,
+            mapping:v.mapping,span:v.span,lenses:move v.lenses })
+    }
+}
+
+priv fn walk_label(mut p: std.json.Pull) -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    let raw = p.read_raw()?
+    spatial.storage.require(raw.len <= 1024,"Oversized walk metadata")?
+    std.json.decode_bytes<str>(raw)?
+}
+
+// Retries may add untracked exposures. Keep the initial path and selection
+// separate from the final fitted set published under attempts.
+priv fn walk_attempts(mut p: std.json.Pull, mut preview: WalkPreview) -> Vec<u64> fails { std.json.Bad, spatial.storage.Invalid } {
+    let first = Vec.new<u64>()
+    p.enter_array()?
+    while p.next_elem_kind()?.is_some() {
+        spatial.storage.require(preview.attempts < 11,"Too many walk attempts")?
+        preview.attempts += 1
+        let entry = std.json.Cursor.new(p.read_raw()?)
+        preview.outcome = entry.field("status")?.as_str()?
+        let rows = std.json.Pull.new(entry.field("frames")?.raw()?)
+        rows.enter_array()?
+        preview.last_frames = []
+        while rows.next_elem_kind()?.is_some() {
+            let n = preview.last_frames.len()
+            let id = rows.read_u64()?
+            spatial.storage.require(n < WALK_PREVIEW_ROWS && id < 100000000 && (n == 0 || id > preview.last_frames[n-1]),
+                                    "Invalid walk attempt exposure")?
+            preview.last_frames.push(id)
+        }
+        if preview.attempts == 1 { first = preview.last_frames.clone() }
+    }
+    move first
+}
+
+/// Read one v2 keyframes.json snapshot. Live tracking has no picks yet.
+/// Only the top-level selected IDs mark picks, independent of later retries.
+pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.storage.Invalid } {
+    spatial.storage.require(data.len <= WALK_PREVIEW_BYTES,"Oversized walk preview")?
+    let preview = WalkPreview { frames:[],cameras:[],selected:[],calibration_sha256:"",
+                                binary_sha256:"",source:"",tracking:"" }
+    let initial = Vec.new<u64>()
+    let seen = Set.new<str>()
+    let p = std.json.Pull.new(data)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        spatial.storage.require(raw.len <= 256 && seen.len() < 256,"Oversized walk header")?
+        let name = std.json.key_str(raw)?
+        spatial.storage.require(seen.insert(name.clone()),"Duplicate walk field")?
+        if name == "version" { spatial.storage.require(p.read_u64()? == 2,"Unsupported walk preview version")? }
+        else if name == "source" { preview.source = walk_label(mut p)? }
+        else if name == "binary_sha256" { preview.binary_sha256 = walk_label(mut p)? }
+        else if name == "calibration_sha256" { preview.calibration_sha256 = walk_label(mut p)? }
+        else if name == "tracking" { preview.tracking = walk_label(mut p)? }
+        else if name == "status" { preview.status = walk_label(mut p)? }
+        else if name == "views" { walk_views(mut p,mut preview)? }
+        else if name == "attempts" { initial = walk_attempts(mut p,mut preview)? }
+        else if name == "selected" {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                spatial.storage.require(preview.selected.len() < WALK_PREVIEW_ROWS,"Too many selected walk exposures")?
+                preview.selected.push(p.read_u64()?)
+            }
+        } else { p.skip_value()? }
+    }
+    spatial.storage.require(p.at_end() && seen.contains("version") && seen.contains("selected") &&
+                            !preview.status.is_empty() && !preview.tracking.is_empty() && !preview.frames.is_empty(),
+                            "Incomplete walk preview")?
+    spatial.storage.require(preview.attempts == 0 || initial == preview.selected,
+                            "Walk attempt disagrees with the initial selection")?
+    let status = preview.status
+    spatial.storage.require(status == "tracking" || status == "selected" || status == "preview only" ||
+                            status == "incomplete" || status == "retry" || status == "accepted" || status == "rejected",
+                            "Unknown walk status")?
+    spatial.storage.require(preview.selected.is_empty() == (preview.status == "tracking"),"Invalid walk selection")?
+    spatial.storage.require(spatial.storage.valid_key(preview.source) && spatial.storage.valid_key(preview.binary_sha256) &&
+                            spatial.storage.valid_key(preview.calibration_sha256),"Invalid walk identity")?
+    // A single forward scan proves that picks form a strictly ordered subset.
+    let k = 0u64
+    for row in mut preview.frames {
+        if k < preview.selected.len() && row.frame == preview.selected[k] {
+            row.selected = true
+            k += 1
+        } else { row.lenses = [] }
+    }
+    spatial.storage.require(k == preview.selected.len(),"Unknown or unordered selected walk exposure")?
+    move preview
+}
