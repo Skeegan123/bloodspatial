@@ -1,0 +1,132 @@
+namespace bsfm
+
+priv fn colmap_name(image_id: u64) -> str { "view-$image_id.png" }
+
+// Reject the whole sample if any contributor is masked or nonopaque.
+// Image coordinates start at the corner, array indices at the first center.
+priv fn colmap_sample(im: image.Image, mask: [u8], p: spatial.geometry.Pixel) -> Option<[u8;3]> {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let x = p.x-0.5
+    let y = p.y-0.5
+    if !(x >= 0.0 && y >= 0.0 && x <= w.to_f64()-1.0 && y <= h.to_f64()-1.0) { return .None }
+    let a = x.to_u64()
+    let b = y.to_u64()
+    let u = x-a.to_f64()
+    let v = y-b.to_f64()
+    let right = if u > 0.0 { a+1 } else { a }
+    let bottom = if v > 0.0 { b+1 } else { b }
+    let taps = [b*w+a,b*w+right,bottom*w+a,bottom*w+right]
+    for i in taps {
+        if im.pixels[4*i+3] != 255 || (!mask.is_empty() && mask[i] < 128) { return .None }
+    }
+    let rgb = [0u8;3]
+    for c in 0..3u64 {
+        let top = (1.0-u)*im.pixels[4*taps[0]+c].to_f64()+u*im.pixels[4*taps[1]+c].to_f64()
+        let low = (1.0-u)*im.pixels[4*taps[2]+c].to_f64()+u*im.pixels[4*taps[3]+c].to_f64()
+        rgb[c] = ((1.0-v)*top+v*low).round().to_u8()
+    }
+    .Some(rgb)
+}
+
+priv fn colmap_warp(sensor: spatial.camera.Sensor, k: spatial.camera.Pinhole, side: u64,
+                    face: spatial.geometry.M3) -> Vec<spatial.geometry.Pixel> {
+    let inverse = face.transpose()
+    let map = Vec.with_capacity<spatial.geometry.Pixel>(side*side)
+    for y in 0..side {
+        for x in 0..side {
+            let pixel = spatial.geometry.Pixel { x:x.to_f64()+0.5,y:y.to_f64()+0.5 }
+            map.push(sensor.project(inverse.apply(k.normalized(pixel))) ?? spatial.geometry.Pixel { x:-1.0,y:-1.0 })
+        }
+    }
+    move map
+}
+
+priv fn colmap_bytes(images: str, sample: spatial.storage.Photograph) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let raw = spatial.storage.read_file(std.path.join(images,sample.name),spatial.storage.IMAGE_LIMIT)?
+    spatial.storage.require(spatial.storage.digest(raw) == sample.hash,"Changed photo: ${sample.name}")?
+    move raw
+}
+
+priv fn colmap_photo(images: str, sample: spatial.storage.Photograph, sensor: spatial.camera.Sensor) -> image.Image
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let raw = colmap_bytes(images,sample)?
+    let im = image.decode(raw,image.Caps { max_pixels:sensor.width*sensor.height }) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot decode photo: ${sample.name}" }
+    }
+    spatial.storage.require(im.w.to_u64() == sensor.width && im.h.to_u64() == sensor.height,
+                            "Wrong photo dimensions: ${sample.name}")?
+    move im
+}
+
+priv fn colmap_raster(im: image.Image, mask: [u8], warp: [spatial.geometry.Pixel], side: u64,
+                      mut view: ColmapView) -> (image.Image,Vec<u8>) {
+    let pixels = Vec.filled(4*side*side,0u8)
+    let keep = Vec.filled(side*side,0u8)
+    for i in 0..warp.len {
+        let .Some(rgb) = colmap_sample(im,mask,warp[i]) else { continue }
+        for c in 0..3u64 { pixels[4*i+c] = rgb[c] }
+        pixels[4*i+3] = 255
+        keep[i] = 255
+        view.valid_pixels += 1
+    }
+    (image.Image { w:side.to_u32(),h:side.to_u32(),pixels:move pixels },move keep)
+}
+
+// Resolve masks while this photograph is decoded. A masked output pixel
+// can fall back to an overlapping crop, but a masked source cannot.
+priv fn colmap_assign(mut model: ColmapModel, photo: u64, im: image.Image, mask: [u8],
+                      masks: [Vec<u8>], pending: [ColmapPending]) {
+    for item in pending {
+        let link = model.links[item.index]
+        if colmap_sample(im,mask,link.source).is_none() { continue }
+        if !colmap_kept(masks[link.view%model.faces.len()],model.side,link.pixel) {
+            if model.faces.len() == 1 { continue }
+            let xyz = model.points[item.point].xyz
+            let .Some(other) = colmap_choose(model,photo,link.source,xyz,masks) else { continue }
+            link = other
+        }
+        link.visible = true
+        model.links[item.index] = link
+        model.views[link.view].links.push(item.index)
+    }
+}
+
+// Reuse the inverse maps for one lens across all frames. Keep only one
+// source and one rectified image plus the current photo's face masks.
+priv fn colmap_render(stage: str, p: spatial.storage.Photographs, mut model: ColmapModel,
+                      move pending: Vec<Vec<ColmapPending>>)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let side = model.side
+    for lens in 0..model.sensors.len() {
+        let sensor = model.sensors[lens]
+        let warps = [colmap_warp(sensor,model.k,side,r) for r in model.faces]
+        for slot in 0..(p.samples.len()/model.sensors.len()) {
+            let index = slot*model.sensors.len()+lens
+            let sample = p.samples[index]
+            let im = colmap_photo(p.images,sample,sensor)?
+            let mask: Vec<u8> = if sample.mask is .Some(key) {
+                let bytes = spatial.storage.get_object("${p.source.root}/masks",key,".png",spatial.storage.IMAGE_LIMIT)?
+                spatial.storage.mask_pixels(bytes,sensor.width,sensor.height)?
+            } else { [] }
+            let masks = Vec.new<Vec<u8>>()
+            let any = false
+            for j in 0..model.faces.len() {
+                let view = index*model.faces.len()+j
+                let (out,keep) = colmap_raster(im,mask,warps[j],side,mut model.views[view])
+                masks.push(move keep)
+                if model.views[view].valid_pixels == 0 { continue }
+                any = true
+                let bytes = image.png_encode(out) catch {
+                    _ => fail spatial.storage.Invalid { message:"Cannot encode rectified image" }
+                }
+                let name = colmap_name(view+1)
+                colmap_save("$stage/images/$name",bytes)?
+                colmap_save("$stage/masks/$name.png",spatial.storage.mask_png(side,side,masks[j]))?
+            }
+            spatial.storage.require(any,"Empty rectified view: ${sample.name}")?
+            colmap_assign(mut model,index,im,mask,masks,pending[index])
+        }
+    }
+}

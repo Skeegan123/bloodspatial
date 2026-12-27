@@ -1,0 +1,215 @@
+namespace bsfm
+
+priv const COLMAP_USAGE: str = """
+    Usage: bsfm image_undistorter --input_path SOLVED_PROJECT --output_path NEW_DIR --output_type COLMAP
+           [--revision N] [--max_image_size 32..4096] [--image_path PROJECT_IMAGES] [--coverage forward|rig]
+    Export masked PINHOLE views and a COLMAP text model from a solved separate-lens rig.
+    Forward (default) uses one 120-degree view per lens. Rig uses a 105-degree forward view
+    and four 105-degree views tilted 65 degrees right, left, down and up.
+    Rig caps each side at half the smaller lens dimension (round up, minimum 32).
+    Each measurement goes to the nearest usable axis. Empty crops are omitted.
+    Limits before masking are 65536 candidate views and 8589934592 pixels in total.
+    """
+
+@derive(Copy,std.Eq)
+priv enum ColmapCoverage { Forward, Rig }
+
+priv struct ColmapOptions {
+    coverage: ColmapCoverage = .Forward
+    project: str = "", output: str = "", images: str = "", revision: Option<u64> = .None, limit: u64 = 4096
+}
+
+priv fn colmap_options(args: [str]) -> ColmapOptions fails { spatial.storage.Invalid } {
+    let opts = ColmapOptions {}
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        spatial.storage.require(i+1 < args.len() && !args[i+1].is_empty() && !args[i+1].starts_with("--"),COLMAP_USAGE)?
+        spatial.storage.require(seen.insert(key.clone()),"Duplicate option $key")?
+        let value = args[i+1]
+        if key == "--input_path" { opts.project = value.clone() }
+        else if key == "--output_path" { opts.output = value.clone() }
+        else if key == "--image_path" { opts.images = value.clone() }
+        else if key == "--output_type" { spatial.storage.require(value == "COLMAP","Expected --output_type COLMAP")? }
+        else if key == "--revision" { opts.revision = .Some(spatial_number(value)?) }
+        else if key == "--coverage" {
+            spatial.storage.require(value == "forward" || value == "rig","Expected --coverage forward or rig")?
+            if value == "rig" { opts.coverage = .Rig }
+        } else if key == "--max_image_size" {
+            opts.limit = spatial_number(value)?
+            spatial.storage.require(opts.limit >= 32 && opts.limit <= 4096,"Expected --max_image_size between 32 and 4096")?
+        } else { fail spatial.storage.Invalid { message:COLMAP_USAGE } }
+        i += 2
+    }
+    spatial.storage.require(!opts.project.is_empty() && !opts.output.is_empty() && seen.contains("--output_type"),COLMAP_USAGE)?
+    move opts
+}
+
+priv fn colmap_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.check_dir(spatial.storage.project_parent(path))?
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600)?
+}
+
+priv fn colmap_save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let fd = colmap_create(path)?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes)?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+@derive(std.Json)
+priv struct ColmapClock {
+    frame: Option<u64>, stream: Option<u64>, pts: Option<i64>, time_base: Option<Vec<u64>>
+}
+
+// Keep exact exposure clocks and selected revision hashes without exporting
+// absolute media paths. The sparse model itself uses only numeric names.
+priv fn colmap_manifest(p: spatial.storage.Photographs, model: ColmapModel, stats: ColmapStats) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let records = "${p.source.root}/records"
+    let capture = spatial.storage.get_object(records,p.capture,".json",spatial.storage.META_LIMIT)?
+    let clocks = std.json.Cursor.new(capture).field("lenses")?.decode<Vec<Vec<ColmapClock>>>()?
+    let record = spatial.storage.get_object(records,p.record_hash,".json",spatial.storage.META_LIMIT)?
+    let header = std.json.Cursor.new(p.source.header)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("format","bloodspatial-colmap/v1")
+    w.field("stats",stats)
+    let names = ["forward","right","left","down","up"]
+    let faces = model.faces.len()
+    if faces > 1 {
+        w.field("coverage","rig")
+        w.field("fov_deg",COLMAP_RIG_FOV)
+        w.field("empty_crops",model.views.len()-stats.images)
+        w.key("face_from_sensor")
+        w.begin_object()
+        for i in 0..faces { w.field(names[i],rows(model.faces[i])) }
+        w.end_object()
+    } else { w.field("fov_deg",120u64) }
+    w.field("record_sha256",p.record_hash)
+    w.field("capture_sha256",p.capture)
+    w.field("constraints_sha256",p.constraints)
+    w.field("solution_sha256",p.solution)
+    if std.json.Cursor.new(record).opt_field("origin")? is .Some(origin) {
+        if origin.opt_field("pixel_provenance")? is .Some(note) {
+            let warning = "unverified legacy inputs, matched calibration and filenames only"
+            spatial.storage.require(note.as_str()? == warning,"Unrecognized source pixel provenance")?
+            w.field("pixel_provenance",warning)
+        }
+    }
+    if header.bool_or("suspect_scale",false)? { w.field("suspect_scale",true) }
+    if header.opt_field("geometry_masks_sha256")? is .Some(key) {
+        let hash = key.as_str()?
+        spatial.storage.require(spatial.storage.valid_key(hash),"Invalid geometry mask digest")?
+        w.field("geometry_masks_sha256",hash)
+    }
+    w.field("source_sensors",header.field("sensors")?.decode<Vec<SensorSpec>>()?)
+    w.key("views")
+    w.begin_array()
+    for i in 0..model.views.len() {
+        if model.views[i].valid_pixels == 0 { continue }
+        let sample = p.samples[i/faces]
+        w.begin_object()
+        w.field("image_id",i+1)
+        w.field("name",colmap_name(i+1))
+        w.field("slot",sample.slot)
+        w.field("lens",sample.lens)
+        if faces > 1 { w.field("face",names[i%faces]) }
+        w.field("exposure_id",sample.id)
+        w.field("clock",clocks[sample.slot][sample.lens])
+        w.field("source_sha256",sample.hash)
+        w.field("mask_sha256",sample.mask)
+        w.field("valid_pixels",model.views[i].valid_pixels)
+        w.field("observations",model.views[i].count)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn colmap_dir_id(path: str) -> std.sys.FileId
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.check_dir(path)?
+    let .Some(id) = std.sys.Fs.lstat(path)?.file_id() else {
+        fail spatial.storage.Invalid { message:"Cannot identify export directory" }
+    }
+    id
+}
+
+priv fn colmap_publish(stage: str, dest: str, manifest: str)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    // Reserve the destination exclusively. A directory rename alone can
+    // silently replace an empty directory created by a competing exporter.
+    spatial.storage.check_dir(spatial.storage.project_parent(dest))?
+    let file = std.sys.AtomicFile.create("$stage/export.json",0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(manifest)?
+        std.sys.Fs.create_dir_mode(dest,0o700)?
+        let id = colmap_dir_id(dest)?
+        for child in ["images","masks","sparse"] {
+            spatial.storage.require(colmap_dir_id(dest)? == id && !std.sys.Fs.exists("$dest/$child")?,
+                                    "Output directory changed during publication")?
+            std.sys.Fs.rename("$stage/$child","$dest/$child")?
+        }
+        spatial.storage.require(colmap_dir_id(dest)? == id,"Output directory was replaced")?
+    }
+    spatial.storage.inspection_publish(move file,"$dest/export.json")?
+}
+
+priv fn colmap_export(opts: ColmapOptions) -> ColmapStats
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let p = spatial.storage.photographs(opts.project,opts.revision)?
+    spatial.storage.require(p.source.record_hash == p.record_hash && p.source.revision == .Some(p.revision),
+                            "Project revision changed while opening poses")?
+    if !opts.images.is_empty() {
+        spatial.storage.require(spatial.storage.absolute(opts.images)? == p.images,
+                                "--image_path must match the project's active image directory")?
+    }
+    let dest = spatial.storage.inspection_destination(p.source.root,opts.output)?
+    let _ = spatial.storage.inspection_destination(p.original,dest)?
+    let model = colmap_model(p,opts.limit,opts.coverage)?
+    let (points,observations) = p.source.size()
+    let stats = ColmapStats { revision:p.revision,cameras:model.sensors.len(),images:0,side:model.side }
+    let pending = colmap_measure(mut model,mut p.source)?
+    let parent = spatial.storage.project_parent(dest)
+    spatial.storage.make_parents(parent)?
+    let _ = colmap_dir_id(parent)?
+    let stage = spatial.storage.scratch_dir(parent)?
+    let staged = colmap_dir_id(stage)?
+    defer {
+        if (try std.sys.Fs.lstat(stage)) is .Ok(info) {
+            if info.file_id() == .Some(staged) { let _ = try std.sys.Fs.remove_tree(stage) }
+        }
+    }
+    for name in ["images","masks","sparse"] { std.sys.Fs.create_dir_mode("$stage/$name",0o700)? }
+    colmap_render(stage,p,mut model,move pending)?
+    colmap_sparse("$stage/sparse",mut model,mut stats)?
+    stats.rejected_points = points-stats.points
+    stats.rejected_observations = observations-stats.observations
+    let report = colmap_manifest(p,model,stats)?
+    let current = spatial.storage.photographs(p.source.root,.Some(p.revision))?
+    spatial.storage.require(current.record_hash == p.record_hash && current.images == p.images,
+                            "Project revision changed during export")?
+    for sample in p.samples { let _ = colmap_bytes(p.images,sample)? }
+    spatial.storage.require(colmap_dir_id(stage)? == staged,"Staging directory was replaced")?
+    colmap_publish(stage,dest,report)?
+    move stats
+}
+
+priv fn run_colmap(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(COLMAP_USAGE); return 0 }
+    try {
+        let stats = colmap_export(colmap_options(args)?)?
+        std.sys.Stdio.write_out("${std.json.encode(stats)}\n")?
+        0u8
+    } catch {
+        spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.json.Bad { at,.. } => { std.sys.Stdio.eprintln("Invalid project JSON at byte $at"); 2 },
+        std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("Could not access $path ($kind)"); 1 },
+    }
+}

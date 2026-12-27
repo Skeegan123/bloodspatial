@@ -1,0 +1,204 @@
+namespace bsfm
+
+// Links are contiguous by landmark. Each view indexes the same links in
+// archive order, so the track index is exactly the position written to TXT.
+@derive(Copy)
+priv struct ColmapLink {
+    view: u64, source: spatial.geometry.Pixel, pixel: spatial.geometry.Pixel, error: f64
+    visible: bool = false, point_id: u64 = 0
+}
+
+@derive(Copy)
+priv struct ColmapPending { index: u64, point: u64 }
+
+priv struct ColmapView {
+    pose: spatial.geometry.Pose, quaternion: [f64;4], center: spatial.geometry.V3
+    links: Vec<u64> = [], valid_pixels: u64 = 0, count: u64 = 0
+}
+
+@derive(Copy)
+priv struct ColmapPoint {
+    xyz: spatial.geometry.V3, rgb: [u8;3], first: u64, end: u64
+}
+
+priv struct ColmapModel {
+    side: u64, k: spatial.camera.Pinhole, sensors: Vec<spatial.camera.Sensor>
+    faces: Vec<spatial.geometry.M3>, views: Vec<ColmapView>, points: Vec<ColmapPoint>, links: Vec<ColmapLink>
+}
+
+@derive(std.Json)
+priv struct ColmapStats {
+    revision: u64, cameras: u64, images: u64, side: u64
+    points: u64 = 0, observations: u64 = 0, rejected_points: u64 = 0, rejected_observations: u64 = 0
+    singleton_points: u64 = 0, duplicate_points: u64 = 0, duplicate_observations: u64 = 0
+    images_without_observations: u64 = 0, mean_error_px: f64 = 0.0, max_error_px: f64 = 0.0
+}
+
+priv const COLMAP_RIG_FOV: u64 = 105
+
+// Face from sensor, in priority order at a seam. The ring overlaps the
+// forward crop and covers the diagonal seams of a 97 degree half lens.
+priv fn colmap_faces(coverage: ColmapCoverage) -> Vec<spatial.geometry.M3> {
+    let faces: Vec<spatial.geometry.M3> = [spatial.geometry.identity()]
+    if coverage == .Rig {
+        let a = 65.0*std.f64.PI/180.0
+        for angle in [-a,a] { faces.push(spatial.geometry.exp_rotation(spatial.geometry.v(0.0,angle,0.0))) }
+        for angle in [a,-a] { faces.push(spatial.geometry.exp_rotation(spatial.geometry.v(angle,0.0,0.0))) }
+    }
+    move faces
+}
+
+// Both camera conventions put the top left pixel center at (0.5, 0.5).
+priv fn colmap_intrinsics(side: u64, coverage: ColmapCoverage = .Forward) -> spatial.camera.Pinhole {
+    let c = 0.5*side.to_f64()
+    let f = if coverage == .Rig { c/(COLMAP_RIG_FOV.to_f64()*std.f64.PI/360.0).tan() } else { c/3.0f64.sqrt() }
+    spatial.camera.Pinhole { fx:f,fy:f,cx:c,cy:c }
+}
+
+// Build the scored pose from the same unit quaternion written to
+// images.txt. A rounded input rotation need not be exactly orthogonal.
+// Recover its optical center using the inverse, then keep that center
+// fixed while normalizing the rotation, even far from the origin.
+priv fn colmap_view(sensor: spatial.geometry.Pose, rig: spatial.geometry.Pose) -> ColmapView
+    fails { spatial.storage.Invalid } {
+    let r = sensor.r.mul(rig.r)
+    let .Some(inv) = r.inverse() else { fail spatial.storage.Invalid { message:"Invalid camera rotation" } }
+    let center = inv.apply(sensor.apply(rig.t)).scale(-1.0)
+    colmap_face(r,center)?
+}
+
+priv fn colmap_face(r: spatial.geometry.M3,center: spatial.geometry.V3) -> ColmapView
+    fails { spatial.storage.Invalid } {
+    let (w,v) = spatial.geometry.rotation_quaternion(r)
+    let rotation = spatial.geometry.identity().add(spatial.geometry.skew(v).scale(2.0*w))
+        .add(spatial.geometry.skew(v).mul(spatial.geometry.skew(v)).scale(2.0))
+    let pose = spatial.geometry.Pose { r:rotation,t:rotation.apply(center).scale(-1.0) }
+    spatial.storage.require(pose.t.finite() && center.finite(),"Nonfinite world-to-sensor pose")?
+    ColmapView { pose,center,quaternion:[w,v.x,v.y,v.z] }
+}
+
+priv fn colmap_bounds(side: u64, images: u64, points: u64, observations: u64) fails { spatial.storage.Invalid } {
+    spatial.storage.require(images >= 2 && images <= 65536,
+        "Expected 2 to 65536 candidate views including all faces, got $images")?
+    spatial.storage.require(side >= 32 && side <= 4096,"Expected a crop side between 32 and 4096")?
+    if side*side*images > 8589934592 {
+        let limit = (8589934592u64/images).to_f64().sqrt().to_u64()
+        fail spatial.storage.Invalid { message:"Pixel limit exceeded for $images candidate views. Use --max_image_size $limit or smaller." }
+    }
+    spatial.storage.require(points > 0 && points <= 2097152 && observations <= 8388608,
+        "Expected a nonempty sparse model up to 2097152 points and 8388608 observations")?
+}
+
+priv fn colmap_model(p: spatial.storage.Photographs, limit: u64, coverage: ColmapCoverage) -> ColmapModel
+    fails { std.json.Bad,spatial.storage.Invalid } {
+    let header = std.json.Cursor.new(p.source.header)
+    let specs = header.field("sensors")?.decode<Vec<SensorSpec>>()?
+    let width = header.field("width")?.as_u64()?/specs.len()
+    let height = header.field("height")?.as_u64()?
+    let native = std.num.min(width,height)
+    let cap = if coverage == .Rig { std.num.max(32u64,(native+1)/2) } else { native }
+    let side = std.num.min(limit,cap)
+    let faces = colmap_faces(coverage)
+    let (points,observations) = p.source.size()
+    colmap_bounds(side,p.samples.len()*faces.len(),points,observations)?
+    let sensors = Vec.new<spatial.camera.Sensor>()
+    for spec in specs {
+        let .Some(sensor) = rig_camera(spec,width,height) else {
+            fail spatial.storage.Invalid { message:"Invalid lens calibration" }
+        }
+        spatial.storage.require(!(sensor.lens is .Equirectangular),"Expected separate equidistant or Mei lens images")?
+        sensors.push(move sensor)
+    }
+    let views = Vec.new<ColmapView>()
+    let poses = p.source.poses()?
+    for i in 0..poses.len() {
+        let .Some(rig) = poses[i] else { fail spatial.storage.Invalid { message:"Unregistered rig position ${i+1}" } }
+        for sensor in sensors {
+            let camera = colmap_view(sensor.sensor_from_rig,rig)?
+            let base = camera.pose.r
+            let center = camera.center
+            views.push(move camera)
+            for j in 1..faces.len() {
+                views.push(colmap_face(faces[j].mul(base),center)?)
+            }
+        }
+    }
+    // The composed poses already include the baseline and rotation.
+    // Projection and unprojection below operate entirely in sensor axes.
+    for sensor in mut sensors {
+        sensor.sensor_from_rig = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    }
+    ColmapModel { side,k:colmap_intrinsics(side,coverage),sensors:move sensors,faces:move faces,views:move views,
+                  points:Vec.with_capacity(points),links:Vec.with_capacity(observations) }
+}
+
+priv fn colmap_inside(p: spatial.geometry.Pixel, side: u64) -> bool {
+    p.x >= 0.0 && p.x < side.to_f64() && p.y >= 0.0 && p.y < side.to_f64()
+}
+
+priv fn colmap_kept(keep: [u8], side: u64, pixel: spatial.geometry.Pixel) -> bool {
+    keep[pixel.y.to_u64()*side+pixel.x.to_u64()] != 0
+}
+
+// Maximize the cosine to the measured ray among eligible faces. A source
+// observation contributes only once, even if several crops overlap.
+priv fn colmap_choose(model: ColmapModel, photo: u64, source: spatial.geometry.Pixel, xyz: spatial.geometry.V3,
+                      masks: [Vec<u8>]) -> Option<ColmapLink> {
+    let sensor = model.sensors[photo%model.sensors.len()]
+    // Coincident points have no ray. Allow for roundoff recovering the
+    // lens center (16 binary64 epsilons at its coordinate scale).
+    let center = model.views[photo*model.faces.len()].center
+    let delta = xyz.sub(center)
+    if delta.dot(delta) <= 1.262177448353619e-29*center.dot(center) { return .None }
+    let .Some(ray) = sensor.ray(source) else { return .None }
+    let best = 0.0f64
+    let chosen: Option<ColmapLink> = .None
+    for j in 0..model.faces.len() {
+        let view = photo*model.faces.len()+j
+        let d = model.faces[j].apply(ray.direction)
+        if d.z <= best { continue }
+        let .Some(pixel) = model.k.project(d) else { continue }
+        let .Some(fit) = model.k.project(model.views[view].pose.apply(xyz)) else { continue }
+        if !colmap_inside(pixel,model.side) || !colmap_inside(fit,model.side) { continue }
+        if !masks.is_empty() && !colmap_kept(masks[j],model.side,pixel) { continue }
+        let dx = fit.x-pixel.x
+        let dy = fit.y-pixel.y
+        chosen = .Some(ColmapLink { view,source,pixel,error:(dx*dx+dy*dy).sqrt() })
+        best = d.z
+    }
+    chosen
+}
+
+// Saved x,y are measured in the combined rig preview. Never substitute
+// the fitted u,v or X for the measurement when changing projections.
+priv fn colmap_link(model: ColmapModel, xyz: spatial.geometry.V3, o: spatial.storage.Observation) -> Option<ColmapLink> {
+    let photo = o.i*model.sensors.len()+o.sensor
+    let source = spatial.geometry.Pixel { x:o.x-(o.sensor*model.sensors[o.sensor].width).to_f64(),y:o.y }
+    colmap_choose(model,photo,source,xyz,[])
+}
+
+priv fn colmap_measure(mut model: ColmapModel, mut source: spatial.storage.InspectionSource) -> Vec<Vec<ColmapPending>>
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let pending = [Vec.new<ColmapPending>() for _ in 0..(model.views.len()/model.faces.len())]
+    let supported = false
+    while !source.done() {
+        let block = source.read()?
+        for track in block {
+            let p = track.point
+            let xyz = spatial.storage.archive_vector(p.xyz,0)
+            let first = model.links.len()
+            for o in p.obs {
+                if colmap_link(model,xyz,o) is .Some(link) {
+                    let photo = link.view/model.faces.len()
+                    pending[photo].push(ColmapPending { index:model.links.len(),point:model.points.len() })
+                    model.links.push(link)
+                }
+            }
+            if model.links.len()-first >= 2 { supported = true }
+            model.points.push(ColmapPoint { xyz,rgb:[p.rgb[0],p.rgb[1],p.rgb[2]],first,end:model.links.len() })
+        }
+    }
+    let _ = source.finish()?
+    spatial.storage.require(supported,"No landmark has two observations in front of the rectified cameras")?
+    move pending
+}

@@ -1,0 +1,338 @@
+namespace bsfm
+
+test "COLMAP composes the sensor baseline after the rig rotation, including a half-turn" {
+    let sensor = spatial.storage.archive_pose([-1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,-1.0],[0.25,-0.5,0.125])?
+    let rig = spatial.storage.archive_pose([0.0,-1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0],[1.0,2.0,3.0])?
+    let view = colmap_view(sensor,rig)?
+    let pose = view.pose
+    assert pose.center().sub(spatial.geometry.v(-1.5,0.75,-2.875)).norm() < 1e-12
+    let p = pose.apply(spatial.geometry.v(2.0,4.0,6.0))
+    assert p.sub(spatial.geometry.v(3.25,3.5,-8.875)).norm() < 1e-12
+    let q = view.quaternion
+    assert q[0].abs() < 1e-12 && (q[1]*q[2]-0.5).abs() < 1e-12 && q[3].abs() < 1e-12
+    let turn = colmap_view(spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) },rig)?.quaternion
+    assert (turn[0]*turn[3]-0.5).abs() < 1e-12 && turn[1] == 0.0 && turn[2] == 0.0
+}
+
+test "COLMAP uses the measured ray in the second lens and the fitted world point only for error" {
+    let spec = SensorSpec { model:"equidistant",f:12.0,cx:16.0,cy:16.0,max_angle_deg:100.0 }
+    let .Some(sensor) = rig_camera(spec,32,32) else { assert false; return }
+    let pose = sensor.sensor_from_rig
+    let k = colmap_intrinsics(32)
+    let model = ColmapModel { side:32,k,faces:colmap_faces(.Forward),sensors:[sensor.clone(),move sensor],
+        views:[colmap_view(pose,pose)?,colmap_view(pose,pose)?],points:[],links:[] }
+    let o = spatial.storage.Observation { i:0,sensor:1,x:48.0+3.0*std.f64.PI,y:16.0,u:48.0,v:16.0,error_deg:0.0 }
+    let xyz = spatial.geometry.v(0.9,0.0,1.0)
+    let .Some(link) = colmap_link(model,xyz,o) else { assert false; return }
+    assert link.view == 1 && (link.pixel.x-16.0-k.fx).abs() < 1e-12 && link.pixel.y == 16.0
+    assert (link.error-0.1*k.fx).abs() < 1e-12
+    assert colmap_link(model,xyz.scale(-1.0),o).is_none()
+    assert colmap_link(model,spatial.geometry.v(0.0,0.0,0.0),o).is_none()
+    o.x = 63.0
+    assert colmap_link(model,xyz,o).is_none()
+}
+
+test "COLMAP inverse warp samples pixel centers and excludes each nonopaque or masked contributor" {
+    let k = colmap_intrinsics(5)
+    let spec = SensorSpec { model:"mei",fx:k.fx,fy:k.fy,xi:0.0,cx:2.5,cy:2.5,d:Vec.filled(13,0.0),max_angle_deg:75.0 }
+    let .Some(sensor) = rig_camera(spec,5,5) else { assert false; return }
+    let warp = colmap_warp(sensor,k,5,spatial.geometry.identity())
+    assert (warp[0].x-0.5).abs() < 1e-12 && (warp[0].y-0.5).abs() < 1e-12
+    assert warp[12].x == 2.5 && warp[12].y == 2.5
+    let im = image.Image { w:2,h:2,pixels:[0,0,0,255,100,0,0,255,0,200,0,255,0,0,240,255] }
+    let p = spatial.geometry.Pixel { x:1.0,y:1.0 }
+    let mask = [128u8,128,128,128]
+    assert colmap_sample(im,mask,p) == .Some([25u8,50,60])
+    mask[3] = 127
+    assert colmap_sample(im,mask,p).is_none()
+    assert colmap_sample(im,mask,spatial.geometry.Pixel { x:1.5,y:0.5 }) == .Some([100u8,0,0])
+    im.pixels[3] = 254
+    assert colmap_sample(im,[],p).is_none()
+    assert colmap_sample(im,[],spatial.geometry.Pixel { x:0.25,y:1.0 }).is_none()
+}
+
+@derive(Copy,std.Eq)
+priv enum ColmapFixture { Ordinary, CenterOnly, Masked, Overlap }
+
+priv fn colmap_fixture(kind: ColmapFixture = .Ordinary,extra: str = "") needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid,image.Error } {
+    std.sys.Fs.make_dir_all("/frames/masks")?
+    std.sys.Fs.create_dir("/run")?
+    let im = image.Image { w:32,h:32,pixels:Vec.filled(32*32*4,255u8) }
+    im.pixels[4*(16*32+10)+3] = 0
+    for name in ["a","b"] { std.sys.Fs.write("/frames/$name.png",image.png_encode(im)?)? }
+    let keep = Vec.filled(32*32,255u8)
+    for i in 0..keep.len() {
+        let x = i%32
+        let y = i/32
+        if kind == .Masked || x >= 20 || (kind == .CenterOnly && (x < 13 || x >= 18 || y < 14 || y >= 18)) { keep[i] = 0 }
+    }
+    std.sys.Fs.write_atomic("/frames/masks/right.png",spatial.storage.mask_png(32,32,keep))?
+    let spec = r#"{"model":"equidistant","f":12,"cx":16,"cy":16,"max_angle_deg":100}"#
+    let a = if kind == .CenterOnly { r#""name":"a","images":["a.png"],"masks":["right.png"]"# }
+            else { r#""name":"a","images":["a.png"]"# }
+    let b = r#""name":"b","images":["b.png"],"masks":["right.png"]"#
+    std.sys.write_text("/rig.json","""
+        {"width":32,"height":32,"sensors":[$spec],"frames":[{$a},{$b}]}
+        """)?
+    let points = Vec.new<str>()
+    // Surviving tracks 1 and 6 surround duplicate XYZ, repeated pixels, a masked singleton and a rear point.
+    let samples: Vec<[f64;4]> = [[0.0,5.0,16.0,14.0],[0.0,5.0,17.0,15.0],[0.0,6.0,16.0,14.0],
+                [2.0,4.0,21.0,22.0],[0.0,-1.0,19.0,19.0],[1.0,5.0,18.0,16.0]]
+    // The same source pixel can fit a right crop for one point and only
+    // the forward crop for another. Both tracks must not claim it.
+    if kind == .Overlap { samples = [[4.0,5.0,24.0,19.0],[0.0,5.0,24.0,16.0]] }
+    for row in samples {
+        points.push("""
+            {"xyz":[${row[0]},0,${row[1]}],"rgb":[40,60,80],"obs":[
+              {"i":0,"sensor":0,"x":${row[2]},"y":16,"u":16,"v":16,"error_deg":0},
+              {"i":1,"sensor":0,"x":${row[3]},"y":16,"u":16,"v":16,"error_deg":0}]}
+            """)
+    }
+    let records = std.text.join(points,",")
+    std.sys.write_text("/run/run.json","""
+        {"schema":2,${extra}"model":"rig","layout":"separate","width":32,"height":32,"sensors":[$spec],"views":[
+          {$a,"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+          {$b,"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]}],"points":[$records]}
+        """)?
+    let src = spatial.storage.Prepared { rig:"/rig.json",images:"/frames" }
+    let _ = spatial.storage.initialize("/project",src,"/run",0)?
+}
+
+test "COLMAP export keeps reciprocal track indices after filtering and refuses changed inputs or collisions" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture()?
+        let opts = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/new",
+                                   "--image_path","/frames","--revision","0","--max_image_size","32"])?
+        assert opts.coverage == .Forward
+        let stats = colmap_export(opts)?
+        let explicit = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/forward",
+                                       "--coverage","forward","--revision","0"])?
+        let _ = colmap_export(explicit)?
+        for path in ["export.json","sparse/cameras.txt","sparse/images.txt","sparse/points3D.txt",
+                     "images/view-1.png","images/view-2.png","masks/view-1.png.png","masks/view-2.png.png"] {
+            assert spatial.storage.digest(std.sys.Fs.read("/forward/$path")?) ==
+                   spatial.storage.digest(std.sys.Fs.read("/new/$path")?)
+        }
+        assert stats.images == 2 && stats.points == 2 && stats.observations == 4 && stats.mean_error_px > 0.0
+        assert stats.singleton_points == 1 && stats.duplicate_points == 1 && stats.duplicate_observations == 2
+        assert stats.rejected_points == 4 && stats.rejected_observations == 8
+        let points = std.sys.Fs.read_text("/new/sparse/points3D.txt")?.lines()
+        assert points[1].starts_with("1 ") && points[1].ends_with(" 1 0 2 0")
+        assert points[2].starts_with("6 ") && points[2].ends_with(" 1 1 2 1")
+        let images = std.sys.Fs.read_text("/new/sparse/images.txt")?.lines()
+        for i in [3u64,5] {
+            let row = images[i].split(" ")
+            assert row.len() == 6 && row[2] == "1" && row[5] == "6"
+        }
+        let keep = spatial.storage.mask_pixels(std.sys.Fs.read("/new/masks/view-2.png.png")?,32,32)?
+        let photo = image.decode(std.sys.Fs.read("/new/images/view-2.png")?,image.Caps { max_pixels:1024 })?
+        assert keep[16*32+30] == 0 && keep[16*32+16] == 255
+        for i in 0..keep.len() {
+            assert photo.pixels[4*i+3] == keep[i] && photo.pixels[4*i] == keep[i]
+        }
+        let collision: Option<ColmapStats> = try colmap_export(opts)
+        assert collision.is_none()
+        opts.output = "/frames/subdir"
+        let unsafe: Option<ColmapStats> = try colmap_export(opts)
+        assert unsafe.is_none() && !std.sys.Fs.exists(opts.output)?
+        opts.output = "/project/subdir"
+        let inside: Option<ColmapStats> = try colmap_export(opts)
+        assert inside.is_none() && !std.sys.Fs.exists(opts.output)?
+        opts.output = "/changed"
+        std.sys.write_text("/frames/b.png","changed")?
+        let changed: Option<ColmapStats> = try colmap_export(opts)
+        assert changed.is_none() && !std.sys.Fs.exists(opts.output)?
+        assert std.sys.Fs.read_text("/frames/b.png")? == "changed"
+        assert std.sys.Fs.read_text("/new/sparse/points3D.txt")?.lines() == points
+    }
+}
+
+test "COLMAP rejects unsupported syntax and excessive output before allocating" {
+    let cases: Vec<Vec<str>> = [
+        ["--input_path","a","--output_path","b","--output_type","PMVS"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--revision","1","--revision","2"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--max_image_size","4097"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--coverage","panorama"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--coverage","rig","--coverage","rig"]
+    ]
+    for args in cases {
+        let bad: Option<ColmapOptions> = try colmap_options(args)
+        assert bad.is_none()
+    }
+    let huge: Option<()> = try colmap_bounds(4096,1024,2,4)
+    let empty: Option<()> = try colmap_bounds(1024,4,0,0)
+    let too_many: Option<()> = try colmap_bounds(32,13108*5,2,4)
+    assert huge.is_none() && empty.is_none() && too_many.is_none()
+}
+
+test "COLMAP pins the selected solution and never falls back across a pending mask edit" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture()?
+        let edit = spatial.storage.LensEdit { lens:0,brush:.Exclude { x:2,y:2,width:1,height:1 } }
+        let _ = spatial.storage.save_masks("/project",0,1,[edit])?
+        let opts = ColmapOptions { project:"/project",output:"/selected" }
+        let pending: Option<ColmapStats> = try colmap_export(opts)
+        assert pending.is_none() && !std.sys.Fs.exists(opts.output)?
+        opts.revision = .Some(0)
+        assert colmap_export(opts)?.revision == 0
+        let report = std.sys.Fs.read_text("/selected/export.json")?
+        let source = spatial.storage.photographs("/project",.Some(0))?
+        assert std.json.Cursor.new(report).field("record_sha256")?.as_str()? == source.record_hash
+        assert std.json.Cursor.new(report).field("solution_sha256")?.as_str()? == source.solution
+        assert std.json.Cursor.new(report).field("views")?.index(1)?.field("exposure_id")?.as_str()? == source.samples[1].id
+    }
+}
+
+test "COLMAP rig rotates each optical axis about the sensor center and inverse warps the same ray" {
+    let faces = colmap_faces(.Rig)
+    let sensor = spatial.storage.archive_pose([-1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,-1.0],[0.25,-0.5,0.125])?
+    let rig = spatial.storage.archive_pose([0.0,-1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0],[1.0,2.0,3.0])?
+    let pose = colmap_view(sensor,rig)?.pose
+    let a = 65.0*std.f64.PI/180.0
+    let axes = [spatial.geometry.v(0.0,0.0,1.0),spatial.geometry.v(a.sin(),0.0,a.cos()),
+                spatial.geometry.v(-a.sin(),0.0,a.cos()),spatial.geometry.v(0.0,a.sin(),a.cos()),
+                spatial.geometry.v(0.0,-a.sin(),a.cos())]
+    let spec = SensorSpec { model:"equidistant",f:8.0,cx:16.0,cy:16.0,max_angle_deg:100.0 }
+    let .Some(lens) = rig_camera(spec,32,32) else { assert false; return }
+    let k = colmap_intrinsics(33,.Rig)
+    assert (k.fx-16.5/(52.5*std.f64.PI/180.0).tan()).abs() < 1e-12
+    assert faces.len() == 5
+    for i in 0..faces.len() {
+        let turn = spatial.geometry.Pose { r:faces[i],t:spatial.geometry.v(0.0,0.0,0.0) }
+        let camera = colmap_face(turn.r.mul(pose.r),pose.center())?.pose
+        assert camera.center().sub(pose.center()).norm() < 1e-12
+        let world = pose.center().add(pose.r.transpose().apply(axes[i]))
+        assert camera.apply(world).sub(axes[0]).norm() < 1e-12
+        let warp = colmap_warp(lens,k,33,faces[i])
+        let center = warp[16*33+16]
+        assert (center.x-16.0-8.0*a*axes[i].x/a.sin()).abs() < 1e-12
+        assert (center.y-16.0-8.0*a*axes[i].y/a.sin()).abs() < 1e-12
+    }
+}
+
+test "COLMAP rig breaks a diagonal seam tie once and retries a masked face at the same measured ray" {
+    let spec = SensorSpec { model:"equidistant",f:8.0,cx:16.0,cy:16.0,max_angle_deg:100.0 }
+    let .Some(sensor) = rig_camera(spec,32,32) else { assert false; return }
+    let faces = colmap_faces(.Rig)
+    let eye = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let views = [colmap_view(spatial.geometry.Pose { r,t:eye.t },eye)? for r in faces]
+    let model = ColmapModel { side:32,k:colmap_intrinsics(32,.Rig),faces:move faces,
+        sensors:[move sensor],views:move views,points:[],links:[] }
+    let a = 95.0*std.f64.PI/180.0
+    let u = 16.0+8.0*a/2.0f64.sqrt()
+    let source = spatial.geometry.Pixel { x:u,y:u }
+    let xyz = spatial.geometry.v(1.0,1.0,-0.1)
+    let masks = [Vec.filled(1024,255u8) for _ in 0..5u64]
+    let .Some(right) = colmap_choose(model,0,source,xyz,masks) else { assert false; return }
+    assert right.view == 1 && right.error > 0.0
+    masks[1] = Vec.filled(1024,0u8)
+    let .Some(down) = colmap_choose(model,0,source,xyz,masks) else { assert false; return }
+    assert down.view == 3 && (down.error-right.error).abs() < 1e-12
+    assert (down.pixel.x-right.pixel.y).abs() < 1e-12 && (down.pixel.y-right.pixel.x).abs() < 1e-12
+    masks[3] = Vec.filled(1024,0u8)
+    assert colmap_choose(model,0,source,xyz,masks).is_none()
+    assert colmap_choose(model,0,source,xyz.scale(-1.0),[]).is_none()
+}
+
+test "COLMAP rig omits empty crops without renumbering tracks and refuses an entirely masked lens" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture(.CenterOnly)?
+        let opts = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/out",
+                                   "--coverage","rig"])?
+        let stats = colmap_export(opts)?
+        assert stats.side == 32 && stats.images == 2 && stats.points == 1 && stats.observations == 2
+        let report = std.sys.Fs.read_text("/out/export.json")?
+        let manifest = std.json.Cursor.new(report)
+        assert manifest.field("empty_crops")?.as_u64()? == 8
+        assert manifest.field("views")?.index(1)?.field("image_id")?.as_u64()? == 6
+        assert manifest.field("views")?.index(1)?.field("face")?.as_str()? == "forward"
+        let points = std.sys.Fs.read_text("/out/sparse/points3D.txt")?.lines()
+        assert points[1].ends_with(" 1 0 6 0")
+        assert !std.sys.Fs.exists("/out/images/view-2.png")? && !std.sys.Fs.exists("/out/masks/view-2.png.png")?
+        assert std.sys.Fs.exists("/out/images/view-6.png")?
+    }
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture(.Masked)?
+        let opts = ColmapOptions { project:"/project",output:"/out",coverage:.Rig }
+        let rejected: Option<ColmapStats> = try colmap_export(opts)
+        assert rejected.is_none() && !std.sys.Fs.exists("/out")?
+    }
+}
+
+test "COLMAP rig prevents two tracks from claiming the same source pixel in different crops" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture(.Overlap)?
+        let opts = ColmapOptions { project:"/project",output:"/out",coverage:.Rig }
+        let stats = colmap_export(opts)?
+        assert stats.duplicate_observations == 1 && stats.singleton_points == 1
+        assert stats.points == 1 && stats.observations == 2
+        let points = std.sys.Fs.read_text("/out/sparse/points3D.txt")?.lines()
+        assert points[1].ends_with(" 2 0 6 0")
+    }
+}
+
+test "COLMAP rounded rear camera keeps its tilt after quaternion serialization" {
+    // The skew term of a rounded rear-facing matrix can be much less
+    // accurate than its symmetric part. Check the actual exported ray.
+    let r = spatial.storage.archive_pose(
+        [-1.0,0.0,0.000006,0.0,0.991150,0.132743,-0.000006,0.132743,-0.991150],[0.0,0.0,0.0])?.r
+    let eye = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let q = colmap_view(spatial.geometry.Pose { r,t:eye.t },eye)?.quaternion
+    let v = spatial.geometry.v(q[1],q[2],q[3])
+    let x = spatial.geometry.v(0.0,0.0,-5.0)
+    let ray = x.add(v.cross(x).scale(2.0*q[0])).add(v.cross(v.cross(x)).scale(2.0))
+    let k = colmap_intrinsics(1024)
+    let .Some(measured) = k.project(r.apply(x)) else { assert false; return }
+    let .Some(written) = k.project(ray) else { assert false; return }
+    assert (written.y-measured.y).abs() < 0.001 && (written.x-measured.x).abs() < 0.001
+}
+
+test "COLMAP preserves scale warnings and rejects free text in a legacy mask digest" {
+    for bad in [false,true] {
+        provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+            let note = if bad { r#""geometry_masks_sha256":"unexpected note","# }
+                       else { r#""suspect_scale":true,"# }
+            colmap_fixture(.Ordinary,note)?
+            let opts = ColmapOptions { project:"/project",output:"/new" }
+            if bad {
+                let refused: Option<ColmapStats> = try colmap_export(opts)
+                assert refused.is_none() && !std.sys.Fs.exists("/new")?
+            } else {
+                let _ = colmap_export(opts)?
+                let report = std.sys.Fs.read_text("/new/export.json")?
+                assert std.json.Cursor.new(report).bool_or("suspect_scale",false)?
+            }
+        }
+    }
+}
+
+test "COLMAP preserves a distant optical center when a rounded rotation is normalized" {
+    let sensor = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let point = spatial.geometry.v(1000000.0,0.0,0.0)
+    for depth in [1.0f64,0.05] {
+        let rig = spatial.storage.archive_pose(
+            [0.866025,0.0,0.5,0.0,1.0,0.0,-0.5,0.0,0.866025],[-866025.0,0.0,500000.0+depth])?
+        let view = colmap_view(sensor,rig)?
+        let pose = view.pose
+        let q = view.quaternion
+        let u = spatial.geometry.v(q[1],q[2],q[3])
+        let ray = point.add(u.cross(point).scale(2.0*q[0])).add(u.cross(u.cross(point)).scale(2.0)).add(pose.t)
+        let .Some(projected) = colmap_intrinsics(1024).project(ray) else { assert false; return }
+        assert (projected.x-512.0).abs() < 0.001 && (projected.y-512.0).abs() < 0.001
+        assert ray.sub(pose.apply(point)).norm() < 1e-8
+    }
+}
+
+test "COLMAP a tilted face cannot turn a coincident landmark into a visible point" {
+    let spec = SensorSpec { model:"equidistant",f:12.0,cx:16.0,cy:16.0,max_angle_deg:100.0 }
+    let .Some(sensor) = rig_camera(spec,32,32) else { assert false; return }
+    let point = spatial.geometry.v(3.0,0.0,3.0)
+    let rig = spatial.geometry.Pose { r:spatial.geometry.identity(),t:point.scale(-1.0) }
+    let faces = colmap_faces(.Rig)
+    let views = [colmap_face(r,rig.center())? for r in faces]
+    let model = ColmapModel { side:32,k:colmap_intrinsics(32,.Rig),faces:move faces,
+        sensors:[move sensor],views:move views,points:[],links:[] }
+    let pixel = spatial.geometry.Pixel { x:29.61356816555577,y:16.0 }
+    assert colmap_choose(model,0,pixel,point,[]).is_none()
+}
