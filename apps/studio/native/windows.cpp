@@ -19,6 +19,7 @@ static BITMAPINFO info;
 static BYTE *bits;
 static Bitmap *bitmap;
 static Graphics *pen;
+static double textScale;
 static GraphicsState clips[16];
 static unsigned depth;
 
@@ -234,7 +235,9 @@ int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
     pen->ScaleTransform((REAL)scale, (REAL)scale);
     pen->SetPixelOffsetMode(PixelOffsetModeHalf);
     pen->SetSmoothingMode(SmoothingModeAntiAlias);
+    // Grayscale hinting also works for captures and stretched backing images.
     pen->SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    textScale = scale;
     depth = 0;
     return 1;
 }
@@ -295,21 +298,60 @@ void bst_shape(uint32_t op, double x, double y, double w, double h, double r, ui
     }
 }
 
+static void draw_label(const WCHAR *s, int count, double x, double y, double w, double px, uint32_t style, uint32_t c) {
+    REAL left = (REAL)round(x*textScale), width = (REAL)round((x+w)*textScale)-left;
+    REAL em = (REAL)round(px*textScale);
+    if (width<=0 || em<=0) return;
+    // Keep small captions legible at 96 DPI without enlarging a reduced backing.
+    if (textScale>=1 && em<12) em = 12;
+
+    StringFormat fmt(StringFormatFlagsNoWrap);
+    fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+    fmt.SetAlignment(style&4 ? StringAlignmentCenter : style&8 ? StringAlignmentFar : StringAlignmentNear);
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush brush{Color(c)};
+    auto draw = [&](const FontFamily *family, int weight) {
+        if (!family || !family->IsAvailable() || !family->IsStyleAvailable(weight)) return false;
+        Font font(family, em, weight, UnitPixel);
+        if (!font.IsAvailable()) return false;
+        REAL line = font.GetHeight(pen);
+        if (font.GetLastStatus()!=Ok || !(line>0)) return false;
+        REAL height = ceilf(line)+2;
+        RectF box(left, (REAL)round(y*textScale-height/2), width, height);
+        return pen->DrawString(s, count, &font, box, &fmt, &brush) == Ok;
+    };
+
+    // Static Segoe UI has no Medium. Use the Semibold face for both weights.
+    // Font(name, ...) can silently substitute a regular generic sans face.
+    bool mono = style&32, emphasized = style&3;
+    if (emphasized && !mono) {
+        FontFamily semibold(L"Segoe UI Semibold");
+        if (draw(&semibold, FontStyleRegular)) return;
+    }
+    FontFamily family(mono ? L"Consolas" : L"Segoe UI");
+    int weight = emphasized ? FontStyleBold : FontStyleRegular;
+    if (draw(&family, weight)) return;
+    // Wine's generic Tahoma Bold can widen spacing without thickening strokes.
+    FontFamily alternate(mono ? L"Liberation Mono" : L"Liberation Sans");
+    if (draw(&alternate, weight)) return;
+    const FontFamily *fallback = mono ? FontFamily::GenericMonospace() : FontFamily::GenericSansSerif();
+    if (draw(fallback, weight) || !emphasized) return;
+    if (draw(&family, FontStyleRegular) || draw(&alternate, FontStyleRegular)) return;
+    draw(fallback, FontStyleRegular);
+}
+
 void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double px, uint32_t style, uint32_t c) {
     if (!p || !n || n>INT_MAX || w<=0 || px<=0) return;
     WCHAR *s = (WCHAR *)malloc(n*sizeof(WCHAR));
     if (!s) return;
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)p, (int)n, s, (int)n);
     if (count) {
-        const WCHAR *face = style&32 ? L"Consolas" : style&2 ? L"Segoe UI Semibold" : L"Segoe UI";
-        Font font(face, (REAL)px, FontStyleRegular, UnitPixel);
-        StringFormat fmt(StringFormatFlagsNoWrap);
-        fmt.SetTrimming(StringTrimmingEllipsisCharacter);
-        fmt.SetAlignment(style&4 ? StringAlignmentCenter : style&8 ? StringAlignmentFar : StringAlignmentNear);
-        fmt.SetLineAlignment(StringAlignmentCenter);
-        SolidBrush brush{Color(c)};
-        RectF box((REAL)x, (REAL)(y-px), (REAL)w, (REAL)(2*px));
-        pen->DrawString(s, count, &font, box, &fmt, &brush);
+        // Hint at the actual backing resolution, including fractional or capped scales.
+        GraphicsState saved = pen->Save();
+        pen->ResetTransform();
+        pen->SetPixelOffsetMode(PixelOffsetModeNone);
+        draw_label(s, count, x, y, w, px, style, c);
+        pen->Restore(saved);
     }
     free(s);
 }
