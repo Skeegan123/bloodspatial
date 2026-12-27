@@ -114,3 +114,78 @@ test "splat color opacity center log scale and tangent gradients match central d
         }
     }
 }
+
+test "splat parallel rows preserve masked SH pixels, structural gradients and signed votes at partial tiles" {
+    let w = 61u64
+    let h = 51u64
+    let scene = Vec.new<Gaussian>()
+    for i in 0..48u64 {
+        let g = spot(2.0+(i%7).to_f64()*0.2,(i%5).to_f64()*0.2)
+        g.center.x = 0.52*((i%6).to_f64()-2.5)
+        g.center.y = 0.49*((i/6).to_f64()-3.5)
+        scene.push(g)
+    }
+    let sh = colors(bands(3)?,scene.len())
+    let tiles = project_harmonics(scene,origin(),pinhole(),w,h,scene.len(),sh,sh.bands)?
+    assert tiles.indices.len() > 512
+    let target = Vec.filled(4*w*h,0.0f32)
+    let ranges = Vec.filled(w*h,0.0f32)
+    for i in 0..w*h {
+        target[4*i] = (i%9).to_f32()*0.1
+        target[4*i+1] = (i%7).to_f32()*0.15
+        if i%13 != 0 { target[4*i+3] = 1.0 }
+        if i%5 != 0 { ranges[i] = 2.1+(i%11).to_f32()*0.2 }
+    }
+    let signed = Vec.filled(4*scene.len(),0.0f32)
+    let concurrent = signed.clone()
+    for policy in [Visibility.Nearest,.Surface,.Clearance { rate:0.4 }] {
+        let serial = composite_visibility(tiles,target,true,.Structural,ranges,mut signed,policy)?
+        let pooled = provide { std.tasks.PoolTasks } {
+            composite_parallel(tiles,target,true,.Structural,ranges,mut concurrent,policy)?
+        }
+        assert serial.rgb == pooled.rgb && serial.gradient == pooled.gradient
+        assert signed == concurrent
+        assert pooled.rgb.cap() == serial.rgb.cap() && pooled.gradient.cap() == serial.gradient.cap()
+    }
+    assert signed[3] == 0.0 && signed[4*20+3] == 3.0
+}
+
+test "splat every pixel in a tile can contribute a density vote" {
+    let g = spot(2.0,0.5)
+    g.log_scale = spatial.geometry.v(1.0,1.0,1.0)
+    let t = project([g],origin(),pinhole(),8,8)?
+    let target = Vec.filled(4*TILE*TILE,1.0f32)
+    let empty = Vec.new<f32>()
+    let band = paint_rows(t,target,true,.Squared,[],mut empty,true,.Nearest,0,1)
+    assert band.votes.len() == TILE*TILE
+    let local = BATCH_PIXELS*(std.mem.size_of<Terminal>()+6*4)
+    let votes = VOTING_REFERENCES*(TILE*TILE*std.mem.size_of<Vote>()+STRIDE*4)
+    assert local+std.num.max(votes,PLAIN_REFERENCES*STRIDE*4) <= reference_limit(8,8)*16
+}
+
+test "splat parallel batches preserve the last serial row and fall back for an oversized row" {
+    let w = 512u64
+    let h = 17u64
+    let g = spot(2.0,0.5)
+    g.log_scale = spatial.geometry.v(1.0,1.0,1.0)
+    let scene = [g.clone() for _ in 0..180u64]
+    let t = project(scene,origin(),pinhole(),w,h)?
+    // Two full tile rows fit the voting budget together. The last
+    // image scanline needs a second batch with direct accumulation.
+    assert t.indices.len() > VOTING_REFERENCES && t.offsets[128].to_u64() <= VOTING_REFERENCES
+    let target = Vec.filled(4*w*h,0.0f32)
+    for y in 0..h { target[4*(y*w+w/2)+3] = 1.0 }
+    let signed = Vec.filled(4*scene.len(),0.0f32)
+    let concurrent = signed.clone()
+    let ranges = Vec.filled(w*h,4.0f32)
+    let serial = composite_visibility(t,target,true,.Squared,ranges,mut signed,.Surface)?
+    let pooled = provide { std.tasks.PoolTasks } {
+        composite_parallel(t,target,true,.Squared,ranges,mut concurrent,.Surface)?
+    }
+    assert serial.rgb == pooled.rgb && serial.gradient == pooled.gradient && signed == concurrent
+    assert pooled.rgb[3*((h-1)*w+w/2)] > 0.0 && signed[0] < 0.0
+    let dense = [g.clone() for _ in 0..513u64]
+    let wide = project(dense,origin(),pinhole(),w,h)?
+    assert !parallel_rows(wide,6,VOTING_REFERENCES)
+    assert parallel_rows(wide,6,PLAIN_REFERENCES)
+}

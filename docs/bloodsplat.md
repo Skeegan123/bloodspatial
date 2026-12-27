@@ -711,6 +711,13 @@ is the larger of the two requirements. `run.json` gives the batch sizes
 in `decode_batch` and `preview_batch`. Previews, errors and losses still
 follow the recorded camera order.
 
+On the CPU, training and replay split an image into rows of 8 × 8 tiles.
+Each worker keeps the depth order within each pixel. The trainer combines
+gradients in tile order and adds density votes in pixel order, so changing
+the worker count preserves the fit. Set `BLOOD_THREADS=1` for a serial
+comparison. Small views and views with a tile row too dense for the
+temporary buffers also run serially. The per-view tile ceiling still applies.
+
 Workers compute spacing and fit planes against a fixed set of landmark
 centers. Once a batch of photos has decoded, workers reuse that memory
 allowance to check depth support and trim unused packed storage. The
