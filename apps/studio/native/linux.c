@@ -467,30 +467,60 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
     if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h);
 }
 
-static uint64_t choose(uint8_t *out, size_t n, gboolean save) {
-    if (!window) return 0;
-    clear_keys();
-    GtkWidget *dialog=gtk_file_chooser_dialog_new(save?"Save landmarks":"Open BloodSplat model",
-        GTK_WINDOW(window),save?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,
+static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, const char *title) {
+    gboolean save=action==GTK_FILE_CHOOSER_ACTION_SAVE;
+    gboolean project=action==GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER;
+    if (project) {
+        if (!out || !n || !gtk_init_check(NULL,NULL)) return UINT64_MAX;
+    } else {
+        if (!window) return 0;
+        clear_keys();
+    }
+    GtkWidget *dialog=gtk_file_chooser_dialog_new(title,GTK_WINDOW(window),action,
         "_Cancel",GTK_RESPONSE_CANCEL,save?"_Save":"_Open",GTK_RESPONSE_ACCEPT,NULL);
     GtkFileChooser *picker=GTK_FILE_CHOOSER(dialog);
     gtk_file_chooser_set_local_only(picker,TRUE);
+    if (project) {
+        gtk_file_chooser_set_create_folders(picker,FALSE);
+        // A fresh desktop can have an empty Recent view with no active folder.
+        gtk_file_chooser_set_current_folder(picker,g_get_home_dir());
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_ACCEPT);
+    }
     if (save) {
         gtk_file_chooser_set_current_name(picker,"landmarks.ply");
         gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
     }
-    uint64_t size=0;
-    if (gtk_dialog_run(GTK_DIALOG(dialog))==GTK_RESPONSE_ACCEPT) {
+    gint response=gtk_dialog_run(GTK_DIALOG(dialog));
+    uint64_t size=project && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
+    if (response==GTK_RESPONSE_ACCEPT) {
         char *path=gtk_file_chooser_get_filename(picker);
-        if (path) {
+        if (path && *path) {
             size=strlen(path);
-            if (size<=n) memcpy(out,path,size);
-            g_free(path);
+            if (out && size<=n) memcpy(out,path,size);
         }
+        g_free(path);
     }
     gtk_widget_destroy(dialog);
     return size;
 }
 
-uint64_t bst_save(uint8_t *out, size_t n) { return choose(out,n,TRUE); }
-uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out,n,FALSE); }
+uint64_t bst_save(uint8_t *out, size_t n) {
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks");
+}
+
+uint64_t bst_choose_splats(uint8_t *out, size_t n) {
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_OPEN,"Open BloodSplat model");
+}
+
+uint64_t bst_choose_project(uint8_t *out, size_t n) {
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,"Open solved BloodSpatial project");
+}
+
+void bst_startup_error(const uint8_t *message, size_t n) {
+    if (!message || !n || n>INT_MAX || !gdk_display_get_default()) return;
+    GtkWidget *dialog=gtk_message_dialog_new(NULL,GTK_DIALOG_MODAL,GTK_MESSAGE_ERROR,GTK_BUTTONS_CLOSE,
+                                            "%.*s",(int)n,(const char *)message);
+    gtk_window_set_title(GTK_WINDOW(dialog),"BloodSpatial Studio");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}

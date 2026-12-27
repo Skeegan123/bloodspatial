@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include <stdint.h>
@@ -427,6 +428,15 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
     if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p, n*4, sw, sh, x, y, w, h);
 }
 
+static uint64_t copy_path(const WCHAR *path, uint8_t *out, size_t n) {
+    if (!path || !*path) return 0;
+    int len = (int)wcslen(path);
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, nullptr, 0, nullptr, nullptr);
+    if (size && out && (size_t)size<=n)
+        return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, (char *)out, size, nullptr, nullptr);
+    return size;
+}
+
 static uint64_t choose(uint8_t *out, size_t n, bool save) {
     if (!window) return 0;
     held = pressed = 0;
@@ -444,13 +454,52 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
     dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
                    (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_HIDEREADONLY);
     if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) return 0;
-    int len = (int)wcslen(path);
-    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, nullptr, 0, nullptr, nullptr);
-    if (size && out && (size_t)size<=n)
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, (char *)out, size, nullptr, nullptr);
-    return size;
+    return copy_path(path,out,n);
 }
 
 uint64_t bst_save(uint8_t *out, size_t n) { return choose(out, n, true); }
 uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
+
+static uint64_t pick_folder(IFileOpenDialog *dialog, uint8_t *out, size_t n) {
+    FILEOPENDIALOGOPTIONS options;
+    if (FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                  FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT)) ||
+        FAILED(dialog->SetTitle(L"Open solved BloodSpatial project"))) return UINT64_MAX;
+    HRESULT result = dialog->Show(nullptr);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;
+    IShellItem *item = nullptr;
+    if (FAILED(result) || FAILED(dialog->GetResult(&item)) || !item) return UINT64_MAX;
+    PWSTR path = nullptr;
+    result = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    item->Release();
+    uint64_t size = SUCCEEDED(result) ? copy_path(path,out,n) : 0;
+    CoTaskMemFree(path);
+    return size ? size : UINT64_MAX;
+}
+
+uint64_t bst_choose_project(uint8_t *out, size_t n) {
+    if (!out || !n) return UINT64_MAX;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return UINT64_MAX;
+    IFileOpenDialog *dialog = nullptr;
+    uint64_t size = UINT64_MAX;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dialog))) && dialog) {
+        size = pick_folder(dialog,out,n);
+        dialog->Release();
+    }
+    CoUninitialize();
+    return size;
+}
+
+void bst_startup_error(const uint8_t *message, size_t n) {
+    if (!message || !n || n>INT_MAX) return;
+    WCHAR *text = (WCHAR *)malloc((n+1)*sizeof(WCHAR));
+    int count = text ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)message, (int)n, text, (int)n) : 0;
+    if (count) text[count] = 0;
+    MessageBoxW(nullptr, count ? text : L"Choose a solved project folder containing project.json.",
+                L"BloodSpatial Studio", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    free(text);
+}
 }
