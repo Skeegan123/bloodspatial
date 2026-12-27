@@ -345,16 +345,26 @@ priv fn run(o: Options, state: Option<ResumeState> = .None) needs { std.sys.Fs,D
         } else { reachable(count,cap,o.steps) }
     }
     let phase = std.perf.now_ns()
-    // Automatic checkpoints stay portable. An explicit GPU request
-    // has to support optimizer state before preparing the images.
-    let (backend,buffer_limit) = if checkpointing(o) && o.backend == "auto" { ("cpu",0u64) } else { choose_backend(o,bands)? }
-    if checkpointing(o) && backend != "cpu" {
-        spatial.storage.require(Device.state_available() == 1,"GPU plugin lacks checkpoint support")?
-    }
+    let (backend,buffer_limit) = choose_backend(o,bands)?
     let device_ms = ms(phase)
-    let gpu = backend != "cpu"
     let live = if state is .Some(saved) { saved.active } else { count }
-    let data = load(p,poses,o,count,live,capacity,buffer_limit,backend == "metal",bands)?
+    // Plan for the actual checkpoint layout. This is the last fallback
+    // point, before decoding images, allocating device state or publishing.
+    let actual = o.clone()
+    actual.backend = backend.clone()
+    let data = load(p,poses,actual,count,live,capacity,buffer_limit,backend == "metal",bands) catch {
+        spatial.storage.Invalid { message } => {
+            if o.backend != "prefer-gpu" || backend == "cpu" {
+                fail spatial.storage.Invalid { message:move message }
+            }
+            std.sys.Stdio.eprintln("GPU preflight failed ($message). Checking CPU budget.")
+            backend = "cpu"
+            actual.backend = "cpu"
+            load(p,poses,actual,count,live,capacity,0,false,bands)?
+        },
+        _ => ?,
+    }
+    let gpu = backend != "cpu"
     let timing = Timing { input_ms:ms(start)-device_ms,device_ms }
     phase = std.perf.now_ns()
     let trusted = Vec.new<bool>()
@@ -385,7 +395,9 @@ priv fn run(o: Options, state: Option<ResumeState> = .None) needs { std.sys.Fs,D
     let empty = data.photos.len()-data.train.len()-data.eval.len()-data.empty_held
     if empty > 0 { std.sys.Stdio.eprintln("Skipping $empty masked training views with no valid pixels") }
     timing.photos_ms = ms(phase)
-    if checkpointing(o) && o.backend == "auto" {
+    if o.backend == "prefer-gpu" {
+        std.sys.Stdio.eprintln("Training backend: $backend")
+    } else if checkpointing(o) && o.backend == "auto" {
         std.sys.Stdio.eprintln("Training checkpoints selected the CPU backend.")
     } else if bands.degree() > 0 && o.backend == "auto" {
         std.sys.Stdio.eprintln("SH degree ${bands.degree()} selected the CPU backend.")
