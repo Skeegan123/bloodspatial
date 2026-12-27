@@ -2,46 +2,87 @@ namespace spatial.walk
 
 priv fn track_seconds(start: u64) -> f64 { (std.perf.now_ns()-start).to_f64()*1e-9 }
 
-// Two maxima in each column, and the winning column of each row.
-// Equal matches also occupy second place, so neither can pass the margin.
-priv fn track_scan(row: [f32], mut best: [f32], mut next: [f32]) -> u64 {
-    let score = std.simd.f32x4.splat(-1.0)
+priv fn track_group_max(row: [f32], j: u64) -> f32 {
+    let a = std.simd.f32x4.load_slice(row,j).max(std.simd.f32x4.load_slice(row,j+4))
+    let b = std.simd.f32x4.load_slice(row,j+8).max(std.simd.f32x4.load_slice(row,j+12))
+    a.max(b).reduce_max()
+}
+
+priv fn track_first(row: [f32], top: f32) -> u64 {
     let j = 0u64
-    while j+4 <= row.len() {
-        let v = std.simd.f32x4.load_slice(row,j)
-        let a = std.simd.f32x4.load_slice(best,j)
-        let b = std.simd.f32x4.load_slice(next,j)
-        b.max(a.min(v)).store_slice(mut next,j)
-        a.max(v).store_slice(mut best,j)
-        score = score.max(v)
-        j += 4
-    }
-    let top = score.reduce_max()
-    while j < row.len() {
-        let v = row[j]
-        next[j] = next[j].max(best[j].min(v))
-        best[j] = best[j].max(v)
-        top = top.max(v)
-        j += 1
-    }
-    for i in 0..row.len() { if row[i] == top { return i } }
+    while j+16 <= row.len() && track_group_max(row,j) < top { j += 16 }
+    for k in j..row.len() { if row[k] == top { return k } }
     0
 }
 
-priv fn track_runner(row: [f32], winner: u64) -> f32 {
-    let score = std.simd.f32x4.splat(-1.0)
-    let next = -1.0f32
+priv fn track_row_max(row: [f32]) -> f32 {
+    let a = std.simd.f32x4.splat(-1.0)
+    let b = std.simd.f32x4.splat(-1.0)
+    let c = std.simd.f32x4.splat(-1.0)
+    let d = std.simd.f32x4.splat(-1.0)
     let i = 0u64
-    while i < row.len() {
-        if i+4 <= row.len() && (i > winner || i+4 <= winner) {
-            score = score.max(std.simd.f32x4.load_slice(row,i))
-            i += 4
-        } else {
-            if i != winner { next = next.max(row[i]) }
-            i += 1
-        }
+    while i+16 <= row.len() {
+        a = a.max(std.simd.f32x4.load_slice(row,i))
+        b = b.max(std.simd.f32x4.load_slice(row,i+4))
+        c = c.max(std.simd.f32x4.load_slice(row,i+8))
+        d = d.max(std.simd.f32x4.load_slice(row,i+12))
+        i += 16
     }
-    score.reduce_max().max(next)
+    let top = a.max(b).max(c.max(d)).reduce_max()
+    while i < row.len() { top = top.max(row[i]); i += 1 }
+    top
+}
+
+priv fn track_runner(row: [f32], winner: u64) -> f32 {
+    track_row_max(row[..winner]).max(track_row_max(row[winner+1..]))
+}
+
+// Merge two rows at once. A column's new second-best score is the
+// greater runner-up or the smaller of the two competing winners.
+priv fn track_scan_pair(x: [f32], y: [f32], mut best: [f32], mut next: [f32]) -> (u64,u64) {
+    let left = std.simd.f32x4.splat(-1.0)
+    let right = std.simd.f32x4.splat(-1.0)
+    let j = 0u64
+    while j+4 <= x.len() {
+        let u = std.simd.f32x4.load_slice(x,j)
+        let v = std.simd.f32x4.load_slice(y,j)
+        let a = std.simd.f32x4.load_slice(best,j)
+        let b = std.simd.f32x4.load_slice(next,j)
+        let first = u.max(v)
+        b.max(u.min(v)).max(a.min(first)).store_slice(mut next,j)
+        a.max(first).store_slice(mut best,j)
+        left = left.max(u)
+        right = right.max(v)
+        j += 4
+    }
+    let top = left.reduce_max()
+    let other = right.reduce_max()
+    while j < x.len() {
+        let u = x[j]
+        let v = y[j]
+        next[j] = next[j].max(u.min(v)).max(best[j].min(u.max(v)))
+        best[j] = best[j].max(u.max(v))
+        top = top.max(u)
+        other = other.max(v)
+        j += 1
+    }
+    (track_first(x,top),track_first(y,other))
+}
+
+priv fn track_row_winners(scores: [f32], m: u64, n: u64, mut best: [f32], mut next: [f32]) -> Vec<u64> {
+    let winner = Vec.with_capacity<u64>(m)
+    for k in 0..m/2 {
+        let at = k*2*n
+        let (r,s) = track_scan_pair(scores[at..at+n],scores[at+n..at+2*n],mut best,mut next)
+        winner.push(r)
+        winner.push(s)
+    }
+    if m%2 == 1 {
+        // A missing row scores below every possible descriptor match.
+        let (last,_) = track_scan_pair(scores[(m-1)*n..m*n],Vec.filled(n,-1.0f32),mut best,mut next)
+        winner.push(last)
+    }
+    move winner
 }
 
 priv fn track_match(b: TrackBlocks, features: [f32], key: u64, mut scores: [f32]) -> Option<Vec<TrackLink>>
@@ -56,10 +97,7 @@ priv fn track_match(b: TrackBlocks, features: [f32], key: u64, mut scores: [f32]
     if !track_scores(features[a*128..(a+m)*128],features[c*128..(c+n)*128],mut scores) { return .None }
     let best = Vec.filled(n,-1.0f32)
     let next = Vec.filled(n,-1.0f32)
-    let winner = Vec.with_capacity<u64>(m)
-    for k in 0..m {
-        winner.push(track_scan(scores[k*n..(k+1)*n],mut best,mut next))
-    }
+    let winner = track_row_winners(scores,m,n,mut best,mut next)
     let links: Vec<TrackLink> = []
     for k in 0..m {
         let x = winner[k]

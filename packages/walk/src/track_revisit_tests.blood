@@ -1,0 +1,117 @@
+namespace spatial.walk
+
+test "revisit pooling shares exact rows but preserves rounding differences across pages" {
+    let local = TrackSet {descriptors:Vec.filled(256,0.0f32)}
+    local.descriptors[0] = 1.0
+    local.descriptors[1] = 1.0
+    track_normalize(mut local.descriptors[..128])
+    local.descriptors[255] = 1.0
+    let preview = TrackPreview {}
+    track_pool(local,[1,1,1],true,mut preview)
+    assert preview.descriptors.rows[0] is .Local {owner:1}
+    track_pool(local,[],true,mut preview)
+    assert preview.descriptors.rows[1] is .Inactive
+    assert preview.descriptors.pages.is_empty()
+
+    // Three copies of (1,1)/sqrt(2) round up by one ulp when pooled.
+    for _ in 0..TRACK_PAGE { track_pool(local,[0,0,0],true,mut preview) }
+    assert preview.descriptors.rows[2] is .Pooled {index:0,owner:0}
+    assert preview.descriptors.pages[0][0][0].to_bits() == local.descriptors[0].to_bits()+1
+    track_pool(local,[1],true,mut preview)
+    assert preview.descriptors.pages.len() == 1
+    track_pool(local,[0,1],true,mut preview)
+    assert preview.descriptors.pages.len() == 2 && preview.descriptors.pages[1].len() == 1
+    let .Pooled {index,owner} = preview.descriptors.rows[TRACK_PAGE+3] else { assert false; return }
+    assert index == TRACK_PAGE && owner == 1 && preview.descriptors.pages[1][0][127] > 0.0
+}
+
+test "inactive revisit tracks keep their visibility and the next pooling boundary" {
+    let local = TrackSet {descriptors:Vec.filled(384,0.0f32)}
+    for i in 0..3u64 {
+        local.descriptors[128*i] = (3-i).to_f32()
+        local.descriptors[128*i+1] = if i == 0 { 1.0f32 } else { 3.0f32 }
+        track_normalize(mut local.descriptors[128*i..128*i+128])
+    }
+    let p = TrackPoint {xyz:track_zero(),direction:track_zero(),distance:1.0,spread:0.02,error:0.0}
+    let span = TrackSpan {start:0,end:2,frame:0}
+    let t = TrackSet {spans:[span],hits:[TrackHit {slot:0,feature:0},TrackHit {slot:1,feature:0}]}
+    let pass = track_projection(t,[p],[0.0,1.0],true,false,true)
+    assert track_source(span,p,false) && !track_source(span,p,true)
+    assert pass.source[0].is_empty() && pass.visible[0] == [0u64] && pass.visible[1] == [0u64]
+
+    let preview = TrackPreview {support:99997}
+    track_pool(local,[0],false,mut preview)
+    assert preview.descriptors.rows[0] is .Inactive && preview.descriptors.pages.is_empty()
+    track_pool(local,[0,1,2],true,mut preview)
+    assert preview.support == 100001 && preview.descriptors.rows[1] is .Pooled {index:0,owner:1}
+    // Two owners precede the batch boundary. Summing the last two first
+    // would change the first component even after normalization.
+    let expected: [f32;128] = [0.0;128]
+    for i in 0..3u64 { track_add(mut expected,local.descriptors[128*i..]) }
+    track_normalize(mut expected)
+    for i in 0..128u64 { assert preview.descriptors.pages[0][0][i].to_bits() == expected[i].to_bits() }
+}
+
+test "compact revisit rows use their own upright scores and the original owner for rotated retries" {
+    let pose = spatial.geometry.Pose {r:spatial.geometry.identity(),t:track_zero()}
+    let lens = spatial.camera.Sensor {width:64,height:32,lens:.Equirectangular,sensor_from_rig:pose}
+    let scene = Scene {width:64,height:32,sensors:[lens],images:"",masks:"",frames:[]}
+    let z = spatial.geometry.v(0.0,0.0,1.0)
+    let x = spatial.geometry.v(1.0,0.0,0.0)
+    let tree = track_tree([TrackTreeCell {index:0,point:z},TrackTreeCell {index:1,point:x}])
+    let detector = TrackDetector {xy:[],rays:[z,x],tree:[move tree],raw:Vec.filled(256,0.0f32),norm:[1.0,1.0],taken:[]}
+    detector.raw[0] = 1.0
+    detector.raw[130] = 1.0
+    let g = TrackGraph {scene:move scene,sections:1,started:0,prior:[],poses:Vec.filled(14,pose),
+                        local:TrackSet {},report:TrackReport {},blocks:Map.new<u64,TrackBlockCount>(),
+                        kernels:track_kernels(),peers:[],accepted:true,revisited:true}
+    g.points = Vec.filled(5,TrackPoint {xyz:z,direction:z,distance:1.0,spread:0.03,error:0.0})
+    g.fused.spans = Vec.filled(5,TrackSpan {start:0,end:3,frame:0})
+    g.local.descriptors = Vec.filled(256,0.0f32)
+    // A half-turn moves cell 0 to cell 15 and orientation bin 0 to bin 4.
+    g.local.descriptors[15*8+4] = 1.0
+    g.local.descriptors[128] = 1.0
+    g.axis = Vec.filled(2,track_axis(z,pose.r))
+    g.axis[0].tangent = x.scale(-1.0)
+    g.pass.revisit = true
+    g.pass.descriptors.pages = [[[0.0f32;128],[0.0f32;128]]]
+    g.pass.descriptors.pages[0][0][3] = 1.0
+    g.pass.descriptors.pages[0][1][0] = 1.0
+    g.pass.descriptors.rows = [.Local {owner:1},.Pooled {index:0,owner:1},.Pooled {index:1,owner:0},
+                               .Inactive,.Local {owner:0}]
+    let hits: Vec<TrackMatch> = []
+    track_lens(g,detector,g.fused,13,0,[0,1,2,3,4],mut hits)
+    assert hits.len() == 4
+    assert hits[0].source == 0 && hits[0].upright
+    assert hits[1].source == 1 && !hits[1].upright
+    assert hits[2].source == 2 && hits[2].upright
+    assert hits[3].source == 4 && !hits[3].upright
+}
+
+test "truncated first-pass extensions retain revisit inputs until both proposal files are saved" {
+    provide { std.sys.MemFs } {
+        let pose = spatial.geometry.Pose {r:spatial.geometry.identity(),t:track_zero()}
+        let scene = Scene {width:64,height:32,sensors:[],images:"",masks:"",frames:[]}
+        let g = TrackGraph {scene:move scene,sections:1,started:0,prior:[],poses:[pose,pose],
+                            local:TrackSet {descriptors:Vec.filled(128,0.0f32)},
+                            report:TrackReport {},blocks:Map.new<u64,TrackBlockCount>(),
+                            kernels:[],peers:[[1],[0]],accepted:true,revisited:true,proposed:1}
+        g.pass = TrackProjection {revisit:true,guided:true,next:2}
+        let anchor = TrackHit {slot:0,feature:0}
+        g.pass.output.links.push(TrackProposal {anchor,target:TrackHit {slot:1,feature:7},x:3.5,y:1.5,score:0.8})
+        g.pass.output.guided.push(TrackProposal {anchor,target:TrackHit {slot:1,feature:8},x:4.5,y:1.5,score:0.6})
+        g.axis = [track_axis(pose.r.z,pose.r)]
+        std.sys.Fs.write("/extensions.bin",[1u8])?
+        let result: Option<()> = try track_finish(mut g,"")
+        assert result.is_none() && !g.finish
+        assert !std.sys.Fs.exists("/guided.bin")?
+        assert g.local.descriptors.len() == 128 && g.axis.len() == 1 && g.peers.len() == 2
+        std.sys.Fs.write("/extensions.bin",Vec.filled(32,0u8))?
+        track_finish(mut g,"")?
+        let links = std.sys.Fs.read_regular_bounded_nofollow("/extensions.bin",64)?.into_vec()
+        let guided = std.sys.Fs.read_regular_bounded_nofollow("/guided.bin",32)?.into_vec()
+        assert links.len() == 64 && std.bytes.load_u32_le(links,44) == 7
+        assert guided.len() == 32 && std.bytes.load_u32_le(guided,12) == 8
+        assert g.finish && g.local.descriptors.is_empty() && g.axis.is_empty() && g.peers.is_empty()
+    }
+}
