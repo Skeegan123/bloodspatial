@@ -26,9 +26,10 @@ priv fn small_at_depth(s: spatial.geometry.V3, z: f64, ln_two: f64) -> bool {
     s.x <= limit && s.y <= limit && s.z <= limit
 }
 
-// Exclude singular projections. Use the packed conic below for actual
-// overlap, since rounding a narrow inverse can enlarge its footprint.
-priv fn in_front(g: Gaussian, forward: spatial.geometry.V3, k: f64, u: f64, v: f64) -> bool {
+// Outside the image, reject singular projections and clear misses only.
+// A packed inverse can extend a narrow ellipse past its nominal support.
+priv fn may_overlap(g: Gaussian, forward: spatial.geometry.V3, k: f64, u: f64, v: f64,
+                    cx: f64, cy: f64, focal: f64) -> bool {
     // Beyond 2^23 the packed f32 center no longer resolves half pixels.
     if !(u.abs() < 8388608.0 && v.abs() < 8388608.0) { return false }
     let s = g.log_scale
@@ -39,6 +40,20 @@ priv fn in_front(g: Gaussian, forward: spatial.geometry.V3, k: f64, u: f64, v: f
         // a grazing footprint through the perspective singularity.
         let depth = lengths(g).apply(forward)
         return 9.0*k*k*depth.dot(depth) < 1.0
+    }
+    // For a unit rotation the projected three-sigma radius along x is
+    // bounded by r*(focal+|u-cx|) plus the filter, and similarly for y.
+    // At det >= 0.001*xx*yy the f32 inverse loses <0.1% in its
+    // determinant. The factored form avoids that cancellation. With
+    // center and focal below 2^23, inverse variances stay normal.
+    // Allow twice the radius and 4 px for filter and center rounding.
+    // Keep unusual inputs on the full conic path, including its errors.
+    let x = (u-cx).abs()
+    let y = (v-cy).abs()
+    if x-cx > 2.0*r*(focal+x)+4.0 || y-cy > 2.0*r*(focal+y)+4.0 {
+        let q = g.rotation
+        if focal < 8388608.0 && s.x.is_finite() && s.y.is_finite() && s.z.is_finite() &&
+           (q.w*q.w+q.v.dot(q.v)-1.0).abs() < 1e-4 { return false }
     }
     true
 }
@@ -54,6 +69,12 @@ priv fn crosses_side(x: f64, y: f64, half_x: f64, half_y: f64, det: f64, b: f64,
     let slack = 1e-14*(c*(y.abs()+half_y)+(b*dx).abs())
     let residual = ((c*y-b*dx).abs()-c*half_y-slack).max(0.0)
     det*dx*dx+residual*residual <= (9.0+1e-12)*c
+}
+
+// Preview dimensions are at most 65535. The saturating conversion
+// already clamps negative coordinates and truncates subpixel offsets.
+priv fn preview_tile(x: f64, limit: u64) -> u64 {
+    std.num.min(x.to_u16().to_u64(),limit-1)/TILE
 }
 
 // One contiguous run of model rows. The inspector has a rectilinear
@@ -88,7 +109,7 @@ priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
         let u = cx+sx
         let v = cy+sy
         let outside = !(u >= 0.0 && v >= 0.0 && u < width.to_f64() && v < height.to_f64())
-        if outside && !in_front(scene[i],pose.r.z,k,u,v) { continue }
+        if outside && !may_overlap(scene[i],pose.r.z,k,u,v,cx,cy,focal) { continue }
         let distance = p.dot(p)
         let length = distance.sqrt()
         if !(length > 1e-12 && length.is_finite() && p.z >= length*cutoff) { continue }
@@ -125,10 +146,10 @@ priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
                 yy = ry*ry
             }
         }
-        let left = tile(mx-3.0*xx.sqrt(),width)
-        let right = tile(mx+3.0*xx.sqrt(),width)+1
-        let top = tile(my-3.0*yy.sqrt(),height)
-        let bottom = tile(my+3.0*yy.sqrt(),height)+1
+        let left = preview_tile(mx-3.0*xx.sqrt(),width)
+        let right = preview_tile(mx+3.0*xx.sqrt(),width)+1
+        let top = preview_tile(my-3.0*yy.sqrt(),height)
+        let bottom = preview_tile(my+3.0*yy.sqrt(),height)+1
         references += (right-left)*(bottom-top)
         if references > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
         let opacity = 1.0/(1.0+(-g.logit).exp())
@@ -287,7 +308,7 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
         for a in values {
             order.push((a.depth.to_u64() << 32) | spans.len())
             spans.push([a.left,a.right,a.top,a.bottom])
-            for c in a.values { screen.push(c) }
+            screen.items.copy_from_slice(screen.len(),a.values,0,STRIDE)
         }
     }
     // Release the sort scratch before allocating the tile index.
