@@ -38,8 +38,8 @@ from walk_replay import verify_export
 
 NATIVE = Path(os.environ.get("BSFM_BINARY", BINARY))
 COUNT = 24
-# The solver rejects thread counts above the host's logical CPU count.
-CPUS = os.cpu_count() or 1
+# Match the solver's process affinity in containers and restricted runners.
+CPUS = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 THREADS = str(min(4, CPUS))
 PAIR_THREADS = str(min(2, CPUS))
 
