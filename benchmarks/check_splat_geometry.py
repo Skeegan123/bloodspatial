@@ -1,11 +1,12 @@
 """Score translated pinhole views of the generated room independently of BloodSplat."""
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
@@ -54,7 +55,15 @@ def reference(walls, eye, basis, side, focal):
     return colors.reshape(side, 3, side, 3).mean((1, 3)).ravel()/255
 
 
-def translated(scene, eye, forward, walls, side=96):
+@dataclass
+class View:
+    metrics: tuple
+    color: np.ndarray
+    photo: np.ndarray
+    layers: np.ndarray  # Visible mass too early, missing, too late.
+
+
+def render_view(scene, eye, forward, walls, side=96):
     """Alpha composite each layer's depth error, including residual transmittance."""
     centers, axes, opacity, rgb = scene
     up = np.array([0., 1., 0.]) if not forward[1] else np.array([0., 0., 1.])
@@ -78,33 +87,69 @@ def translated(scene, eye, forward, walls, side=96):
     span = 3*np.sqrt(cov.diagonal(axis1=1, axis2=2))
     lo = np.maximum(0, np.floor(uv-span).astype(int))
     hi = np.minimum(side, np.ceil(uv+span).astype(int))
-    w, h = (hi-lo).T
+    inv = np.linalg.inv(cov)
+    opacity, rgb = opacity[keep], rgb[keep]
+    color = np.empty((3, side**2))
+    layers = np.empty((3, side**2))
+    early, uncovered, late = layers
+    cost = early_mass = 0.
+    # Limit temporary pixel/splat pairs at 4x. Each ray belongs to just one strip.
+    rows = side if side <= 96 else 24
+    for top in range(0, side, rows):
+        bottom = min(top+rows, side)
+        pixel, ids, weights = contributions(lo, hi, uv, inv, z, opacity, side, top, bottom)
+        error = z[ids] - truth[pixel]
+        cost += weights @ np.minimum(np.abs(error), 1)
+        front = error < -.15
+        # Preserve the original summation order in the single-strip 96 px score.
+        early_mass += weights[front].sum()
+        region = slice(top*side, bottom*side)
+        pixels = pixel - region.start
+
+        def accumulate(values):
+            return np.bincount(pixels, values, minlength=region.stop-region.start)
+
+        uncovered[region] = np.clip(1 - accumulate(weights), 0, 1)
+        early[region] = accumulate(weights * front)
+        late[region] = accumulate(weights * (error > .15))
+        for channel, c in zip(color, rgb.T):
+            channel[region] = accumulate(weights*c[ids])
+    # Charge empty space a full metre. A missing surface cannot improve the score.
+    metrics = ((cost + uncovered.sum())/side**2, early_mass/side**2, uncovered.mean(),
+               np.mean(uncovered > .2), ((color-photo)**2).mean())
+    return View(metrics, color.T.reshape(side, side, 3), photo.reshape(side, side),
+                layers.T.reshape(side, side, 3))
+
+
+def contributions(lo, hi, uv, inv, z, opacity, side, top, bottom):
+    w = hi[:, 0] - lo[:, 0]
+    y = np.clip(lo[:, 1], top, bottom)
+    h = np.clip(hi[:, 1], top, bottom) - y
     count = w*h
-    ids = np.repeat(np.arange(len(p)), count)
+    ids = np.repeat(np.arange(len(z)), count)
     offset = np.arange(len(ids)) - (count.cumsum()-count)[ids]
     px = lo[ids, 0] + offset % w[ids]
-    py = lo[ids, 1] + offset // w[ids]
+    py = y[ids] + offset // w[ids]
     delta = np.column_stack([px, py]) + .5 - uv[ids]
-    inv = np.linalg.inv(cov)
     r2 = np.einsum('ij,ijk,ik->i', delta, inv[ids], delta)
     take = r2 <= 9
-    if not np.any(take):
-        return 1., 0., 1., 1., (photo**2).mean()
     pixel = (py*side + px)[take]
     ids = ids[take]
+    if not len(ids):
+        return pixel, ids, r2[take]
     order = np.lexsort((z[ids], pixel))
     pixel, ids = pixel[order], ids[order]
-    alpha = opacity[keep][ids] * np.exp(-.5*r2[take][order])
-    log_t = np.r_[0, np.cumsum(np.log1p(-alpha))]
+    alpha = opacity[ids] * np.exp(-.5*r2[take][order])
+    # A fully opaque sample must not make later pixels subtract two infinities.
+    log_t = np.r_[0, np.cumsum(np.log1p(-np.minimum(alpha, np.nextafter(1., 0.))))]
     first = np.r_[0, 1 + np.flatnonzero(np.diff(pixel))]
     start = np.repeat(log_t[first], np.diff(np.r_[first, len(ids)]))
     weights = alpha*np.exp(log_t[:-1] - start)
-    uncovered = np.clip(1 - np.bincount(pixel, weights, minlength=side**2), 0, 1)
-    error = z[ids] - truth[pixel]
-    # Charge empty space a full metre. A missing surface cannot improve the score.
-    cost = (weights @ np.minimum(np.abs(error), 1) + uncovered.sum()) / side**2
-    color = np.stack([np.bincount(pixel, weights*c[ids], minlength=side**2) for c in rgb[keep].T])
-    return cost, weights[error < -.15].sum()/side**2, uncovered.mean(), np.mean(uncovered > .2), ((color-photo)**2).mean()
+    return pixel, ids, weights
+
+
+def translated(scene, eye, forward, walls, side=96):
+    return render_view(scene, eye, forward, walls, side).metrics
 
 
 def check_reference():
@@ -120,19 +165,68 @@ def check_reference():
                                     1-alpha, 1., alpha**2], atol=1e-12)
 
 
-def score(ply, transform):
+def excess_contrast(color, photo):
+    """Largest positive excess jump to any four-neighbor, including image edges."""
+    excess = np.zeros_like(photo)
+    for axis in (0, 1):
+        jump = np.abs(np.diff(color, axis=axis)).max(axis=2) - np.abs(np.diff(photo, axis=axis))
+        # Count either endpoint of a spike once, even at a corner.
+        target = excess.swapaxes(0, axis)
+        jump = jump.swapaxes(0, axis)
+        np.maximum(target[:-1], jump, out=target[:-1])
+        np.maximum(target[1:], jump, out=target[1:])
+    return excess
+
+
+def comparison_row(sheet, i, coarse, fine, excess):
+    side = len(fine.photo)
+    draw = ImageDraw.Draw(sheet)
+    y = 32 + i*(side+4)
+    draw.text((5, y+side//2), ('+X', '+Y', '+Z', '-X', '-Y', '-Z')[i], font_size=16)
+    labels = (f'{len(coarse.photo)} px (nearest)', f'{side} px', 'Ray-traced wall', 'Excess contrast x10',
+              'Early (red)   Missing (green)   Late (blue)')
+    for j, pixels in enumerate((coarse.color, fine.color, fine.photo, 10*excess, fine.layers)):
+        x = 32 + j*(side+4)
+        if i == 0:
+            draw.text((x, 6), labels[j], font_size=16)
+        image = Image.fromarray(np.rint(255*np.clip(pixels, 0, 1)).astype(np.uint8))
+        if j == 0:
+            image = image.resize((side, side), Image.Resampling.NEAREST)
+        sheet.paste(image, (x, y))
+
+
+def score(ply, transform, fine_png=None):
     scene = splats(ply, transform)
     # All six eyes are translated away from the route. Score every pixel,
     # including regions seen very little during training.
     metrics = []
+    if fine_png is not None:
+        fine_metrics = []
+        side = 4*96
+        sheet = Image.new('RGB', (32 + 5*(side+4), 32 + 6*(side+4)), '#202020')
     walls, _ = room._texture('loop')
     for i, forward in enumerate(np.vstack([np.eye(3), -np.eye(3)])):
         eye = np.array([-.45, .65, .2]) * (1 if i % 2 else -1)
-        metrics.append(translated(scene, eye, forward, walls))
+        coarse = render_view(scene, eye, forward, walls)
+        metrics.append(coarse.metrics)
+        if fine_png is not None:
+            fine = render_view(scene, eye, forward, walls, side)
+            excess = excess_contrast(fine.color, fine.photo)
+            base = excess_contrast(coarse.color, coarse.photo)
+            fine_metrics.append((*fine.metrics, fine.layers[:, :, 2].mean(),
+                                 (base > .1).mean(), (excess > .1).mean()))
+            comparison_row(sheet, i, coarse, fine, excess)
     dist = abs(np.abs(scene[0]).max(1) - 3)
     values = np.mean(metrics, axis=0)
     print(ply.parent.name, len(dist), 'wall MAE, translated error, early opacity, uncovered, holes, PSNR',
           *np.round([dist.mean(), *values[:4], -10*np.log10(values[4])], 6))
+    if fine_png is not None:
+        detail = np.mean(fine_metrics, axis=0)
+        print(ply.parent.name, side, 'px translated error, early opacity, uncovered, holes, PSNR,',
+              'late opacity, excess contrast > 0.1 (96 px, 384 px)',
+              *np.round([*detail[:4], -10*np.log10(detail[4]), *detail[5:]], 6))
+        with fine_png.open('xb') as output:
+            sheet.save(output, format='PNG')
     return values
 
 
@@ -560,7 +654,7 @@ def check(args):
             initial = max(65536, 2 * report['initial_active'])
             assert max(s['references'] for s in report['training']) > initial
         print(name, 'held-out capture dB', round(report['final']['psnr_db'], 4))
-        scores.append(score(dest/'model.ply', transform))
+        scores.append(score(dest/'model.ply', transform, root/f'{name}-fine.png' if args.fine else None))
     assert len(schedules[0]) == 3500 and all(schedule == schedules[0] for schedule in schedules[1:])
     baseline, fitted = scores[0], scores[-1]
     assert fitted[0] < .75*baseline[0] and fitted[1] < baseline[1]
@@ -583,6 +677,7 @@ if __name__ == '__main__':
     cli.add_argument('--backend', choices=['metal', 'vulkan', 'cpu'], default='metal')
     cli.add_argument('--surface', action='store_true', help='use surface training in the geometry arm')
     cli.add_argument('--clearance', action='store_true', help='also compare stacked-layer and depth penalties')
+    cli.add_argument('--fine', action='store_true', help='also score translated views at 384 px and save comparison PNGs')
     options = cli.parse_args()
     if options.clearance and not options.surface:
         cli.error('--clearance requires --surface')

@@ -810,6 +810,65 @@ increase by at most one percentage point. These checks measure
 single-surface room geometry. They make no assumption of a correct
 reference depth for the real house.
 
+### Fine translated views
+
+Append `--fine` to the geometry check to score the same six cameras at
+384 × 384 as well. The original 96 × 96 scores and acceptance tests still
+apply. Training stays at 200 × 200. The new views use a 307.2-pixel focal
+length, the same field of view and the same world-space model. The scorer
+recomputes wall depth at each half-integer pixel center, traces nine fresh
+color rays per pixel and projects the splats again. The 0.3 pixel² variance
+stays fixed in output pixels as in BloodSplat, so it covers a smaller area
+of the wall at 4×. Both scores use forward depth order and composite all layers.
+BloodSplat orders by radial distance and stops below 0.0001 transmittance.
+
+Inspect `baseline-fine.png`, `geometry-fine.png` and any other arm's
+`*-fine.png` in the check directory at full size. Each row shows the
+96-pixel render enlarged by nearest neighbor, the native 384-pixel render,
+the fine wall reference, excess contrast at 10× gain and a map of opacity.
+Red marks visible mass more than 15 cm in front of the wall, blue more than
+15 cm behind it and green the uncovered fraction. Only the display clips
+the colors. The fine scores include all 884,736 pixels, even empty rays.
+
+At each size, the scorer reports the fraction of pixels touching a horizontal
+or vertical edge whose absolute jump in any RGB channel exceeds the reference
+jump at that edge by more than 0.1 on a unit scale. Count each pixel once. This
+highlights dots and thin ridges while allowing sharp detail at the correct
+location. A shifted texture can also trigger it, and a uniformly blurred
+or empty render can score zero. Compare models at each resolution alongside
+depth, gaps and PSNR. These diagnostics have no pass threshold.
+
+To rescore an existing generated room without retraining, set `study` to
+the original experiment above and choose a fresh output directory.
+
+~~~sh
+PYTHONPATH=benchmarks python3 - "$study/check" "$study/fine" <<'PY'
+import json, sys
+from pathlib import Path
+from check_splat_geometry import alignment, score
+root, output = map(Path, sys.argv[1:])
+transform = alignment(json.loads((root/'room.json').read_bytes()))
+output.mkdir()
+for arm in ('baseline', 'geometry'):
+    score(root/arm/'model.ply', transform, output/f'{arm}-fine.png')
+PY
+~~~
+
+The [analytic controls](test_splat_geometry.py) run without training.
+
+~~~sh
+python3 -m unittest discover -s benchmarks -p test_splat_geometry.py
+~~~
+
+One control puts 98%-opaque white splats on a white wall, one per coarse
+pixel, with a tangential standard deviation of 0.08 pixel. It exceeds
+40 dB with no holes at 16 × 16, yet every pixel falls below 80% opacity
+at 64 × 64 and 75% trigger the contrast diagnostic. Widening the sites to
+0.8 pixel removes both the holes and excess jumps. A separate control
+compares a true one-pixel stripe to a spurious stripe.
+
+### Public perspective check
+
 For the optional public perspective check, use the solved `pinhole`
 project from the BloodSplat check with `--fountain --adaptive`. Set
 `control` to that check's output directory. Compare the result with
