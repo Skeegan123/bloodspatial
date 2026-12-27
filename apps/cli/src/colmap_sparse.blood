@@ -9,16 +9,29 @@ priv fn colmap_location(x: f64, y: f64, z: f64 = 0.0) -> ColmapLocation {
     ColmapLocation { x:(x+0.0).to_bits(),y:(y+0.0).to_bits(),z:(z+0.0).to_bits() }
 }
 
+// Accepted counts can differ from allocated IDs. Reserve the binary count
+// at offset zero, then fill it on the same private file after filtering.
+priv fn colmap_finish_table(fd: std.os.Fd, tail: [u8], format: ColmapFormat, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    std.sys.Fs.write_all(fd,tail)?
+    if format == .Binary {
+        let header = std.bytes.Bytes.new()
+        header.push_u64_le(count)
+        spatial.storage.require(std.sys.Fs.write_at(fd,0,header)? == 8,"Incomplete COLMAP binary count")?
+    }
+}
+
 // Archive validation enforces strictly increasing frame indices per track.
 // Only a surviving track claims pixels, so a singleton cannot hide a later tie.
-priv fn colmap_points(fd: std.os.Fd, mut model: ColmapModel, mut stats: ColmapStats)
+priv fn colmap_points(fd: std.os.Fd, mut model: ColmapModel, mut stats: ColmapStats, format: ColmapFormat)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let xyz = Set.new<ColmapLocation>()
     let claimed = [Set.new<ColmapLocation>() for _ in model.views]
     let faces = model.faces.len()
     let original = Set.new<ColmapLocation>()
     let buf = std.bytes.Bytes.new()
-    buf.push_str("# POINT3D_ID X Y Z R G B ERROR TRACK[] as (IMAGE_ID POINT2D_IDX)\n")
+    if format == .Binary { buf.push_u64_le(0) }
+    else { buf.push_str("# POINT3D_ID X Y Z R G B ERROR TRACK[] as (IMAGE_ID POINT2D_IDX)\n") }
     let total = 0.0f64
     for i in 0..model.points.len() {
         let point = model.points[i]
@@ -47,7 +60,16 @@ priv fn colmap_points(fd: std.os.Fd, mut model: ColmapModel, mut stats: ColmapSt
         let _ = xyz.insert(key)
         let rgb = point.rgb
         let id = i+1
-        buf.push_str("$id ${p.x} ${p.y} ${p.z} ${rgb[0]} ${rgb[1]} ${rgb[2]} ${sum/count.to_f64()}")
+        let error = sum/count.to_f64()
+        if format == .Binary {
+            buf.push_u64_le(id)
+            for v in [p.x,p.y,p.z] { buf.push_u64_le(v.to_bits()) }
+            for c in rgb { buf.push_byte(c) }
+            buf.push_u64_le(error.to_bits())
+            buf.push_u64_le(count)
+        } else {
+            buf.push_str("$id ${p.x} ${p.y} ${p.z} ${rgb[0]} ${rgb[1]} ${rgb[2]} $error")
+        }
         for j in point.first..point.end {
             if !model.links[j].visible { continue }
             let view = model.links[j].view
@@ -58,11 +80,15 @@ priv fn colmap_points(fd: std.os.Fd, mut model: ColmapModel, mut stats: ColmapSt
                 let _ = original.insert(colmap_location(source.x,source.y,(view/faces).to_f64()))
             }
             model.links[j].point_id = id
-            buf.push_str(" ${view+1} ${model.views[view].count}")
+            let index = model.views[view].count
+            if format == .Binary {
+                buf.push_u32_le((view+1).to_u32())
+                buf.push_u32_le(index.to_u32())
+            } else { buf.push_str(" ${view+1} $index") }
             model.views[view].count += 1
             stats.max_error_px = std.num.max(stats.max_error_px,model.links[j].error)
         }
-        buf.push_byte(10)
+        if format == .Text { buf.push_byte(10) }
         if buf.len() >= 1048576 { std.sys.Fs.write_all(fd,buf)?; buf.clear() }
         stats.points += 1
         stats.observations += count
@@ -71,13 +97,14 @@ priv fn colmap_points(fd: std.os.Fd, mut model: ColmapModel, mut stats: ColmapSt
     spatial.storage.require(stats.points > 0,"No landmark has two usable observations in the rectified images")?
     stats.mean_error_px = total/stats.observations.to_f64()
     spatial.storage.require(stats.mean_error_px.is_finite(),"Nonfinite reprojection error")?
-    std.sys.Fs.write_all(fd,buf)?
+    colmap_finish_table(fd,buf,format,stats.points)?
 }
 
-priv fn colmap_images(fd: std.os.Fd, model: ColmapModel, mut stats: ColmapStats)
+priv fn colmap_images(fd: std.os.Fd, model: ColmapModel, mut stats: ColmapStats, format: ColmapFormat)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("# IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME\n# POINTS2D[] as (X Y POINT3D_ID)\n")
+    if format == .Binary { buf.push_u64_le(0) }
+    else { buf.push_str("# IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME\n# POINTS2D[] as (X Y POINT3D_ID)\n") }
     for i in 0..model.views.len() {
         let view = model.views[i]
         if view.valid_pixels == 0 { continue }
@@ -85,42 +112,70 @@ priv fn colmap_images(fd: std.os.Fd, model: ColmapModel, mut stats: ColmapStats)
         let q = view.quaternion
         let t = view.pose.t
         let camera = (i/model.faces.len())%model.sensors.len()+1
-        buf.push_str("${i+1} ${q[0]} ${q[1]} ${q[2]} ${q[3]} ${t.x} ${t.y} ${t.z} $camera ${colmap_name(i+1)}\n")
+        let name = colmap_name(i+1)
+        if format == .Binary {
+            buf.push_u32_le((i+1).to_u32())
+            for v in q { buf.push_u64_le(v.to_bits()) }
+            for v in [t.x,t.y,t.z] { buf.push_u64_le(v.to_bits()) }
+            buf.push_u32_le(camera.to_u32())
+            buf.push_str(name)
+            buf.push_byte(0)
+            buf.push_u64_le(view.count)
+        } else {
+            buf.push_str("${i+1} ${q[0]} ${q[1]} ${q[2]} ${q[3]} ${t.x} ${t.y} ${t.z} $camera $name\n")
+        }
         let count = 0u64
         for j in view.links {
             let link = model.links[j]
-            if link.point_id == 0 { continue }
-            if count > 0 { buf.push_byte(32) }
-            buf.push_str("${link.pixel.x} ${link.pixel.y} ${link.point_id}")
+            if link.point_id == COLMAP_NO_POINT { continue }
+            if format == .Binary {
+                buf.push_u64_le(link.pixel.x.to_bits())
+                buf.push_u64_le(link.pixel.y.to_bits())
+                buf.push_u64_le(link.point_id)
+            } else {
+                if count > 0 { buf.push_byte(32) }
+                buf.push_str("${link.pixel.x} ${link.pixel.y} ${link.point_id}")
+            }
             count += 1
             if buf.len() >= 1048576 { std.sys.Fs.write_all(fd,buf)?; buf.clear() }
         }
         spatial.storage.require(count == view.count,"Inconsistent COLMAP track index")?
         if count == 0 { stats.images_without_observations += 1 }
-        buf.push_byte(10)
+        if format == .Text { buf.push_byte(10) }
     }
-    std.sys.Fs.write_all(fd,buf)?
+    colmap_finish_table(fd,buf,format,stats.images)?
 }
 
-priv fn colmap_sparse(dir: str, mut model: ColmapModel, mut stats: ColmapStats)
+priv fn colmap_sparse(dir: str, mut model: ColmapModel, mut stats: ColmapStats, format: ColmapFormat)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let k = model.k
     let side = model.side
-    let cameras = "# CAMERA_ID MODEL WIDTH HEIGHT FX FY CX CY\n"
+    let ext = if format == .Binary { "bin" } else { "txt" }
+    let cameras = std.bytes.Bytes.new()
+    if format == .Binary { cameras.push_u64_le(model.sensors.len()) }
+    else { cameras.push_str("# CAMERA_ID MODEL WIDTH HEIGHT FX FY CX CY\n") }
     for i in 0..model.sensors.len() {
-        cameras.push("${i+1} PINHOLE $side $side ${k.fx} ${k.fy} ${k.cx} ${k.cy}\n")
+        if format == .Binary {
+            cameras.push_u32_le((i+1).to_u32())
+            cameras.push_u32_le(1) // COLMAP CameraModelId::kPinhole
+            cameras.push_u64_le(side)
+            cameras.push_u64_le(side)
+            for v in [k.fx,k.fy,k.cx,k.cy] { cameras.push_u64_le(v.to_bits()) }
+        } else {
+            cameras.push_str("${i+1} PINHOLE $side $side ${k.fx} ${k.fy} ${k.cx} ${k.cy}\n")
+        }
     }
-    colmap_save("$dir/cameras.txt",cameras)?
-    let points = colmap_create("$dir/points3D.txt")?
+    colmap_save("$dir/cameras.$ext",cameras)?
+    let points = colmap_create("$dir/points3D.$ext")?
     {
         errdefer std.sys.close_quiet(move points)
-        colmap_points(points,mut model,mut stats)?
+        colmap_points(points,mut model,mut stats,format)?
     }
     std.sys.Fs.close(move points)?
-    let images = colmap_create("$dir/images.txt")?
+    let images = colmap_create("$dir/images.$ext")?
     {
         errdefer std.sys.close_quiet(move images)
-        colmap_images(images,model,mut stats)?
+        colmap_images(images,model,mut stats,format)?
     }
     std.sys.Fs.close(move images)?
 }
