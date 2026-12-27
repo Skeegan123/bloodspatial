@@ -1,0 +1,185 @@
+namespace studio
+
+test "Studio sky is explicit and only for a model on a versioned project" (seed:u64,mut t:std.Tape) {
+    let path="sky ${t.uint_span(1u64,9999u64)}"
+    let valid=if seed%2==0 {parse(["project","--model","model.ply","--sky",path.clone()])?}
+              else {parse(["--sky",path.clone(),"project","--model","checkpoint.bspc"])?}
+    assert valid.project.versioned_only && valid.sky==path
+    assert parse(["project","--model","model.ply"])?.sky.is_empty()
+    assert (try parse(["project","--sky","background"])) is .Err(_)
+    assert (try parse(["rig","photos","project","--model","model.ply","--sky","background"])) is .Err(_)
+    assert (try parse(["project","--model","model.ply","--sky","one","--sky","two"])) is .Err(_)
+}
+
+priv fn sky_record(revision:u64,png:[u8]) -> SkyRecord {
+    SkyRecord {format:"bloodsplat-sky",version:1,revision,revision_sha256:spatial.storage.digest("revision $revision"),
+        solution_sha256:spatial.storage.digest("solution"),geometry_masks_sha256:spatial.storage.digest("masks"),
+        sky_sha256:spatial.storage.digest(png),width:2,height:1,coordinates:"solution +x right +y down +z forward",
+        holdout:2,offset:1,holdout_width:1,training_images:2,held_images:2,unregistered_images:2,
+        samples:2,covered_texels:1,sphere_fraction:0.5,held_samples:1,compared_samples:0,mse:.None}
+}
+
+test "Studio sky checks the solution, split, panorama digest and coverage" (seed:u64,mut t:std.Tape) {
+    let pose=spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)}
+    let registered=spatial.inspection.Camera {pose,registered:true}
+    let cameras=[registered,registered,spatial.inspection.Camera {pose,registered:false}]
+    let revision=t.uint_span(0u64,1000u64)
+    let photo=image.Image {w:2,h:1,pixels:[(seed%256).to_u8(),220,210,255,0,0,0,0]}
+    let png=image.png_encode(photo)?
+    let s=sky_record(revision,png)
+    let record=s.revision_sha256.clone()
+    let solution=s.solution_sha256.clone()
+    let id:Option<u64> = .Some(revision)
+    check_sky(s,id,record,solution,cameras,2)?
+    assert (try check_sky(s,.Some(revision+1),record,solution,cameras,2)) is .Err(_)
+    assert (try check_sky(s,id,solution,solution,cameras,2)) is .Err(_)
+    assert (try check_sky(s,id,record,record,cameras,2)) is .Err(_)
+    assert (try check_sky(s,id,record,solution,cameras,1)) is .Err(_)
+    let map=decode_sky(s,png)?
+    assert map.image.coverage()==(1u64,0.5) && map.record.is_some()
+    s.samples=u64.MAX
+    assert (try check_sky(s,id,record,solution,cameras,2)) is .Err(_)
+    s.samples=2
+    s.held_samples=3
+    assert (try check_sky(s,id,record,solution,cameras,2)) is .Err(_)
+    s.held_samples=0
+    // The encoder drops the redundant alpha channel on a complete sky.
+    photo.pixels[7]=255
+    let full=image.png_encode(photo)?
+    assert (try decode_sky(s,full)) is .Err(_)
+    s.sky_sha256=spatial.storage.digest(full)
+    assert (try decode_sky(s,full)) is .Err(_)
+    s.covered_texels=2
+    assert (try decode_sky(s,full)) is .Err(_)
+    s.sphere_fraction=1.0
+    assert decode_sky(s,full)?.image.coverage()==(2u64,1.0)
+    s.offset=u64.MAX
+    assert (try check_sky(s,id,record,solution,cameras,2)) is .Err(_)
+    s.offset=1
+    s.height=u64.MAX
+    assert (try check_sky(s,id,record,solution,cameras,2)) is .Err(_)
+}
+
+priv fn fit_record(s:SkyRecord,digest:str) -> SkyFit {
+    SkyFit {format:"bloodsplat",version:1,action:"train",revision:s.revision,
+        revision_sha256:s.revision_sha256.clone(),solution_sha256:s.solution_sha256.clone(),
+        holdout:s.holdout,offset:s.offset,holdout_width:s.holdout_width,
+        initial:FitImage {model_sha256:spatial.storage.digest("initial")},final:FitImage {model_sha256:digest.clone()}}
+}
+
+test "Studio sky rejects a stale PLY report or a different held view" (seed:u64,mut t:std.Tape) {
+    let s=sky_record(t.uint_span(0u64,1000u64),[])
+    let digest=spatial.storage.digest("model $seed")
+    let fit=fit_record(s,digest)
+    let legacy=check_sky_fit(s,fit)?
+    assert keep_sky(s,.Some(verify_fit_model(legacy,digest)?),true)?
+    assert keep_sky(s,.Some(verify_fit_model(legacy,fit.initial.model_sha256)?),false)?
+    assert (try verify_fit_model(legacy,spatial.storage.digest("changed"))) is .Err(_)
+    fit.sky_masks_sha256=.Set(s.geometry_masks_sha256.clone())
+    assert (try check_sky_fit(s,fit)) is .Err(_)
+    fit.empty_held_views=.Set(0)
+    let matching:Option<Foreground> = .Some(verify_fit_model(check_sky_fit(s,fit)?,digest)?)
+    assert keep_sky(s,matching,true)? && keep_sky(s,matching,false)?
+    fit.sky_masks_sha256=.Set(spatial.storage.digest("different masks"))
+    let wrong:Option<Foreground> = .Some(verify_fit_model(check_sky_fit(s,fit)?,digest)?)
+    assert (try keep_sky(s,wrong,true)) is .Err(_)
+    assert (try keep_sky(s,wrong,false)) is .Err(_)
+    fit.sky_masks_sha256=.Unchanged
+    assert (try check_sky_fit(s,fit)) is .Err(_)
+    s.offset=0
+    assert (try keep_sky(s,matching,true)) is .Err(_)
+    assert !keep_sky(s,matching,false)?
+}
+
+test "Studio sky checks every recorded lens and held flag against the declared split" (seed:u64,mut t:std.Tape) {
+    let s=sky_record(t.uint_span(0u64,1000u64),[])
+    let fit=fit_record(s,spatial.storage.digest("model $seed"))
+    let pose=spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)}
+    let registered=spatial.inspection.Camera {pose,registered:true}
+    let cameras=[registered,spatial.inspection.Camera {pose,registered:false},registered]
+    fit.holdout=4
+    fit.holdout_width=2
+    let a="{\"slot\":0,\"lens\":0,\"valid\":2,\"held_out\":false}"
+    let b="{\"slot\":0,\"lens\":1,\"valid\":3,\"held_out\":false}"
+    let c="{\"slot\":2,\"lens\":0,\"valid\":0,\"held_out\":true}"
+    let d="{\"slot\":2,\"lens\":1,\"valid\":1,\"held_out\":true}"
+    let wrong="{\"slot\":2,\"lens\":1,\"valid\":1,\"held_out\":false}"
+    let split=Foreground {holdout:8,offset:2,holdout_width:1}
+    assert foreground_positions(split,cameras)
+    assert !foreground_positions(split,cameras[..2])
+    split.offset=1
+    assert !foreground_positions(split,cameras)
+    split.offset=0
+    split.holdout_width=3
+    assert !foreground_positions(split,cameras)
+    let rows="[$a,$b,$c,$d]"
+    let legacy:Option<()> = try check_fit_photos(fit,std.json.Cursor.new(rows),cameras,2)
+    assert legacy.is_none()
+    let normal="{\"slot\":2,\"lens\":0,\"valid\":1,\"held_out\":true}"
+    check_fit_photos(fit,std.json.Cursor.new("[$a,$b,$normal,$d]"),cameras,2)?
+    let missing="{\"slot\":0,\"lens\":0,\"valid\":0,\"mask_sha256\":null,\"held_out\":false}"
+    let mask=spatial.storage.digest("mask")
+    let edited="{\"slot\":0,\"lens\":0,\"valid\":0,\"mask_sha256\":\"$mask\",\"held_out\":false}"
+    let incomplete:Option<()> = try check_fit_photos(fit,std.json.Cursor.new("[$missing,$b,$normal,$d]"),cameras,2)
+    assert incomplete.is_none()
+    check_fit_photos(fit,std.json.Cursor.new("[$edited,$b,$normal,$d]"),cameras,2)?
+    fit.empty_held_views=.Set(1)
+    fit.sky_masks_sha256=.Set(s.geometry_masks_sha256.clone())
+    for bad in ["[$a,$b,$c,$wrong]","[$a,$b,$c]","[$a,$b,$c,$c]","[$a,$b,$c,$d,$d]"] {
+        let checked:Option<()> = try check_fit_photos(fit,std.json.Cursor.new(bad),cameras,2)
+        assert checked.is_none()
+    }
+    fit.empty_held_views=.Set(1)
+    check_fit_photos(fit,std.json.Cursor.new(rows),cameras,2)?
+    let missing:Option<()> = try check_fit_photos(fit,std.json.Cursor.new("[$a,$b]"),cameras[..1],2)
+    assert missing.is_none()
+    let dark="{\"slot\":2,\"lens\":1,\"valid\":0,\"held_out\":true}"
+    fit.empty_held_views=.Set(2)
+    let blank:Option<()> = try check_fit_photos(fit,std.json.Cursor.new("[$a,$b,$c,$dark]"),cameras,2)
+    assert blank.is_none()
+    fit.empty_held_views=.Set(0)
+    let empty:Option<()> = try check_fit_photos(fit,std.json.Cursor.new(rows),cameras,2)
+    assert empty.is_none()
+    fit.empty_held_views=.Unchanged
+    fit.offset=0
+    let stale:Option<()> = try check_fit_photos(fit,std.json.Cursor.new(rows),cameras,2)
+    assert stale.is_none()
+    fit.holdout=0
+    let invalid:Option<()> = try check_fit_photos(fit,std.json.Cursor.new(rows),cameras,2)
+    assert invalid.is_none()
+}
+
+test "Studio sky refuses an invalid replacement before unloading the displayed pair" (seed:u64,mut t:std.Tape) {
+    let s=sky_record(t.uint_span(0u64,1000u64),[])
+    let period=seed%1000+2
+    for f in [Foreground {holdout:0,offset:0,holdout_width:1},
+              Foreground {holdout:period,offset:period,holdout_width:1},
+              Foreground {holdout:period,offset:0,holdout_width:0},
+              Foreground {holdout:period,offset:0,holdout_width:period},
+              Foreground {holdout:period,offset:period-1,holdout_width:2},
+              Foreground {holdout:u64.MAX,offset:u64.MAX-1,holdout_width:2}] {
+        assert (try keep_sky(s,.Some(f.clone()),false)) is .Err(_)
+    }
+    assert !keep_sky(s,.Some(Foreground {holdout:period,offset:0,holdout_width:1}),false)?
+}
+
+test "Studio sky checks both solve receipts and the checkpoint mask even at the same holdout" (seed:u64,mut t:std.Tape) {
+    let s=sky_record(t.uint_span(0u64,1000u64),[])
+    let key=s.geometry_masks_sha256
+    let wrong=spatial.storage.digest("other layer $seed")
+    let header="{\"geometry_masks_sha256\":\"$key\"}"
+    let stale="{\"geometry_masks_sha256\":\"$wrong\"}"
+    check_sky_masks(s,"{}",b"{}")?
+    check_sky_masks(s,header,"{\"settings\":$header}")?
+    let bad_settings:Option<()> = try check_sky_masks(s,header,"{\"settings\":$stale}")
+    let bad_header:Option<()> = try check_sky_masks(s,stale,"{\"settings\":$header}")
+    assert bad_settings.is_none() && bad_header.is_none()
+    let f=Foreground {holdout:s.holdout,offset:s.offset,holdout_width:s.holdout_width}
+    assert keep_sky(s,.Some(f.clone()),false)?
+    f.sky_masks_sha256=.Some(key.clone())
+    assert keep_sky(s,.Some(f.clone()),false)?
+    f.sky_masks_sha256=.Some(wrong.clone())
+    assert (try keep_sky(s,.Some(f.clone()),true)) is .Err(_)
+    assert (try keep_sky(s,.Some(move f),false)) is .Err(_)
+    assert keep_sky(s,.None,true)? && !keep_sky(s,.None,false)?
+}

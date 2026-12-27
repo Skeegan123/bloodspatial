@@ -1,10 +1,15 @@
 namespace spatial.splat
 
+// Match the training renderer's early termination threshold.
+priv const MIN_TRANSMITTANCE: f64 = 0.0001
+
 /// Render a perspective inspection view, in the same world coordinates as
 /// the solved poses. The pose maps world to camera with +x right, +y down,
 /// +z forward. The principal point is the image center in edge coordinates.
 /// Output pixels are 0xffBBGGRR, suitable for a little-endian RGBA surface.
-pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, width: u64, height: u64, focal: f64)
+/// The optional sky is at infinity in the same solution frame as the model.
+pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, width: u64, height: u64, focal: f64,
+               sky: PreviewSky = PreviewSky.empty())
     -> Vec<u32> needs { std.tasks.Tasks } fails { Invalid } {
     // The sensor extrinsic carries the view transform so Sensor.valid
     // checks the full orientation before any projection.
@@ -18,8 +23,10 @@ pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, wi
     }
     let tiles = picture(scene,sh,pose,width,height,focal)?
     let pixels = Vec.filled(width*height,0xff000000u32)
+    let rays = SkyRays { world_from_camera:pose.r.transpose(),x0:0.5-width.to_f64()/2.0,
+                         y0:0.5-height.to_f64()/2.0,focal }
     std.tasks.par_for_chunks_mut(mut pixels,TILE*width) { row, mut dst =>
-        draw_band(tiles,row,mut dst)
+        draw_band(tiles,row,mut dst,sky,rays)
     }
     for pixel in pixels {
         if pixel == 0 { fail Invalid { message:"Nonfinite rendered color" } }
@@ -30,13 +37,13 @@ pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, wi
 // A preview has no target, loss, optimizer or residual statistics. Keep
 // just one 8×8 tile of unrounded accumulators per worker, visit each
 // ellipse once per tile, then write directly to the RGBA output.
-priv fn draw_band(t: Picture,row: u64,mut out: [u32]) {
+priv fn draw_band(t: Picture,row: u64,mut out: [u32],sky: PreviewSky,rays: SkyRays) {
     let nx = (t.width+TILE-1)/TILE
     let top = row*TILE
     let ny = out.len/t.width
     for col in 0..nx {
         let id = row*nx+col
-        if t.offsets[id] == t.offsets[id+1] { continue }
+        if t.offsets[id] == t.offsets[id+1] && sky.covered == 0 { continue }
         let left = col*TILE
         let w = std.num.min(TILE,t.width-left)
         let transparent = ny*w
@@ -67,14 +74,26 @@ priv fn draw_band(t: Picture,row: u64,mut out: [u32]) {
                     if distance > 9.0 { continue }
                     let p = dy*TILE+dx
                     let old = trans[p]
-                    if old < 0.0001 { continue }
+                    if old < MIN_TRANSMITTANCE { continue }
                     let alpha = opacity*(-0.5*distance).exp()
                     let mass = old*alpha
                     red[p] += mass*v[6].to_f64()
                     green[p] += mass*v[7].to_f64()
                     blue[p] += mass*v[8].to_f64()
                     trans[p] = old*(1.0-alpha)
-                    if trans[p] < 0.0001 { transparent -= 1 }
+                    if trans[p] < MIN_TRANSMITTANCE { transparent -= 1 }
+                }
+            }
+        }
+        if sky.covered != 0 && transparent != 0 {
+            for y in 0..ny {
+                for x in 0..w {
+                    let j = y*TILE+x
+                    if trans[j] < MIN_TRANSMITTANCE { continue }
+                    let color = sample_sky(sky,rays,left+x,top+y).scale(trans[j]/255.0)
+                    red[j] += color.x
+                    green[j] += color.y
+                    blue[j] += color.z
                 }
             }
         }
