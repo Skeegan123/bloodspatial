@@ -34,4 +34,4 @@ Open `runs/fountain/cloud.ply` in a point cloud viewer or [explore it in your br
 
 [Process an X5 walk](docs/workflows.md#longer-x5-walks) · [Use Studio](apps/studio/README.md) · [Repair a gap](docs/workflows.md#repair-a-gap-in-a-walk) · [Train a splat](docs/bloodsplat.md)
 
-Experimental · [All workflows](docs/workflows.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+Experimental · [All workflows](docs/workflows.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Project history](docs/milestones.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

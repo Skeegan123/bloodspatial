@@ -1,6 +1,6 @@
 # Phase 4.5 · CPU reconstruction and landmark quality
 
-The goal was to recover useful detail on a masked 360° walkthrough at a competitive CPU cost. The previous standard run took 100 seconds. The comparison uses the same 512 prepared images and masks throughout. No point budget is fitted to another engine.
+The goal was to recover useful detail on a masked 360° walkthrough at a competitive CPU cost. The previous standard run took 100 seconds. The comparison uses the same 512 prepared images and masks from the [Phase 4 walk](phase-4.md#longer-x5-walk) throughout. No point budget is fitted to another engine.
 
 ## Where the extra points came from
 
@@ -21,19 +21,23 @@ Use `--high-detail` for weaker corners. Use `--raw-tracks` to inspect the unpoli
 
 ## Reproduce
 
-Use Blood 0.0.19 and a fresh output directory. The original video is private. On macOS the following prepares an equivalent capture once, then scores and repeats the sparse stage with the same working images. The timing comparison excludes video extraction, person masking, scoring and viewer packaging. It includes the CLI's file reads, feature extraction, matching, mapping, final image reread, refinement, previews and saved model.
+The original build used Blood 0.0.19. For a new comparison, use the
+[compiler pinned by the workspace](../README.md#build) and a fresh output
+directory. The original video is outside the repository. On macOS, set `VIDEO` to a
+comparable X5 capture. The commands prepare it once, then score and repeat
+the sparse stage with the same working images. The timing comparison excludes video extraction, person masking, scoring and viewer packaging. It includes the CLI's file reads, feature extraction, matching, mapping, final image reread, refinement, previews and saved model.
 
 ~~~sh
 blood build --release bsfm.main -o bin/bsfm
-BLOOD_THREADS=8 python3 tools/insta360.py "$VIDEO" runs/x5-default --every 16 --limit 256 --mask-people
+BLOOD_THREADS=8 python3 tools/insta360.py "$VIDEO" runs/x5-default --every 16 --limit 256 --mask-people --backend cpu
 python3 tools/evaluate/rig.py runs/x5-default/result/run.json
 python3 apps/studio/pack.py runs/x5-default/result --masks runs/x5-default/frames/masks
 for workers in 1 8; do
-  BLOOD_THREADS=$workers bin/bsfm rig runs/x5-default/rig.json runs/x5-default/frames "runs/x5-$workers" --window 5
+  BLOOD_THREADS=$workers bin/bsfm rig runs/x5-default/rig.json runs/x5-default/frames "runs/x5-$workers" --window 5 --backend cpu
 done
 cmp runs/x5-1/cloud.ply runs/x5-8/cloud.ply
 python3 -c 'import json,sys; print(json.dumps(dict(json.load(sys.stdin),raw_tracks=True)))' < runs/x5-default/rig.json > runs/x5-default/raw.json
-BLOOD_THREADS=8 bin/bsfm rig runs/x5-default/raw.json runs/x5-default/frames runs/x5-raw --window 5
+BLOOD_THREADS=8 bin/bsfm rig runs/x5-default/raw.json runs/x5-default/frames runs/x5-raw --window 5 --backend cpu
 python3 tools/evaluate/rig.py runs/x5-raw/run.json
 python3 tools/evaluate/insp.py --compare-raw
 ~~~
@@ -44,7 +48,7 @@ The [synthetic walk](../tools/evaluate/insp.py) requires NumPy, SciPy, Pillow an
 
 ## Walkthrough results
 
-Private X5 capture, 256 paired times, 1024 × 1024 per unrotated lens, 60,000/1,001 fps sampled every 16 source frames starting at zero. Every engine used the same prepared image and mask files, with different file names where required. Five future neighbors per sensor gave 2,530 candidate matches between images. All runs registered every time and had observations from all 512 images. Count a point once even if it appears on both lenses. Reprojection statistics below cover observations on tracks seen at three or more distinct times.
+X5 capture, 256 paired times, 1024 × 1024 per unrotated lens, 60,000/1,001 fps sampled every 16 source frames starting at zero. Every engine used the same prepared image and mask files, with different file names where required. Five future neighbors per sensor gave 2,530 candidate matches between images. All runs registered every time and had observations from all 512 images. Count a point once even if it appears on both lenses. Reprojection statistics below cover observations on tracks seen at three or more distinct times.
 
 | Run | Seconds | Peak GiB | All points | 3+ frames | 5+ frames | Median / p95 | Strict 0.15° |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,7 +64,7 @@ Private X5 capture, 256 paired times, 1024 × 1024 per unrotated lens, 60,000/1,
 - The eight-worker default row uses medians from 24.58, 24.86 and 24.45 seconds. Eight-worker peak process RSS ranged from 0.89 to 0.94 GiB. Automatic dispatch reported 14 workers, 23.95 seconds and 0.88 GiB. With one worker it took 78.01 seconds and 0.73 GiB. Every one of these clouds was byte-identical.
 - The old standard run spent 30.92 seconds extracting features and 43.42 matching. With one worker those stages now take 31.06 and 19.55 seconds. At eight workers they take 4.42 and 2.64 seconds. Mapping, including pair verification and bundle adjustment, now dominates at about 14.2 seconds.
 - At eight workers the raw replay took 23.61 seconds, producing the old 222,190-point PLY byte for byte. The default does the same mapping work, then spends about 0.94 seconds on point refinement. The smaller cloud saves some serialization time. The number of input features influences matching, and the number of observations influences mapping. Throwing away output points alone cannot explain the speedup.
-- The comparison uses the earlier reference runs on this Mac. A second COLMAP run took 126.44 seconds. The COLMAP two-view estimate includes the original feature, rig and match stages plus its alternate map. Spirula used Vulkan via MoltenVK with eight host threads. Its installed CLI offers CPU bundle adjustment, while [feature extraction and matching](https://github.com/harry7557558/spirula-studio/blob/667e353/src/sfm/README.md) use the GPU. Peak process RSS can miss GPU allocations. This one capture cannot establish a general speed ranking.
+- The comparison uses earlier reference runs on the same Mac. A second COLMAP run took 126.44 seconds. The COLMAP two-view estimate includes the original feature, rig and match stages plus its alternate map. Spirula used Vulkan via MoltenVK with eight host threads. Its installed CLI offers CPU bundle adjustment, while [feature extraction and matching](https://github.com/harry7557558/spirula-studio/blob/667e353/src/sfm/README.md) use the GPU. Peak process RSS can miss GPU allocations. This one capture cannot establish a general speed ranking.
 - Blood used the native X5 Mei projection. The other two started from a thin-prism fisheye fit to that calibration. COLMAP held it fixed and Spirula could refine focal length, rotation and axial separation. Residuals reflect each run's retained observations and its camera model. They do not measure absolute position error.
 
 ### Coverage and geometry
@@ -92,4 +96,10 @@ Tested on an Apple M4 Pro, macOS 27.2.1, Blood 0.0.19 release build, working tre
 - Both eight-frame X5 and AIST samples registered 8/8. The unstable sequence retained its scale warning at 4/8, fully masked images registered 0/3, and missing or malformed masks failed. The 16-frame bare rig default matched an explicit window of 15 byte for byte.
 - The five-view perspective Fountain cloud matched Phase 4 byte for byte. `python3 tools/evaluate/replay.py` passed cold and cached runs, invalidation, cancellation and output preservation. Offline browser checks passed for Studio, the scale warning, masks, floor patches, common point filters and mobile width.
 
-Stop here for review. The next experiments I recommend are recovering well-constrained observations on weakly textured surfaces and checking long-gap pose consistency on another walk. The largest remaining CPU cost is mapping. Keep the old raw replay available while comparing changes.
+Mapping remained the largest CPU cost. The raw replay here measured the
+effect of landmark filtering in Phase 4.5. Current raw mode also disables
+adaptive detection, patch alignment and revisit refinement, so a replay on
+the current CLI measures their combined effect.
+[Phase 4.6](phase-4.6.md) examined weakly textured
+surfaces and long-gap pose consistency. The long-gap result still needed
+validation on another walk.

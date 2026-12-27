@@ -22,7 +22,6 @@ before changing a default.
 
 - [BloodSplat geometry](https://github.com/Skeegan123/bloodspatial/issues/6). Reduce floating surfaces and holes on views away from the training path.
 - [Studio on macOS](https://github.com/Skeegan123/bloodspatial/issues/1). Reproduce the reported window-close and quit failure both idle and during a solve.
-- [Windows CPU support](https://github.com/Skeegan123/bloodspatial/issues/7). Start with one repeatable photo reconstruction.
 - [Local repair](https://github.com/Skeegan123/bloodspatial/issues/8). Repair one weak section, verify which work was reused and preserve the accepted revision on failure.
 
 ## What already works
@@ -30,8 +29,15 @@ before changing a default.
 - [Native workflows](docs/phase-6n6.md) cover source clocks, prepared images, sparse reconstruction, saved projects, repair, Studio and the offline viewer. Python tools remain independent references.
 - [Visual SLAM](docs/slam.md) selects video keyframes and supplies verified measurements to the mapper. [Coverage selection](docs/slam-handoff.md) remains opt-in.
 - [BloodSplat](docs/bloodsplat.md) trains on CPU, Metal or an optional Vulkan plugin. Growth, measured ranges, surface constraints and clearance have separate controls and known limits.
+- [Windows x64](docs/workflows.md#windows-x86-64) supports calibrated photos and prepared rigs in `bsfm.exe`.
+  [PR #13](https://github.com/Skeegan123/bloodspatial/pull/13) closed [issue #7](https://github.com/Skeegan123/bloodspatial/issues/7) for CPU reconstruction.
+  Optional Vulkan plugins support [descriptor matching](apps/cli/native/README.md#vulkan)
+  and [BloodSplat training and replay](docs/bloodsplat.md#vulkan-on-windows-and-linux).
+  Standalone Studio requires macOS. The Windows CLI workflow excludes video preparation.
 
 Longer-term directions include better interchange with other renderers,
-multi-visit alignment, and merging ground and drone captures. The
-[numbered milestones](docs/milestones.md) and [implementation history](docs/implementation.md)
-record earlier goals and results. Check the revision before comparing numbers.
+multi-visit alignment, and merging ground and drone captures.
+
+The [early reconstruction studies](docs/implementation.md) and
+[later milestones](docs/milestones.md) record earlier goals and results.
+Check the revision before comparing numbers.
