@@ -18,6 +18,10 @@ priv struct ViewerOptions {
     filter_px: f64
     @cli.Command(help:"Use named WGS 84 rig positions from this JSON file instead of the ground estimate")
     anchors: Option<str>
+    @cli.Command(help:"Use this solved project's level viewer coordinates with --ties")
+    reference: Option<str>
+    @cli.Command(help:"JSON file of matching lens pixels in both projects for --reference")
+    ties: Option<str>
 }
 
 // Ground stores row-major axes and a point in the original world frame.
@@ -86,6 +90,13 @@ priv struct ViewerReport {
     filter: Option<FilterReport>
     @std.Json(omit_empty)
     georeference: Option<Georeference> = .None
+    @std.Json(omit_empty)
+    alignment: Option<TieReport> = .None
+}
+
+priv struct ViewerPlacement {
+    frame: spatial.geometry.Pose, scale: f64 = 1.0, tolerance: Option<f64> = .None
+    georeference: Option<Georeference> = .None, alignment: Option<TieReport> = .None
 }
 
 priv fn viewer_matrix(frame: spatial.geometry.Pose) -> Vec<f64> {
@@ -98,16 +109,21 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
     spatial.storage.require(o.output_mib > 0 && o.output_mib <= 65536,"Invalid export budget")?
     spatial.storage.require(o.filter_px >= 0.0 && o.filter_px <= 2.0,"--filter-px must be between 0 and 2")?
+    spatial.storage.require(o.ties.is_some() == o.reference.is_some() && (o.anchors.is_none() || o.ties.is_none()),
+                            "Use --reference and --ties together, without --anchors")?
     let p = spatial.storage.photographs(o.project,o.revision)?
     let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
     let _ = spatial.storage.inspection_destination(p.original,dest)?
     spatial.storage.check_dir(spatial.storage.project_parent(dest))?
-    let registration: Option<Registration> = if o.anchors is .Some(path) {
-        .Some(register_viewer(p,path)?)
-    } else { .None }
-    let frame = if registration is .Some(value) { value.frame } else { viewer_frame(p.source.ground()?)? }
-    let scale = if registration is .Some(value) { value.report.meters_per_unit } else { 1.0f64 }
-    let tolerance: Option<f64> = if registration is .Some(value) { .Some(value.report.tolerance_m) } else { .None }
+    let placement = if o.ties is .Some(path) {
+        align_viewer(p,o.reference ?? "",path,dest)?
+    } else if o.anchors is .Some(path) {
+        let geo = register_viewer(p,path)?
+        ViewerPlacement { frame:geo.frame,scale:geo.report.meters_per_unit,tolerance:.Some(geo.report.tolerance_m),
+                          georeference:.Some(move geo.report) }
+    } else { ViewerPlacement { frame:viewer_frame(p.source.ground()?)? } }
+    let frame = placement.frame
+    let scale = placement.scale
     let cap = spatial.splat.MAX_SPLATS
     let budget = o.output_mib*1048576
     let input = spatial.storage.absolute(o.model)?
@@ -120,7 +136,7 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     let source = spatial.storage.digest(data)
     let filter: Option<ViewerFilter> = if o.filter_px == 0.0 { .None }
         else { .Some(viewer_filter(p,input,source,o.filter_px)?) }
-    orient_vertices(mut data,start,frame,filter,bands,scale,tolerance)?
+    orient_vertices(mut data,start,frame,filter,bands,scale,placement.tolerance)?
     let count = size/spatial.splatfile.vertex_bytes(bands)
     let body = data.view_of()[start..]
     let prefix = spatial.splatfile.header(p.record_hash,count,spatial.storage.digest(body),true,o.filter_px,bands)
@@ -128,11 +144,12 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     hash.update(prefix)
     hash.update(body)
     let report = std.json.encode(ViewerReport {
-        format:"bloodsplat-viewer-y-down",version:if registration.is_some() { 2u64 } else { 1u64 },
+        format:"bloodsplat-viewer-y-down",
+        version:if placement.alignment.is_some() { 3u64 } else if placement.georeference.is_some() { 2u64 } else { 1u64 },
         revision:p.revision,revision_sha256:p.record_hash.clone(),
         solution_sha256:p.solution.clone(),source_sha256:move source,viewer_sha256:std.enc.hex_32(hash.finish()),
         count,viewer_from_world:viewer_matrix(spatial.geometry.Pose {r:frame.r.scale(scale),t:frame.t}),
-        georeference:if move registration is .Some(value) { .Some(move value.report) } else { .None },
+        georeference:move placement.georeference,alignment:move placement.alignment,
         filter:if filter is .Some(f) { .Some(f.report.clone()) } else { .None }
     })
     spatial.storage.require(prefix.len()+size+report.len() <= budget,"Viewer export exceeds output budget")?

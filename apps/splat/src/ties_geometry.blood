@@ -1,0 +1,114 @@
+namespace bsplat
+
+priv const TIE_PIXEL_LIMIT: f64 = 2.0
+
+@derive(Copy, Eq, Hash)
+priv struct TiePixel { image: u64, x: u64, y: u64 }
+
+priv struct TieView {
+    pose: spatial.geometry.Pose, sensor: u64, pixel: spatial.geometry.Pixel, ray: spatial.geometry.Ray
+}
+
+priv struct TiePoint { xyz: spatial.geometry.V3, views: Vec<TieView>, max_px: f64 }
+
+// Solve relative to one lens center. The first intersection supplies ranges
+// for an inverse-square weighted pass, so each ray constrains angular error.
+priv fn intersect_tie(views: [TieView]) -> Option<spatial.geometry.V3> {
+    if views.len < 2 { return .None }
+    let origin = views[0].ray.origin
+    let delta = spatial.geometry.v(0.0,0.0,0.0)
+    for pass in 0..2u64 {
+        let a = spatial.geometry.identity().scale(0.0)
+        let b = spatial.geometry.v(0.0,0.0,0.0)
+        for view in views {
+            let offset = view.ray.origin.sub(origin)
+            let d = view.ray.direction
+            let normal = spatial.geometry.identity().sub(spatial.geometry.outer(d,d))
+            if pass > 0 {
+                let v = delta.sub(offset)
+                if !(v.dot(v) > 0.0) { return .None }
+                normal = normal.scale(1.0/v.dot(v))
+            }
+            a = a.add(normal)
+            b = b.add(normal.apply(offset))
+        }
+        let .Some(inv) = a.inverse() else { return .None }
+        delta = inv.apply(b)
+    }
+    let xyz = origin.add(delta)
+    if !xyz.finite() { return .None }
+
+    // Require 2 degrees of parallax for a real baseline. A disagreement
+    // between two clicks at the same optical center cannot provide depth.
+    let minimum = (2.0*std.f64.PI/180.0).sin()
+    for i in 0..views.len {
+        let first = views[i].ray
+        let u = xyz.sub(first.origin)
+        for j in 0..i {
+            let other = views[j].ray
+            let v = xyz.sub(other.origin)
+            if first.direction.cross(other.direction).norm() >= minimum &&
+               u.cross(v).norm() > minimum*u.norm()*v.norm() { return .Some(xyz) }
+        }
+    }
+    .None
+}
+
+priv fn triangulate_tie(rig: TieRig, observations: [TieObservation], mut used: Set<TiePixel>, label: str)
+    -> TiePoint fails { spatial.storage.Invalid } {
+    spatial.storage.require(observations.len >= 2 && observations.len <= 32,"$label needs 2 to 32 lens observations")?
+    let images = Set.new<u64>()
+    let views = Vec.new<TieView>()
+    for o in observations {
+        let .Some(slot) = rig.frames.lookup(o.frame) else {
+            fail spatial.storage.Invalid { message:"$label names unknown frame ${o.frame}" }
+        }
+        let .Some(pose) = rig.poses[slot] else {
+            fail spatial.storage.Invalid { message:"$label names unregistered frame ${o.frame}" }
+        }
+        spatial.storage.require(o.sensor < rig.sensors.len(),"$label names unknown sensor ${o.sensor}")?
+        let sensor = rig.sensors[o.sensor]
+        let image = slot*rig.sensors.len()+o.sensor
+        spatial.storage.require(images.insert(image),"$label repeats a lens image")?
+        spatial.storage.require(o.x >= 0.5 && o.y >= 0.5 && o.x <= sensor.width.to_f64()-0.5 &&
+                                o.y <= sensor.height.to_f64()-0.5,"$label pixel outside lens image")?
+        // Pixel centers are half-integers. Keep subpixel precision for
+        // geometry, but one measured pixel can belong to only one tie.
+        spatial.storage.require(used.insert(TiePixel { image,x:o.x.to_u64(),y:o.y.to_u64() }),
+                                "$label reuses a pixel from another tie")?
+        let pixel = spatial.geometry.Pixel { x:o.x,y:o.y }
+        let .Some(local) = sensor.ray(pixel) else {
+            fail spatial.storage.Invalid { message:"$label pixel outside calibrated lens" }
+        }
+        let rt = pose.r.transpose()
+        let d = rt.apply(local.direction)
+        let ray = spatial.geometry.Ray { origin:rt.apply(local.origin.sub(pose.t)),direction:d.scale(1.0/d.norm()) }
+        views.push(TieView { pose,sensor:o.sensor,pixel,ray })
+    }
+    let .Some(xyz) = intersect_tie(views) else {
+        fail spatial.storage.Invalid { message:"$label needs at least 2 degrees of parallax" }
+    }
+    let max_px = tie_reprojection(rig,views,xyz,label,TIE_PIXEL_LIMIT)?
+    TiePoint { xyz,views:move views,max_px }
+}
+
+priv fn tie_reprojection(rig: TieRig, views: [TieView], xyz: spatial.geometry.V3, label: str, limit: f64) -> f64
+    fails { spatial.storage.Invalid } {
+    let largest = 0.0f64
+    for i in 0..views.len {
+        let view = views[i]
+        // Measure forward depth along the bearing. Wide fisheye lenses
+        // can see past 90 degrees from the optical axis.
+        spatial.storage.require(xyz.sub(view.ray.origin).dot(view.ray.direction) > 0.0,
+                                "$label is behind observation ${i+1}")?
+        let .Some(pixel) = rig.sensors[view.sensor].project(view.pose.apply(xyz)) else {
+            fail spatial.storage.Invalid { message:"$label does not project into observation ${i+1}" }
+        }
+        let dx = pixel.x-view.pixel.x
+        let dy = pixel.y-view.pixel.y
+        let error = (dx*dx+dy*dy).sqrt()
+        spatial.storage.require(error <= limit,"$label observation ${i+1} reprojection error $error exceeds $limit pixels")?
+        largest = largest.max(error)
+    }
+    largest
+}

@@ -1,0 +1,168 @@
+namespace bsplat
+
+// Independent pinhole projections. In the second solution a world point
+// (x,y,z) becomes (7-2y, 2x-4, 9+2z). The lens center is offset from the rig.
+priv fn example_rig(reference: bool) -> TieRig fails { spatial.storage.Invalid } {
+    let axes = spatial.geometry.identity()
+    let scale = if reference { 2.0f64 } else { 1.0f64 }
+    let sensor = camera(Calibration { model:"mei",fx:240.0,fy:200.0,cx:160.5,cy:120.5,xi:0.0,
+        max_angle_deg:70.0,d:Vec.filled(13,0.0),t:[-0.125*scale,0.0,0.0] },320,240)?
+    let frames = Map.new<str,u64>()
+    let poses = Vec.new<Option<spatial.geometry.Pose>>()
+    for i in 0..3u64 {
+        frames.insert("frame-$i",i)
+        let x = i.to_f64()-1.0
+        let pose = if reference {
+            spatial.geometry.Pose { r:spatial.geometry.M3 { x:axes.y,y:axes.x.scale(-1.0),z:axes.z },
+                                    t:spatial.geometry.v(4.0-2.0*x,7.0,-9.0) }
+        } else { spatial.geometry.Pose { r:axes,t:spatial.geometry.v(-x,0.0,0.0) } }
+        poses.push(.Some(pose))
+    }
+    TieRig { frames:move frames,poses:move poses,sensors:[move sensor] }
+}
+
+priv fn clicks(x: f64, y: f64, z: f64) -> Vec<TieObservation> {
+    [TieObservation { frame:"frame-$i",sensor:0,x:160.5+240.0*(x+0.875-i.to_f64())/z,
+                      y:120.5+200.0*y/z } for i in 0..3u64]
+}
+
+priv fn example_ties() -> Vec<Tie> {
+    [
+        Tie { name:"top",source:clicks(-1.0,-0.7,5.0),reference:clicks(-1.0,-0.7,5.0) },
+        Tie { name:"check",check:true,source:clicks(-0.6,0.5,6.0),reference:clicks(-0.59,0.5,6.0) },
+        Tie { name:"door",source:clicks(0.7,-0.9,5.5),reference:clicks(0.7,-0.9,5.5) },
+        Tie { name:"step",source:clicks(0.8,1.1,6.5),reference:clicks(0.8,1.1,6.5) }
+    ]
+}
+
+test "splat ties recover a proper similarity and compose the translated reference floor without fitting checks" {
+    let a = example_rig(false)?
+    let b = example_rig(true)?
+    let ties = example_ties()
+    ties[0].reference.reverse()
+    let result = fit_ties(a,b,ties,0.03)?
+    let fit = result.transform
+    assert result.controls == 3 && result.rms < 1e-9 && (result.check_rms-0.02).abs() < 1e-9
+    assert result.residuals[1].check && (result.residuals[1].transfer_max_px-0.4).abs() < 1e-9
+    assert (fit.scale-2.0).abs() < 1e-10 && spatial.geometry.valid_rotation(fit.r)
+    let p = spatial.geometry.v(3.0,-5.0,7.0)
+    assert fit.apply(p).sub(spatial.geometry.v(17.0,2.0,23.0)).norm() < 1e-9
+    let floor = viewer_frame(r#"{"r":[0,-1,0,1,0,0,0,0,1],"origin":[6,-2,4]}"#)?
+    let frame = tie_frame(floor,fit)
+    assert frame.apply(p.scale(fit.scale)).sub(spatial.geometry.v(-4.0,-19.0,11.0)).norm() < 1e-9
+    let g = spatial.splat.seed(p,spatial.geometry.v(0.3,0.5,0.7),0.4)
+    g.log_scale = spatial.geometry.v(-1.0,-2.0,-3.0)
+    let data = spatial.splatfile.encode([g.clone()],"ties")?
+    let start = data.len()-spatial.splatfile.BYTES
+    orient_vertices(mut data,start,frame,.None,spatial.splat.dc(),fit.scale,.Some(0.03))?
+    let out = spatial.splatfile.read_vertex(data,start)?
+    assert out.center.sub(spatial.geometry.v(-4.0,-19.0,11.0)).norm() < 1e-6
+    for i in 0..3u64 {
+        assert (out.log_scale.at(i)-g.log_scale.at(i)-2.0f64.ln()).abs() < 1e-6
+        assert out.rotation.axes().row(i).sub(frame.r.apply(g.rotation.axes().row(i))).norm() < 1e-6
+    }
+    let rejected: Option<TieFit> = try fit_ties(a,b,ties,0.01)
+    assert rejected.is_none()
+}
+
+test "splat ties reject an inconsistent check or extra view even at a loose world tolerance" {
+    let a = example_rig(false)?
+    let b = example_rig(true)?
+    let ties = example_ties()
+    ties[1].check = false
+    let missing: Option<TieFit> = try fit_ties(a,b,ties,0.3)
+    assert missing.is_none()
+    ties[1].check = true
+    ties[1].reference = clicks(-0.525,0.5,6.0)
+    let valid = fit_ties(a,b,ties,0.3)?
+    assert valid.residuals[1].reference_max_px < 1e-9 && (valid.residuals[1].transfer_max_px-3.0).abs() < 1e-9
+    ties[1].reference = clicks(-0.48,0.5,6.0)
+    let wrong: Option<TieFit> = try fit_ties(a,b,ties,0.3)
+    assert wrong.is_none()
+    ties[1].reference = clicks(-0.6,0.5,6.0)
+    ties[1].source[1].y += 5.0
+    let extra: Option<TieFit> = try fit_ties(a,b,ties,0.3)
+    assert extra.is_none()
+}
+
+test "splat ties limit the influence of a distant click with a small angular error" {
+    let rig = example_rig(false)?
+    rig.poses[1] = .Some(spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,20.0) })
+    let marks = clicks(0.125,0.0,5.0)
+    marks[1].x += 1.5
+    let used = Set.new<TiePixel>()
+    let point = triangulate_tie(rig,marks,mut used,"distant")?
+    assert point.xyz.sub(spatial.geometry.v(0.125,0.0,5.0)).norm() < 0.005
+    assert point.max_px > 1.4 && point.max_px < 1.5
+}
+
+test "splat ties reject unregistered views, duplicate features and collinear controls" {
+    let a = example_rig(false)?
+    let b = example_rig(true)?
+    let ties = example_ties()
+    ties[1].name = "step"
+    let duplicate: Option<TieFit> = try fit_ties(a,b,ties,0.03)
+    assert duplicate.is_none()
+    ties[1].name = "other"
+    ties[1].source = ties[0].source.clone()
+    let reused: Option<TieFit> = try fit_ties(a,b,ties,0.03)
+    assert reused.is_none()
+    ties = example_ties()
+    for i in [0u64,2,3] {
+        ties[i].source = clicks(0.0,i.to_f64()-1.5,5.0)
+        ties[i].reference = ties[i].source.clone()
+    }
+    let line: Option<TieFit> = try fit_ties(a,b,ties,0.03)
+    assert line.is_none()
+    b.poses[1] = .None
+    let missing: Option<TieFit> = try fit_ties(a,b,example_ties(),0.03)
+    assert missing.is_none()
+}
+
+test "splat ties need parallax, forward rays and distinct in-bounds lens images" {
+    let a = example_rig(false)?
+    let seen = Set.new<TiePixel>()
+    let far: Option<TiePoint> = try triangulate_tie(a,clicks(0.0,0.0,200.0),mut seen,"far")
+    assert far.is_none()
+    let marks = clicks(0.0,0.0,-5.0)
+    let behind: Option<TiePoint> = try triangulate_tie(a,marks,mut seen,"behind")
+    assert behind.is_none()
+    marks = clicks(0.3,0.5,4.0)
+    marks[1].frame = "frame-0"
+    let repeated: Option<TiePoint> = try triangulate_tie(a,marks,mut seen,"repeated")
+    assert repeated.is_none()
+    marks = clicks(0.5,0.8,4.0)
+    marks[0].x = 320.5
+    let outside: Option<TiePoint> = try triangulate_tie(a,marks,mut seen,"outside")
+    assert outside.is_none()
+}
+
+test "splat ties use local pixels and both optical centers of a registered stereo exposure" {
+    let rig = example_rig(false)?
+    // Second lens at x=-0.125, turned a quarter revolution about Z.
+    rig.sensors.push(camera(Calibration { model:"equidistant",f:180.0,cx:160.5,cy:120.5,max_angle_deg:45.0,
+        r:[0.0,-1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0],t:[0.0,0.125,0.0] },320,240)?)
+    let marks = [
+        TieObservation { frame:"frame-1",sensor:0,x:153.0,y:120.5 },
+        TieObservation { frame:"frame-1",sensor:1,x:160.5,y:120.5+180.0*0.125f64.atan2(4.0) }
+    ]
+    let used = Set.new<TiePixel>()
+    let point = triangulate_tie(rig,marks,mut used,"stereo")?
+    assert point.xyz.sub(spatial.geometry.v(0.0,0.0,4.0)).norm() < 1e-9 && point.max_px < 1e-9
+    used = Set.new<TiePixel>()
+    marks[1].x = 10.5
+    let outside: Option<TiePoint> = try triangulate_tie(rig,marks,mut used,"calibration")
+    assert outside.is_none()
+}
+
+test "splat ties cannot reuse fitting pixels through subpixel changes" {
+    let ties = example_ties()
+    // Moving the point along the rays changes depth enough to pass the
+    // separation gate while every click stays in its original pixel.
+    ties[1].source = clicks(-1.0,-0.7,5.02)
+    ties[1].reference = clicks(-1.0,-0.7,5.02)
+    let a = example_rig(false)?
+    let b = example_rig(true)?
+    let duplicate: Option<TieFit> = try fit_ties(a,b,ties,0.03)
+    assert duplicate.is_none()
+}
