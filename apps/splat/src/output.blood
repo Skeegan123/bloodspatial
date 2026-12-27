@@ -155,15 +155,16 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.field("format","bloodsplat")
     w.field("version",1u64)
     w.field("action",o.action)
-    let structural = o.detail && !density.rounds.is_empty()
-    w.field("loss",if structural { "rgb_charbonnier_dssim" } else if o.detail { "rgb_charbonnier" } else { "rgb_mse" })
-    if structural { w.field("dssim_weight",0.2f64) }
+    let loss = if data.stages.is_empty() { loss_name(o.detail,!density.rounds.is_empty()) }
+               else { data.stages[data.stages.len()-1].loss.clone() }
+    w.field("loss",loss)
+    if loss == "rgb_charbonnier_dssim" { w.field("dssim_weight",0.2f64) }
     w.field("metric","rgb_mse")
     w.field("detail",o.detail)
     if data.bands.degree() > 0 {
         w.field("sh_degree",data.bands.degree())
         if o.action == "train" {
-            let interval = data.bands.interval(o.steps)
+            let interval = data.bands.interval(if data.stages.is_empty() { o.steps } else { data.stages[0].horizon })
             let enabled = [1+l*interval for l in 1..(data.bands.degree()+1)]
             w.field("sh_activation_steps",enabled)
         }
@@ -217,6 +218,11 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.field("backend",backend)
     w.field("seed",o.seed)
     w.field("steps",log.len)
+    if checkpointing(o) {
+        w.field("checkpoint","checkpoint.bspc")
+        w.field("resumed_at",data.resumed_at)
+        w.field("training_stages",data.stages)
+    }
     w.field("limit",o.limit)
     let (n,links) = p.source.size()
     w.field("active",count)
@@ -264,7 +270,7 @@ priv fn report(o: Options, p: spatial.storage.Photographs, data: Dataset, backen
     w.finish()
 }
 
-priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
+priv fn run(o: Options, state: Option<str> = .None) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks }
     fails { spatial.storage.Invalid,spatial.splat.Invalid,std.json.Bad,std.sys.IoError } {
     let start = std.perf.now_ns()
     let p = spatial.storage.photographs(o.project,o.revision)?
@@ -305,8 +311,10 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
     if empty > 0 { std.sys.Stdio.eprintln("Skipping $empty masked training views with no valid pixels") }
     timing.photos_ms = ms(phase)
     phase = std.perf.now_ns()
-    let backend = choose_backend(o,bands)?
-    if bands.degree() > 0 && o.backend == "auto" {
+    let backend = if checkpointing(o) { "cpu" } else { choose_backend(o,bands)? }
+    if checkpointing(o) && o.backend == "auto" {
+        std.sys.Stdio.eprintln("Training checkpoints selected the CPU backend.")
+    } else if bands.degree() > 0 && o.backend == "auto" {
         std.sys.Stdio.eprintln("SH degree ${bands.degree()} selected the CPU backend.")
     } else if o.limit_stretch && o.backend == "auto" && backend == "cpu" {
         std.sys.Stdio.eprintln("No GPU backend available for --limit-stretch. Training on CPU.")
@@ -344,7 +352,12 @@ priv fn run(o: Options) needs { std.sys.Fs,Device,std.sys.Stdio,std.tasks.Tasks 
         masks = ""
         timing.initial_ms = ms(phase)
         phase = std.perf.now_ns()
-        let (steps,active) = train(mut scene,mut sh,mut data,cache,o,gpu,mut density,mut patches)?
+        let (steps,active) = train(mut scene,mut sh,mut data,cache,o,gpu,mut density,mut patches,
+                                   recipe(o,p,initial_hash,backend),dest,state)?
+        if o.pause_after > 0 {
+            std.sys.Stdio.write_out("$dest/checkpoint.bspc\n")?
+            return
+        }
         log = move steps
         for j in data.train {
             data.photos[j].target = Target {}

@@ -4,7 +4,7 @@
 set -eu
 base=${1:-}
 set -- research/ runs/ .blood/ datasets/local/ Projects/ Experiments/ Results/ \
-    ':(icase)*.insv' ':(icase)*.insp' '*.ply' '*.spz' '*.splat' '*.ksplat' \
+    ':(icase)*.insv' ':(icase)*.insp' ':(icase)*.bspc' '*.ply' '*.spz' '*.splat' '*.ksplat' \
     ':(icase,glob)**/studio.html' '*.pem' '*.key' '*.p12' '*.pfx' '.env' '*/.env' \
     ':(glob)**/.env.*' ':(exclude,glob)**/.env.example'
 files=$(git ls-files -- "$@")

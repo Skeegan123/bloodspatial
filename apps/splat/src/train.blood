@@ -119,6 +119,7 @@ priv struct Round {
     disputed: u64, disputed_recycled: u64
 }
 
+@derive(std.Json)
 priv struct Density {
     rounds: Vec<Round> = [], disputed: u64 = 0, disputed_recycled: u64 = 0
     blocked_seeds: u64 = 0, blocked: Vec<u64> = []
@@ -143,7 +144,8 @@ priv fn reachable(count: u64, cap: u64, steps: u64) -> u64 {
     n
 }
 
-priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harmonics, mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, o: Options, gpu: bool, mut density: Density, mut patches: Vec<spatial.splat.Surface>)
+priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harmonics, mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, o: Options, gpu: bool, mut density: Density, mut patches: Vec<spatial.splat.Surface>,
+              profile: Recipe,dest: str,state: Option<str>)
     -> (Vec<Step>,u64) needs { Device,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
     let moments = spatial.splat.harmonic_optimizer(sh.bands,reachable(scene.len(),data.capacity,o.steps))?
     let states = Vec.new<spatial.splat.Adam>()
@@ -154,6 +156,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     // GPU owns the live model until the last step. The seed copy and
     // the host constraints used for splitting are not evaluation inputs.
     if gpu { scene = [] }
+    let seeds = active
     let stop = last_window(o.steps)
     let growing = adaptive(o,active)
     let objective: spatial.splat.Loss = if !o.detail { .Squared } else if growing { .Structural } else { .Charbonnier }
@@ -175,7 +178,24 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     let w = data.width
     let h = data.height
     let geometry = o.geometry
-    for i in 0..o.steps {
+    if state is .Some(path) {
+        log = load_state(path,profile,o,mut data,mut scene,mut states,mut sh,mut moments,mut history,mut patches,
+                         mut evidence,mut density)?
+        active = scene.len()
+        std.sys.Stdio.eprintln("Restored ${log.len()} steps and $active Gaussians")
+    }
+    if checkpointing(o) {
+        data.resumed_at = log.len()
+        if data.stages.is_empty() || data.stages[data.stages.len()-1].horizon != o.steps ||
+           data.stages[data.stages.len()-1].capacity != data.capacity {
+            data.stages.push(TrainingStage { completed:log.len(),horizon:o.steps,capacity:data.capacity,
+                                              loss:loss_name(o.detail,growing) })
+        }
+    }
+    // Increasing a horizon must never deactivate directional bands that
+    // were already trained. Keep the original activation interval.
+    let color_steps = if data.stages.is_empty() { o.steps } else { data.stages[0].horizon }
+    for i in log.len()..o.steps {
         let j = data.schedule[i]
         let coverage: Option<u64> = .None
         let depth = if !pending.is_empty() {
@@ -225,7 +245,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             (refs,changes,total)
         } else {
             let target = expand(p.target,data.width*data.height)
-            let bands = sh.bands.active(i,o.steps)
+            let bands = sh.bands.active(i,color_steps)
             let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,bands)?
             let raster = spatial.splat.composite_visibility(t,target,true,objective,depth,mut evidence,visibility(o,rate))?
             let count = spatial.splat.optimize_harmonics(mut scene,mut states,t,raster.gradient,rate,patches,
@@ -274,9 +294,22 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             }
             std.sys.Stdio.eprintln("density $step: $active active, $split split, $recycled recycled")
         }
+        if step < o.steps && (step == o.pause_after || (o.checkpoint_every > 0 && step%o.checkpoint_every == 0)) {
+            save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,scene,states,sh,moments,history,
+                       patches,evidence,log,density,data.supported_pixels,data.stages)?
+            std.sys.Stdio.eprintln("Saved step $step to $dest/checkpoint.bspc")
+            if step == o.pause_after { break }
+        }
         if i == 0 || (i+1)%32 == 0 || i+1 == o.steps {
             std.sys.Stdio.eprintln("step ${i+1}/${o.steps} train MSE $mse, $updated updates")
         }
+    }
+    // A completed checkpoint can be reopened to recover an interrupted
+    // evaluation or export without another optimizer step.
+    if checkpointing(o) && log.len() == o.steps {
+        save_state("$dest/checkpoint.bspc",profile,o.steps,data.capacity,seeds,scene,states,sh,moments,history,
+                   patches,evidence,log,density,data.supported_pixels,data.stages)?
+        std.sys.Stdio.eprintln("Saved step ${o.steps} to $dest/checkpoint.bspc")
     }
     patches = []
     (move log,active)

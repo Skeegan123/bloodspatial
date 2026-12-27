@@ -1,0 +1,304 @@
+namespace bsplat
+
+// The JSON prefix carries the reproducible run description and the step
+// log. Fixed-width rows follow it, then a checksum of all preceding bytes.
+priv const STATE_TAG: str = "BSPLAT01"
+priv const STATE_HEADER_LIMIT: u64 = 33554432
+priv const STATE_BLOCK: u64 = 2048
+
+priv fn checkpointing(o: Options) -> bool {
+    o.checkpoint_every > 0 || o.pause_after > 0 || o.checkpoint
+}
+
+@derive(std.Json)
+priv struct Recipe {
+    revision: u64, project_hash: str, initial_hash: str, backend: str,
+    size: u64, seed: u64, limit: u64, degree: u64,
+    holdout: u64, offset: u64, holdout_width: u64,
+    detail: bool, geometry: bool, surface: bool, clearance: bool,
+    limit_stretch: bool, min_child_px: f64
+}
+
+priv fn recipe(o: Options,p: spatial.storage.Photographs,hash: str,backend: str) -> Recipe {
+    Recipe { revision:p.revision,project_hash:p.record_hash.clone(),initial_hash:hash.clone(),backend:backend.clone(),
+        size:o.size,seed:o.seed,limit:o.limit,degree:o.sh_degree ?? 0,holdout:o.holdout,offset:o.offset,holdout_width:o.holdout_width,
+        detail:o.detail,geometry:o.geometry,surface:o.surface,clearance:o.clearance,limit_stretch:o.limit_stretch,
+        min_child_px:o.min_child_px }
+}
+
+@derive(std.Json)
+priv struct TrainingStage { completed: u64, horizon: u64, capacity: u64, loss: str }
+
+priv fn loss_name(detail: bool,growing: bool) -> str {
+    if !detail { "rgb_mse" } else if growing { "rgb_charbonnier_dssim" } else { "rgb_charbonnier" }
+}
+
+@derive(std.Json)
+priv struct StateHeader {
+    version: u64, recipe: Recipe, horizon: u64, active: u64, capacity: u64, seeds: u64,
+    history: bool, evidence: bool, covered: u64, density: Density, stages: Vec<TrainingStage>, training: Vec<Step>
+}
+
+priv fn state_stride(geometry: bool,history: bool,evidence: bool,bands: spatial.splat.Bands) -> u64 {
+    spatial.splat.CPU_STATE_BYTES+12*bands.channels()+16*bands.degree()+(if geometry { 64u64 } else { 0u64 })+
+        (if history { spatial.splat.HISTORY_BYTES } else { 0u64 })+(if evidence { 16u64 } else { 0u64 })
+}
+
+priv fn checkpoint_allowance(o: Options,seeds: u64,capacity: u64,bands: spatial.splat.Bands) -> u64 {
+    if !checkpointing(o) { return 0 }
+    let horizon = if o.pause_after == 0 { o.steps } else { o.pause_after }
+    let peak = reachable(seeds,capacity,o.steps)
+    let grows = adaptive(o,seeds)
+    let bytes = 4096+384*horizon+peak*state_stride(o.geometry,grows,grows,bands)
+    if o.checkpoint_every > 0 && o.checkpoint_every < horizon { 2*bytes } else { bytes }
+}
+
+priv fn write_surface(mut b: std.bytes.Bytes,s: spatial.splat.Surface) {
+    let a = s.anchor
+    let n = s.normal
+    for x in [a.x,a.y,a.z,s.radius,n.x,n.y,n.z,s.band] { b.push_u64_le(x.to_bits()) }
+}
+
+priv fn read_surface(b: [u8]) -> spatial.splat.Surface fails { spatial.storage.Invalid } {
+    let x: [f64;8] = [0.0;8]
+    for i in 0..8u64 {
+        x[i] = std.f64.from_bits(std.bytes.load_u64_le(b,i*8))
+        spatial.storage.require(x[i].is_finite(),"Invalid checkpoint surface")?
+    }
+    let n = spatial.geometry.v(x[4],x[5],x[6])
+    spatial.storage.require(x[3] > 0.0 && x[7] >= 0.0 && x[7] <= x[3] &&
+        (x[7] == 0.0 || (n.dot(n)-1.0).abs() < 1e-6),"Invalid checkpoint normal or band")?
+    spatial.splat.Surface { anchor:spatial.geometry.v(x[0],x[1],x[2]),radius:x[3],normal:n,band:x[7] }
+}
+
+priv fn save_state(path: str,profile: Recipe,steps: u64,capacity: u64,seeds: u64,
+                   scene: [spatial.splat.Gaussian],states: [spatial.splat.Adam],
+                   sh: spatial.splat.Harmonics,moments: spatial.splat.HarmonicAdam,history: [spatial.splat.History],
+                   patches: [spatial.splat.Surface],evidence: [f32],log: [Step],density: Density,covered: u64,
+                   stages: [TrainingStage])
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let n = scene.len
+    spatial.storage.require(states.len == n && sh.rest.len() == n*sh.bands.channels() && (history.len == 0 || history.len == n) &&
+        (if profile.geometry { patches.len == n } else { patches.len == 0 }) &&
+        (evidence.len == 0 || evidence.len == 4*n),"Inconsistent checkpoint state")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version",1u64)
+    w.field("recipe",profile)
+    w.field("horizon",steps)
+    w.field("capacity",capacity)
+    w.field("seeds",seeds)
+    w.field("active",n)
+    w.field("history",history.len > 0)
+    w.field("evidence",evidence.len > 0)
+    w.field("covered",covered)
+    w.field("density",density)
+    w.field("stages",stages.to_vec())
+    w.field("training",log.to_vec())
+    w.end_object()
+    let metadata = w.finish()
+    spatial.storage.require(metadata.len() <= STATE_HEADER_LIMIT,"Checkpoint metadata exceeds its bound")?
+    let head = std.bytes.Bytes.new()
+    head.push_str(STATE_TAG)
+    head.push_u64_le(metadata.len())
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        let hash = std.crypto.Sha256.new()
+        file.write_all(head)?
+        file.write_all(metadata)?
+        hash.update(head)
+        hash.update(metadata)
+        let row = state_stride(profile.geometry,history.len > 0,evidence.len > 0,sh.bands)
+        let block = std.bytes.Bytes.with_capacity(STATE_BLOCK*row)
+        let first = 0u64
+        while first < n {
+            let end = std.num.min(first+STATE_BLOCK,n)
+            block.clear()
+            for j in first..end {
+                spatial.splat.store_cpu(mut block,scene[j],states[j])
+                if profile.degree > 0 { spatial.splat.store_harmonics(mut block,sh,moments,j) }
+                if profile.geometry { write_surface(mut block,patches[j]) }
+                if history.len > 0 { spatial.splat.store_history(mut block,history[j]) }
+                if evidence.len > 0 {
+                    for k in 0..4u64 { block.push_u32_le(evidence[4*j+k].to_bits()) }
+                }
+            }
+            spatial.storage.require(block.len() == row*(end-first),"Incomplete checkpoint rows")?
+            file.write_all(block)?
+            hash.update(block)
+            first = end
+        }
+        file.write_all(hash.finish())?
+    }
+    file.commit()?
+}
+
+priv fn metadata(raw: [u8]) -> StateHeader fails { spatial.storage.Invalid } {
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    std.json.Cursor.new(text).decode<StateHeader>() catch {
+        _ => fail spatial.storage.Invalid { message:"Invalid training checkpoint metadata" }
+    }
+}
+
+// Replay growth counts and the active schedule from each refinement point.
+// A completed short run may have skipped windows a longer run would use.
+priv fn validate_rounds(h: StateHeader) fails { spatial.storage.Invalid } {
+    let density = h.density
+    let limited = h.recipe.min_child_px > 0.0
+    spatial.storage.require(density.blocked_seeds <= h.seeds &&
+        density.blocked.len() == (if limited { density.rounds.len() } else { 0u64 }),
+        "Invalid checkpoint split budgets")?
+    let current = h.seeds
+    let index = 0u64
+    let phase = 0u64
+    let disputed = 0u64
+    let recycled = 0u64
+    for j in 0..h.training.len() {
+        if phase+1 < h.stages.len() && h.stages[phase+1].completed == j { phase += 1 }
+        let stage = h.stages[phase]
+        let step = j+1
+        spatial.storage.require(h.training[j].active == current,"Inconsistent checkpoint active count")?
+        if step < 500 || step%100 != 0 || step > last_window(stage.horizon) || stage.capacity == h.seeds { continue }
+        spatial.storage.require(index < density.rounds.len(),"Missing checkpoint density round")?
+        let r = density.rounds[index]
+        spatial.storage.require(r.step == step && r.before == current && r.weak <= current &&
+            r.eligible <= current && r.split <= r.eligible && r.recycled <= r.split && r.recycled <= r.weak &&
+            r.disputed <= current && r.disputed_recycled <= r.recycled &&
+            r.active == current+r.split-r.recycled &&
+            r.active <= spatial.splat.growth_limit(current,stage.capacity) &&
+            (!limited || density.blocked[index] <= current),"Invalid checkpoint density round")?
+        current = r.active
+        disputed += r.disputed
+        recycled += r.disputed_recycled
+        index += 1
+    }
+    spatial.storage.require(h.active == current && index == density.rounds.len() &&
+        disputed == density.disputed && recycled == density.disputed_recycled,"Inconsistent checkpoint density totals")?
+}
+
+priv fn validate_saved(h: StateHeader,context: Recipe,o: Options,data: Dataset,seeds: u64) -> u64
+    fails { spatial.storage.Invalid } {
+    let done = h.training.len()
+    spatial.storage.require(h.version == 1 && std.json.encode(h.recipe) == std.json.encode(context) &&
+        h.seeds == seeds,"Checkpoint uses another project, input, backend or training configuration")?
+    validate_budgets(done,h.horizon,h.capacity,o.steps,data.capacity,o.pause_after)?
+    spatial.storage.require(h.capacity >= seeds && h.active >= seeds && h.active <= h.capacity &&
+        !h.stages.is_empty() && h.stages.len() <= done,"Invalid checkpoint capacity or stages")?
+    let completed = 0u64
+    let horizon = 0u64
+    let capacity = seeds
+    for j in 0..h.stages.len() {
+        let stage = h.stages[j]
+        spatial.storage.require((if j == 0 { stage.completed == 0 } else { stage.completed > completed }) &&
+            stage.completed <= horizon && stage.horizon > stage.completed && stage.completed < done &&
+            stage.horizon >= horizon && stage.capacity >= capacity &&
+            stage.loss == loss_name(o.detail,stage.capacity > seeds && last_window(stage.horizon) >= 500),
+            "Invalid training stage")?
+        completed = stage.completed
+        horizon = stage.horizon
+        capacity = stage.capacity
+    }
+    spatial.storage.require(h.horizon == horizon && h.capacity == capacity,"Inconsistent training stages")?
+    let growing = h.capacity > seeds && last_window(h.horizon) >= 500
+    let last = last_window(h.horizon)/100*100
+    spatial.storage.require(h.history == growing && h.evidence == (growing && done < last) &&
+        h.active <= reachable(seeds,h.capacity,h.horizon),
+        "Invalid checkpoint density window")?
+    validate_rounds(h)?
+    let scheduled = 0u64
+    for j in 0..done {
+        let entry = h.training[j]
+        let photo = data.photos[data.schedule[j]]
+        if o.geometry && j < data.train.len() { scheduled += photo.valid }
+        spatial.storage.require(entry.step == j+1 && entry.slot == photo.slot && entry.lens == photo.lens &&
+            entry.active >= seeds && entry.active <= h.active && entry.updated <= entry.active &&
+            entry.mse >= 0.0 && entry.mse.is_finite(),"Checkpoint schedule changed")?
+    }
+    spatial.storage.require(h.covered <= scheduled,"Invalid checkpoint coverage")?
+    scheduled
+}
+
+priv fn read_header(fd: std.os.Fd,stamp: std.sys.Stat) -> (Vec<u8>,Vec<u8>,StateHeader)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.require(stamp.kind == .File && stamp.len > 48,"Missing training checkpoint")?
+    let pre = std.sys.Fs.read_exact_at(fd,0,16)?
+    let len = std.bytes.load_u64_le(pre,8)
+    spatial.storage.require(std.bytes.cmp(pre.view_of()[..8],STATE_TAG) == .Equal &&
+        len > 0 && len <= STATE_HEADER_LIMIT && len < stamp.len-48,"Invalid training checkpoint")?
+    let raw = std.sys.Fs.read_exact_at(fd,16,len)?
+    let h = metadata(raw)?
+    (move pre,move raw,move h)
+}
+
+priv fn load_state(path: str,profile: Recipe,o: Options,mut data: Dataset,
+                   mut scene: Vec<spatial.splat.Gaussian>,mut states: Vec<spatial.splat.Adam>,
+                   mut sh: spatial.splat.Harmonics,mut moments: spatial.splat.HarmonicAdam,
+                   mut history: Vec<spatial.splat.History>,mut patches: Vec<spatial.splat.Surface>,
+                   mut evidence: Vec<f32>,mut density: Density) -> Vec<Step>
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
+    let input = spatial.storage.absolute(path)?
+    spatial.storage.check_dir(spatial.storage.project_parent(input))?
+    let fd = std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    let (pre,raw,h) = read_header(fd,stamp)?
+    let len = raw.len()
+    let seeds = scene.len()
+    let scheduled = validate_saved(h,profile,o,data,seeds)?
+    let stride = state_stride(profile.geometry,h.history,h.evidence,sh.bands)
+    spatial.storage.require(stamp.len == 16+len+stride*h.active+32,"Truncated or extended training state")?
+    let hash = std.crypto.Sha256.new()
+    hash.update(pre)
+    hash.update(raw)
+    let done = h.training.len()
+    sh.rest.clear()
+    scene = Vec.with_capacity<spatial.splat.Gaussian>(h.active)
+    states = Vec.with_capacity<spatial.splat.Adam>(h.active)
+    if profile.geometry { patches = Vec.with_capacity<spatial.splat.Surface>(h.active) }
+    if h.history { history = Vec.with_capacity<spatial.splat.History>(h.active) }
+    let more = adaptive(o,seeds) && done < last_window(o.steps)/100*100
+    evidence = Vec.filled(if more { 4*h.active } else { 0u64 },0.0f32)
+    let first = 0u64
+    while first < h.active {
+        let rows = std.num.min(STATE_BLOCK,h.active-first)
+        let block = std.sys.Fs.read_exact_at(fd,16+len+first*stride,rows*stride)?
+        hash.update(block)
+        for j in 0..rows {
+            let row = block.view_of()[j*stride..(j+1)*stride]
+            let at = spatial.splat.CPU_STATE_BYTES
+            let (g,a) = spatial.splat.restore_cpu(row[..at])?
+            scene.push(move g)
+            states.push(move a)
+            if profile.degree > 0 {
+                let width = 12*sh.bands.channels()+16*sh.bands.degree()
+                spatial.splat.restore_harmonics(row[at..at+width],mut sh,mut moments,first+j)?
+                at += width
+            }
+            if profile.geometry {
+                patches.push(read_surface(row[at..at+64])?)
+                at += 64
+            }
+            if h.history {
+                history.push(spatial.splat.restore_history(row[at..at+spatial.splat.HISTORY_BYTES],done)?)
+                at += spatial.splat.HISTORY_BYTES
+            }
+            if h.evidence {
+                for k in 0..4u64 {
+                    let x = std.f32.from_bits(std.bytes.load_u32_le(row,at+4*k))
+                    spatial.storage.require(x.is_finite(),"Invalid checkpoint density votes")?
+                    evidence[4*(first+j)+k] = x
+                }
+            }
+        }
+        first += rows
+    }
+    let end = std.sys.Fs.read_exact_at(fd,stamp.len-32,32)?
+    spatial.storage.require(std.bytes.cmp(end,hash.finish()) == .Equal && std.sys.Fs.stat_fd(fd)? == stamp,
+        "Changed or corrupt training checkpoint")?
+    data.stages = move h.stages
+    density = move h.density
+    data.supported_pixels = h.covered
+    data.scheduled_pixels = scheduled
+    move h.training
+}

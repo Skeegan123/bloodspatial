@@ -64,6 +64,66 @@ A stopped run can leave partial images, a private staging file or even
 `model.ply` if publication finished just before the interruption. Inspect
 the directory and use a fresh output path for the next attempt.
 
+### Pause, resume and refine a fit
+
+Use `--checkpoint` to keep the final training state. For a longer job,
+`--checkpoint-every N` also saves it every N steps. Each save replaces
+`checkpoint.bspc` atomically, so an interruption leaves the last successful
+save available. Checkpointing currently selects CPU training. An explicit
+Metal or Vulkan request fails before image preparation.
+
+For example, pause partway through a planned 1,500-step fit, then finish it
+in a new directory. The step numbers are absolute.
+
+~~~sh
+bin/bsplat train "$scene" "$out-preview" --detail --geometry \
+  --limit 20000 --max-splats 50000 --steps 1500 --pause-after 650 --checkpoint-every 300
+bin/bsplat resume "$scene" "$out-finished" --from "$out-preview/checkpoint.bspc"
+~~~
+
+The paused directory has no finished model or `run.json`. Use the same
+project and build to resume. BloodSplat reopens the saved revision, checks
+the source images and masks, verifies the checkpoint and restores the
+optimizer, directional coefficients, density history and view sequence.
+The output contains a new checkpoint. The previous directory stays intact.
+You can change memory, cache and output budgets on the new machine.
+If the last training step finished but scoring or export was interrupted,
+resume from that final checkpoint without changing either training budget.
+BloodSplat repeats evaluation and export with no further optimizer updates.
+
+To refine a finished model, increase the total steps. You can also increase
+the Gaussian budget. A budget allows growth at future density rounds and
+does not guarantee that many Gaussians.
+
+~~~sh
+bin/bsplat resume "$scene" "$out-refined" --from "$out-finished/checkpoint.bspc" \
+  --steps 6000 --max-splats 150000
+~~~
+
+Keeping the original budget continues the original schedule. Increasing
+either budget starts a refinement stage. Completed steps retain their old
+loss, learning rates and split decisions. Future steps use the new horizon
+and capacity, with the original SH activation interval. The result can
+differ from a fit trained with the larger budget from step one.
+`run.json` records the restart step, each stage's loss and budgets, and
+the full step history. The top-level loss describes the last stage.
+Timings cover the current invocation.
+
+Checkpoint files contain private scene data. Each active Gaussian uses
+344 bytes plus 64 for geometry, 24 for adaptive history, 16 while density
+votes are accumulating and up to 588 for degree-three color. Allow for the
+step log and for two copies during periodic replacement. The preflight
+includes these bytes in `--output-mib`. A PLY alone cannot resume training.
+
+The [resume check](../benchmarks/check_splat_resume.py) terminates a
+masked room run between saves, resumes through a split and compares the
+model, held-out images, losses and density rounds to uninterrupted training.
+It also exercises a new revision, damaged input and refinement.
+
+~~~sh
+python3 benchmarks/check_splat_resume.py "$out-resume-check"
+~~~
+
 ### View-dependent color with spherical harmonics
 
 Use `--sh-degree 1` to learn smooth changes in color as the camera moves.

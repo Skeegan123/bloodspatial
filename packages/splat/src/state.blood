@@ -1,0 +1,107 @@
+namespace spatial.splat
+
+// Little-endian training state. Preserve the CPU's f64 values, including
+// the quaternion and Adam powers, without a lossy PLY round trip.
+pub const CPU_STATE_BYTES: u64 = 8*(14+29)
+pub const HISTORY_BYTES: u64 = 24
+
+pub fn store_cpu(mut out: std.bytes.Bytes, g: Gaussian, a: Adam) {
+    for v in [g.center,g.log_scale,g.rotation.v,g.rgb] {
+        for x in [v.x,v.y,v.z] { out.push_u64_le(x.to_bits()) }
+    }
+    for x in [g.rotation.w,g.logit,a.b1,a.b2,a.base] { out.push_u64_le(x.to_bits()) }
+    for j in 0..13u64 {
+        out.push_u64_le(a.m[j].to_bits())
+        out.push_u64_le(a.v[j].to_bits())
+    }
+}
+
+pub fn restore_cpu(row: [u8]) -> (Gaussian,Adam) fails { Invalid } {
+    if row.len != CPU_STATE_BYTES { fail Invalid { message:"Wrong optimizer record size" } }
+    let x: [f64;43] = [0.0;43]
+    for j in 0..43u64 {
+        x[j] = std.f64.from_bits(std.bytes.load_u64_le(row,j*8))
+        if !x[j].is_finite() { fail Invalid { message:"Nonfinite training state" } }
+    }
+    let g = Gaussian { center:spatial.geometry.v(x[0],x[1],x[2]),
+        log_scale:spatial.geometry.v(x[3],x[4],x[5]),
+        rotation:Rotation { w:x[12],v:spatial.geometry.v(x[6],x[7],x[8]) },
+        rgb:spatial.geometry.v(x[9],x[10],x[11]),logit:x[13] }
+    let norm = x[12]*x[12]+g.rotation.v.dot(g.rotation.v)
+    if !((norm-1.0).abs() < 1e-6 && x[13].abs() <= 32.0 && x[14] >= 0.0 && x[14] <= 1.0 &&
+         x[15] >= 0.0 && x[15] <= 1.0 && x[16].abs() <= 32.0) {
+        fail Invalid { message:"Invalid training rotation, opacity or Adam powers" }
+    }
+    for k in 0..3u64 {
+        if x[k].abs() > 1e30 || x[k+3].abs() > 32.0 || x[k+9] < -1e-6 || x[k+9] > 1.000001 {
+            fail Invalid { message:"Invalid training center, radius or color" }
+        }
+    }
+    let a = Adam { m:[0.0;13],v:[0.0;13],b1:x[14],b2:x[15],base:x[16] }
+    for j in 0..13u64 {
+        a.m[j] = x[17+2*j]
+        a.v[j] = x[18+2*j]
+        if a.v[j] < 0.0 { fail Invalid { message:"Negative checkpoint second moment" } }
+    }
+    (move g,move a)
+}
+
+pub fn store_history(mut out: std.bytes.Bytes, item: History) {
+    out.push_u64_le(item.birth)
+    out.push_u64_le(item.peak.to_bits())
+    out.push_u32_le(item.conflicts.to_bits())
+    out.push_u32_le(item.levels.to_u32() | (item.seen.to_u32() << 8))
+}
+
+pub fn restore_history(row: [u8], step: u64) -> History fails { Invalid } {
+    if row.len != HISTORY_BYTES { fail Invalid { message:"Wrong density history record size" } }
+    let birth = std.bytes.load_u64_le(row,0)
+    let peak = std.f64.from_bits(std.bytes.load_u64_le(row,8))
+    let conflicts = std.f32.from_bits(std.bytes.load_u32_le(row,16))
+    let fields = std.bytes.load_u32_le(row,20)
+    if !(birth <= step && peak >= 0.0 && peak <= 1.0 && conflicts >= 0.0 &&
+         conflicts.is_finite() && (fields >> 8) <= 8) {
+        fail Invalid { message:"Invalid density history" }
+    }
+    History { birth,peak,conflicts,levels:(fields & 255).to_u8(),seen:(fields >> 8).to_u8() }
+}
+
+/// Pack SH values, moments and bias powers for a single live slot. Newly
+/// allocated slots and inactive higher bands retain their initial clocks.
+pub fn store_harmonics(mut out: std.bytes.Bytes, sh: Harmonics, adam: HarmonicAdam, id: u64) {
+    let n = sh.bands.channels()
+    for j in 0..n {
+        let slot = id*n+j
+        out.push_u32_le(sh.rest[slot].to_bits())
+        for value in adam.moments[slot] { out.push_u32_le(value.to_bits()) }
+    }
+    for j in 0..sh.bands.degree {
+        for value in adam.clocks[id*sh.bands.degree+j] { out.push_u64_le(value.to_bits()) }
+    }
+}
+
+pub fn restore_harmonics(row: [u8],mut sh: Harmonics,mut adam: HarmonicAdam,id: u64) fails { Invalid } {
+    let n = sh.bands.channels()
+    if row.len != 12*n+16*sh.bands.degree || sh.rest.len() != n*id {
+        fail Invalid { message:"Wrong SH state layout" }
+    }
+    validate_moments(adam,sh.bands,id+1)?
+    for j in 0..n {
+        let c = std.f32.from_bits(std.bytes.load_u32_le(row,12*j))
+        let m = std.f32.from_bits(std.bytes.load_u32_le(row,12*j+4))
+        let v = std.f32.from_bits(std.bytes.load_u32_le(row,12*j+8))
+        if !(c.to_f64().abs() <= MAX_SH_COEFFICIENT && m.is_finite() && v.is_finite() && v >= 0.0) {
+            fail Invalid { message:"Invalid SH training coefficient" }
+        }
+        sh.rest.push(c)
+        adam.moments[id*n+j] = [m,v]
+    }
+    for j in 0..sh.bands.degree {
+        let slot = id*sh.bands.degree+j
+        for k in 0..2u64 {
+            let power = std.f64.from_bits(std.bytes.load_u64_le(row,12*n+16*j+8*k))
+            if !(power >= 0.0 && power <= 1.0) { fail Invalid { message:"Invalid SH bias correction" } }
+            adam.clocks[slot][k] = power
+        }
+    }
+}
