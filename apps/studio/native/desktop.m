@@ -11,16 +11,17 @@ static size_t width, height;
 static double scale;
 static bool closed;
 static NSGraphicsContext *saved;
-static uint32_t held;
+static uint32_t held, pressed;
 static CGKeyCode movementCodes[6];
+static NSTimeInterval pressedAt[6];
 static const NSEventModifierFlags shortcuts = NSEventModifierFlagCommand |
     NSEventModifierFlagControl | NSEventModifierFlagOption;
 
 @interface StudioDelegate : NSObject <NSWindowDelegate>
 @end
 @implementation StudioDelegate
-- (BOOL)windowShouldClose:(NSWindow *)sender { held = 0; closed = true; return NO; }
-- (void)windowDidResignKey:(NSNotification *)note { held = 0; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; closed = true; return NO; }
+- (void)windowDidResignKey:(NSNotification *)note { held = pressed = 0; }
 @end
 static StudioDelegate *delegate;
 
@@ -64,7 +65,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
 
 void bst_close(void) {
     @autoreleasepool {
-        held = 0;
+        held = pressed = 0;
         [window close]; window = nil; delegate = nil;
         if (bitmap) CGContextRelease(bitmap);
         if (space) CGColorSpaceRelease(space);
@@ -77,17 +78,25 @@ uint64_t bst_peak(void) {
     return getrusage(RUSAGE_SELF, &r) ? 0 : (uint64_t)r.ru_maxrss;
 }
 
+void bst_discard_movement(void) { held = pressed = 0; }
+
 uint32_t bst_movement(void) {
     @autoreleasepool {
-        if (!held) return 0;
+        if (!(held | pressed)) return 0;
         if (closed || !window.isKeyWindow || !NSApp.isActive || (NSEvent.modifierFlags & shortcuts))
-            return held = 0;
-        // Check only keys pressed in this window, even when keyUp is still queued.
-        for (unsigned i=0; i<6; ++i)
-            if ((held & (1u<<i)) && !CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, movementCodes[i]))
-                held &= ~(1u<<i);
+            return held = pressed = 0;
+        // Report fresh presses once, even if keyUp preceded this poll. Use
+        // the event timestamp so a backlog cannot replay old taps.
+        uint32_t taps = 0;
+        for (unsigned i=0; i<6; ++i) {
+            uint32_t bit = 1u<<i;
+            if ((held & bit) && !CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, movementCodes[i]))
+                held &= ~bit;
+            if ((pressed & bit) && NSProcessInfo.processInfo.systemUptime-pressedAt[i] <= 0.25) taps |= bit;
+        }
+        pressed = 0;
         if (!(NSEvent.modifierFlags & NSEventModifierFlagShift)) held &= ~64u;
-        return held;
+        return held | taps;
     }
 }
 
@@ -116,7 +125,7 @@ static uint32_t translate(NSEvent *e, double *out, NSSize size) {
         }
         case NSEventTypeMagnify: out[3] = e.magnification; return 6;
         case NSEventTypeFlagsChanged:
-            if (m & shortcuts) held = 0;
+            if (m & shortcuts) held = pressed = 0;
             else if (m & NSEventModifierFlagShift) held |= 64;
             else held &= ~64u;
             break;
@@ -126,12 +135,14 @@ static uint32_t translate(NSEvent *e, double *out, NSSize size) {
             break;
         case NSEventTypeKeyDown: {
             NSString *s = e.charactersIgnoringModifiers;
-            if (m & shortcuts) held = 0;
-            else if (!e.isARepeat && window.isKeyWindow && s.length == 1) {
+            if (m & shortcuts) held = pressed = 0;
+            else if (!e.isARepeat && window.isKeyWindow && NSApp.isActive && s.length == 1) {
                 unichar letter = [s.lowercaseString characterAtIndex:0];
                 for (unsigned i=0; i<6; ++i) {
                     if (letter != "wasdqe"[i]) continue;
                     movementCodes[i] = e.keyCode;
+                    pressedAt[i] = e.timestamp;
+                    pressed |= 1u<<i;
                     held |= (1u<<i) | ((m & NSEventModifierFlagShift) ? 64 : 0);
                 }
             }
@@ -288,7 +299,7 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh,
 uint64_t bst_save(uint8_t *out, size_t n) {
     @autoreleasepool {
         if (!window) return 0;
-        held = 0;
+        held = pressed = 0;
         NSSavePanel *panel = NSSavePanel.savePanel;
         panel.nameFieldStringValue = @"landmarks.ply";
         if ([panel runModal] != NSModalResponseOK) return 0;
@@ -301,7 +312,7 @@ uint64_t bst_save(uint8_t *out, size_t n) {
 uint64_t bst_choose_splats(uint8_t *out, size_t n) {
     @autoreleasepool {
         if (!window) return 0;
-        held = 0;
+        held = pressed = 0;
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.title = @"Open BloodSplat model";
         panel.canChooseDirectories = NO;
