@@ -2,6 +2,7 @@
 // split policy, staged publication and all project I/O.
 #include "../device.h"
 #include "compute.h"
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -13,6 +14,8 @@
 
 namespace {
 using namespace bsplat;
+constexpr uint32_t ExposureFlag=0x80000000u;
+
 struct Shape {
     uint32_t w, h, n, capacity;
     float rate;
@@ -216,8 +219,14 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         // Layout can change on every view. Both nonzero values keep
         // geometry active even if the current view has no accepted rays.
         if (s.geometry) s.geometry=paged ? 2 : 1;
-        require(bits ? validTarget(packed,np,bits,denom,a.pixels) : (target && nt==4*a.pixels),
-                "invalid target");
+        const bool hasTable=(denom&ExposureFlag)!=0;
+        require(bits ? validTarget(packed,np,bits,denom&~ExposureFlag,a.pixels)
+                     : (!hasTable && target && nt==4*a.pixels),"invalid target");
+        if (hasTable) {
+            require(target && nt==(1u<<bits) && np+nt<=4*a.pixels &&
+                    std::all_of(target,target+nt,[](float x) { return x>=0 && x<=1; }),
+                    "invalid exposure table");
+        }
         if (a.degree) {
             require(camera[31]>=0 && camera[31]<=a.degree && camera[31]==uint32_t(camera[31]),
                     "invalid SH degree");
@@ -226,14 +235,19 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         }
         s.rate=rate;
         s.bits=bits;
-        s.denominator=denom;
+        // The host supplies the original denominator for validation. The
+        // shader needs the table offset, including the packed lookahead.
+        s.denominator=hasTable ? ExposureFlag | uint32_t(np) : denom;
         std::memcpy(s.camera,camera,sizeof(s.camera));
-        size_t bytes=4*(bits ? np : nt);
+        const size_t packedBytes=bits ? 4*np : 0;
+        const size_t floatBytes=(!bits || hasTable) ? 4*nt : 0;
+        const size_t bytes=packedBytes+floatBytes;
         s.count=a.limit;
         const auto grid=bsplat_grid(s.n);
         for (;;) {
             // Each readback overwrites the previous input staging bytes.
-            std::memcpy(gpu.host(),bits ? static_cast<const void *>(packed) : target,bytes);
+            if (packedBytes) std::memcpy(gpu.host(),packed,packedBytes);
+            if (floatBytes) std::memcpy(gpu.host()+packedBytes,target,floatBytes);
             if (countRanges) std::memcpy(gpu.host()+bytes,ranges,4*countRanges);
             gpu.begin();
             gpu.update(&s,sizeof(s));
@@ -379,6 +393,8 @@ int modelBlock(uint32_t first, uint32_t upload, float *rows, size_t n) {
     });
 }
 } // namespace
+
+API int bsplat_vk_exposure_table_v1() { return 1; }
 
 API int bsplat_vk_range_pages_v1() {
     if (!session || !session->shape.geometry) return 0;
