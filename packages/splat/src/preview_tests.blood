@@ -19,11 +19,160 @@ test "splat inspection uses camera translation, an opaque RGBA output and a righ
     }
 }
 
+// The reference camera adds eight pixels on each side so the training
+// renderer sees the offscreen centers at the original pixel scale.
+priv fn inspection_crop(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose)
+    -> Vec<u32> fails { Invalid } {
+    let camera = spatial.camera.Sensor { width:39,height:35,sensor_from_rig:pose,lens:.Mei {
+        calibration:spatial.camera.Mei { fx:19.0,fy:19.0,cx:19.5,cy:17.5,xi:0.0,max_angle:1.5707963,d:[0.0;13] }
+    } }
+    let t = project_harmonics(scene,origin(),camera,39,35,scene.len,sh,sh.bands)?
+    let target = Vec.filled(4*39*35,1.0f32)
+    let reference = raster(t,target,false)?
+    let pixels = Vec.filled(23*19,0xff000000u32)
+    for i in 0..pixels.len() {
+        let j = (8+i/23)*39+8+i%23
+        for c in 0..3u64 {
+            let value = std.num.clamp(reference.rgb[3*j+c].to_f64(),0.0,1.0)
+            pixels[i] |= (255.0*value).round().to_u32() << (c*8).to_u32()
+        }
+    }
+    move pixels
+}
+
+priv fn check_inspection_edges(count: u64) needs { std.tasks.Tasks } fails { Invalid } {
+    // At z = 19/8 the projection is eight pixels per world unit. At
+    // rest each center is 1.5 pixels outside a different viewport edge.
+    let scene = Vec.filled(count,spot(-1.0,0.5))
+    for i in [0u64,1,count-2,count-1] { scene[i] = spot(2.375,0.7) }
+    scene[0].center.x = -1.625
+    scene[1].center.x = 1.625
+    scene[count-2].center.y = -1.375
+    scene[count-1].center.y = 1.375
+    let sh = colors(bands(1)?,count)
+    for pan in [0.0f64,-0.25,0.25] {
+        let pose = origin()
+        pose.t = spatial.geometry.v(pan,-pan,0.0)
+        let expected = inspection_crop(scene,sh,pose)?
+        if pan == 0.0 {
+            for i in [9u64*23,9*23+22,11,18*23+11] { assert expected[i] != 0xff000000 }
+        }
+        let actual = preview(scene,sh,pose,23,19,19.0)?
+        assert actual == expected
+    }
+}
+
+test "splat inspection keeps visible edges of offscreen ellipses during a pan" {
+    provide { std.tasks.PoolTasks } { check_inspection_edges(4)? }
+}
+
+test "splat inspection keeps offscreen ellipse edges across projection blocks" {
+    provide { std.tasks.PoolTasks } { check_inspection_edges(BLOCK+1)? }
+}
+
+test "splat inspection keeps filter support and wide front-facing ellipses" {
+    provide { std.tasks.PoolTasks } {
+        // The nearest sample is 1.5 pixels away, inside 3*sqrt(0.3).
+        let tiny = seed(spatial.geometry.v(-1.5625,0.0,2.375),spatial.geometry.v(1.0,0.0,0.0),1e-6)
+        let pixels = preview([tiny],Harmonics {},origin(),23,19,19.0)?
+        assert pixels[9*23] > 0xff000000
+
+        // The stored inverse variance rounds down to 1. The first pixel
+        // is exactly three sigma from the center in the rasterizer.
+        let tangent = seed(spatial.geometry.v(-1.75,0.0,2.375),spatial.geometry.v(1.0,0.0,0.0),1e-10)
+        tangent.log_scale.x = (0.7f64.sqrt()*(1.0-1e-9)/8.0).ln()
+        let edge = inspection_crop([tangent.clone()],Harmonics {},origin())?
+        assert edge[9*23] > 0xff000000
+        assert preview([tangent],Harmonics {},origin(),23,19,19.0)? == edge
+
+        // World +z is camera +x and world -x is camera +z. The broad
+        // axis is parallel to the image plane, then normal to it.
+        let pose = origin()
+        let unit = spatial.geometry.identity()
+        pose.r = spatial.geometry.M3 { x:unit.z,y:unit.y,z:unit.x.scale(-1.0) }
+        let wide = seed(spatial.geometry.v(-2.375,0.0,-1.625),spatial.geometry.v(1.0,0.0,0.0),1.0)
+        wide.log_scale = spatial.geometry.v(-4.0,-4.0,0.0)
+        let expected = inspection_crop([wide.clone()],Harmonics {},pose)?
+        assert expected[9*23] > 0xff000000
+        assert preview([wide.clone()],Harmonics {},pose,23,19,19.0)? == expected
+        wide.log_scale = spatial.geometry.v(0.0,-4.0,-4.0)
+        let rejected = picture([wide],Harmonics {},pose,23,19,19.0)?
+        assert rejected.indices.is_empty()
+
+        // The center is 4.5 pixels left of the image. The world z axis
+        // projects to two pixels per sigma at every choice of scene units.
+        for unit_scale in [0.000001f64,1.0,1000000.0] {
+            let p = spatial.geometry.v(-2.375,0.0,-2.0).scale(unit_scale)
+            let g = seed(p,spatial.geometry.v(1.0,0.0,0.0),0.001*unit_scale)
+            g.log_scale.z = (0.25*unit_scale).ln()
+            let crop = inspection_crop([g.clone()],Harmonics {},pose)?
+            assert crop[9*23] > 0xff000000
+            assert preview([g],Harmonics {},pose,23,19,19.0)? == crop
+        }
+    }
+}
+
+test "splat inspection rejects unseen and grazing ellipses before charging tiles" {
+    let narrow = seed(spatial.geometry.v(2.0,0.0,2.375),spatial.geometry.v(1.0,0.0,0.0),1.0)
+    narrow.log_scale = spatial.geometry.v(-5.0,-1.0,-5.0)
+    // This broad, flat ellipse would reach the image, but its center
+    // exceeds the half-pixel precision of the packed float32 projection.
+    let extreme = seed(spatial.geometry.v(1e6,0.0,1.0),spatial.geometry.v(1.0,0.0,0.0),1.0)
+    extreme.log_scale = spatial.geometry.v(14.0,0.0,-4.0)
+    // This center still passes the lens angle test. Linearizing through
+    // the camera plane would spread its color across the entire picture.
+    let grazing = spot(1e-5,0.7)
+    grazing.center.x = 1.0
+    let scene = [narrow,extreme,grazing,spot(0.0,0.7),spot(-1.0,0.7)]
+    let rejected = sprites(scene,Harmonics {},origin(),23,19,19.0,0,scene.len,0)?
+    assert rejected.values.is_empty()
+}
+
+test "splat inspection distinguishes tilted ellipses with the same corner bounds" {
+    provide { std.tasks.PoolTasks } {
+        // Both analytic side tests round one ulp above the cutoff, while
+        // the rasterizer lands exactly on three sigma at the first pixel.
+        let corner = seed(spatial.geometry.v(-5.33203125,-4.28466796875,7.236328125),spatial.geometry.v(1.0,0.0,0.0),1.0)
+        corner.log_scale = spatial.geometry.v(-1.0629407167434692,-0.9811550974845886,-1.3755370378494263)
+        let reference = inspection_crop([corner.clone()],Harmonics {},origin())?
+        assert reference[0] > 0xff000000
+        assert preview([corner],Harmonics {},origin(),23,19,19.0)? == reference
+        // Packing an eccentric footprint can move its edge past the
+        // original sphere bound. A wider frame must keep the same pixels.
+        let g = seed(spatial.geometry.v(-80.0,34.0,1.0),spatial.geometry.v(1.0,0.0,0.0),1.0)
+        let log = -1.1074870824813843f64
+        g.log_scale = spatial.geometry.v(log,log,log)
+        let focal = 228.50368107873834f64
+        let wider = preview([g.clone()],Harmonics {},origin(),322,180,focal)?
+        let view = preview([g],Harmonics {},origin(),320,180,focal)?
+        assert wider[158*322+1] > 0xff000000
+        assert view[158*320] == wider[158*322+1]
+        // A packed conic can also cross a tile boundary inside the frame.
+        let h = seed(spatial.geometry.v(34.0,-80.0,1.0),spatial.geometry.v(1.0,0.0,0.0),1.0)
+        let value = -1.1031934022903442f64
+        h.log_scale = spatial.geometry.v(value,value,value)
+        let taller = preview([h.clone()],Harmonics {},origin(),320,182,focal)?
+        let shorter = preview([h],Harmonics {},origin(),320,180,focal)?
+        assert taller[9*320+195] > 0xff000000
+        assert shorter[8*320+195] == taller[9*320+195]
+        // Exercise both the ordinary and factored conic representations.
+        for major in [-1.0f64,2.0] {
+            let g = seed(spatial.geometry.v(-1.625,-1.375,2.375),spatial.geometry.v(1.0,0.0,0.0),1.0)
+            g.log_scale = spatial.geometry.v(major,-5.0,-5.0)
+            let turn = spatial.geometry.v(0.0,0.0,std.f64.PI/4.0)
+            g.rotation = rotation_from_matrix(spatial.geometry.exp_rotation(turn.scale(-1.0)))
+            let rejected = sprites([g.clone()],Harmonics {},origin(),23,19,19.0,0,1,0)?
+            assert rejected.values.is_empty()
+            g.rotation = rotation_from_matrix(spatial.geometry.exp_rotation(turn))
+            let expected = inspection_crop([g.clone()],Harmonics {},origin())?
+            assert expected[0] > 0xff000000
+            assert preview([g],Harmonics {},origin(),23,19,19.0)? == expected
+        }
+    }
+}
+
 test "splat inspection matches the training renderer on partial tiles and directional overlap" {
     provide { std.tasks.PoolTasks } {
-        let camera = spatial.camera.Sensor { width:23,height:19,sensor_from_rig:origin(),lens:.Mei {
-            calibration:spatial.camera.Mei { fx:19.0,fy:19.0,cx:11.5,cy:9.5,xi:0.0,max_angle:1.5707963,d:[0.0;13] }
-        } }
         let scene = Vec.new<Gaussian>()
         for i in 0..43u64 {
             let g = spot(1.8+0.013*i.to_f64(),0.52)
@@ -33,20 +182,12 @@ test "splat inspection matches the training renderer on partial tiles and direct
             g.rotation = Rotation { w:0.9,v:spatial.geometry.v(-0.3,0.2,0.25) }.unit()
             scene.push(move g)
         }
-        let target = Vec.filled(4*23*19,1.0f32)
         for degree in [0u64,1,3] {
             let sh = colors(bands(degree)?,scene.len())
-            camera.sensor_from_rig.t.x = 0.06*degree.to_f64()
-            let t = project_harmonics(scene,origin(),camera,23,19,scene.len(),sh,sh.bands)?
-            let none = Vec.new<f32>()
-            let reference = composite(t,target,false,.Squared,mut none)?
-            let pixels = preview(scene,sh,camera.sensor_from_rig,23,19,19.0)?
-            for i in 0..pixels.len() {
-                for c in 0..3u64 {
-                    let value = std.num.clamp(reference.rgb[3*i+c].to_f64(),0.0,1.0)
-                    assert (pixels[i] >> (c*8).to_u32()) & 255u32 == (255.0*value).round().to_u32()
-                }
-            }
+            let pose = origin()
+            pose.t.x = 0.06*degree.to_f64()
+            let pixels = preview(scene,sh,pose,23,19,19.0)?
+            assert pixels == inspection_crop(scene,sh,pose)?
         }
     }
 }

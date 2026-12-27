@@ -15,6 +15,46 @@ priv struct Sprite {
 
 priv struct Projection { values: Vec<Sprite>, references: u64 }
 
+// The binary exponent e of positive normal z gives 2^e <= z. Testing
+// each log scale against (e-6)*ln(2) bounds 3*s/z by 3/64, safely
+// below 1/16, without an exponential for clearly distant rows.
+priv fn small_at_depth(s: spatial.geometry.V3, z: f64, ln_two: f64) -> bool {
+    let biased = z.to_bits() >> 52
+    if biased == 0 || biased >= 2047 { return false }
+    let limit = (biased.to_f64()-1023.0-6.0)*ln_two
+    s.x <= limit && s.y <= limit && s.z <= limit
+}
+
+// Exclude singular projections. Use the packed conic below for actual
+// overlap, since rounding a narrow inverse can enlarge its footprint.
+priv fn in_front(g: Gaussian, forward: spatial.geometry.V3, k: f64, u: f64, v: f64) -> bool {
+    // Beyond 2^23 the packed f32 center no longer resolves half pixels.
+    if !(u.abs() < 8388608.0 && v.abs() < 8388608.0) { return false }
+    let s = g.log_scale
+    let r = 3.0*k*s.x.max(s.y).max(s.z).exp()
+    if r >= 1.0 {
+        // The sphere reaches the camera plane. Test the actual depth
+        // support so wide, flat splats survive, but never extrapolate
+        // a grazing footprint through the perspective singularity.
+        let depth = lengths(g).apply(forward)
+        return 9.0*k*k*depth.dot(depth) < 1.0
+    }
+    true
+}
+
+// Any overlap from outside must cross a facing side of the pixel-center
+// rectangle. At fixed dx, multiplying the conic by c gives
+// det*dx² + (c*dy + b*dx)². Minimize the second term along the side.
+priv fn crosses_side(x: f64, y: f64, half_x: f64, half_y: f64, det: f64, b: f64, c: f64) -> bool {
+    let dx = std.num.clamp(x,-half_x,half_x)-x
+    if dx == 0.0 { return false }
+    // Keep tangencies. The rasterizer evaluates the quadratic in a
+    // different order, and the subtraction here can nearly cancel.
+    let slack = 1e-14*(c*(y.abs()+half_y)+(b*dx).abs())
+    let residual = ((c*y-b*dx).abs()-c*half_y-slack).max(0.0)
+    det*dx*dx+residual*residual <= (9.0+1e-12)*c
+}
+
 // One contiguous run of model rows. The inspector has a rectilinear
 // camera with equal focal lengths and no distortion.
 priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
@@ -24,29 +64,70 @@ priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
     let lens = rt.apply(pose.t).scale(-1.0)
     let cx = width.to_f64()*0.5
     let cy = height.to_f64()*0.5
+    // For a gap d beyond the image, the larger offset from the principal
+    // point is at most max(cx,cy)+d. With 3*s/z <= 1/16, overlap requires
+    // d <= (focal+max(cx,cy)+d)/16 + 2, including the 3*sqrt(0.3) filter.
+    let ratio = 1.0/16.0
+    let margin = (ratio*(focal+cx.max(cy))+2.0)/(1.0-ratio)
+    let limit_x = cx+margin
+    let limit_y = cy+margin
+    let ln_two = 2.0f64.ln()
     let cutoff = 1.5707963f64.cos()
     let references = 0u64
     let out = Vec.with_capacity<Sprite>((last-first)/4)
     for i in first..last {
-        let g = scene[i]
-        let p = pose.apply(g.center)
+        let p = pose.apply(scene[i].center)
         if !(p.z > 0.0) { continue }
         let k = 1.0/p.z
         let dx = p.x*k
         let dy = p.y*k
-        let u = cx+focal*dx
-        let v = cy+focal*dy
-        if !(u >= 0.0 && v >= 0.0 && u < width.to_f64() && v < height.to_f64()) { continue }
+        let sx = focal*dx
+        let sy = focal*dy
+        if (sx.abs() > limit_x || sy.abs() > limit_y) && small_at_depth(scene[i].log_scale,p.z,ln_two) { continue }
+        let u = cx+sx
+        let v = cy+sy
+        let outside = !(u >= 0.0 && v >= 0.0 && u < width.to_f64() && v < height.to_f64())
+        if outside && !in_front(scene[i],pose.r.z,k,u,v) { continue }
         let distance = p.dot(p)
         let length = distance.sqrt()
         if !(length > 1e-12 && length.is_finite() && p.z >= length*cutoff) { continue }
         let du = rt.apply(spatial.geometry.v(k*focal,0.0,-dx*k*focal))
         let dv = rt.apply(spatial.geometry.v(0.0,k*focal,-dy*k*focal))
+        let g = scene[i]
         let (xx,yy,a,b,c) = footprint(g,du,dv)?
-        let left = tile(u-3.0*xx.sqrt(),width)
-        let right = tile(u+3.0*xx.sqrt(),width)+1
-        let top = tile(v-3.0*yy.sqrt(),height)
-        let bottom = tile(v+3.0*yy.sqrt(),height)+1
+        let mx = u
+        let my = v
+        if outside {
+            // Match the rasterizer's rounding at a three-sigma tangent.
+            // Compute the determinant directly for factored conics.
+            let x = u.to_f32().to_f64()-cx
+            let y = v.to_f32().to_f64()-cy
+            let qa = a.to_f32().to_f64()
+            let qb = b.to_f32().to_f64()
+            let qc = c.to_f32().to_f64()
+            let (ax,xy,det) = if qa < 0.0 { (qc*qb*qb-qa,-qc*qb,-qa*qc) } else { (qa,qb,qa*qc-qb*qb) }
+            // A packed inverse variance can underflow. Let the rasterizer
+            // decide rather than using a singular conic for rejection.
+            if det > 0.0 && !crosses_side(x,y,cx-0.5,cy-0.5,det,xy,qc) &&
+                             !crosses_side(y,x,cy-0.5,cx-0.5,det,xy,ax) { continue }
+            // Derive the tile extents from that same packed inverse.
+            // Rounding can shift a distant edge by more than one pixel.
+            mx = x+cx
+            my = y+cy
+            if det > 0.0 {
+                xx = qc/det
+                yy = ax/det
+            } else {
+                let rx = mx.abs()+width.to_f64()
+                let ry = my.abs()+height.to_f64()
+                xx = rx*rx
+                yy = ry*ry
+            }
+        }
+        let left = tile(mx-3.0*xx.sqrt(),width)
+        let right = tile(mx+3.0*xx.sqrt(),width)+1
+        let top = tile(my-3.0*yy.sqrt(),height)
+        let bottom = tile(my+3.0*yy.sqrt(),height)+1
         references += (right-left)*(bottom-top)
         if references > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
         let opacity = 1.0/(1.0+(-g.logit).exp())
