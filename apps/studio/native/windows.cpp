@@ -387,17 +387,28 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
     free(s);
 }
 
-void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h, int filtered) {
     if (!p || !sw || !sh || sw>INT_MAX/4 || sh>INT_MAX || n!=(size_t)sw*sh*4 || w<=0 || h<=0) return;
     BYTE *data = (BYTE *)malloc(n);
     if (!data) return;
     swap_rb(data, p, n);
     {
         Bitmap src(sw, sh, 4*sw, PixelFormat32bppARGB, data);
-        pen->SetInterpolationMode(w>=sw ? InterpolationModeNearestNeighbor : InterpolationModeBilinear);
-        pen->DrawImage(&src, RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h), 0, 0, (REAL)sw, (REAL)sh, UnitPixel);
+        pen->SetInterpolationMode(!filtered && w>=sw ? InterpolationModeNearestNeighbor : InterpolationModeBilinear);
+        // Extend the last pixel instead of blending a transparent border.
+        ImageAttributes edge;
+        if (filtered) edge.SetWrapMode(WrapModeTileFlipXY);
+        pen->DrawImage(&src, RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h), 0, 0, (REAL)sw, (REAL)sh, UnitPixel, filtered ? &edge : nullptr);
     }
     free(data);
+}
+
+void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    draw_pixels(p,n,sw,sh,x,y,w,h,0);
+}
+
+void bst_preview(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (n<=SIZE_MAX/4) draw_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h,1);
 }
 
 void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {

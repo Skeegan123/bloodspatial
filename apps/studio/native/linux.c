@@ -316,7 +316,7 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
 
 // Convert the caller's RGBA bytes to Cairo's native premultiplied ARGB.
 // No pointer into a Blood buffer survives the call.
-void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h, int filtered) {
     if (!p || !sw || !sh || sw>INT_MAX || sh>INT_MAX || w<=0 || h<=0 || n!=(size_t)sw*sh*4) return;
     // Cairo image surfaces accept at most 32,767 pixels per edge.
     // Convert only the visible source region. The small photo inset
@@ -355,11 +355,19 @@ void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, 
         cairo_clip(pen);
         cairo_set_source_surface(pen,source,0,0);
         cairo_pattern_set_extend(cairo_get_source(pen),CAIRO_EXTEND_PAD);
-        cairo_pattern_set_filter(cairo_get_source(pen),dx*scale>=1 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
+        cairo_pattern_set_filter(cairo_get_source(pen),!filtered && dx*scale>=1 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
         cairo_paint(pen);
         cairo_restore(pen);
     }
     cairo_surface_destroy(source);
+}
+
+void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    draw_pixels(p,n,sw,sh,x,y,w,h,0);
+}
+
+void bst_preview(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (n<=SIZE_MAX/4) draw_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h,1);
 }
 
 void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
