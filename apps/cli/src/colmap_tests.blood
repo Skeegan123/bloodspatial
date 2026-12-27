@@ -104,11 +104,12 @@ test "COLMAP export keeps reciprocal track indices after filtering and refuses c
         colmap_fixture()?
         let opts = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/new",
                                    "--image_path","/frames","--revision","0","--max_image_size","32"])?
-        assert opts.coverage == .Forward
+        assert opts.coverage == .Forward && opts.model_format == .Text
         let stats = colmap_export(opts)?
         let explicit = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/forward",
-                                       "--coverage","forward","--revision","0"])?
+                                       "--coverage","forward","--revision","0","--model-format","text"])?
         let _ = colmap_export(explicit)?
+        for name in ["cameras","images","points3D"] { assert !std.sys.Fs.exists("/new/sparse/$name.bin")? }
         for path in ["export.json","sparse/cameras.txt","sparse/images.txt","sparse/points3D.txt",
                      "images/view-1.png","images/view-2.png","masks/view-1.png.png","masks/view-2.png.png"] {
             assert spatial.storage.digest(std.sys.Fs.read("/forward/$path")?) ==
@@ -154,7 +155,10 @@ test "COLMAP rejects unsupported syntax and excessive output before allocating" 
         ["--input_path","a","--output_path","b","--output_type","COLMAP","--revision","1","--revision","2"],
         ["--input_path","a","--output_path","b","--output_type","COLMAP","--max_image_size","4097"],
         ["--input_path","a","--output_path","b","--output_type","COLMAP","--coverage","panorama"],
-        ["--input_path","a","--output_path","b","--output_type","COLMAP","--coverage","rig","--coverage","rig"]
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--coverage","rig","--coverage","rig"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--model-format","both"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--model-format"],
+        ["--input_path","a","--output_path","b","--output_type","COLMAP","--model-format","binary","--model-format","text"]
     ]
     for args in cases {
         let bad: Option<ColmapOptions> = try colmap_options(args)
@@ -251,6 +255,14 @@ test "COLMAP rig omits empty crops without renumbering tracks and refuses an ent
         assert points[1].ends_with(" 1 0 6 0")
         assert !std.sys.Fs.exists("/out/images/view-2.png")? && !std.sys.Fs.exists("/out/masks/view-2.png.png")?
         assert std.sys.Fs.exists("/out/images/view-6.png")?
+        opts.model_format = .Binary
+        opts.output = "/bin"
+        let _ = colmap_export(opts)?
+        let images = std.sys.Fs.read("/bin/sparse/images.bin")?
+        let tracks = std.sys.Fs.read("/bin/sparse/points3D.bin")?
+        assert images.len() == 8+2*107 && std.bytes.load_u64_le(images,0) == 2
+        assert std.bytes.load_u32_le(images,8+107) == 6
+        assert std.bytes.load_u64_le(tracks,0) == 1 && std.bytes.load_u32_le(tracks,8+59) == 6
     }
     provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
         colmap_fixture(.Masked)?
@@ -269,6 +281,15 @@ test "COLMAP rig prevents two tracks from claiming the same source pixel in diff
         assert stats.points == 1 && stats.observations == 2
         let points = std.sys.Fs.read_text("/out/sparse/points3D.txt")?.lines()
         assert points[1].ends_with(" 2 0 6 0")
+        opts.output = "/binary"
+        opts.model_format = .Binary
+        let binary = colmap_export(opts)?
+        assert binary.images_without_observations == binary.images-2
+        let raw = std.sys.Fs.read("/binary/sparse/images.bin")?
+        // The first registered crop has no associations. The next ID
+        // follows its zero count immediately, without a dummy measurement.
+        assert std.bytes.load_u64_le(raw,8+75) == 0
+        assert std.bytes.load_u32_le(raw,8+83) == 2 && std.bytes.load_u64_le(raw,8+83+75) == 1
     }
 }
 
@@ -335,4 +356,59 @@ test "COLMAP a tilted face cannot turn a coincident landmark into a visible poin
         sensors:[move sensor],views:move views,points:[],links:[] }
     let pixel = spatial.geometry.Pixel { x:29.61356816555577,y:16.0 }
     assert colmap_choose(model,0,pixel,point,[]).is_none()
+}
+
+test "COLMAP binary records pack measured coordinates and reciprocal indices after rejecting tracks" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        colmap_fixture()?
+        let opts = colmap_options(["--input_path","/project","--output_type","COLMAP","--output_path","/out",
+                                   "--model-format","binary"])?
+        let stats = colmap_export(opts)?
+        let receipt = std.sys.Fs.read_text("/out/export.json")?
+        assert std.json.Cursor.new(receipt).field("model_format")?.as_str()? == "binary"
+        for name in ["cameras","images","points3D"] { assert !std.sys.Fs.exists("/out/sparse/$name.txt")? }
+        let cameras = std.sys.Fs.read("/out/sparse/cameras.bin")?
+        assert cameras.len() == 64 && std.bytes.load_u64_le(cameras,0) == 1
+        assert std.bytes.load_u32_le(cameras,8) == 1 && std.bytes.load_u32_le(cameras,12) == 1
+        assert std.bytes.load_u64_le(cameras,16) == 32 && std.bytes.load_u64_le(cameras,24) == 32
+        let f = 16.0/3.0f64.sqrt()
+        for at in [32u64,40] { assert std.bytes.load_u64_le(cameras,at) == f.to_bits() }
+        for at in [48u64,56] { assert std.bytes.load_u64_le(cameras,at) == 16.0f64.to_bits() }
+
+        let images = std.sys.Fs.read("/out/sparse/images.bin")?
+        let points = std.sys.Fs.read("/out/sparse/points3D.bin")?
+        assert images.len() == 8+2*131 && std.bytes.load_u64_le(images,0) == 2
+        assert points.len() == 8+2*67 && std.bytes.load_u64_le(points,0) == 2
+        let offset = f*(1.0f64/6.0).tan()
+        let error = (0.2*f-offset)/2.0
+        assert (stats.mean_error_px-error).abs() < 1e-12
+        for i in 0..2u64 {
+            // 64 bytes of pose and IDs, NUL-terminated name, count, two observations.
+            let a = 8+i*131
+            assert std.bytes.load_u32_le(images,a).to_u64() == i+1 && std.bytes.load_u32_le(images,a+60) == 1
+            assert std.bytes.load_u64_le(images,a+4) == 1.0f64.to_bits()
+            assert std.f64.from_bits(std.bytes.load_u64_le(images,a+36)) == -i.to_f64()
+            assert std.text.from_utf8_slice(images.view_range(a+64,a+74))? == "view-${i+1}.png"
+            assert images.view_of()[a+74] == 0 && std.bytes.load_u64_le(images,a+75) == 2
+            for j in 0..2u64 {
+                let xy = a+83+24*j
+                let x = 16.0+(j.to_f64()-i.to_f64())*offset
+                assert (std.f64.from_bits(std.bytes.load_u64_le(images,xy))-x).abs() < 1e-12
+                assert std.bytes.load_u64_le(images,xy+8) == 16.0f64.to_bits()
+                assert std.bytes.load_u64_le(images,xy+16) == 1+5*j
+            }
+            // RGB has no padding before the error double or the track count.
+            let p = 8+i*67
+            assert std.bytes.load_u64_le(points,p) == 1+5*i
+            assert std.bytes.load_u64_le(points,p+8) == i.to_f64().to_bits()
+            assert std.bytes.load_u64_le(points,p+24) == 5.0f64.to_bits()
+            assert points.view_of()[p+32] == 40 && points.view_of()[p+33] == 60 && points.view_of()[p+34] == 80
+            assert (std.f64.from_bits(std.bytes.load_u64_le(points,p+35))-error).abs() < 1e-12
+            assert std.bytes.load_u64_le(points,p+43) == 2
+            for j in 0..2u64 {
+                assert std.bytes.load_u32_le(points,p+51+8*j).to_u64() == j+1
+                assert std.bytes.load_u32_le(points,p+55+8*j).to_u64() == i
+            }
+        }
+    }
 }
