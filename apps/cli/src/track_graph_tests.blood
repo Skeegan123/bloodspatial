@@ -100,27 +100,32 @@ test "track graph resolves a third visit through an absorbed owner and preserves
         plan.links = "edges"
         let left = fusion_section("left")?
         let .Some(sensor) = rig_camera(left.sensors[0],256,256) else { assert false; return }
-        let mid = RigPoint { xyz:[1.15,-0.75,3.0], rgb:[100,110,120], obs:[] }
+        let mid = RigPoint { xyz:[1.15,-0.75,3.0], rgb:[130,155,180], obs:[] }
         for i in 2..4u64 {
             let pose = saved_pose(left.views[i])
             let .Some(q) = sensor.project(pose.apply(triple(mid.xyz,0))) else { assert false; return }
             mid.obs.push(RigSample { i, feature:23, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 })
         }
+        let overlap = mid.clone()
+        for o in mut overlap.obs { o.feature = 24 }
         left.points.push(move mid)
+        left.points.push(move overlap)
         std.sys.write_text("left",std.json.encode(left))?
         std.sys.write_text("plan",std.json.encode(plan))?
         let data: Vec<u8> = []
-        // Two valid merges, one redundant cycle, one missing observation,
-        // one duplicate frame and two incompatible triangulations.
-        for x in [0u32,23,6,23, 7,23,2,23, 0,23,3,23, 0,23,7,44, 0,23,7,24, 0,24,6,25, 0,25,6,24] {
+        // The second edge follows an absorbed owner. The third looks valid
+        // on the original tracks and has unchanged owners, but the survivor
+        // now contains both frames of the alternative middle detection.
+        for x in [0u32,23,6,23, 7,23,2,23, 0,23,2,24, 0,23,3,23,
+                  0,23,7,44, 0,23,7,24, 0,24,6,25, 0,25,6,24] {
             data.push_u32_le(x)
         }
         std.sys.Fs.write("edges",data)?
         assert run_fusion("plan","out")? == 0
         let result = std.json.decode_bytes<FusionSummary>(std.sys.Fs.read("out/summary.json")?)?
         let g = result.graph
-        assert g.candidates == 7 && g.merged == 2 && g.redundant == 1
-        assert g.rejected == 2 && g.conflicts == 1 && g.missing == 1
+        assert g.candidates == 8 && g.merged == 2 && g.redundant == 1
+        assert g.rejected == 2 && g.conflicts == 2 && g.missing == 1
         assert result.input_points == result.points+result.merged+result.rejected
         assert result.visit_tracks == 1 && result.visit_observations == 6
         let saved = std.json.decode_bytes<Vec<RigPoint>>(std.sys.Fs.read("out/points-1.json")?)?
@@ -128,6 +133,7 @@ test "track graph resolves a third visit through an absorbed owner and preserves
         for p in saved {
             if p.obs[0].feature == 23 {
                 assert p.obs.len() == 6 && p.obs[0].i == 0 && p.obs[2].i == 2 && p.obs[5].i == 7
+                assert p.rgb == [110,125,140]
                 assert (p.xyz[2]-3.0).abs() < 1e-8
                 found = true
             }
@@ -189,25 +195,30 @@ test "a spatial suggestion needs more precision than an independently confirmed 
     // consensus limit, but would degrade both precise three-view fits.
     let poses = [spatial.geometry.Pose { r:id, t:spatial.geometry.v(0.3-0.3*(i%3).to_f64(),0.0,0.0) } for i in 0..6u64]
     let sensors = [sensor]
-    for spatial_count in [0u64,1] {
-        let held: Vec<RigPoint> = []
-        let owners: Map<u64,u64> = Map.new()
+    let held: Vec<RigPoint> = []
+    let owners: Map<u64,u64> = Map.new()
+    let edges: Vec<GraphLink> = []
+    for feature in 0..2u64 {
         for pass in 0..2u64 {
-            let xyz = spatial.geometry.v(0.0,0.009-0.018*pass.to_f64(),3.0)
+            let xyz = spatial.geometry.v(0.1*feature.to_f64(),0.009-0.018*pass.to_f64(),3.0)
             let p = RigPoint { xyz:coords(xyz), rgb:[0,0,0], obs:[] }
             for i in (3*pass)..(3*pass+3) {
                 let .Some(q) = sensors[0].project(poses[i].apply(xyz)) else { assert false; return }
-                p.obs.push(RigSample { i, feature:0, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 })
+                p.obs.push(RigSample { i, feature, sensor:0, x:q.x, y:q.y, u:q.x, v:q.y, error_deg:0.0 })
             }
-            owners.insert(observation_id(p.obs[0]),pass)
+            owners.insert(observation_id(p.obs[0]),held.len())
             held.push(move p)
         }
-        let edge = GraphLink { a:observation_id(held[0].obs[0]), b:observation_id(held[1].obs[0]) }
-        let linked = Vec.filled(2,false)
-        let result = fuse_graph([edge],spatial_count,poses,sensors,0.2,mut owners,mut held,mut linked)
-        assert result.rejected == spatial_count && result.merged == 1-spatial_count
-        assert held[0].obs.len()+held[1].obs.len() == 6
+        edges.push(GraphLink { a:observation_id(held[2*feature].obs[0]), b:observation_id(held[2*feature+1].obs[0]) })
     }
+    // The stricter bound starts at the second edge, inside a normal batch.
+    let linked = Vec.filled(4,false)
+    let result = provide { std.tasks.PoolTasks } {
+        fuse_graph(edges,1,poses,sensors,0.2,mut owners,mut held,mut linked)
+    }
+    assert result.rejected == 1 && result.merged == 1
+    assert held[0].obs.len() == 6 && held[1].obs.is_empty()
+    assert held[2].obs.len() == 3 && held[3].obs.len() == 3
 }
 
 test "Graph recovery bounds scratch, rebuilds a damaged lens and rechecks edited masks" {
@@ -279,8 +290,9 @@ test "ordered extensions honor earlier claims, new anchors and changes to the sa
         let sensor = spatial.camera.Sensor {width:256,height:256,
             lens:.Equidistant {f:100.0,cx:128.0,cy:128.0,max_angle:std.f64.PI/2.0},
             sensor_from_rig:spatial.geometry.Pose {r:id,t:spatial.geometry.v(0.0,0.0,0.0)}}
+        let total = GRAPH_FIT_SAMPLES+4
         let poses = [spatial.geometry.Pose {r:id,t:spatial.geometry.v(0.45-0.3*(i%6).to_f64(),0.0,0.0)}
-                     for i in 0..68u64]
+                     for i in 0..total]
         let xyz = spatial.geometry.v(0.0,0.0,3.0)
         let p = RigPoint {xyz:coords(xyz),rgb:[42,43,44],obs:[]}
         let edges: Vec<Extension> = []
@@ -338,16 +350,16 @@ test "ordered extensions honor earlier claims, new anchors and changes to the sa
         // Reach a long track, cross a batch boundary, then use an anchor
         // introduced by the preceding batch. Even delayed fits must see it.
         edges.clear()
-        for i in 6..68u64 {
+        for i in 6..total {
             let .Some(q) = sensor.project(poses[i].apply(xyz)) else { assert false; return }
             edges.push(Extension {anchor:(i-1)<<32,target:i<<32,x:q.x,y:q.y})
-            if i == 65 {
-                for _ in 0..2048u64 { edges.push(edges[0]) }
+            if i == GRAPH_FIT_SAMPLES {
+                for _ in 0..GRAPH_FIT_BATCH { edges.push(edges[0]) }
             }
         }
         let more = apply_extensions(edges,counts,poses,[sensor],0.2,mut owners,mut held,mut linked)
-        assert more.accepted == 62 && more.claimed == 2048 && more.candidates == more.claimed+more.accepted
-        assert held[0].obs.len() == 68
-        for i in 2..68u64 { assert owners.lookup(i<<32) == .Some(0) && held[0].obs[i].i == i }
+        assert more.accepted == total-6 && more.claimed == GRAPH_FIT_BATCH && more.candidates == more.claimed+more.accepted
+        assert held[0].obs.len() == total
+        for i in 2..total { assert owners.lookup(i<<32) == .Some(0) && held[0].obs[i].i == i }
     }
 }

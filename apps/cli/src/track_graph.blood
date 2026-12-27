@@ -248,53 +248,104 @@ priv fn load_graph(path: str, n: u64, mut pool: VisitPool, extend: bool, guided:
     true
 }
 
+// A batch retains at most 49,152 speculative observations. Short batches
+// leave room to fit longer tracks and reduce retries after ordered merges.
+priv const GRAPH_FIT_BATCH: u64 = 192
+priv const GRAPH_FIT_SAMPLES: u64 = 256
+
+priv enum GraphFit { Conflict, Rejected, Merged { point: RigPoint } }
+
+// A two-view seed alone can have an arbitrarily small residual with very
+// uncertain range. Only established multiview fits constrain spatial links.
+priv fn spatial_link_limit(obs: [RigSample], limit: f64) -> f64 {
+    if obs.len < 3 { return limit }
+    let bound = 0.15
+    for o in obs { bound = std.num.max(bound,o.error_deg) }
+    std.num.min(limit,bound)
+}
+
+priv fn fit_graph_link(keep: RigPoint, drop: RigPoint, spatial: bool, poses: [spatial.geometry.Pose],
+                       sensors: [spatial.camera.Sensor], limit: f64) -> GraphFit {
+    let .Some(obs) = merge_samples(keep.obs,drop.obs) else { return .Conflict }
+    let allowed = std.num.min(limit,0.20f64)
+    if spatial {
+        allowed = spatial_link_limit(keep.obs,allowed)
+        allowed = spatial_link_limit(drop.obs,allowed)
+    }
+    let next = RigPoint { xyz:[], rgb:[], obs:[] }
+    if !refit_saved(triple(keep.xyz,0),move obs,poses,sensors,allowed,mut next,true) { return .Rejected }
+    .Merged { point:move next }
+}
+
+priv struct GraphTrial {
+    keep: u64 = std.u64.MAX, drop: u64 = std.u64.MAX, length: u64 = 0
+    fit: GraphFit = .Rejected
+}
+
+// The longer track supplies the seed. Preserve edge order on a tie.
+priv fn graph_owners(held: [RigPoint], a: u64, b: u64) -> (u64,u64) {
+    if held[a].obs.len() >= held[b].obs.len() { (a,b) } else { (b,a) }
+}
+
 // Resolve edges in verified order. An accepted edge can expose the same
 // track to further visits. Never discard a measurement to make a weld fit.
 priv fn fuse_graph(edges: [GraphLink], spatial_links: u64, poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
                    limit: f64, mut owners: Map<u64,u64>, mut held: Vec<RigPoint>, mut linked: Vec<bool>)
-    -> GraphSummary {
+    -> GraphSummary needs { std.tasks.Tasks } {
     let stats = GraphSummary { candidates:edges.len() }
-    for index in 0..edges.len() {
-        let edge = edges[index]
-        let .Some(a) = owners.lookup(edge.a) else { stats.missing += 1; continue }
-        let .Some(b) = owners.lookup(edge.b) else { stats.missing += 1; continue }
-        if a == b { stats.redundant += 1; continue }
-        let keep = if held[a].obs.len() >= held[b].obs.len() { a } else { b }
-        let drop = if keep == a { b } else { a }
-        let .Some(obs) = merge_samples(held[keep].obs,held[drop].obs) else {
-            stats.conflicts += 1
-            continue
-        }
-        let seed = triple(held[keep].xyz,0)
-        let n = held[keep].obs.len()
-        let m = held[drop].obs.len()
-        // Without independent votes, protect an established multiview fit
-        // as for a single new observation. A two-view seed alone can have
-        // an arbitrarily small residual with very uncertain range.
-        let allowed = std.num.min(limit,0.20f64)
-        if index >= edges.len()-spatial_links {
-            for owner in [keep,drop] {
-                if held[owner].obs.len() < 3 { continue }
-                let bound = 0.15
-                for o in held[owner].obs { bound = std.num.max(bound,o.error_deg) }
-                allowed = std.num.min(allowed,bound)
+    let split = edges.len()-spatial_links
+    let parallel = std.tasks.Tasks.width() > 1
+    let begin = 0u64
+    while begin < edges.len() {
+        let spatial = begin >= split
+        let end = std.num.min(begin+GRAPH_FIT_BATCH,if spatial { edges.len() } else { split })
+        // Keep independent and spatial links in separate batches. Long
+        // tracks and single-worker runs use the direct fit below.
+        let trials = std.tasks.par_map_dynamic(edges[begin..end],4) { edge =>
+            let trial = GraphTrial {}
+            if parallel && owners.lookup(edge.a) is .Some(a) && owners.lookup(edge.b) is .Some(b) && a != b {
+                let length = held[a].obs.len()+held[b].obs.len()
+                if length <= GRAPH_FIT_SAMPLES {
+                    let (keep,drop) = graph_owners(held,a,b)
+                    trial = GraphTrial { keep,drop,length,
+                        fit:fit_graph_link(held[keep],held[drop],spatial,poses,sensors,limit) }
+                }
             }
+            move trial
         }
-        if !refit_saved(seed,move obs,poses,sensors,allowed,mut held[keep],true) {
-            stats.rejected += 1
-            continue
+        for trial in move trials {
+            let edge = edges[begin]
+            begin += 1
+            let .Some(a) = owners.lookup(edge.a) else { stats.missing += 1; continue }
+            let .Some(b) = owners.lookup(edge.b) else { stats.missing += 1; continue }
+            if a == b { stats.redundant += 1; continue }
+            let (keep,drop) = graph_owners(held,a,b)
+            let n = held[keep].obs.len()
+            let m = held[drop].obs.len()
+            // Each merge strictly grows its survivor and retires the other
+            // owner. Unchanged endpoints and total length imply the same fit.
+            let fit = if trial.keep == keep && trial.drop == drop && trial.length == n+m { move trial.fit }
+                      else { fit_graph_link(held[keep],held[drop],spatial,poses,sensors,limit) }
+            match move fit {
+                .Conflict => { stats.conflicts += 1; continue },
+                .Rejected => { stats.rejected += 1; continue },
+                .Merged { point } => {
+                    held[keep].xyz = move point.xyz
+                    held[keep].obs = move point.obs
+                },
+            }
+            for k in 0..3u64 {
+                let sum = n*held[keep].rgb[k].to_u64()+m*held[drop].rgb[k].to_u64()
+                held[keep].rgb[k] = ((sum+(n+m)/2)/(n+m)).to_u32()
+            }
+            for o in held[drop].obs {
+                let id = observation_id(o)
+                if owners.contains(id) { owners.insert(id,keep) }
+            }
+            held[drop].obs = []
+            linked[keep] = true
+            stats.merged += 1
         }
-        for k in 0..3u64 {
-            let sum = n*held[keep].rgb[k].to_u64()+m*held[drop].rgb[k].to_u64()
-            held[keep].rgb[k] = ((sum+(n+m)/2)/(n+m)).to_u32()
-        }
-        for o in held[drop].obs {
-            let id = observation_id(o)
-            if owners.contains(id) { owners.insert(id,keep) }
-        }
-        held[drop].obs = []
-        linked[keep] = true
-        stats.merged += 1
     }
     stats
 }
@@ -343,15 +394,17 @@ priv fn apply_extensions(edges: [Extension], counts: [Vec<u64>], poses: [spatial
                          mut held: Vec<RigPoint>, mut linked: Vec<bool>, max_prior: f64 = 0.40)
     -> ExtensionSummary needs { std.tasks.Tasks } {
     let stats = ExtensionSummary { candidates:edges.len() }
+    let parallel = std.tasks.Tasks.width() > 1
     let begin = 0u64
     while begin < edges.len() {
-        let end = std.num.min(begin+768,edges.len())
+        let end = std.num.min(begin+GRAPH_FIT_BATCH,edges.len())
         // Publishing one extension can claim a later target, introduce a
         // new anchor or change an earlier fit. Workers see a frozen batch.
         // Defer long tracks to keep speculative observations bounded.
-        let trials = std.tasks.par_map_dynamic(edges[begin..end],16) { e =>
+        let trials = std.tasks.par_map_dynamic(edges[begin..end],4) { e =>
             let trial = ExtensionTrial {}
-            if owners.lookup(e.anchor) is .Some(id) && held[id].obs.len() <= 64 && !owners.contains(e.target) {
+            if parallel && owners.lookup(e.anchor) is .Some(id) && held[id].obs.len() < GRAPH_FIT_SAMPLES &&
+               !owners.contains(e.target) {
                 trial.owner = id
                 trial.length = held[id].obs.len()
                 trial.fit = fit_extension(e,held[id],counts,poses,sensors,limit,max_prior)
