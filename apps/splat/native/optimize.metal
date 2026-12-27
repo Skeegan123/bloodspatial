@@ -108,7 +108,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         state.v[i]=0.999f*state.v[i]+0.001f*grad[i]*grad[i];
         step[i]=(s.rate/b1)*state.m[i]/(sqrt(state.v[i]/b2)+1e-8f);
         if (!all(isfinite(step[i])) || !all(isfinite(state.v[i]))) {
-            atomic_store_explicit(&stats.error,3,memory_order_relaxed);
+            atomic_fetch_or_explicit(&stats.error,16u,memory_order_relaxed);
             return;
         }
     }
@@ -131,6 +131,11 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         g.centerLogit.xyz=a.xyz+side*(limit/max(limit,length(side)))+n*clamp(h,-qn.w,qn.w);
         g.scaleBase.z=min(g.scaleBase.z,base+log(0.5f));
         d=n*dot(n,d);
+    }
+    if (s.limitStretch) {
+        float3 v=g.scaleBase.xyz;
+        float middle=max(min(v.x,v.y),min(max(v.x,v.y),v.z));
+        g.scaleBase.xyz=min(v,float3(middle+1.3862943611198906f));
     }
     g.spin=normalize(float4(g.spin.xyz+d*g.spin.w+cross(d,g.spin.xyz),g.spin.w-dot(d,g.spin.xyz)));
     g.color.xyz=clamp(g.color.xyz-0.012f*step[3].xyz,0.0f,1.0f);

@@ -5,6 +5,12 @@ want to keep. Use [Experiments](../benchmarks/README.md#experiment-storage)
 for temporary inputs and outputs. The project is the directory containing
 `project.json`. For a walk, this is the `project` child of the walk output.
 
+On Windows, commands that take the project lock, including
+`bsfm spatial verify`, need a writable project directory for the
+stable `.project.lock` file. The file remains after close. Its presence
+does not indicate an active lock. Leave it in place while a project
+is open. BloodSplat reads the saved revision without taking this lock.
+
 ## Make prepared images portable
 
 Close Studio and finish any writers first. Work on a private copy when relocating

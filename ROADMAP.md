@@ -29,7 +29,7 @@ before changing a default.
 
 - [Native workflows](docs/phase-6n6.md) cover source clocks, prepared images, sparse reconstruction, saved projects, repair, Studio and the offline viewer. Python tools remain independent references.
 - [Visual SLAM](docs/slam.md) selects video keyframes and supplies verified measurements to the mapper. [Coverage selection](docs/slam-handoff.md) remains opt-in.
-- [BloodSplat](docs/bloodsplat.md) trains on CPU or Metal. Adaptive training, geometry checks and surface training have separate controls and known limits.
+- [BloodSplat](docs/bloodsplat.md) trains on CPU, Metal or an optional Vulkan plugin. Growth, measured ranges, surface constraints and clearance have separate controls and known limits.
 
 Longer-term directions include better interchange with other renderers,
 multi-visit alignment, and merging ground and drone captures. The

@@ -40,12 +40,18 @@ sh tools/ci/verify.sh --unit
 [CI](.github/workflows/checks.yml) checks public paths and local Markdown
 links on pull requests and pushes to `main`. Markdown-only changes skip builds.
 Other changes run the command above on Ubuntu. It checks the lock, runs Blood
-checks, tests and lint, builds a development CLI and runs Python unit tests.
+checks, tests and lint, builds development versions of `bsfm` and `bsplat`,
+probes `bsplat --devices` without a plugin and runs Python unit tests.
 
-Changes to Studio, native adapters, platform bindings, package manifests,
-the lockfile or CI also build the [Windows CLI](docs/workflows.md#windows-x86-64)
-and the Apple silicon CLI, BloodSplat and Studio in parallel with Linux.
-Both platforms run `bsfm --devices` without requiring a GPU. The existing
+Changes to Studio, native adapters, project storage, platform bindings, package manifests,
+the lockfile or CI also build both CLIs on
+[Windows](docs/workflows.md#windows-x86-64) and Apple silicon, plus Studio
+on Apple silicon, in parallel with Linux. Both platforms run `bsfm --devices`
+and `bsplat --devices` without requiring a GPU. Windows also runs the
+storage tests. When the offline Metal compiler is available the Apple
+job checks all three shader policies. The optional
+[Vulkan trainer](docs/bloodsplat.md#vulkan-on-windows-and-linux) needs a
+separate build and a hardware check. The existing
 required check named `macOS arm64` reports the combined result of the selected jobs.
 
 ### Optional reconstruction checks
@@ -59,7 +65,8 @@ For the full local suite on Linux or macOS, install FFmpeg with libx264 and
 run `sh tools/ci/verify.sh`. It builds a release binary in a temporary directory
 and generates a room and video without downloading a dataset. On Windows, run
 `python benchmarks/ci_windows.py bin/bsfm.exe` with the Python dependencies above
-to check room geometry in a path with spaces and rejection of invalid calibration.
+to check room geometry in a path with spaces, rejection of invalid calibration
+and project lock contention.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry

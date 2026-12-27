@@ -1,0 +1,363 @@
+// Vulkan resources for one synchronous CLI session. Only the transfer
+// buffer is host visible. Training never maps device-local optimizer state.
+#pragma once
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+#include "shaders.h"
+
+namespace bsplat {
+inline void check(VkResult result, const char *operation) {
+    if (result != VK_SUCCESS) {
+        std::fprintf(stderr,"BloodSplat Vulkan error %d: ",int(result));
+        throw std::runtime_error(operation);
+    }
+}
+#define VK_CHECK(expr) check((expr),#expr)
+
+enum Binding {
+    Model, Projections, Bins, References, Gradients, History, Transfers, Targets,
+    Render, Counts, Frame, Derivatives, Scores, Planes, Bounds, BindingCount
+};
+enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, LateTiles, KernelCount };
+
+struct Buffer {
+    VkBuffer handle{};
+    VkDeviceMemory memory{};
+    void *mapping{};
+    VkDeviceSize bytes{};
+};
+
+class Compute {
+    VkInstance instance{};
+    VkPhysicalDevice gpu{};
+    VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkDevice device{};
+    VkQueue queue{};
+    uint32_t family{}, timestampBits{};
+    VkCommandPool pool{};
+    VkCommandBuffer cmd{};
+    VkFence fence{};
+    VkDescriptorPool descriptors{};
+    VkDescriptorSetLayout layout{};
+    VkDescriptorSet set{};
+    VkPipelineLayout pipelineLayout{};
+    VkPipeline pipelines[KernelCount]{};
+    Buffer buffers[BindingCount]{};
+    VkDeviceSize peakBytes{};
+    VkQueryPool queries{};
+    double elapsed[KernelCount]{};
+    uint32_t samples[KernelCount]{};
+    Kernel dispatches[KernelCount]{};
+    uint32_t dispatchCount{};
+
+    void select() {
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName="BloodSplat";
+        app.apiVersion=VK_API_VERSION_1_3;
+        VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        info.pApplicationInfo=&app;
+        VK_CHECK(vkCreateInstance(&info,nullptr,&instance));
+        uint32_t count=0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance,&count,nullptr));
+        std::vector<VkPhysicalDevice> devices(count);
+        VK_CHECK(vkEnumeratePhysicalDevices(instance,&count,devices.data()));
+        int best=0;
+        for (auto candidate:devices) {
+            VkPhysicalDeviceSubgroupSizeControlProperties control{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+            VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,&control};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&sub};
+            vkGetPhysicalDeviceProperties2(candidate,&p);
+            auto &d=p.properties;
+            int score=d.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 :
+                      d.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
+            const auto required=VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            if (score<=best || d.apiVersion<VK_API_VERSION_1_3 ||
+                (sub.supportedOperations&required)!=required ||
+                !(control.requiredSubgroupSizeStages&VK_SHADER_STAGE_COMPUTE_BIT) ||
+                control.minSubgroupSize>32 || control.maxSubgroupSize<32 ||
+                control.maxComputeWorkgroupSubgroups<8 || d.limits.maxComputeWorkGroupInvocations<256 ||
+                d.limits.maxComputeWorkGroupSize[0]<256 ||
+                d.limits.maxDescriptorSetStorageBuffers<BindingCount ||
+                d.limits.maxPerStageDescriptorStorageBuffers<BindingCount) continue;
+            // Pixel rejection, variable-size footprints and projection
+            // all branch within a subgroup before the next collective.
+            VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR uniform{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+            VkPhysicalDeviceSubgroupSizeControlFeatures size{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,&uniform};
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&size};
+            vkGetPhysicalDeviceFeatures2(candidate,&features);
+            if (!size.subgroupSizeControl || !size.computeFullSubgroups || !uniform.shaderMaximalReconvergence) continue;
+            uint32_t n=0;
+            vkGetPhysicalDeviceQueueFamilyProperties(candidate,&n,nullptr);
+            std::vector<VkQueueFamilyProperties> queues(n);
+            vkGetPhysicalDeviceQueueFamilyProperties(candidate,&n,queues.data());
+            for (uint32_t i=0;i<n;i++) {
+                if (!(queues[i].queueFlags&VK_QUEUE_COMPUTE_BIT)) continue;
+                gpu=candidate;
+                family=i;
+                props=d;
+                timestampBits=queues[i].timestampValidBits;
+                best=score;
+                break;
+            }
+        }
+        if (!gpu) throw std::runtime_error("need a Vulkan 1.3 GPU with full 32-lane compute subgroups and maximal reconvergence");
+        vkGetPhysicalDeviceMemoryProperties(gpu,&memory);
+        float priority=1;
+        VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        q.queueFamilyIndex=family;
+        q.queueCount=1;
+        q.pQueuePriorities=&priority;
+        const char *extension=VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR uniform{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,nullptr,VK_TRUE};
+        VkPhysicalDeviceSubgroupSizeControlFeatures size{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,&uniform,VK_TRUE,VK_TRUE};
+        VkDeviceCreateInfo d{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&size};
+        d.enabledExtensionCount=1;
+        d.ppEnabledExtensionNames=&extension;
+        d.queueCreateInfoCount=1;
+        d.pQueueCreateInfos=&q;
+        VK_CHECK(vkCreateDevice(gpu,&d,nullptr,&device));
+        vkGetDeviceQueue(device,family,0,&queue);
+    }
+
+    template<size_t N>
+    void pipeline(Kernel index, const uint32_t (&code)[N], uint32_t phase=0) {
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize=sizeof(code);
+        info.pCode=code;
+        VkShaderModule module{};
+        VK_CHECK(vkCreateShaderModule(device,&info,nullptr,&module));
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,nullptr,32};
+        VkComputePipelineCreateInfo pipe{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipe.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,&size};
+        pipe.stage.flags=VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
+        pipe.stage.module=module;
+        pipe.stage.pName="main";
+        // Keep the extra ray moments out of the ordinary tile kernel.
+        const VkSpecializationMapEntry entry{0,0,sizeof(phase)};
+        const VkSpecializationInfo mode{1,&entry,sizeof(phase),&phase};
+        if (index==Tiles || index==LateTiles) pipe.stage.pSpecializationInfo=&mode;
+        pipe.layout=pipelineLayout;
+        VkResult result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&pipe,nullptr,&pipelines[index]);
+        vkDestroyShaderModule(device,module,nullptr);
+        check(result,"vkCreateComputePipelines");
+    }
+
+    void release(Buffer &b) {
+        if (b.mapping) vkUnmapMemory(device,b.memory);
+        vkDestroyBuffer(device,b.handle,nullptr);
+        vkFreeMemory(device,b.memory,nullptr);
+        b={};
+    }
+
+public:
+    Compute()=default;
+    Compute(const Compute &)=delete;
+    Compute &operator=(const Compute &)=delete;
+    ~Compute() {
+        if (device) {
+            vkDeviceWaitIdle(device);
+            if (queries) {
+                std::fprintf(stderr,"Vulkan peak buffer bytes: %llu\n",(unsigned long long)peakBytes);
+                const char *names[]={"project","scan","scatter","order","tiles","optimize","edit","late_tiles"};
+                static_assert(sizeof(names)/sizeof(*names)==KernelCount);
+                for (unsigned i=0;i<KernelCount;i++) if (samples[i])
+                    std::fprintf(stderr,"Vulkan %s: %.3f ms/dispatch (%u samples)\n",
+                                 names[i],elapsed[i]/samples[i],samples[i]);
+            }
+            vkDestroyQueryPool(device,queries,nullptr);
+            vkDestroyFence(device,fence,nullptr);
+            vkDestroyCommandPool(device,pool,nullptr);
+            vkDestroyDescriptorPool(device,descriptors,nullptr);
+            for (auto &b:buffers) release(b);
+            for (auto p:pipelines) vkDestroyPipeline(device,p,nullptr);
+            vkDestroyPipelineLayout(device,pipelineLayout,nullptr);
+            vkDestroyDescriptorSetLayout(device,layout,nullptr);
+            vkDestroyDevice(device,nullptr);
+        }
+        if (instance) vkDestroyInstance(instance,nullptr);
+    }
+
+    void init(bool clearance) {
+        select();
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex=family;
+        VK_CHECK(vkCreateCommandPool(device,&pi,nullptr,&pool));
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool=pool;
+        ai.commandBufferCount=1;
+        VK_CHECK(vkAllocateCommandBuffers(device,&ai,&cmd));
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(device,&fi,nullptr,&fence));
+        VkDescriptorSetLayoutBinding slots[BindingCount]{};
+        for (uint32_t i=0;i<BindingCount;i++)
+            slots[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount=BindingCount;
+        li.pBindings=slots;
+        VK_CHECK(vkCreateDescriptorSetLayout(device,&li,nullptr,&layout));
+        VkDescriptorPoolSize count{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,BindingCount};
+        VkDescriptorPoolCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        di.maxSets=1;
+        di.poolSizeCount=1;
+        di.pPoolSizes=&count;
+        VK_CHECK(vkCreateDescriptorPool(device,&di,nullptr,&descriptors));
+        VkDescriptorSetAllocateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        si.descriptorPool=descriptors;
+        si.descriptorSetCount=1;
+        si.pSetLayouts=&layout;
+        VK_CHECK(vkAllocateDescriptorSets(device,&si,&set));
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount=1;
+        pl.pSetLayouts=&layout;
+        VK_CHECK(vkCreatePipelineLayout(device,&pl,nullptr,&pipelineLayout));
+        pipeline(Project,projectCode);
+        pipeline(Scan,scanCode);
+        pipeline(Scatter,scatterCode);
+        pipeline(Order,orderCode);
+        // Only late clearance steps need both prefix sums for layer separation.
+        pipeline(Tiles,tilesCode,clearance ? 1u : 0u);
+        if (clearance) pipeline(LateTiles,tilesCode,2);
+        pipeline(Optimize,optimizeCode);
+        pipeline(Edit,editCode);
+        const char *profile=std::getenv("BSPLAT_VULKAN_PROFILE");
+        if (profile && !std::strcmp(profile,"1") && timestampBits) {
+            VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qp.queryType=VK_QUERY_TYPE_TIMESTAMP;
+            qp.queryCount=KernelCount*2;
+            VK_CHECK(vkCreateQueryPool(device,&qp,nullptr,&queries));
+        }
+        std::fprintf(stderr,"BloodSplat Vulkan: %s\n",props.deviceName);
+    }
+
+    // Grow scratch between submissions. No old contents survive reallocation.
+    void ensure(Binding index, VkDeviceSize bytes) {
+        if (bytes>buffers[index].bytes) reserve(index,bytes);
+    }
+
+    void reserve(Binding index, VkDeviceSize bytes) {
+        Buffer &b=buffers[index];
+        if (bytes==b.bytes) return;
+        if (!bytes || bytes>props.limits.maxStorageBufferRange)
+            throw std::runtime_error("storage buffer exceeds GPU limit");
+        release(b);
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.size=b.bytes=bytes;
+        VK_CHECK(vkCreateBuffer(device,&bi,nullptr,&b.handle));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device,b.handle,&req);
+        const auto wanted=index==Transfers ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT :
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize=req.size;
+        alloc.memoryTypeIndex=UINT32_MAX;
+        for (uint32_t i=0;i<memory.memoryTypeCount;i++) {
+            auto flags=memory.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits&(1u<<i)) && (flags&wanted)==wanted &&
+                memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size>=req.size) {
+                alloc.memoryTypeIndex=i;
+                if (index!=Transfers || (flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) break;
+            }
+        }
+        if (alloc.memoryTypeIndex==UINT32_MAX) throw std::runtime_error("no compatible GPU memory type");
+        VK_CHECK(vkAllocateMemory(device,&alloc,nullptr,&b.memory));
+        VK_CHECK(vkBindBufferMemory(device,b.handle,b.memory,0));
+        if (index==Transfers) VK_CHECK(vkMapMemory(device,b.memory,0,VK_WHOLE_SIZE,0,&b.mapping));
+        VkDescriptorBufferInfo info{b.handle,0,bytes};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet=set;
+        write.dstBinding=index;
+        write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.descriptorCount=1;
+        write.pBufferInfo=&info;
+        vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        VkDeviceSize total=0;
+        for (const auto &buffer:buffers) total+=buffer.bytes;
+        peakBytes=std::max(peakBytes,total);
+    }
+
+    uint8_t *host() { return static_cast<uint8_t *>(buffers[Transfers].mapping); }
+
+    void barrier() {
+        VkMemoryBarrier memoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        memoryBarrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+        memoryBarrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
+                                    VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+        const auto stages=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT;
+        vkCmdPipelineBarrier(cmd,stages,stages,0,1,&memoryBarrier,0,nullptr,0,nullptr);
+    }
+
+    void begin() {
+        VK_CHECK(vkResetCommandPool(device,pool,0));
+        VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        info.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmd,&info));
+        dispatchCount=0;
+        if (queries) vkCmdResetQueryPool(cmd,queries,0,2*KernelCount);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,&set,0,nullptr);
+        barrier();
+    }
+
+    void clear(Binding i) { vkCmdFillBuffer(cmd,buffers[i].handle,0,VK_WHOLE_SIZE,0); }
+    void update(const void *frame, size_t bytes) { vkCmdUpdateBuffer(cmd,buffers[Frame].handle,0,bytes,frame); }
+    void copy(Binding src, Binding dst, size_t bytes, size_t from=0, size_t to=0) {
+        if (from+bytes>buffers[src].bytes || to+bytes>buffers[dst].bytes || !bytes)
+            throw std::runtime_error("invalid Vulkan copy bounds");
+        VkBufferCopy region{from,to,bytes};
+        vkCmdCopyBuffer(cmd,buffers[src].handle,buffers[dst].handle,1,&region);
+    }
+
+    void dispatch(Kernel k, uint32_t groups) {
+        barrier();
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[k]);
+        if (queries) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount);
+        vkCmdDispatch(cmd,groups,1,1);
+        if (queries) {
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount+1);
+            dispatches[dispatchCount++]=k;
+        }
+    }
+
+    void submit() {
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,0,1,&ready,0,nullptr,0,nullptr);
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        VK_CHECK(vkResetFences(device,1,&fence));
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount=1;
+        info.pCommandBuffers=&cmd;
+        VK_CHECK(vkQueueSubmit(queue,1,&info,fence));
+        VK_CHECK(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));
+        if (queries && dispatchCount) {
+            uint64_t ts[2*KernelCount]{};
+            VK_CHECK(vkGetQueryPoolResults(device,queries,0,2*dispatchCount,sizeof(ts),ts,sizeof(uint64_t),
+                                         VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
+            for (uint32_t i=0;i<dispatchCount;i++) {
+                auto ticks=(ts[2*i+1]-ts[2*i])&(UINT64_MAX>>(64-timestampBits));
+                elapsed[dispatches[i]]+=double(ticks)*props.limits.timestampPeriod/1e6;
+                ++samples[dispatches[i]];
+            }
+        }
+    }
+};
+
+#undef VK_CHECK
+} // namespace bsplat

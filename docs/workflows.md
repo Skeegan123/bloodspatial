@@ -12,7 +12,7 @@ retain in a separate directory outside the checkout.
 | --- | --- |
 | **Blood SfM** · `bsfm` | Estimate camera poses and a colored sparse point cloud. Work directly with [calibrated photos](#perspective-photos), [panoramas](#calibrated-rigs-and-panoramas) or the two fisheye lenses of an [Insta360 X5](#insta360-x5). |
 | **[Studio](../apps/studio/README.md)** · `studio` | Follow a 3D point back to its source photos, edit a mask and re-solve a weak section. Earlier revisions stay available. |
-| **[BloodSplat](bloodsplat.md)** · `bsplat` | Fit a Gaussian scene to a solved rig, inspect held-out views and export a Gaussian PLY. [Adaptive training](bloodsplat.md#adaptive-training) supports up to one million splats. |
+| **[BloodSplat](bloodsplat.md)** · `bsplat` | Fit a Gaussian scene to a solved rig, inspect held-out views and export a Gaussian PLY. [Adaptive training](bloodsplat.md#adaptive-training) can grow up to one million seeds into four million splats within the memory and tile budgets. |
 | **[Offline viewer](../apps/pack/README.md)** · `bpack` | Turn a saved reconstruction into one interactive HTML file you can open without a server. |
 | **[Match map](match-comparison.md)** · `bmap` | Inspect which images connect two parts of a walk and compare the evidence across revisions. |
 
@@ -43,9 +43,11 @@ The [workspace](../workspace.blood) pins the compiler and [package.lock](../pack
 
 ### Windows x86-64
 
-The native `bsfm.exe` CLI supports calibrated still photos and prepared rig
-images on CPU. The Windows smoke test covers a generated room. Studio,
-project editing, video and training are outside this Windows workflow.
+The native `bsfm.exe` CLI supports calibrated still photos and prepared
+rigs. The Windows smoke test covers a generated room, importing a project
+and verifying its lock. For training and replay, see
+[BloodSplat on Windows](bloodsplat.md#vulkan-on-windows-and-linux).
+Studio and video preparation are outside this Windows workflow.
 
 Install Git, Visual Studio 2022 Build Tools with **Desktop development with C++**
 and a Windows SDK, and x64 LLVM with Clang and LLD on PATH (tested with

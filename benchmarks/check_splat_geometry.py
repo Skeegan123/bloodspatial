@@ -5,11 +5,12 @@ from pathlib import Path
 import shutil
 
 import numpy as np
+from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
 import room
-from check_splat import model, run, room_inputs, snapshot
+from check_splat import backends, digest, model, run, room_inputs, snapshot
 
 
 def alignment(report):
@@ -135,8 +136,8 @@ def score(ply, transform):
     return values
 
 
-def variant(args, name):
-    """Reimport a frozen solution, changing only scene units or the withheld records."""
+def variant(args, name, exclusions=()):
+    """Reimport a frozen solution, changing only scene units, withheld records or training masks."""
     root = args.output
     frames = root/'frames'
     if name == 'changed':
@@ -152,7 +153,10 @@ def variant(args, name):
         if name == 'changed' and 8 <= i < 14:
             for lens, filename in enumerate(view['images']):
                 shutil.copyfile(frames/rig['frames'][0]['images'][lens], other/filename)
-    if name == 'changed':
+    if exclusions:
+        for slot, lens in exclusions:
+            report['views'][slot]['masks'][lens] = 'empty.png'
+    elif name == 'changed':
         for point in report['points']:
             for obs in point['obs']:
                 if 8 <= obs['i'] < 14:
@@ -174,29 +178,143 @@ def variant(args, name):
 
 
 def geometry_options(args):
+    if args.clearance:
+        return ['--geometry', '--surface', '--clearance']
     return ['--geometry', '--surface'] if args.surface else ['--geometry']
 
 
-def check_policy(report, args):
-    assert report['geometry'] and report['surface'] == args.surface
-    assert report['geometry_policy'] == ('surface_v1' if args.surface else 'nearest_v1')
-    assert report['range_filter'] == ('connected_rgb' if args.surface else 'nearest_square')
+def check_policy(report, flags):
+    surface = '--surface' in flags
+    clearance = '--clearance' in flags
+    assert report['geometry'] and report['surface'] == surface
+    expected = 'clearance_v1' if clearance else 'surface_v1' if surface else 'nearest_v1'
+    assert report['geometry_policy'] == expected
+    assert report['range_filter'] == ('connected_rgb' if surface else 'nearest_square')
+    assert report.get('clearance', False) == clearance
+    if clearance:
+        np.testing.assert_allclose([report['uncovered_weight'], report['measured_uncovered_weight'],
+                                    report['layer_violation_weight'], report['max_layer_spread_weight']],
+                                   [.36, .48, .35, .40])
+    else:
+        assert 'layer_violation_weight' not in report and 'max_layer_spread_weight' not in report
+        assert report['uncovered_weight'] == (.24 if surface else .12)
+        assert report['measured_uncovered_weight'] == (.36 if surface else .12)
+    scheduled = {(row['slot'], row['lens']) for row in report['training']}
+    valid = sum(photo['valid'] for photo in report['photographs']
+                if (photo['slot'], photo['lens']) in scheduled)
+    assert valid == report['valid_scheduled_pixels']
+    assert 0 <= report['supported_scheduled_pixels'] <= min(valid, report['range_samples_before_overlap'])
+    assert (report['supported_scheduled_pixels'] > 0) == (report['accepted_scheduled_rays'] > 0)
+    assert report['supported_scheduled_pixels'] + report['unsupported_scheduled_pixels'] == valid
 
 
 def check_units(args, project):
     """Depth order may use squared range. Visibility must compare two lengths."""
     scaled = variant(args, 'scaled')
-    for backend in (['cpu', 'metal'] if args.backend == 'metal' else ['cpu']):
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
         logits = []
         for source in (project, scaled):
             dest = args.output/f'units-{backend}-{source.name}'
             run(args.bsplat, 'train', source, dest, *geometry_options(args), '--detail', '--size', '80',
                 '--limit', '1536', '--steps', '8', '--backend', backend)
-            check_policy(json.loads((dest/'run.json').read_bytes()), args)
+            check_policy(json.loads((dest/'run.json').read_bytes()), geometry_options(args))
             logits.append(model(dest, 'final')[:, 9])
         error = np.abs(logits[0] - logits[1]).mean()
         print(backend, 'mean opacity logit change after rescaling', error)
         assert error < .0001
+
+
+def check_native_cache(args, project):
+    """Check that packing and spill reproduce an uncompressed run across an epoch boundary."""
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        expanded = args.output/f'native-{backend}'
+        compact = args.output/f'compact-{backend}'
+        options = [*geometry_options(args), '--detail', '--size', str(room.SIDE), '--limit', '1536',
+                   '--holdout', '24', '--steps', '48', '--backend', backend]
+        run(args.bsplat, 'train', project, expanded, *options, '--cache-mib', '64')
+        run(args.bsplat, 'train', project, compact, *options, '--cache-mib', '1', '--compact-cache')
+        original = json.loads((expanded/'run.json').read_bytes())
+        packed = json.loads((compact/'run.json').read_bytes())
+        assert 'compressed_targets' not in original and original['temporary_target_bytes'] == 0
+        assert 0 < packed['cache_bytes'] <= 1024**2 < original['cache_bytes']
+        assert packed['compressed_targets'] > 0 and packed['temporary_target_bytes'] > 0
+        assert packed['train_views'] < len(packed['training'])
+        for key in ('photographs', 'training', 'initial', 'final'):
+            assert original[key] == packed[key]
+        for folder in ('masks', 'initial', 'final'):
+            assert snapshot(expanded/folder) == snapshot(compact/folder)
+        replay = args.output/f'compact-replay-{backend}'
+        run(args.bsplat, 'render', project, replay, '--model', compact/'model.ply', '--holdout', '24',
+            '--size', str(room.SIDE), '--backend', backend, '--compact-cache')
+        restored = json.loads((replay/'run.json').read_bytes())
+        assert restored['compressed_targets'] == packed['eval_views']
+        for folder in ('masks', 'final'):
+            assert snapshot(compact/folder) == snapshot(replay/folder)
+
+
+def check_empty_lenses(args):
+    """One excluded training lens must not move its partner or the holdout."""
+    root = args.output
+    base = json.loads((root/'units-cpu-project'/'run.json').read_bytes())
+    visits = [(row['slot'], row['lens']) for row in base['training']]
+    slot, lens = visits[0]
+    # This lens decodes normally but all remaining mask pixels fall
+    # outside its calibrated field, as can happen with automated masks.
+    mask = np.zeros((room.SIDE, room.SIDE), np.uint8)
+    mask[:4, :4] = 255
+    Image.fromarray(mask).save(root/'frames'/'masks'/'empty.png')
+    project = variant(args, 'masked', {(slot, lens)})
+    index = json.loads((project/'project.json').read_bytes())
+    revision = json.loads((project/'records'/f"{index['history'][-1]}.json").read_bytes())
+    capture = json.loads((project/'records'/f"{revision['capture']}.json").read_bytes())
+    flags = geometry_options(args)
+    options = [*flags, '--detail', '--size', '80', '--limit', '1536']
+    bad = root/'empty-rejected'
+    run(args.bsplat, 'train', project, bad, *options, '--offset', str(slot % 8),
+        reject='No valid pixels')
+    excluded = {(i, j) for i in range(24) if i % 8 != 4 for j in range(2)}
+    all_empty = variant(args, 'no-training', excluded)
+    run(args.bsplat, 'train', all_empty, bad, *options, reject='No valid training photographs')
+    assert not bad.exists()
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        control = root/f'units-{backend}-project'
+        first = None
+        for steps in (1, 82):
+            dest = root/f'masked-{steps}-{backend}'
+            run(args.bsplat, 'train', project, dest, *options, '--backend', backend, '--steps', str(steps),
+                '--compact-cache', '--cache-mib', '0' if steps < 41 else '64')
+            report = json.loads((dest/'run.json').read_bytes())
+            assert report['compressed_targets'] == 0  # Downsampled targets retain their precision.
+            check_policy(report, flags)
+            original = json.loads((control/'run.json').read_bytes())
+            assert original['initial']['images'] == report['initial']['images']
+            assert snapshot(control/'masks') == snapshot(dest/'masks')
+            assert (report['train_views'], report['eval_views'], report['empty_training_views'],
+                    report['unregistered_views']) == (41, 6, 1, 0)
+            keys = ('slot', 'lens', 'image_sha256', 'measured_rays', 'held_out')
+            for old, new in zip(base['photographs'], report['photographs'], strict=True):
+                assert all(old[k] == new[k] for k in keys)
+                assert new['id'] == capture['lenses'][old['slot']][old['lens']]['id']
+                empty = (old['slot'], old['lens']) == (slot, lens)
+                assert (new['mask_sha256'] != old['mask_sha256']) == empty
+                assert new['valid'] == (0 if empty else old['valid'])
+            actual = [(row['slot'], row['lens']) for row in report['training']]
+            if steps == 82:
+                # The short run had to re-read this target beyond its prefix.
+                # The first loss before any update must use identical pixels.
+                assert report['training'][0]['mse'] == first
+                assert actual[:len(visits)-1] == visits[1:]
+                expected = excluded - {(slot, lens)}
+                assert set(actual[:41]) == set(actual[41:]) == expected
+            else:
+                assert actual == [visits[1]]
+                first = report['training'][0]['mse']
+                assert report['cache_bytes'] == 0 and report['temporary_target_bytes'] > 0
+                replay = root/f'masked-replay-{backend}'
+                run(args.bsplat, 'render', project, replay, '--size', '80', '--model', dest/'model.ply',
+                    '--backend', backend)
+                for folder in ('masks', 'final'):
+                    assert snapshot(dest/folder) == snapshot(replay/folder)
 
 
 def check_block(args, project):
@@ -204,6 +322,13 @@ def check_block(args, project):
     bad = args.output/'refused'
     pair = [args.bsplat, 'train', project, *geometry_options(args), '--detail', '--size', '80']
     run(args.bsplat, 'train', project, bad, '--surface', reject='--surface requires train with --geometry')
+    run(args.bsplat, 'train', project, bad, '--geometry', '--clearance', reject='--clearance requires --surface')
+    run(args.bsplat, 'train', project, bad, '--min-child-px', '0.8', reject='train --geometry')
+    run(*pair, bad, '--min-child-px', '-1', reject='positive radius')
+    run(*pair, bad, '--min-child-px', '0.8', '--steps', '665', '--max-splats', '26000',
+        reject='needs room to grow')
+    run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface', '--clearance',
+        reject='--surface requires train with --geometry')
     run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface',
         reject='--surface requires train with --geometry')
     for width in ('0', '17', '24'):
@@ -215,14 +340,18 @@ def check_block(args, project):
     assert not bad.exists()
     split = ['--holdout', '24', '--offset', '8', '--holdout-width', '6']
     changed = variant(args, 'changed')
-    results = []
-    for backend in (['cpu', 'metal'] if args.backend == 'metal' else ['cpu']):
+    results, bounded = [], []
+    coverage = set()
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
         dest = args.output/f'block-{backend}'
         run(*pair, dest, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
             '--backend', backend, '--cache-mib', '0', *split)
         report = json.loads((dest/'run.json').read_bytes())
+        assert report['backend'] == backend
         assert report['holdout_width'] == 6 and report['eval_views'] == 12
-        check_policy(report, args)
+        check_policy(report, geometry_options(args))
+        assert report['temporary_target_bytes'] > 0
+        coverage.add((report['supported_scheduled_pixels'], report['unsupported_scheduled_pixels']))
         assert report['measured_rays'] > 0
         assert report['supported_seeds'] > 0 and report['planar_seeds'] > 0
         assert all(row['slot'] not in range(8, 14) for row in report['training'])
@@ -238,7 +367,11 @@ def check_block(args, project):
                 '--backend', backend, '--cache-mib', '0', *split)
             disturbed = json.loads((alt/'run.json').read_bytes())
             assert report['final']['mse'] != disturbed['final']['mse']
-            check_policy(disturbed, args)
+            check_policy(disturbed, geometry_options(args))
+            for key in ('measured_rays', 'accepted_scheduled_rays', 'range_samples_before_overlap',
+                        'supported_seeds', 'planar_seeds', 'valid_scheduled_pixels',
+                        'supported_scheduled_pixels', 'unsupported_scheduled_pixels'):
+                assert report[key] == disturbed[key], key
             assert report['training'] == disturbed['training']
             assert report['density'] == disturbed['density']
             np.testing.assert_array_equal(model(dest, 'final'), model(alt, 'final'))
@@ -249,7 +382,144 @@ def check_block(args, project):
             assert snapshot(dest/folder) == snapshot(replay/folder)
         results.append(report['final']['psnr_db'])
         print(backend, 'six-position withheld block dB', round(results[-1], 4))
+        limited = args.output/f'stretch-{backend}'
+        run(*pair, limited, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
+            '--backend', backend, '--cache-mib', '0', '--limit-stretch', *split)
+        trial = json.loads((limited/'run.json').read_bytes())
+        assert trial['max_major_to_middle'] == 4 and 'max_major_to_middle' not in report
+        assert trial['initial']['model_sha256'] == report['initial']['model_sha256']
+        assert trial['final']['valid'] == report['final']['valid']
+        for folder, limited_axes in ((dest, False), (limited, True)):
+            logs = np.sort(model(folder, 'final')[:, 10:13], axis=1)
+            peak = np.exp(logs[:, 2] - logs[:, 1]).max()
+            assert (peak <= 4.0001) == limited_axes, (backend, folder, peak)
+        bounded.append(trial['final']['psnr_db'])
+        assert bounded[-1] >= results[-1] - .25
+    # Compare synchronous CPU counts to the device's prefetched targets.
+    assert len(coverage) == 1
     assert max(results) - min(results) < .25
+    assert max(bounded) - min(bounded) < .25
+    check_split_budget(args, pair, split)
+
+
+def check_split_budget(args, pair, split):
+    """Only eligibility changes at the first split, including on a GPU."""
+    observed = []
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        control = json.loads((args.output/f'stretch-{backend}'/'run.json').read_bytes())
+        assert 'min_child_px' not in control and 'sampling_blocked_per_window' not in control
+        for size in ('0.8', '1000'):
+            dest = args.output/f'sampling-{backend}-{size}'
+            run(*pair, dest, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
+                '--backend', backend, '--cache-mib', '0', '--limit-stretch', '--min-child-px', size, *split)
+            t = json.loads((dest/'run.json').read_bytes())
+            assert t['min_child_px'] == float(size) and t['backend'] == backend
+            assert t['initial']['model_sha256'] == control['initial']['model_sha256']
+            assert t['final']['valid'] == control['final']['valid']
+            assert t['training'][:500] == control['training'][:500]
+            first, = t['density']
+            original, = control['density']
+            assert t['sampling_blocked_per_window'] == [original['eligible'] - first['eligible']]
+            if size == '1000':
+                assert first['eligible'] == first['split'] == 0 and t['active'] == 1536
+                assert t['sampling_blocked_seeds'] == t['initial_active']
+            else:
+                assert 0 < first['eligible'] < original['eligible']
+                assert 0 < first['split'] < original['split']
+                assert 0 < t['sampling_blocked_seeds'] < t['initial_active']
+                assert 1536 < t['active'] < 1600
+                assert t['final']['psnr_db'] >= control['final']['psnr_db'] - .25
+                observed.append((t['sampling_blocked_seeds'], first['eligible'], first['split']))
+    assert len(set(observed)) == 1, observed
+
+
+def check_viewer(args, project, transform):
+    """Use the known cube floor and an independent quaternion implementation."""
+    root = args.output
+    src, dest = root/'geometry', root/'viewer'
+    source = src/'model.ply'
+    before = digest(source)
+    cmd = [args.bsplat, 'export', project, dest, '--model', source]
+    run(*cmd)
+    output = dest/'viewer.ply'
+    record = json.loads((dest/'viewer.json').read_bytes())
+    assert record['source_sha256'] == before and record['viewer_sha256'] == digest(output)
+    frame = np.array(record['viewer_from_world']).reshape(3, 4)
+    r, t = frame[:, :3], frame[:, 3]
+    np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-8)
+    assert np.linalg.det(r) > .999999
+    scale, rotation, shift = transform
+    np.testing.assert_allclose(r[1] @ rotation, [0., 1., 0.], atol=.01)
+    origin = -scale * (r.T @ t) @ rotation + shift
+    assert abs(origin[1] - 3.) < .03
+    original = model(src, 'final')
+    body = output.read_bytes().split(b'end_header\n', 1)[1]
+    viewer = np.frombuffer(body, '<f4').reshape(-1, 17)
+    assert len(viewer) == len(original) == record['count']
+    np.testing.assert_array_equal(viewer[:, 3:13], original[:, 3:13])
+    np.testing.assert_allclose(viewer[:, :3], original[:, :3] @ r.T + t, atol=1e-6)
+
+    def axes(rows):
+        return Rotation.from_quat(rows[:, [14, 15, 16, 13]]).as_matrix()
+
+    np.testing.assert_allclose(axes(viewer), r @ axes(original), atol=1e-6)
+    assert record['filter'] is None
+    check_filtered_viewer(args, project, original, viewer)
+    run(*cmd, reject='already exists')
+    bad = root/'rotated-replay'
+    run(args.bsplat, 'render', project, bad, '--model', output, '--max-splats', '26000',
+        '--size', '80', '--backend', 'cpu', reject='Corrupt Gaussian PLY or wrong project revision')
+    assert not bad.exists() and digest(source) == before and digest(output) == record['viewer_sha256']
+
+
+def check_filtered_viewer(args, project, original, viewer):
+    """The two fixture lenses have different focal lengths and offset centers."""
+    root, sigma = args.output, .45
+    src = root/'geometry'
+    path = src/'run.json'
+    report = json.loads(path.read_bytes())
+    room_data = json.loads((root/'room.json').read_bytes())
+    lenses = room_data['sensors']
+    selected = {(s['slot'], s['lens']) for s in report['training']}
+    centers = []
+    for slot, lens in sorted(selected):
+        view, sensor = room_data['views'][slot], lenses[lens]
+        offset = -np.reshape(sensor['r'], (3, 3)).T @ sensor['t']
+        centers.append(np.reshape(view['r'], (3, 3)).T @ (offset - view['t']))
+    focal = max(c['fx'] / (1 + c['xi']) for c in lenses) * report['height'] / room_data['height']
+    dest = root/'filtered'
+    run(args.bsplat, 'export', project, dest, '--model', src/'model.ply', '--filter-px', str(sigma))
+    meta = json.loads((dest/'viewer.json').read_bytes())
+    check = meta['filter']
+    assert check['run_sha256'] == digest(path) and check['cameras'] == len(centers)
+    assert check['sigma_px'] == sigma and abs(check['focal_px'] - focal) < 1e-8
+    prefix, data = (dest/'viewer.ply').read_bytes().split(b'end_header\n', 1)
+    assert b'comment training_filter_sigma_px 0.45\n' in prefix
+    actual = np.frombuffer(data, '<f4').reshape(-1, 17)
+    np.testing.assert_array_equal(actual[:, :9], viewer[:, :9])
+    np.testing.assert_array_equal(actual[:, 13:], viewer[:, 13:])
+    d = np.linalg.norm(original[:, None, :3] - np.array(centers), axis=-1).min(axis=1)
+    widths = np.exp(original[:, 10:13].astype(float))
+    expected = np.hypot(widths, d[:, None] * sigma / focal)
+    np.testing.assert_allclose(actual[:, 10:13], np.log(expected), atol=1e-6)
+    ratio = np.sort(widths, axis=1)[:, 1:] / np.sort(expected, axis=1)[:, 1:]
+    alpha = ratio.prod(axis=1) / (1 + np.exp(-original[:, 9]))
+    np.testing.assert_allclose(1 / (1 + np.exp(-actual[:, 9])), alpha, atol=1e-6)
+    bad = root/'wrong-report'
+    run(args.bsplat, 'export', project, bad, '--model', src/'initial.ply',
+        '--filter-px', str(sigma), reject='matching BloodSplat training run.json')
+    staged = root/'edited-schedule'
+    staged.mkdir()
+    local = staged/'model.ply'
+    shutil.copyfile(src/'model.ply', local)
+    command = [args.bsplat, 'export', project, bad, '--model', local, '--filter-px', str(sigma)]
+    run(*command, reject='Could not access')
+    for slot, message in [(len(room_data['views']), 'Invalid scheduled camera'),
+                          (report['offset'], 'Scheduled camera is held out')]:
+        report['training'][0]['slot'] = slot
+        (staged/'run.json').write_text(json.dumps(report), encoding='utf-8')
+        run(*command, reject=message)
+    assert not bad.exists()
 
 
 def check(args):
@@ -264,27 +534,44 @@ def check(args):
     transform = alignment(json.loads((root/'room.json').read_bytes()))
     before = snapshot(project)
     check_units(args, project)
+    check_native_cache(args, project)
+    check_empty_lenses(args)
     check_block(args, project)
     scores = []
     schedules = []
-    for name in ('baseline', 'geometry'):
+    arms = [('baseline', [])]
+    if args.clearance:
+        arms.extend([('nearest', ['--geometry']), ('surface', ['--geometry', '--surface'])])
+    arms.append(('geometry', geometry_options(args)))
+    for name, flags in arms:
         dest = root/name
         run(args.bsplat, 'train', project, dest, '--detail', '--steps', '3500', '--size', '200',
-            '--max-splats', '26000', '--backend', args.backend, *(geometry_options(args) if name == 'geometry' else []))
+            '--max-splats', '26000', '--backend', args.backend, *flags)
         report = json.loads((dest/'run.json').read_bytes())
-        if name == 'geometry':
-            check_policy(report, args)
+        assert report['backend'] == args.backend
+        if flags:
+            check_policy(report, flags)
         else:
             assert not report.get('geometry') and not report.get('surface')
         schedules.append([(s['slot'], s['lens']) for s in report['training']])
         assert report['active'] > report['initial_active']
+        if name == 'geometry' and args.backend == 'vulkan':
+            # Keep this fit large enough to exercise a soft overflow and retry.
+            initial = max(65536, 2 * report['initial_active'])
+            assert max(s['references'] for s in report['training']) > initial
         print(name, 'held-out capture dB', round(report['final']['psnr_db'], 4))
         scores.append(score(dest/'model.ply', transform))
-    assert len(schedules[0]) == 3500 and schedules[0] == schedules[1]
-    baseline, fitted = scores
+    assert len(schedules[0]) == 3500 and all(schedule == schedules[0] for schedule in schedules[1:])
+    baseline, fitted = scores[0], scores[-1]
     assert fitted[0] < .75*baseline[0] and fitted[1] < baseline[1]
     assert fitted[2] <= baseline[2]+.01 and fitted[3] <= baseline[3]+.01
     assert fitted[4] < baseline[4]
+    if args.clearance:
+        surface = scores[-2]
+        assert fitted[0] < surface[0] and fitted[3] <= surface[3]+.005
+        assert fitted[1] <= surface[1]+.002 and fitted[2] <= surface[2]+.005
+        assert fitted[4] <= surface[4] * 10**(.25/10)
+    check_viewer(args, project, transform)
     assert snapshot(project) == before
 
 
@@ -293,6 +580,10 @@ if __name__ == '__main__':
     cli.add_argument('output', type=Path)
     cli.add_argument('--bsfm', type=Path, default=Path('bin/bsfm'))
     cli.add_argument('--bsplat', type=Path, default=Path('bin/bsplat'))
-    cli.add_argument('--backend', choices=['metal', 'cpu'], default='metal')
+    cli.add_argument('--backend', choices=['metal', 'vulkan', 'cpu'], default='metal')
     cli.add_argument('--surface', action='store_true', help='use surface training in the geometry arm')
-    check(cli.parse_args())
+    cli.add_argument('--clearance', action='store_true', help='also compare stacked-layer and depth penalties')
+    options = cli.parse_args()
+    if options.clearance and not options.surface:
+        cli.error('--clearance requires --surface')
+    check(options)

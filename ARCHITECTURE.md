@@ -48,7 +48,7 @@ before treating a measurement as metric.
 | Reopen, edit or repair | A [versioned project](docs/project-storage.md) contains `project.json` and revisions. [Studio](apps/studio/README.md) opens it and uses the adjacent `bsfm` for solves. |
 | Trace a feature or compare connections | [Inspection](packages/inspection/src) and [viewport](packages/viewport/src) supply shared viewing logic. [bmap](docs/match-comparison.md) reports track evidence. |
 | Share an offline view | [bpack](apps/pack/README.md) embeds the [WebAssembly viewer](apps/viewer/README.md) and photographs in HTML. Masks affect feature detection. The original images can still be visible. |
-| Train a Gaussian scene | [bsplat](apps/splat/src) reads a solved rig project and prepared photographs. [Splat](packages/splat/src) implements the CPU reference and [Metal](apps/splat/native) accelerates training. The resulting Gaussian PLY differs from an SfM point cloud. |
+| Train a Gaussian scene | [bsplat](apps/splat/src) reads a solved rig project and prepared photographs. [Splat](packages/splat/src) implements the CPU reference. [Metal](apps/splat/native) and an optional [Vulkan plugin](apps/splat/native/vulkan) accelerate training and replay. The resulting Gaussian PLY differs from an SfM point cloud. |
 
 A still-photo run alone cannot serve as a solved rig project for the trainer.
 A referenced project may still depend on external images. Localize and

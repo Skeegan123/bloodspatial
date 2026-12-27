@@ -51,24 +51,53 @@ priv fn occlusion(depth: f64, measured: f64, surface: bool = true) -> f64 {
         0.12*std.num.clamp((ratio-1.10)/0.20,0.0,1.0)
 }
 
+/// Clearance adds a per-layer free-space charge and discourages
+/// separation along a ray as the optimizer anneals. All terms are
+/// dimensionless and use radial distances in reconstruction units.
+@derive(Copy)
+pub enum Visibility { Nearest, Surface, Clearance { rate: f64 } }
+
+pub const LAYER_VIOLATION: f64 = 0.35
+pub const LAYER_SPREAD: f64 = 0.40
+pub const COVER_BONUS: f64 = 0.12
+
+priv fn spread_weight(rate: f64) -> f64 {
+    let x = std.num.clamp((1.0-rate)/0.6,0.0,1.0)
+    LAYER_SPREAD*x*x*(3.0-2.0*x)
+}
+
 /// Use the original free-space penalty by default. Surface mode
 /// prices visible mass behind the recorded distance,
 /// encourages coverage and enables signed density evidence. With
 /// surface disabled, measured rays only penalize free-space violations.
 pub fn composite_ranges(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
                         mut evidence: [f32], surface: bool = false) -> Raster fails { Invalid } {
+    composite_visibility(t,target,train,loss,ranges,mut evidence,if surface { .Surface } else { .Nearest })?
+}
+
+/// Differentiate RGB and the chosen visibility loss on valid pixels only.
+pub fn composite_visibility(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
+                            mut evidence: [f32], policy: Visibility) -> Raster fails { Invalid } {
     if ranges.len != 0 && ranges.len != t.width*t.height { fail Invalid { message:"Invalid range grid" } }
     if target.len != 4*t.width*t.height { fail Invalid { message:"Expected an RGB and validity tuple per pixel" } }
-    if train && loss is .Structural {
-        let predicted = paint(t,target,false,.Squared,[],[],mut evidence,surface)?
-        let extra = structure(predicted.rgb,target,t.width,t.height)
-        return paint(t,target,true,loss,extra,ranges,mut evidence,surface)?
+    if policy is .Clearance { rate } {
+        if !(train && ranges.len != 0 && rate > 0.0 && rate <= 1.0) {
+            fail Invalid { message:"Expected training ranges and an optimizer rate in (0,1]" }
+        }
     }
-    paint(t,target,train,loss,[],ranges,mut evidence,surface)?
+    if train && loss is .Structural {
+        let predicted = paint(t,target,false,.Squared,[],[],mut evidence,.Nearest)?
+        let extra = structure(predicted.rgb,target,t.width,t.height)
+        return paint(t,target,true,loss,extra,ranges,mut evidence,policy)?
+    }
+    paint(t,target,train,loss,[],ranges,mut evidence,policy)?
 }
 
 priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ranges: [f32],
-              mut evidence: [f32], surface: bool) -> Raster fails { Invalid } {
+              mut evidence: [f32], policy: Visibility) -> Raster fails { Invalid } {
+    let surface = !(policy is .Nearest)
+    let clearance = policy is .Clearance { .. }
+    let strength = if policy is .Clearance { rate } { spread_weight(rate) } else { 0.0 }
     let out = buffers(t,train)
     let collect = train && evidence.len != 0
     let stats = Vec.filled(if collect { t.visible.len()*2 } else { 0u64 },0.0f32)
@@ -83,10 +112,15 @@ priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ra
             let energy = 0.0f64
             let measured = if ranges.len != 0 { ranges[pixel].to_f64() } else { 0.0 }
             let cost = 0.0f64
+            let mass = 0.0f64
+            let inverse = 0.0f64
             let passes = if train { 2u64 } else { 1u64 }
             for pass in 0..passes {
                 let trans = 1.0f64
                 let penalty = 0.0f64
+                let depth_prefix = 0.0f64
+                let inverse_prefix = 0.0f64
+                let spread = 0.0f64
                 let prefix = spatial.geometry.v(0.0,0.0,0.0)
                 for j in t.offsets[tile_id].to_u64()..t.offsets[tile_id+1].to_u64() {
                     if trans < 0.0001 { break }
@@ -102,15 +136,29 @@ priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ra
                     let weight = trans*alpha
                     let color = triple(t.screen,k+6)
                     prefix = prefix.add(color.scale(weight))
-                    let price = if measured > 0.0 { occlusion(t.visible[t.indices[j].to_u64()].depth,measured,surface) } else { 0.0 }
+                    let depth = t.visible[t.indices[j].to_u64()].depth
+                    let raw = if measured > 0.0 { occlusion(depth,measured,surface) } else { 0.0 }
+                    let price = raw
+                    if strength > 0.0 {
+                        // For z_i <= z_j charge w_i w_j (1 - z_i/z_j).
+                        // Prefix moments give the sum in one pass. The
+                        // second pass needs its partial with respect to w_j.
+                        if pass == 0 { spread += weight*(1.0-trans-depth_prefix/depth).max(0.0) }
+                        depth_prefix += weight*depth
+                        inverse_prefix += weight/depth
+                        if pass == 1 {
+                            let partial = mass-depth_prefix/depth-depth*(inverse-inverse_prefix)
+                            price += strength*std.num.clamp(partial,0.0,1.0)
+                        }
+                    }
                     penalty += weight*price
                     if pass == 1 {
                         if collect {
                             let id = 2*t.indices[j].to_u64()
                             // Test only visible two-sigma cores in measured
                             // free space. This vote never changes a gradient.
-                            let vote = if surface && price > 0.6 && distance <= 4.0 && weight >= 0.005 {
-                                energy-0.5*(price-0.6)
+                            let vote = if surface && raw > 0.6 && distance <= 4.0 && weight >= 0.005 {
+                                energy-0.5*(raw-0.6)
                             } else { energy }
                             stats[id] += (weight*vote).to_f32()
                             stats[id+1] = stats[id+1].max(weight.to_f32())
@@ -118,6 +166,10 @@ priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ra
                         let d = error.dot(color.scale(trans).sub(final_rgb.sub(prefix).scale(1.0/(1.0-alpha))))*alpha
                         if ranges.len != 0 {
                             d += alpha*(trans*price-(cost-penalty)/(1.0-alpha))
+                            // Stacked opaque foreground can hide the
+                            // measured surface and cancel the suffix term.
+                            // Penalize each visited violating alpha directly.
+                            if clearance { d += alpha*LAYER_VIOLATION*(raw-0.6).max(0.0) }
                         }
                         let g = [d*u,d*v,0.5*d*u*u,d*u*v,0.5*d*v*v,d*(1.0-opacity),
                                  weight*error.x,weight*error.y,weight*error.z]
@@ -127,7 +179,11 @@ priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, extra: [f32], ra
                 }
                 if pass == 0 {
                     let terminal = if !surface { 0.12 } else if measured > 0.0 { 0.36 } else { 0.24 }
-                    cost = penalty+terminal*trans
+                    mass = 1.0-trans
+                    inverse = inverse_prefix
+                    // Each pair occurs twice in the sum of w_i dL/dw_i.
+                    let missing = if clearance { terminal+COVER_BONUS } else { terminal }
+                    cost = penalty+missing*trans+2.0*strength*spread
                     final_rgb = prefix
                     error = prefix.sub(triple(target,4*pixel))
                     if collect { energy = error.dot(error).min(0.27) }
