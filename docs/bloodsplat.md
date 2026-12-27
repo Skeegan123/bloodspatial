@@ -58,6 +58,10 @@ The two snapshots are `initial.ply` and `model.ply`. Either works with
 views. Use the same revision, size, split, cap and backend to reproduce a render.
 Leave `--detail`, `--balance-exposure`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
 off the render command.
+For a free perspective view, [open a trained model in Studio](../apps/studio/README.md#inspect-a-gaussian-model)
+with `bin/studio "$scene" --model "$out/model.ply"`. Use `--revision N` if the
+project has advanced. Press **0** to return to the selected lens.
+
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
 A stopped run can leave partial images, a private staging file or even

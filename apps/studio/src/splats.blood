@@ -1,0 +1,99 @@
+namespace studio
+
+@derive(std.Json)
+priv struct LensTransform {
+    r:Vec<f64> = [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],t:Vec<f64> = [0.0,0.0,0.0]
+}
+
+priv fn recorded_view(a:App) -> Option<spatial.geometry.Pose> {
+    if !a.splats || !a.follow_frame || a.scene.is_empty() || a.lens>=a.lenses.len() { return .None }
+    let camera=a.scene[0].cameras[a.selection]
+    if !camera.registered { return .None }
+    .Some(a.look.pose(camera.pose,a.lenses[a.lens]))
+}
+
+priv fn move_lens(mut a:App,pose:spatial.geometry.Pose,e:Command) {
+    if e.op=="orbit" {
+        a.look=a.look.drag(e.dx,e.dy)
+        return
+    }
+    let delta=if e.op=="pan" {
+        let unit=4.0/std.num.max(1.0,a.screen.view.h)
+        spatial.geometry.v(-e.dx*unit,-e.dy*unit,0.0)
+    } else {
+        let distance=if e.op=="pinch" {e.dy*2.0} else {-e.dy*0.004}
+        spatial.geometry.v(0.0,0.0,distance)
+    }
+    a.look=a.look.move_by(pose,a.orbit,a.scene[0].cameras,a.selection,delta)
+}
+
+priv struct SplatFrame {
+    pixels:Vec<u32> = [],width:u64 = 0,height:u64 = 0
+}
+
+priv fn show_splats(mut a:App,enabled:bool) fails {spatial.storage.Invalid} {
+    need(!enabled || !a.models.is_empty(),"Open a BloodSplat model first")?
+    a.splats=enabled
+    a.source=false
+    a.screen.wide=false
+    a.pick=false
+    a.marks=false
+    no_pick(mut a)
+    invalidate(mut a)
+}
+
+priv fn open_splats(mut a:App,path:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    need(!a.scene.is_empty(),"Choose a solved project revision before opening a model")?
+    let key=a.scene[0].record_hash
+    need(!key.is_empty(),"Choose a versioned solution for this model")?
+    let doc=std.json.Cursor.new(a.scene[0].header)
+    let transforms=doc.field("sensors")?.decode<Vec<LensTransform>>()?
+    need(transforms.len()==a.session.lenses,"The solved camera count differs from the selected input")?
+    let lenses=Vec.new<spatial.geometry.Pose>()
+    for sensor in transforms { lenses.push(spatial.storage.archive_pose(sensor.r,sensor.t)?) }
+    let loaded=spatial.splatfile.load(path,key,a.model_bytes) catch {
+        spatial.splat.Invalid {message} => fail spatial.storage.Invalid {message:move message},
+        _ => ?,
+    }
+    // Replace a displayed model only after its successor is fully verified.
+    a.lenses=move lenses
+    a.look=spatial.viewport.Look {}
+    a.follow_frame=true
+    a.models.clear()
+    a.models.push(move loaded)
+    show_splats(mut a,true)?
+}
+
+priv fn splat_frame(orbit:spatial.viewport.Orbit,view:Option<spatial.geometry.Pose>,model:spatial.splatfile.Model,b:Box,ratio:f64,moving:bool)
+    -> SplatFrame needs {std.tasks.Tasks} fails {spatial.splat.Invalid} {
+    // Match the point-cloud pivot plane while keeping a 70-degree field
+    // of view along the longer axis. Motion reduces the sample grid only.
+    let side=std.num.max(b.w,b.h)
+    let scale=std.num.min(ratio,(if moving {320.0} else {960.0})/side)
+    let width=std.num.max(1u64,(b.w*scale).round().to_u64())
+    let height=std.num.max(1u64,(b.h*scale).round().to_u64())
+    let focal=side*0.7140740033710573
+    let pose=view ?? orbit.perspective(b.w,b.h,focal)
+    let pixels=spatial.splat.preview(model.scene,model.sh,pose,width,height,focal*scale)?
+    SplatFrame {pixels:move pixels,width,height}
+}
+
+priv fn draw_splats(mut a:App) needs {std.tasks.Tasks} fails {spatial.storage.Invalid} {
+    let ratio=if a.moving {1.0} else {a.screen.ratio}
+    let frame=try splat_frame(a.orbit,recorded_view(a),a.models[0],a.screen.view,ratio,a.moving)
+    // A near-field close-up can exhaust the tile budget even on a small
+    // scene. Retry at motion resolution before giving up on the view.
+    if !a.moving && frame is .Err(_) {
+        frame=try splat_frame(a.orbit,recorded_view(a),a.models[0],a.screen.view,ratio,true)
+    }
+    match move frame {
+        .Ok(image) => { a.splat_image=move image; a.cloud_dirty=false },
+        .Err(spatial.splat.Invalid {message}) => {
+            if !a.output.is_empty() {fail spatial.storage.Invalid {message:move message}}
+            a.splats=false
+            banner(mut a,message,true)
+            draw_cloud(mut a)
+        },
+    }
+}

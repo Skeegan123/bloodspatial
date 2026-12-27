@@ -248,3 +248,17 @@ uint64_t bst_save(uint8_t *out, size_t n) {
         return data.length;
     }
 }
+
+uint64_t bst_choose_splats(uint8_t *out, size_t n) {
+    @autoreleasepool {
+        if (!window) return 0;
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.title = @"Open BloodSplat model";
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+        if (data.length <= n) memcpy(out, data.bytes, data.length);
+        return data.length;
+    }
+}

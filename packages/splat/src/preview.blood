@@ -1,0 +1,88 @@
+namespace spatial.splat
+
+/// Render a perspective inspection view, in the same world coordinates as
+/// the solved poses. The pose maps world to camera with +x right, +y down,
+/// +z forward. The principal point is the image center in edge coordinates.
+/// Output pixels are 0xffBBGGRR, suitable for a little-endian RGBA surface.
+pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, width: u64, height: u64, focal: f64)
+    -> Vec<u32> needs { std.tasks.Tasks } fails { Invalid } {
+    // The sensor extrinsic carries the view transform so Sensor.valid
+    // checks the full orientation before any projection.
+    let sensor = spatial.camera.Sensor { width,height,sensor_from_rig:pose,lens:.Mei {
+        calibration:spatial.camera.Mei { fx:focal,fy:focal,cx:width.to_f64()/2.0,cy:height.to_f64()/2.0,
+            xi:0.0,max_angle:1.5707963,d:[0.0;13] }
+    } }
+    let world = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let tiles = project_harmonics(scene,world,sensor,width,height,scene.len,sh,sh.bands)?
+    let pixels = Vec.filled(width*height,0u32)
+    std.tasks.par_for_chunks_mut(mut pixels,TILE*width) { row, mut dst =>
+        draw_band(tiles,row,mut dst)
+    }
+    for pixel in pixels {
+        if pixel == 0 { fail Invalid { message:"Nonfinite rendered color" } }
+    }
+    move pixels
+}
+
+// A preview has no target, loss, optimizer or residual statistics. Keep
+// just one 8×8 tile of unrounded accumulators per worker, visit each
+// ellipse once per tile, then write directly to the RGBA output.
+priv fn draw_band(t: Tiles,row: u64,mut out: [u32]) {
+    let nx = (t.width+TILE-1)/TILE
+    let top = row*TILE
+    let ny = out.len/t.width
+    for col in 0..nx {
+        let id = row*nx+col
+        let left = col*TILE
+        let w = std.num.min(TILE,t.width-left)
+        let transparent = ny*w
+        let trans: [f64;64] = [1.0;64]
+        let red: [f64;64] = [0.0;64]
+        let green: [f64;64] = [0.0;64]
+        let blue: [f64;64] = [0.0;64]
+        for j in t.offsets[id].to_u64()..t.offsets[id+1].to_u64() {
+            if transparent == 0 { break }
+            let k = STRIDE*t.indices[j].to_u64()
+            let v = t.screen[k..k+STRIDE]
+            let x = left.to_f64()+0.5-v[0].to_f64()
+            let y = top.to_f64()+0.5-v[1].to_f64()
+            let a = v[2].to_f64()
+            let b = v[3].to_f64()
+            let c = v[4].to_f64()
+            let opacity = v[5].to_f64()
+            for dy in 0..ny {
+                let ry = y+dy.to_f64()
+                let by = b*ry
+                let cy = c*ry
+                for dx in 0..w {
+                    let rx = x+dx.to_f64()
+                    let distance = (a*rx+by)*rx+(b*rx+cy)*ry
+                    if distance > 9.0 { continue }
+                    let p = dy*TILE+dx
+                    let old = trans[p]
+                    if old < 0.0001 { continue }
+                    let alpha = opacity*(-0.5*distance).exp()
+                    let mass = old*alpha
+                    red[p] += mass*v[6].to_f64()
+                    green[p] += mass*v[7].to_f64()
+                    blue[p] += mass*v[8].to_f64()
+                    trans[p] = old*(1.0-alpha)
+                    if trans[p] < 0.0001 { transparent -= 1 }
+                }
+            }
+        }
+        for y in 0..ny {
+            for x in 0..w {
+                let j = y*TILE+x
+                let rgb = [red[j],green[j],blue[j]]
+                let value = 0xff000000u32
+                for c in 0..3u64 {
+                    let v = rgb[c].to_f32().to_f64()
+                    if !v.is_finite() { value = 0; break }
+                    value |= (255.0*std.num.clamp(v,0.0,1.0)).round().to_u32() << (8*c).to_u32()
+                }
+                out[y*t.width+left+x] = value
+            }
+        }
+    }
+}

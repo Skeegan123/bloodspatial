@@ -50,6 +50,9 @@ before treating a measurement as metric.
 | Share an offline view | [bpack](apps/pack/README.md) embeds the [WebAssembly viewer](apps/viewer/README.md) and photographs in HTML. Masks affect feature detection. The original images can still be visible. |
 | Train a Gaussian scene | [bsplat](apps/splat/src) reads a solved rig project and prepared photographs. [Splat](packages/splat/src) implements the CPU reference. [Metal](apps/splat/native) and an optional [Vulkan plugin](apps/splat/native/vulkan) accelerate training and replay. The resulting Gaussian PLY differs from an SfM point cloud. |
 
+[BloodSplat and Studio share a checked binary PLY reader](packages/splatfile/src).
+Studio renders it in the solved coordinate frame using the CPU renderer.
+
 A still-photo run alone cannot serve as a solved rig project for the trainer.
 A referenced project may still depend on external images. Localize and
 verify a copy before moving it. Keep the source video for later extraction.

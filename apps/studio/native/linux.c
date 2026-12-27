@@ -318,15 +318,17 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
     if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h);
 }
 
-uint64_t bst_save(uint8_t *out, size_t n) {
+static uint64_t choose(uint8_t *out, size_t n, gboolean save) {
     if (!window) return 0;
-    GtkWidget *dialog=gtk_file_chooser_dialog_new("Save landmarks",
-        GTK_WINDOW(window),GTK_FILE_CHOOSER_ACTION_SAVE,
-        "_Cancel",GTK_RESPONSE_CANCEL,"_Save",GTK_RESPONSE_ACCEPT,NULL);
+    GtkWidget *dialog=gtk_file_chooser_dialog_new(save?"Save landmarks":"Open BloodSplat model",
+        GTK_WINDOW(window),save?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel",GTK_RESPONSE_CANCEL,save?"_Save":"_Open",GTK_RESPONSE_ACCEPT,NULL);
     GtkFileChooser *picker=GTK_FILE_CHOOSER(dialog);
     gtk_file_chooser_set_local_only(picker,TRUE);
-    gtk_file_chooser_set_current_name(picker,"landmarks.ply");
-    gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
+    if (save) {
+        gtk_file_chooser_set_current_name(picker,"landmarks.ply");
+        gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
+    }
     uint64_t size=0;
     if (gtk_dialog_run(GTK_DIALOG(dialog))==GTK_RESPONSE_ACCEPT) {
         char *path=gtk_file_chooser_get_filename(picker);
@@ -339,3 +341,6 @@ uint64_t bst_save(uint8_t *out, size_t n) {
     gtk_widget_destroy(dialog);
     return size;
 }
+
+uint64_t bst_save(uint8_t *out, size_t n) { return choose(out,n,TRUE); }
+uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out,n,FALSE); }
