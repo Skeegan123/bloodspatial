@@ -23,7 +23,7 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     app, binary, cpp, kernels = (
-        ("splat", "bsplat", "trainer.cpp", ("project", "scan", "scatter", "order", "tiles", "optimize", "edit"))
+        ("splat", "bsplat", "trainer.cpp", ("project", "scan", "scatter", "order", "tiles", "optimize", "edit", "reduce"))
         if args.splat else ("cli", "bsfm", "matcher.cpp", ("search", "finish")))
     source = ROOT / "apps" / app / "native" / "vulkan"
     windows = sys.platform == "win32"

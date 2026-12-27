@@ -28,7 +28,7 @@ enum Binding {
 // use that same slot for SH moments. Keeping two sets preserves the
 // original 15-storage-buffer limit and camera arithmetic.
 constexpr uint32_t BindingCount=Bounds+1;
-enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, LateTiles, KernelCount };
+enum Kernel { Project, Scan, Scatter, Order, Tiles, Optimize, Edit, LateTiles, Reduce, ReducedOptimize, KernelCount };
 
 struct Buffer {
     VkBuffer handle{};
@@ -159,9 +159,11 @@ class Compute {
         pipe.stage.module=module;
         pipe.stage.pName="main";
         // Keep the extra ray moments out of the ordinary tile kernel.
-        const VkSpecializationMapEntry entry{0,0,sizeof(phase)};
-        const VkSpecializationInfo mode{1,&entry,sizeof(phase),&phase};
-        if (index==Tiles || index==LateTiles || index==Project || index==Optimize || index==Edit)
+        const VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4}};
+        const uint32_t values[]={phase,1};
+        const uint32_t count=index==ReducedOptimize ? 2 : 1;
+        const VkSpecializationInfo mode{count,keys,count*sizeof(uint32_t),values};
+        if (index==Tiles || index==LateTiles || index==Project || index==Optimize || index==ReducedOptimize || index==Edit)
             pipe.stage.pSpecializationInfo=&mode;
         pipe.layout=pipelineLayout;
         VkResult result=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&pipe,nullptr,&pipelines[index]);
@@ -185,7 +187,7 @@ public:
             vkDeviceWaitIdle(device);
             if (queries) {
                 std::fprintf(stderr,"Vulkan peak buffer bytes: %llu\n",(unsigned long long)peakBytes);
-                const char *names[]={"project","scan","scatter","order","tiles","optimize","edit","late_tiles"};
+                const char *names[]={"project","scan","scatter","order","tiles","optimize","edit","late_tiles","reduce","reduced_optimize"};
                 static_assert(sizeof(names)/sizeof(*names)==KernelCount);
                 for (unsigned i=0;i<KernelCount;i++) if (samples[i])
                     std::fprintf(stderr,"Vulkan %s: %.3f ms/dispatch (%u samples)\n",
@@ -247,6 +249,8 @@ public:
         if (clearance) pipeline(LateTiles,tilesCode,color | 2u);
         pipeline(Optimize,optimizeCode,degree);
         pipeline(Edit,editCode,degree);
+        pipeline(Reduce,reduceCode);
+        pipeline(ReducedOptimize,optimizeCode,degree);
         const char *profile=std::getenv("BSPLAT_VULKAN_PROFILE");
         if (profile && !std::strcmp(profile,"1") && timestampBits) {
             VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -272,6 +276,7 @@ public:
         release(b);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (index==Counts) bi.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         bi.size=b.bytes=bytes;
         VK_CHECK(vkCreateBuffer(device,&bi,nullptr,&b.handle));
         VkMemoryRequirements req{};
@@ -312,13 +317,15 @@ public:
 
     uint8_t *host() { return static_cast<uint8_t *>(buffers[Transfers].mapping); }
 
-    void barrier() {
+    void barrier(bool indirect=false) {
         VkMemoryBarrier memoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         memoryBarrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         memoryBarrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
                                     VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         const auto stages=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT;
-        vkCmdPipelineBarrier(cmd,stages,stages,0,1,&memoryBarrier,0,nullptr,0,nullptr);
+        if (indirect) memoryBarrier.dstAccessMask|=VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        const auto dst=indirect ? stages|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : stages;
+        vkCmdPipelineBarrier(cmd,stages,dst,0,1,&memoryBarrier,0,nullptr,0,nullptr);
     }
 
     void begin() {
@@ -345,15 +352,19 @@ public:
     void dispatch(Kernel k, uint32_t groups, uint32_t rows=1) {
         if (groups>props.limits.maxComputeWorkGroupCount[0] || rows>props.limits.maxComputeWorkGroupCount[1])
             throw std::runtime_error("Vulkan dispatch exceeds device limits");
-        barrier();
-        VkDescriptorSet set=sets[k==Optimize || k==Edit ? 1 : 0];
+        const bool indirect=k==Reduce || k==ReducedOptimize || k==Optimize;
+        barrier(indirect);
+        VkDescriptorSet set=sets[k==Optimize || k==ReducedOptimize || k==Edit ? 1 : 0];
         if (bound!=set) {
             vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,&set,0,nullptr);
             bound=set;
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[k]);
         if (queries) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount);
-        vkCmdDispatch(cmd,groups,rows,1);
+        if (indirect) {
+            const uint32_t slot=k==Reduce ? 0 : k==ReducedOptimize ? 1 : 2;
+            vkCmdDispatchIndirect(cmd,buffers[Counts].handle,16+slot*sizeof(VkDispatchIndirectCommand));
+        } else vkCmdDispatch(cmd,groups,rows,1);
         if (queries) {
             vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount+1);
             dispatches[dispatchCount++]=k;
