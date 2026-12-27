@@ -1,13 +1,26 @@
 namespace bsplat
 
+@derive(Copy)
+priv struct SuggestionScene {
+    blank_auxiliary: bool = false, shared_offset: Option<f64> = .None, dim_patch: bool = false
+}
+
 // Pinhole cameras move along X in source units. The second visit walks
 // the other way and solves in the frame (7-2y, 2x-4, 9+2z).
-priv fn suggestion_visit(reference: bool,blank_auxiliary: bool = false) needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks }
+priv fn suggestion_visit(reference: bool, scene: SuggestionScene = SuggestionScene {})
+    needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks }
     fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
     let tag = if reference { "b" } else { "a" }
     let cameras: Vec<f64> = if reference { [-0.25,-0.5,-0.75] } else { [0.0,0.25,0.5] }
-    let background = if reference { 96u8 } else { 64u8 }
-    let images = [Vec.filled(192*120,background) for _ in 0..3u64]
+    // Shared stills have different names and visit order. The first shared
+    // exposure has no usable marks and its center is independent of the fit.
+    let shared = scene.shared_offset.is_some()
+    if shared {
+        cameras = [-0.25,0.0,0.25,0.375]
+        if reference { cameras.reverse() }
+    }
+    let background = if reference && !shared { 96u8 } else { 64u8 }
+    let images = [Vec.filled(192*120,background) for _ in cameras]
     let points = Vec.new<spatial.storage.Landmark>()
     for i in 0..108u64 {
         let k = if reference { 107-i } else { i }
@@ -19,15 +32,17 @@ priv fn suggestion_visit(reference: bool,blank_auxiliary: bool = false) needs { 
         let y = if mark { (40.0*(k/4).to_f64()-20.0)*z/120.0 } else { 1.8 }
         let xyz: Vec<f64> = if reference { [7.0-2.0*y,2.0*x-4.0,9.0+2.0*z] } else { [x,y,z] }
         let obs = Vec.new<spatial.storage.Observation>()
-        for j in 0..3u64 {
+        for j in 0..cameras.len() {
+            if shared && mark && cameras[j] == -0.25 { continue }
             let px = 96.5+120.0*(x-cameras[j])/z
             let py = 60.5+120.0*y/z
-            if mark && !(blank_auxiliary && k == 2 && j == 2) {
+            if mark && !(scene.blank_auxiliary && k == 2 && j == 2) {
+                let dim = scene.dim_patch && k == 2 && cameras[j] == 0.0
                 let rng = std.rand.seeded(k)
                 for v in 0..28u64 {
                     for u in 0..28u64 {
                         let at = (py.to_u64()+v-14)*192+px.to_u64()+u-14
-                        images[j][at] = rng.below(256).to_u8()
+                        images[j][at] = if dim { background+rng.below(4).to_u8() } else { rng.below(256).to_u8() }
                     }
                 }
             }
@@ -41,10 +56,11 @@ priv fn suggestion_visit(reference: bool,blank_auxiliary: bool = false) needs { 
     std.sys.Fs.make_dir_all(root)?
     let blank = spatial.storage.mask_png(192,120,Vec.filled(192*120,background))
     let views = Vec.new<str>()
-    for i in 0..3u64 {
+    for i in 0..cameras.len() {
         let x = cameras[i]
+        let offset = if x == -0.25 { scene.shared_offset ?? 0.0 } else { 0.0 }
         let r = if reference { "[0,1,0,-1,0,0,0,0,1]" } else { "[1,0,0,0,1,0,0,0,1]" }
-        let t = if reference { "[${4.0-2.0*x},7,-9]" } else { "[${-x},0,0]" }
+        let t = if reference { "[${4.0-2.0*x+offset},7,-9]" } else { "[${-x},0,0]" }
         std.sys.Fs.write("$root/$tag-$i-0.png",blank.clone().into_vec())?
         std.sys.Fs.write("$root/$tag-$i-1.png",spatial.storage.mask_png(192,120,images[i]).into_vec())?
         views.push("""
@@ -66,6 +82,105 @@ priv fn suggestion_visit(reference: bool,blank_auxiliary: bool = false) needs { 
     // Leave a pending edit so both visits must use the pinned solution.
     let edit = spatial.storage.LensEdit { lens:1,brush:.Exclude { x:0,y:0,width:2,height:2 } }
     let _ = spatial.storage.save_masks("/$tag",0,1,[move edit])?
+}
+
+test "splat coverage caps each lens cell and ranks by the weaker visit with enough strict tracks" {
+    let rig = example_rig(false)?
+    rig.sensors.push(rig.sensors[0].clone())
+    let candidates = [SharedCamera { source:i+1,reference:4-i } for i in 0..3u64]
+    let a = [EntranceCoverage { cells:Vec.filled(32,0u8) } for _ in candidates]
+    let b = [EntranceCoverage { cells:Vec.filled(32,0u8) } for _ in candidates]
+    for i in 0..3u64 {
+        let n = if i == 1 { 16u64 } else { 40u64 }
+        for j in 0..n {
+            let o = spatial.storage.Observation { i,sensor:j%2,x:(320*(j%2)+j).to_f64()+0.5,
+                y:60.5,u:0.0,v:0.0,error_deg:0.0 }
+            cover_entrance(mut a[i],rig,o,true)
+            if i == 0 { o.sensor = 0; o.x = j.to_f64()+0.5 }
+            cover_entrance(mut b[i],rig,o,i != 2 || j < 7)
+        }
+    }
+    assert a[0].distributed == 24 && b[0].distributed == 12
+    assert a[1].distributed == 16 && b[1].distributed == 16
+    let .Some(pair) = covered_entrance(candidates,a,b) else { assert false; return }
+    assert pair.source == 2 && pair.reference == 3
+    assert covered_entrance(candidates[2..],a[2..],b[2..]).is_none()
+}
+
+test "splat keeps a supported first shared pair byte for byte" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        suggestion_visit(false)?
+        let o = cli.parse<SuggestTiesOptions>(["/a","/auto.json","--reference","/a",
+            "--revision","0","--reference-revision","0","--max-error","0.03"])?
+        let report = suggest_ties(o)?
+        assert report.shared_cameras == 3 && report.frame == "a-0" && report.reference_frame == "a-0"
+        o.frame = .Some("a-0")
+        o.reference_frame = .Some("a-0")
+        o.output = "/explicit.json"
+        let _ = suggest_ties(o)?
+        assert std.sys.Fs.read(report.output)? == std.sys.Fs.read(o.output)?
+    }
+}
+
+test "splat retries a sparse shared entrance once and still checks the skipped camera" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        let scene = SuggestionScene { shared_offset:.Some(0.02) }
+        suggestion_visit(false,scene)?
+        suggestion_visit(true,scene)?
+        let o = cli.parse<SuggestTiesOptions>(["/a","/explicit.json","--reference","/b",
+            "--revision","0","--reference-revision","0","--max-error","0.03",
+            "--frame","a-0","--reference-frame","b-3"])?
+        let refused: Option<TieSuggestions> = try suggest_ties(o)
+        assert refused.is_none() && !std.sys.Fs.exists(o.output)?
+        o.frame = .Some("a-1")
+        o.reference_frame = .Some("b-2")
+        let explicit = suggest_ties(o)?
+        let expected = std.sys.Fs.read(o.output)?
+        assert explicit.controls == 6 && explicit.checks == 2
+        o.frame = .None
+        o.reference_frame = .None
+        o.output = "/auto.json"
+        let report = suggest_ties(o)?
+        assert report.frame == explicit.frame && report.reference_frame == explicit.reference_frame
+        assert report.shared_cameras == 4 && ((report.max_camera_error ?? 0.0)-0.02).abs() < 1e-9
+        assert std.sys.Fs.read(o.output)? == expected
+
+        o.max_error = 0.01
+        o.output = "/drift.json"
+        let _ = suggest_ties(o) catch {
+            spatial.storage.Invalid { message } => {
+                assert message.contains("Shared camera a-0") && !std.sys.Fs.exists(o.output)?
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "splat stops after one weak fallback even when another shared pair would work" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        // The dim patch passes auxiliary visibility but lacks the contrast
+        // required for a descriptor on the first ranked alternative.
+        let scene = SuggestionScene { shared_offset:.Some(0.0),dim_patch:true }
+        suggestion_visit(false,scene)?
+        suggestion_visit(true,scene)?
+        let o = cli.parse<SuggestTiesOptions>(["/a","/explicit.json","--reference","/b",
+            "--revision","0","--reference-revision","0","--max-error","0.03",
+            "--frame","a-2","--reference-frame","b-1"])?
+        assert suggest_ties(o)?.controls == 6
+        o.frame = .None
+        o.reference_frame = .None
+        o.output = "/auto.json"
+        let _ = suggest_ties(o) catch {
+            spatial.storage.Invalid { message } => {
+                assert message.contains("Only 7 matched landmarks") && !std.sys.Fs.exists(o.output)?
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
 }
 
 test "splat suggests pinned entrance ties from different visits and the viewer recovers their similarity" {
@@ -115,7 +230,7 @@ test "splat suggests pinned entrance ties from different visits and the viewer r
 test "splat ignores a candidate with a blank auxiliary observation before it can vote" {
     provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
         suggestion_visit(false)?
-        suggestion_visit(true,true)?
+        suggestion_visit(true,SuggestionScene { blank_auxiliary:true })?
         let o = cli.parse<SuggestTiesOptions>(["/a","/ties.json","--reference","/b",
             "--revision","0","--reference-revision","0","--max-error","0.03"])?
         let _ = suggest_ties(o) catch {

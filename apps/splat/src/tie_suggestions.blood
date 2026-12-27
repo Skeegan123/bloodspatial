@@ -3,7 +3,7 @@ namespace bsplat
 /// Suggest multi-view alignment marks from nearby exposures across visits.
 /// The caller inspects the file before the viewer exporter uses it.
 @derive(cli.Command)
-@cli.Command(name:"bsplat suggest-ties",after_help:"Uses the first shared exposure or the first registered frame of each visit. Without shared cameras the fit only checks the local overlap. To choose nearby views, supply both --frame and --reference-frame. Inspect controls and checks before using the file with bsplat export --reference PROJECT --ties FILE.")
+@cli.Command(name:"bsplat suggest-ties",after_help:"Starts at the first shared exposure. If matches lack consensus, tries one of the next seven shared exposures ranked by landmark coverage. Without shared cameras, uses the first registered frame of each visit and checks only local overlap. Supply both --frame and --reference-frame to use only that pair. Inspect controls and checks before using the file with bsplat export --reference PROJECT --ties FILE.")
 priv struct SuggestTiesOptions {
     @cli.Command(positional:true,help:"Solved source project")
     project: str
@@ -49,24 +49,34 @@ priv struct MeasuredTrack {
 
 priv struct TieIndex {
     tracks: Vec<MeasuredTrack> = [], owners: Map<TiePixel,u64> = Map.new(), total: u64 = 0
+    coverage: Vec<EntranceCoverage> = []
 }
 
 priv const TIE_INDEX_LIMIT: u64 = 262144
 
 // Limit the overlap index, never silently drop a possible second owner.
 // Weak tracks can veto a shared pixel but cannot establish a match.
-priv fn index_ties(mut s: spatial.storage.InspectionSource, rig: TieRig, slot: u64) -> TieIndex
+priv fn index_ties(mut s: spatial.storage.InspectionSource, rig: TieRig, slot: u64, candidates: [u64]) -> TieIndex
     needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
     let index = TieIndex {}
+    let ranks = Map.new<u64,u64>()
+    for i in 0..candidates.len {
+        ranks.insert(candidates[i],i)
+        index.coverage.push(EntranceCoverage { cells:Vec.filled(16*rig.sensors.len(),0u8) })
+    }
     let retained = 0u64
     while !s.done() {
         let block = s.read()?
         for row in move block {
             let ordinal = index.total
             index.total += 1
+            let score = candidates.len > 0 && row.point.obs.len() >= 3 && row.point.obs.len() <= 32
             let common = Vec.new<CommonMark>()
             for k in 0..row.point.obs.len() {
                 let o = row.point.obs[k]
+                if score {
+                    if ranks.lookup(o.i) is .Some(i) { cover_entrance(mut index.coverage[i],rig,o,row.strict) }
+                }
                 if o.i != slot { continue }
                 let image = o.i*rig.sensors.len()+o.sensor
                 let x = o.x-(o.sensor*rig.sensors[o.sensor].width).to_f64()
@@ -158,6 +168,34 @@ priv fn check_tie_votes(p: spatial.storage.Photographs, rig: TieRig, index: TieI
     }
 }
 
+priv struct EntranceEvidence {
+    x: TieIndex, y: TieIndex, matched: u64, eligible: Vec<TrackPair>, alternative: Option<SharedCamera>
+}
+
+priv fn entrance_evidence(mut a: spatial.storage.Photographs, source: TieRig, slot: u64,
+                          mut b: spatial.storage.Photographs, reference: TieRig, other: u64,
+                          candidates: [SharedCamera]) -> EntranceEvidence
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let x = index_ties(mut a.source,source,slot,[c.source for c in candidates])?
+    let y = index_ties(mut b.source,reference,other,[c.reference for c in candidates])?
+    let alternative = covered_entrance(candidates,x.coverage,y.coverage)
+    let matched = match_entrances(a,source,slot,entrance_marks(source,x),
+                                  b,reference,other,entrance_marks(reference,y))?
+    let valid = Vec.filled(matched.len(),true)
+    check_tie_votes(a,source,x,matched,false,mut valid.view_of_mut())?
+    check_tie_votes(b,reference,y,matched,true,mut valid.view_of_mut())?
+    let eligible = [matched[i] for i in 0..matched.len() if valid[i]]
+    EntranceEvidence { x:move x,y:move y,matched:matched.len(),eligible:move eligible,alternative }
+}
+
+// Only a lack of independent matches or control consensus permits a
+// second entrance. Read errors and failures on withheld data are final.
+priv fn entrance_support(eligible: [TrackPair], tolerance: f64)
+    -> (Vec<TrackPair>,Vec<TrackPair>,u64) fails { spatial.storage.Invalid } {
+    let (pool,checks) = entrance_split(eligible)?
+    (entrance_consensus(pool,tolerance)?,move checks,pool.len())
+}
+
 priv fn suggest_ties(o: SuggestTiesOptions) -> TieSuggestions
     needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
     spatial.storage.require(o.max_error.is_finite() && o.max_error > 0.0,"Expected a positive --max-error in reference units")?
@@ -174,24 +212,31 @@ priv fn suggest_ties(o: SuggestTiesOptions) -> TieSuggestions
     let reference = tie_rig(b)?
     let shared = shared_cameras(a,b,source,reference)
     let (slot,other) = select_entrances(shared,source,reference,o)?
-    let x = index_ties(mut a.source,source,slot)?
-    let y = index_ties(mut b.source,reference,other)?
-    let matched = match_entrances(a,source,slot,entrance_marks(source,x),
-                                  b,reference,other,entrance_marks(reference,y))?
-    let valid = Vec.filled(matched.len(),true)
-    check_tie_votes(a,source,x,matched,false,mut valid.view_of_mut())?
-    check_tie_votes(b,reference,y,matched,true,mut valid.view_of_mut())?
-    let eligible = [matched[i] for i in 0..matched.len() if valid[i]]
-    let (pool,checks) = entrance_split(eligible)?
-    let pairs = entrance_consensus(pool,o.max_error)?
-    let ties = entrance_ties(source,reference,x,y,pairs,checks,o.max_error)?
+    let candidates = if o.frame.is_none() && shared.len() > 1 {
+        shared[1..std.num.min(ENTRANCE_WINDOW,shared.len())]
+    } else { shared[..0] }
+    let evidence = entrance_evidence(mut a,source,slot,mut b,reference,other,candidates)?
+    let (pairs,checks,total) = entrance_support(evidence.eligible,o.max_error) catch {
+        spatial.storage.Invalid { message } => {
+            let .Some(next) = evidence.alternative else { fail spatial.storage.Invalid { message:move message } }
+            slot = next.source
+            other = next.reference
+            let _ = move evidence
+            a.source.restart()?
+            b.source.restart()?
+            evidence = entrance_evidence(mut a,source,slot,mut b,reference,other,[])?
+            entrance_support(evidence.eligible,o.max_error)?
+        },
+    }
+    let ties = entrance_ties(source,reference,evidence.x,evidence.y,pairs,checks,o.max_error)?
     let fit = fit_ties(source,reference,ties,o.max_error)?
-    let votes = transfer_votes(source,reference,x,y,fit.transform,pairs,pool.len(),o.max_error)?
+    let votes = transfer_votes(source,reference,evidence.x,evidence.y,fit.transform,pairs,total,o.max_error)?
     let max_camera_error = check_shared_cameras(source,reference,shared,fit.transform,o.max_error)?
     let report = TieSuggestions { output:dest.clone(),frame:source.frames.keys_view()[slot].clone(),
         reference_frame:reference.frames.keys_view()[other].clone(),
-        source_images:a.samples.len(),reference_images:b.samples.len(),source_tracks:x.total,reference_tracks:y.total,
-        matched_tracks:matched.len(),visible_tracks:eligible.len(),inliers:votes,
+        source_images:a.samples.len(),reference_images:b.samples.len(),
+        source_tracks:evidence.x.total,reference_tracks:evidence.y.total,
+        matched_tracks:evidence.matched,visible_tracks:evidence.eligible.len(),inliers:votes,
         controls:fit.controls,checks:ties.len()-fit.controls,rms:fit.rms,check_rms:fit.check_rms,
         shared_cameras:shared.len(),max_camera_error }
     let file = std.json.encode(TieFile { version:1,source_revision_sha256:a.record_hash.clone(),
