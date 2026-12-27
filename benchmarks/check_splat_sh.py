@@ -155,7 +155,8 @@ def reject(args, project, root, options):
     render = [args.bsplat, 'render', project, dest, *options]
     train = [args.bsplat, 'train', project, dest, *options]
     for backend in ('vulkan', 'metal'):
-        run(*train, '--backend', backend, '--sh-degree', '1', reject='Use --backend cpu')
+        # Reject unsupported devices before checking input and cache budgets.
+        run(*train, '--backend', backend, '--sh-degree', '1', '--memory-mib', '1', reject='Use --backend cpu')
         run(*render, '--model', source, '--backend', backend, reject='Use --backend cpu')
     run(*render, '--model', source, '--sh-degree', '0', reject='training only')
     run(*train, '--sh-degree', '4', reject='--sh-degree')
