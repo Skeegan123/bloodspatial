@@ -147,6 +147,58 @@ test "import reports errors in rig order and binds only fully checked masks to l
     }
 }
 
+priv fn inspection_problem(cap: SavedCapture, masks: Map<str,str>, threads: u64, check: Check = .Images) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    inspect_capture("/scene",cap,masks,check,cap.images,threads) catch {
+        Invalid { message } => return move message,
+        std.sys.IoError { kind:.NotFound,path } => return "missing $path",
+        _ => ?,
+    }
+    ""
+}
+
+test "capture checks report the first lens or mask failure even when later reads fail" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        std.sys.Fs.make_dir_all("/scene/masks")?
+        for name in ["a","b","c","d","e","f"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":32,"height":32,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+            {"name":"one","images":["a","b"]},{"name":"two","images":["c","d"]},
+            {"name":"three","images":["e","f"]}]}
+            """)?
+        let src = CaptureInput { rig:"/rig.json",images:"/images",video:"",old:"",previous:"" }
+        let cap = std.json.decode<SavedCapture>(import_capture("/scene",src)?.capture)?
+        let masks = Map.new<str,str>()
+        let mask = keyed_mask(255)
+        let key = digest(mask)
+        for sample in cap.lenses[0] { masks.insert(sample.id.clone(),key.clone()) }
+        std.sys.Fs.remove("/images/b")?
+        std.sys.write_text("/images/c","")?
+        std.sys.write_text("/images/f","longer")?
+        for threads in [1u64,2u64] {
+            std.sys.write_text("/images/a","z")?
+            std.sys.write_text("/scene/masks/$key.png","bad")?
+            assert inspection_problem(cap,masks,threads)? == "Source image changed: a"
+            std.sys.write_text("/images/a","a")?
+            assert inspection_problem(cap,masks,threads)? == "Damaged project object: $key"
+            assert inspection_problem(cap,masks,threads,.Offline)? == "Damaged project object: $key"
+            std.sys.Fs.write_atomic("/scene/masks/$key.png",mask)?
+            assert inspection_problem(cap,masks,threads,.Offline)? == ""
+            assert inspection_problem(cap,masks,threads)? == "missing /images/b"
+        }
+        std.sys.write_text("/images/b","b")?
+        assert inspection_problem(cap,masks,2)? == "Expected a regular image up to 256 MiB"
+        std.sys.write_text("/images/c","c")?
+        assert inspection_problem(cap,masks,2,.Full)? == "Source image changed: f"
+        std.sys.Fs.remove("/images/f")?
+        let _ = cap.hashes.remove("f")
+        assert inspection_problem(cap,masks,2)? == "Missing source image hash"
+        cap.hashes.insert("f","invalid")
+        assert inspection_problem(cap,masks,2)? == "Invalid source image hash"
+    }
+}
+
 test "insertion rechecks later groups and preserves inherited mask keys" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/images/masks")?
