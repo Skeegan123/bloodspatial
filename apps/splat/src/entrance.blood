@@ -1,0 +1,113 @@
+namespace bsplat
+
+// One observation in a named entrance view and a position reconstructed
+// from that landmark's measurements within this visit. Image coordinates
+// are local to the individual lens, with half-integer pixel centers.
+@derive(Copy)
+priv struct EntranceMark {
+    track: u64, sensor: u64, pixel: spatial.geometry.Pixel, xyz: spatial.geometry.V3
+}
+
+priv fn entrance_frame(rig: TieRig, name: str) -> u64 fails { spatial.storage.Invalid } {
+    let .Some(slot) = rig.frames.lookup(name) else {
+        fail spatial.storage.Invalid { message:"Unknown entrance frame $name" }
+    }
+    spatial.storage.require(rig.poses[slot].is_some(),"Entrance frame $name has no saved pose")?
+    slot
+}
+
+priv fn first_entrance(rig: TieRig) -> u64 fails { spatial.storage.Invalid } {
+    for i in 0..rig.poses.len() {
+        if rig.poses[i].is_some() { return i }
+    }
+    fail spatial.storage.Invalid { message:"No registered entrance frame" }
+}
+
+// A named exposure only identifies a neighbourhood. Establish the 3D
+// position independently from the full set of measured rays in each visit.
+priv fn entrance_marks(rig: TieRig, index: TieIndex) -> Vec<EntranceMark> {
+    let marks = Vec.new<EntranceMark>()
+    for i in 0..index.tracks.len() {
+        let t = index.tracks[i]
+        let .Some(xyz) = measured_position(rig,t) else { continue }
+        for m in t.common {
+            if index.owners.lookup(m.cell) != .Some(i) { continue }
+            let o = t.obs[m.observation]
+            let x = o.x-(o.sensor*rig.sensors[o.sensor].width).to_f64()
+            marks.push(EntranceMark { track:i,sensor:o.sensor,pixel:spatial.geometry.Pixel { x,y:o.y },xyz })
+        }
+    }
+    move marks
+}
+
+// Freeze checks before proposing any transform. The first two distinctive,
+// separated measurements are withheld regardless of their eventual errors.
+priv fn entrance_split(pairs: [TrackPair]) -> (Vec<TrackPair>,Vec<TrackPair>) fails { spatial.storage.Invalid } {
+    spatial.storage.require(pairs.len >= 8,"Only ${pairs.len} matched landmarks. Choose two exposures with more overlap")?
+    let span = 0.0f64
+    for p in pairs { span = span.max(p.x.sub(pairs[0].x).norm()) }
+    let controls = Vec.new<TrackPair>()
+    let checks = Vec.new<TrackPair>()
+    for i in 0..pairs.len {
+        let p = pairs[i]
+        if i == 0 || (checks.len() == 1 && p.x.sub(pairs[0].x).norm() > 0.15*span) { checks.push(p) }
+        else { controls.push(p) }
+    }
+    spatial.storage.require(checks.len() == 2,"Entrance landmarks do not span distinct check points")?
+    (move controls,move checks)
+}
+
+// Space the controls independently of both withheld measurements.
+// After fitting, fit_ties checks spacing against the withheld points
+// and rejects failures without changing the selected controls.
+priv fn separated(p: TrackPair, chosen: [TrackPair], scale: f64, tolerance: f64) -> bool {
+    for q in chosen {
+        if !(p.x.sub(q.x).norm()*scale > tolerance && p.y.sub(q.y).norm() > tolerance) { return false }
+    }
+    true
+}
+
+// A short, distributed set is easier to verify in person than hundreds
+// of neighboring tracks. Keep first the two most distant directions, then
+// the widest triangle and tetrahedron, then fill by farthest sampling.
+priv fn entrance_ties(source: TieRig, reference: TieRig, x: TieIndex, y: TieIndex, controls: [TrackPair],
+                      checks: [TrackPair], tolerance: f64) -> Vec<Tie> fails { spatial.storage.Invalid } {
+    let points = [p.x for p in controls]
+    let targets = [p.y for p in controls]
+    let .Some(fit) = spatial.geometry.fit_centers(points,targets) else {
+        fail spatial.storage.Invalid { message:"Degenerate entrance controls" }
+    }
+    let first = widest_tie(points,[points[0]])?
+    let chosen = Vec.new<spatial.geometry.V3>()
+    let chosen_targets = Vec.new<spatial.geometry.V3>()
+    let used = Vec.new<TrackPair>()
+    for k in 0..std.num.min(12u64,controls.len) {
+        let j = if k == 0 { first } else if k < 4 { widest_tie(points,chosen)? }
+                else {
+                    let next: Option<u64> = try widest_tie(points,chosen)
+                    let .Some(candidate) = next else { break }
+                    candidate
+                }
+        let p = controls[j]
+        if k > 0 && (!wide_enough(tie_spacing(p.y,chosen_targets),chosen_targets) ||
+                      !separated(p,used,fit.scale,tolerance)) { break }
+        chosen.push(p.x)
+        chosen_targets.push(p.y)
+        used.push(p)
+    }
+    spatial.storage.require(used.len() >= 4,"Insufficient spread in entrance controls")?
+    let ties = Vec.new<Tie>()
+    let count = used.len()
+    for p in checks { used.push(p) }
+    let bytes = 0u64
+    for p in used {
+        let a = x.tracks[p.source]
+        let b = y.tracks[p.reference]
+        for o in a.obs { bytes += source.frames.keys_view()[o.i].len() }
+        for o in b.obs { bytes += reference.frames.keys_view()[o.i].len() }
+        spatial.storage.require(bytes <= 1048576,"Frame names exceed the 1 MiB tie file limit")?
+        ties.push(Tie { name:"source-${a.ordinal}-reference-${b.ordinal}",check:ties.len() >= count,
+                        source:tie_marks(source,a),reference:tie_marks(reference,b) })
+    }
+    move ties
+}

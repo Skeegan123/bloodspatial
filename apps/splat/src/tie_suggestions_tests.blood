@@ -1,0 +1,195 @@
+namespace bsplat
+
+// Pinhole cameras move along X in source units. The second visit walks
+// the other way and solves in the frame (7-2y, 2x-4, 9+2z).
+priv fn suggestion_visit(reference: bool,blank_auxiliary: bool = false) needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let tag = if reference { "b" } else { "a" }
+    let cameras: Vec<f64> = if reference { [-0.25,-0.5,-0.75] } else { [0.0,0.25,0.5] }
+    let background = if reference { 96u8 } else { 64u8 }
+    let images = [Vec.filled(192*120,background) for _ in 0..3u64]
+    let points = Vec.new<spatial.storage.Landmark>()
+    for i in 0..108u64 {
+        let k = if reference { 107-i } else { i }
+        // Eight distinct textures in two rows at alternating depths.
+        // Lower-quality tracks on the floor supply level but cannot vote.
+        let mark = k < 8
+        let z = if mark { 5.0+((k+k/4)%2).to_f64() } else { 4.5+0.3*((k-8)/10).to_f64() }
+        let x = if mark { (36.0*(k%4).to_f64()-54.0)*z/120.0 } else { 0.3*(k%10).to_f64()-1.35 }
+        let y = if mark { (40.0*(k/4).to_f64()-20.0)*z/120.0 } else { 1.8 }
+        let xyz: Vec<f64> = if reference { [7.0-2.0*y,2.0*x-4.0,9.0+2.0*z] } else { [x,y,z] }
+        let obs = Vec.new<spatial.storage.Observation>()
+        for j in 0..3u64 {
+            let px = 96.5+120.0*(x-cameras[j])/z
+            let py = 60.5+120.0*y/z
+            if mark && !(blank_auxiliary && k == 2 && j == 2) {
+                let rng = std.rand.seeded(k)
+                for v in 0..28u64 {
+                    for u in 0..28u64 {
+                        let at = (py.to_u64()+v-14)*192+px.to_u64()+u-14
+                        images[j][at] = rng.below(256).to_u8()
+                    }
+                }
+            }
+            // The archive packs both lenses. Offset the fitted u from the measured x.
+            obs.push(spatial.storage.Observation { i:j,sensor:1,feature:i,x:192.0+px,y:py,
+                u:192.125+px,v:py,error_deg:if mark { 0.06 } else { 0.2 } })
+        }
+        points.push(spatial.storage.Landmark { xyz:move xyz,rgb:[128,128,128],obs:move obs })
+    }
+    let root = "/$tag-input"
+    std.sys.Fs.make_dir_all(root)?
+    let blank = spatial.storage.mask_png(192,120,Vec.filled(192*120,background))
+    let views = Vec.new<str>()
+    for i in 0..3u64 {
+        let x = cameras[i]
+        let r = if reference { "[0,1,0,-1,0,0,0,0,1]" } else { "[1,0,0,0,1,0,0,0,1]" }
+        let t = if reference { "[${4.0-2.0*x},7,-9]" } else { "[${-x},0,0]" }
+        std.sys.Fs.write("$root/$tag-$i-0.png",blank.clone().into_vec())?
+        std.sys.Fs.write("$root/$tag-$i-1.png",spatial.storage.mask_png(192,120,images[i]).into_vec())?
+        views.push("""
+            {"name":"$tag-$i","images":["$tag-$i-0.png","$tag-$i-1.png"],"registered":true,"r":$r,"t":$t}
+            """)
+    }
+    let rows = std.text.join(views,",")
+    let lens = std.json.encode(Calibration { model:"mei",fx:120.0,fy:120.0,cx:96.5,cy:60.5,xi:0.0,
+        max_angle_deg:70.0,d:Vec.filled(13,0.0) })
+    std.sys.write_text("$root/rig.json","""
+        {"width":192,"height":120,"sensors":[$lens,$lens],"frames":[$rows]}
+        """)?
+    std.sys.write_text("$root/run.json","""
+        {"schema":2,"model":"rig","layout":"separate","width":384,"height":120,
+         "sensors":[$lens,$lens],"views":[$rows],"points":${std.json.encode(points)}}
+        """)?
+    let input = spatial.storage.Prepared { rig:"$root/rig.json",images:root.clone() }
+    let _ = spatial.storage.initialize("/$tag",input,root,0)?
+    // Leave a pending edit so both visits must use the pinned solution.
+    let edit = spatial.storage.LensEdit { lens:1,brush:.Exclude { x:0,y:0,width:2,height:2 } }
+    let _ = spatial.storage.save_masks("/$tag",0,1,[move edit])?
+}
+
+test "splat suggests pinned entrance ties from different visits and the viewer recovers their similarity" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        suggestion_visit(false)?
+        suggestion_visit(true)?
+        let o = cli.parse<SuggestTiesOptions>(["/a","/ties.json","--reference","/b",
+            "--revision","0","--reference-revision","0","--max-error","0.03"])?
+        let report = suggest_ties(o)?
+        assert report.frame == "a-0" && report.reference_frame == "b-0"
+        assert report.source_images == 6 && report.reference_images == 6
+        assert report.source_tracks == 108 && report.reference_tracks == 108
+        assert report.shared_cameras == 0 && report.max_camera_error.is_none()
+        assert report.matched_tracks == 8 && report.inliers == 6 && report.controls == 6 && report.checks == 2
+        let file = std.json.decode_bytes<TieFile>(std.sys.Fs.read(o.output)?)?
+        let source = spatial.storage.photographs("/a",.Some(0))?
+        let target = spatial.storage.photographs("/b",.Some(0))?
+        for a in source.samples { for b in target.samples { assert a.hash != b.hash } }
+        assert file.source_revision_sha256 == source.record_hash && file.reference_revision == 0
+        assert file.reference_revision_sha256 == target.record_hash && file.max_error == 0.03
+        assert file.ties.len() == 8
+        for tie in file.ties {
+            assert tie.source.len() == 3 && tie.reference.len() == 3
+            let a = tie.source[0]
+            let b = tie.reference[0]
+            assert a.sensor == 1 && b.sensor == 1 && a.frame == "a-0" && b.frame == "b-0"
+            assert a.x < 192.0 && a.x == a.x.floor()+0.5 && (b.x-a.x == 5.0 || b.x-a.x == 6.0)
+        }
+        let placement = align_viewer(source,"/b",o.output,"/viewer")?
+        let .Some(result) = placement.alignment else { assert false; return }
+        assert result.controls == 6 && result.checks == 2 && result.rms < 1e-9 && result.check_rms < 1e-9
+        let expected = [0.0f64,-2.0,0.0,7.0,2.0,0.0,0.0,-4.0,0.0,0.0,2.0,9.0]
+        for i in 0..12u64 { assert (result.reference_from_world[i]-expected[i]).abs() < 1e-9 }
+
+        std.sys.write_text(o.output,"reviewed")?
+        let reviewed = std.sys.Fs.read(o.output)?
+        let duplicate: Option<TieSuggestions> = try suggest_ties(o)
+        assert duplicate.is_none() && std.sys.Fs.read(o.output)? == reviewed
+        // Even changes on the unused lens invalidate publication.
+        std.sys.write_text("/b-input/b-2-0.png","changed")?
+        o.output = "/changed.json"
+        let changed: Option<TieSuggestions> = try suggest_ties(o)
+        assert changed.is_none() && !std.sys.Fs.exists(o.output)?
+    }
+}
+
+test "splat ignores a candidate with a blank auxiliary observation before it can vote" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        suggestion_visit(false)?
+        suggestion_visit(true,true)?
+        let o = cli.parse<SuggestTiesOptions>(["/a","/ties.json","--reference","/b",
+            "--revision","0","--reference-revision","0","--max-error","0.03"])?
+        let _ = suggest_ties(o) catch {
+            spatial.storage.Invalid { message } => {
+                assert message.contains("Only 7 matched landmarks") && !std.sys.Fs.exists(o.output)?
+                return
+            },
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "splat optional controls clear every prior tie in both visits" {
+    let a = spatial.geometry.v(1.0,0.0,0.0)
+    let b = spatial.geometry.v(0.0,0.0,0.0)
+    let near = spatial.geometry.v(0.095,0.0,0.0)
+    let used = [TrackPair { source:0,reference:1,x:a,y:a },TrackPair { source:1,reference:0,x:b,y:b }]
+    let p = TrackPair { source:2,reference:2,x:near,y:near }
+    assert !separated(p,used,2.0,0.1)
+    p.y = near.scale(2.0)
+    assert !separated(p,used,1.0,0.1)
+    assert separated(p,used,2.0,0.1)
+}
+
+test "splat entrance refuses a locally exact fit that misses a shared camera elsewhere" {
+    let a = example_rig(false)?
+    let b = example_rig(true)?
+    let shared = [SharedCamera {source:0,reference:0},SharedCamera {source:2,reference:2}]
+    let fit = spatial.geometry.CenterFit { r:spatial.geometry.M3 {
+        x:spatial.geometry.v(0.0,-1.0,0.0),y:spatial.geometry.v(1.0,0.0,0.0),z:spatial.geometry.v(0.0,0.0,1.0) },
+        scale:2.0,t:spatial.geometry.v(7.0,-4.0,9.0) }
+    assert check_shared_cameras(a,b,[],fit,0.03)? == .None
+    assert check_shared_cameras(a,b,shared,fit,0.03)? == .Some(0.0)
+    let .Some(last) = b.poses[2] else { assert false; return }
+    last.t.x += 0.04
+    b.poses[2] = .Some(last)
+    assert (try check_shared_cameras(a,b,shared,fit,0.03)).is_err()
+}
+
+test "splat shared camera keys distinguish timed resampling from duplicate or renamed stills" {
+    let row = spatial.storage.Photograph { slot:0,lens:0,id:"A",hash:"a",name:"first",mask:.None }
+    let other = spatial.storage.Photograph { slot:1,lens:0,id:"B",hash:"a",name:"second",mask:.None }
+    let photos = [row,other]
+    assert camera_keys(photos,1,true).lookup("B") == .Some(1)
+    assert camera_keys(photos,1,false).lookup("a") == .Some(std.u64.MAX)
+}
+
+test "splat a nearby entrance vote must also survive transfer in pixels" {
+    let rig = example_rig(false)?
+    let p = spatial.geometry.v(0.0,0.0,2.5)
+    let obs = Vec.new<spatial.storage.Observation>()
+    for k in [0u64,1u64] {
+        let px = 160.5+240.0*(0.875-k.to_f64())/p.z
+        obs.push(spatial.storage.Observation {i:k,sensor:0,feature:0,x:px,y:120.5,u:px,v:120.5,error_deg:0.0})
+    }
+    let track = MeasuredTrack { ordinal:0,xyz:p,obs:move obs,common:[] }
+    assert transfer_supported(rig,track,p)
+    // 0.05 units falls inside a 0.06 budget but projects 4.8 pixels away.
+    assert !transfer_supported(rig,track,p.add(spatial.geometry.v(0.05,0.0,0.0)))
+}
+
+test "splat moving only a withheld coordinate cannot remove a fitting control" {
+    let rig = example_rig(false)?
+    let axes = spatial.geometry.identity()
+    let p = spatial.geometry.v(0.0,0.0,6.0)
+    let points = [p.add(axes.x),p.sub(axes.x),p.add(axes.y),p.sub(axes.y),p.add(axes.z),p.sub(axes.z),
+                  spatial.geometry.v(1.08,0.0,6.0),spatial.geometry.v(0.5,0.5,6.0)]
+    let pairs = [TrackPair { source:i,reference:i,x:points[i],y:points[i] } for i in 0..points.len()]
+    pairs[0].y.x = 1.05
+    let idx = TieIndex { tracks:[MeasuredTrack { ordinal:i,xyz:points[i],obs:[],common:[] } for i in 0..points.len()] }
+    for x in [1.115f64,1.024] {
+        pairs[6].y.x = x
+        let ties = entrance_ties(rig,rig,idx,idx,pairs[..6],pairs[6..],0.06)?
+        assert ties.len() == 8
+    }
+}

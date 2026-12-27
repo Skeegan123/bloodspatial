@@ -1,0 +1,88 @@
+namespace bsplat
+
+priv fn measured_position(rig: TieRig, track: MeasuredTrack) -> Option<spatial.geometry.V3> {
+    let seen = Set.new<TiePixel>()
+    let candidate: Option<TiePoint> = try triangulate_tie(rig,tie_marks(rig,track),mut seen,"Candidate")
+    let .Some(point) = candidate else { return .None }
+    let error: Option<f64> = try tie_reprojection(rig,point.views,track.xyz,"Saved landmark",TIE_PIXEL_LIMIT)
+    if error.is_none() { return .None }
+    .Some(point.xyz)
+}
+
+// A small 3D distance can be many pixels for a nearby object. Count
+// only votes whose transferred feature agrees in all original views.
+priv fn transfer_supported(rig: TieRig, track: MeasuredTrack, xyz: spatial.geometry.V3) -> bool {
+    let seen = Set.new<TiePixel>()
+    let candidate: Option<TiePoint> = try triangulate_tie(rig,tie_marks(rig,track),mut seen,"Candidate")
+    let .Some(point) = candidate else { return false }
+    let error: Option<f64> = try tie_reprojection(rig,point.views,xyz,"Transferred landmark",2.0*TIE_PIXEL_LIMIT)
+    error.is_some()
+}
+
+priv fn transfer_votes(source: TieRig, reference: TieRig, x: TieIndex, y: TieIndex,
+                       fit: spatial.geometry.CenterFit, pairs: [TrackPair], total: u64, tolerance: f64)
+    -> u64 fails { spatial.storage.Invalid } {
+    let a = Vec.new<spatial.geometry.V3>()
+    let b = Vec.new<spatial.geometry.V3>()
+    for p in pairs {
+        let forward = fit.apply(p.x)
+        let error = forward.sub(p.y).norm()
+        if !(error <= tolerance) {
+            let left = x.tracks[p.source].ordinal
+            let right = y.tracks[p.reference].ordinal
+            fail spatial.storage.Invalid { message:"Control fit misses tracks $left and $right by $error reference units" }
+        }
+        let back = fit.r.transpose().apply(p.y.sub(fit.t)).scale(1.0/fit.scale)
+        if transfer_supported(source,x.tracks[p.source],back) &&
+           transfer_supported(reference,y.tracks[p.reference],forward) {
+            a.push(p.x)
+            b.push(p.y)
+        }
+    }
+    spatial.storage.require(a.len() >= 6 && 10*a.len() >= 7*total,
+                            "Only ${a.len()} of $total controls pass bidirectional image transfer")?
+    spatial.storage.require(entrance_spread(a,fit.scale,tolerance) && entrance_spread(b,1.0,tolerance),
+                            "Transferred entrance landmarks need more depth variation")?
+    a.len()
+}
+
+// Build a broad tetrahedron, then spread the remaining controls.
+// All scores use source distances. The reference residuals cannot influence
+// the choice of controls or promote a failed check into the fit.
+priv fn tie_spacing(point: spatial.geometry.V3, chosen: [spatial.geometry.V3]) -> f64 {
+    let d = point.sub(chosen[0])
+    if chosen.len == 2 {
+        let axis = chosen[1].sub(chosen[0])
+        return d.cross(axis).norm()/axis.norm()
+    }
+    if chosen.len == 3 {
+        let normal = chosen[1].sub(chosen[0]).cross(chosen[2].sub(chosen[0]))
+        return d.dot(normal).abs()/normal.norm()
+    }
+    let distance = d.norm()
+    for i in 1..chosen.len { distance = distance.min(point.sub(chosen[i]).norm()) }
+    distance
+}
+
+// Reject narrow triangles, nearly flat tetrahedra and clustered checks.
+// Compare each height or gap with the first baseline in the same units.
+priv fn wide_enough(gap: f64, chosen: [spatial.geometry.V3]) -> bool {
+    let span = if chosen.len > 1 { chosen[1].sub(chosen[0]).norm() } else { 0.0 }
+    gap.is_finite() && gap > 0.05*span
+}
+
+priv fn widest_tie(points: [spatial.geometry.V3], chosen: [spatial.geometry.V3]) -> u64
+    fails { spatial.storage.Invalid } {
+    let best = 0u64
+    let width = 0.0f64
+    for i in 0..points.len {
+        let gap = tie_spacing(points[i],chosen)
+        if gap > width {
+            width = gap
+            best = i
+        }
+    }
+    spatial.storage.require(wide_enough(width,chosen),
+                            "Need well-separated landmarks spanning three dimensions for automatic ties")?
+    best
+}
