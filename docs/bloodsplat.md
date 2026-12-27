@@ -42,6 +42,9 @@ penalties favor one opaque surface and can suppress real depth variation.
 If long streaks appear when you move sideways, try training with
 `--limit-stretch`. Inspect real thin structures such as rails and wires
 from several angles as well as the average image score.
+If smooth areas contain many tiny dots, try
+[`--min-child-px 0.8`](#stop-splitting-below-image-resolution)
+with adaptive geometry training.
 
 For a quick visual check, open `initial/4-0.png` and `final/4-0.png` from
 the training directory. These show the same held-out camera before and after
@@ -53,7 +56,7 @@ Previews and models may contain private information.
 The two snapshots are `initial.ply` and `model.ply`. Either works with
 `render`, which puts the replay in `final/` and scores the same held-out
 views. Use the same revision, size, split, cap and backend to reproduce a render.
-Leave `--detail`, `--geometry`, `--surface`, `--clearance` and `--limit-stretch`
+Leave `--detail`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
 off the render command.
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
@@ -437,6 +440,50 @@ Rebuild the optional Vulkan plugin for this flag. An older plugin
 rejects the policy at startup. Use `--backend vulkan` to require
 GPU training or `--backend auto` to allow CPU fallback.
 
+### Stop splitting below image resolution
+
+For an adaptive fit, `--min-child-px` reserves new splats for regions
+where the solved camera tracks can resolve a smaller radius. It follows
+the sampling principle in [Mip-Splatting](https://niujinshuchong.github.io/mip-splatting/).
+This control limits growth. The separate export filter smooths an existing fit.
+
+~~~sh
+bin/bsplat train "$scene" "$out-sampled" --detail --geometry --surface --clearance \
+  --size 1024 --steps 30000 --max-splats 1000000 --memory-mib 8192 --output-mib 4096 \
+  --limit-stretch --min-child-px 0.8
+~~~
+
+This example assumes 1,024-pixel lens images and a project that fits the
+specified budgets. Reduce `--size` for smaller inputs. The threshold is
+in target pixels. Halving the target resolution halves the nominal radius
+in pixels, which can stop growth several generations earlier.
+
+Training estimates the best sampling rate in pixels per scene unit for
+each seed. It takes the largest singular value of the calibrated projection
+derivative over in-frame track observations on the training side of the
+split with angular error at most 0.18 degrees. This estimate uses the
+solved tracks before photometric masking, including cameras a short
+training schedule may skip. It ignores occlusion. The existing visibility
+and error tests still decide which parents can split.
+
+Multiply this rate by the seed's initial radius after spacing adjustment.
+Each split multiplies that nominal radius by 0.7 for both children,
+including a child placed in a recycled slot. Splitting stops if the next
+radius would fall below the requested threshold. Seeds without a usable
+observation can still be optimized. Their split budget is zero.
+
+The threshold applies to the inherited scale. A fitted axis can shrink
+below it or grow to about 4.5 times its nominal radius. The final count
+may stay below the cap. A high threshold can leave coarse surfaces or
+lose real texture. If all eligible parents exhaust their budgets, growth
+and recycling stop. Check corners and flat regions on a held-out stretch.
+
+When enabled, `run.json` records `min_child_px` and the number of seeds
+that started with no split budget in `sampling_blocked_seeds`. Each entry
+of `sampling_blocked_per_window` counts otherwise eligible parents
+blocked by the threshold in the corresponding `density` round. Compare
+`weak` and `recycled` to see how many weak slots were actually replaced.
+
 ## Controls
 
 | Option | Default | Meaning |
@@ -454,6 +501,7 @@ GPU training or `--backend auto` to allow CPU fallback.
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
 | `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |
 | `--limit-stretch` | off | Limit a single long axis during training. Keeps thin disks intact. |
+| `--min-child-px` | 0 | Minimum nominal child radius in target pixels. Requires training with `--geometry`, room to split under `--max-splats` and at least 666 steps. |
 | `--backend` | auto | Try Metal on macOS or a configured Vulkan plugin on Windows and Linux, then CPU. Explicit `metal` or `vulkan` requires a working device. |
 | `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
 | `--compact-cache` | off | Compress native-size RGB targets in memory when that saves space. Applies to training and replay. |

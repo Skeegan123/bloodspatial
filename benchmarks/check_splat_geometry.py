@@ -323,6 +323,10 @@ def check_block(args, project):
     pair = [args.bsplat, 'train', project, *geometry_options(args), '--detail', '--size', '80']
     run(args.bsplat, 'train', project, bad, '--surface', reject='--surface requires train with --geometry')
     run(args.bsplat, 'train', project, bad, '--geometry', '--clearance', reject='--clearance requires --surface')
+    run(args.bsplat, 'train', project, bad, '--min-child-px', '0.8', reject='train --geometry')
+    run(*pair, bad, '--min-child-px', '-1', reject='positive radius')
+    run(*pair, bad, '--min-child-px', '0.8', '--steps', '665', '--max-splats', '26000',
+        reject='needs room to grow')
     run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface', '--clearance',
         reject='--surface requires train with --geometry')
     run(args.bsplat, 'render', project, bad, '--model', bad/'model.ply', '--geometry', '--surface',
@@ -395,6 +399,38 @@ def check_block(args, project):
     assert len(coverage) == 1
     assert max(results) - min(results) < .25
     assert max(bounded) - min(bounded) < .25
+    check_split_budget(args, pair, split)
+
+
+def check_split_budget(args, pair, split):
+    """Only eligibility changes at the first split, including on a GPU."""
+    observed = []
+    for backend in backends(args.backend if args.backend != 'cpu' else None):
+        control = json.loads((args.output/f'stretch-{backend}'/'run.json').read_bytes())
+        assert 'min_child_px' not in control and 'sampling_blocked_per_window' not in control
+        for size in ('0.8', '1000'):
+            dest = args.output/f'sampling-{backend}-{size}'
+            run(*pair, dest, '--limit', '1536', '--max-splats', '1600', '--steps', '700',
+                '--backend', backend, '--cache-mib', '0', '--limit-stretch', '--min-child-px', size, *split)
+            t = json.loads((dest/'run.json').read_bytes())
+            assert t['min_child_px'] == float(size) and t['backend'] == backend
+            assert t['initial']['model_sha256'] == control['initial']['model_sha256']
+            assert t['final']['valid'] == control['final']['valid']
+            assert t['training'][:500] == control['training'][:500]
+            first, = t['density']
+            original, = control['density']
+            assert t['sampling_blocked_per_window'] == [original['eligible'] - first['eligible']]
+            if size == '1000':
+                assert first['eligible'] == first['split'] == 0 and t['active'] == 1536
+                assert t['sampling_blocked_seeds'] == t['initial_active']
+            else:
+                assert 0 < first['eligible'] < original['eligible']
+                assert 0 < first['split'] < original['split']
+                assert 0 < t['sampling_blocked_seeds'] < t['initial_active']
+                assert 1536 < t['active'] < 1600
+                assert t['final']['psnr_db'] >= control['final']['psnr_db'] - .25
+                observed.append((t['sampling_blocked_seeds'], first['eligible'], first['split']))
+    assert len(set(observed)) == 1, observed
 
 
 def check_viewer(args, project, transform):
