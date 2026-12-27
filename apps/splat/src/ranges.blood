@@ -207,17 +207,92 @@ priv fn finish_ranges(mut photo: Photo) {
     photo.rays = []
 }
 
+// The Vulkan extension reads one u32 word offset per 8x8 tile, then
+// row-major f32 pages. Zero means unmeasured. The offsets are bit-cast
+// through the existing float slice, never rounded to numeric floats.
+// Mark spans before allocating and require a 2x saving including the
+// directory. The temporary tile flags expire before a dense fallback.
+priv fn range_pages(p: Photo, w: u64, h: u64) -> Vec<f32> {
+    let columns = (w+7)/8
+    let tiles = columns*((h+7)/8)
+    let occupied = Vec.filled(tiles,false)
+    if !p.nearest.is_empty() {
+        let radius = nearest_radius(w,h)
+        for m in p.nearest {
+            let (x0,x1,y0,y1) = square(m.pixel.to_u64(),w,h,radius)
+            for y in (y0/8)..((y1+7)/8) {
+                for x in (x0/8)..((x1+7)/8) { occupied[y*columns+x] = true }
+            }
+        }
+    } else {
+        for ray in p.rays {
+            if ray.rows[5] == 255 { continue }
+            let x = ray.pixel.to_u64()%w
+            let y = ray.pixel.to_u64()/w
+            for k in 0..11u64 {
+                let span = ray.rows[k].to_u64()
+                if span == 255 { continue }
+                let base = ((y+k-5)/8)*columns
+                for col in ((x-span/16)/8)..((x+span%16)/8+1) { occupied[base+col] = true }
+            }
+        }
+    }
+    let words = tiles
+    for used in occupied { if used { words += 64 } }
+    if words > w*h/2 { return [] }
+    let grid = Vec.filled(words,0.0f32)
+    let offset = tiles
+    for i in 0..tiles {
+        if occupied[i] {
+            grid[i] = std.f32.from_bits(offset.to_u32())
+            offset += 64
+        }
+    }
+    move grid
+}
+
+@inline
+priv fn range_slot(grid: [f32], columns: u64, w: u64, x: u64, y: u64) -> u64 {
+    if columns == 0 { return y*w+x }
+    let page = grid[(y/8)*columns+x/8].to_bits().to_u64()
+    assert page != 0
+    page+8*(y%8)+x%8
+}
+
+// The first epoch counts the union of valid supported pixels. Never count
+// directory words, padding or masked neighbours of a nearest measurement.
+priv fn range_coverage(t: Target, grid: [f32], w: u64, h: u64) -> u64 {
+    if grid.len == w*h { return covered_samples(t,grid) }
+    let columns = (w+7)/8
+    let count = 0u64
+    for i in 0..(columns*((h+7)/8)) {
+        let page = grid[i].to_bits().to_u64()
+        if page == 0 { continue }
+        let x = (i%columns)*8
+        let y = (i/columns)*8
+        for row in 0..std.num.min(8u64,h-y) {
+            for col in 0..std.num.min(8u64,w-x) {
+                if grid[page+8*row+col] > 0.0 && valid_sample(t,(y+row)*w+x+col) { count += 1 }
+            }
+        }
+    }
+    count
+}
+
 // All backends see the same nonnegative radial bounds. At most ten
 // pixel steps of at most 255/4096 each leave a strictly positive range.
-priv fn ranges(p: Photo, w: u64, h: u64) -> Vec<f32> {
-    let grid = Vec.filled(w*h,0.0f32)
+priv fn ranges(p: Photo, w: u64, h: u64, paged: bool = false) -> Vec<f32> {
+    // Keep transfers smaller than 256 KiB on the simple dense path.
+    let grid = if paged && w*h >= 65536 { range_pages(p,w,h) } else { Vec.new<f32>() }
+    let columns = if grid.is_empty() { 0u64 } else { (w+7)/8 }
+    if columns == 0 { grid = Vec.filled(w*h,0.0f32) }
     if !p.nearest.is_empty() {
         let radius = nearest_radius(w,h)
         for m in p.nearest {
             let (x0,x1,y0,y1) = square(m.pixel.to_u64(),w,h,radius)
             for row in y0..y1 {
                 for col in x0..x1 {
-                    let j = row*w+col
+                    let j = range_slot(grid,columns,w,col,row)
                     if grid[j] == 0.0 || grid[j] > m.range { grid[j] = m.range }
                 }
             }
@@ -227,17 +302,18 @@ priv fn ranges(p: Photo, w: u64, h: u64) -> Vec<f32> {
     for ray in p.rays {
         if ray.rows[5] == 255 { continue }
         let scale = ray.range/4096.0
+        let x = ray.pixel.to_u64()%w
+        let y = ray.pixel.to_u64()/w
         for k in 0..11u64 {
             let span = ray.rows[k].to_u64()
             if span == 255 { continue }
             let dy = if k < 5 { 5-k } else { k-5 }
             let height = 4096-dy*ray.step_y.to_u64()
             let left = span/16
-            let start = ray.pixel.to_u64()+k*w-5*w-left
             for j in 0..(left+1+span%16) {
                 let dx = if j < left { left-j } else { j-left }
                 let bound = scale*(height-dx*ray.step_x.to_u64()).to_f32()
-                let i = start+j
+                let i = range_slot(grid,columns,w,x-left+j,y+k-5)
                 if grid[i] == 0.0 || grid[i] > bound { grid[i] = bound }
             }
         }
@@ -245,7 +321,11 @@ priv fn ranges(p: Photo, w: u64, h: u64) -> Vec<f32> {
     // A neighbouring extrapolation can shorten an otherwise exact
     // measurement. Only the closest accepted centre survives preparation.
     for ray in p.rays {
-        if ray.rows[5] != 255 { grid[ray.pixel.to_u64()] = ray.range }
+        if ray.rows[5] != 255 {
+            let pixel = ray.pixel.to_u64()
+            let i = range_slot(grid,columns,w,pixel%w,pixel/w)
+            grid[i] = ray.range
+        }
     }
     move grid
 }

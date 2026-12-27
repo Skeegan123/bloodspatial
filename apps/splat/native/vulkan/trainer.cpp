@@ -36,7 +36,7 @@ struct Session {
     Compute gpu;
     Shape shape{};
     uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{}, restored{};
-    bool training{};
+    bool training{}, rangePages{};
     uint32_t degree{};
     uint32_t channels() const { return 3*degree*(degree+2); }
     uint32_t moments() const { return 2*(channels()+degree); }
@@ -186,6 +186,21 @@ bool validTarget(const uint32_t *p, size_t n, uint32_t bits, uint32_t denom, uin
     return n==2*words+(count*3*bits+31)/32+1;
 }
 
+// Verify every shader address before staging. Canonical offsets reject
+// missing, repeated and truncated pages, including a stale trailing page.
+bool validRangePages(const float *ranges, size_t n, uint32_t tiles) {
+    if (n<tiles || (n-tiles)%64) return false;
+    size_t next=tiles;
+    for (uint32_t i=0;i<tiles;i++) {
+        uint32_t offset;
+        std::memcpy(&offset,ranges+i,sizeof(offset));
+        if (!offset) continue;
+        if (offset!=next) return false;
+        next+=64;
+    }
+    return next==n;
+}
+
 int step(const float *camera, size_t nc, const float *target, size_t nt, const uint32_t *packed, size_t np,
          uint32_t bits, uint32_t denom, float rate, const float *ranges, size_t countRanges,
          float *rgb, size_t nr, uint32_t *stats, size_t ns) {
@@ -194,8 +209,13 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         auto &gpu=a.gpu;
         require(s.n && camera && nc==(a.degree ? 35u : 31u) && finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles : 3*a.pixels) &&
                 rate>=0 && rate<=1 && (!rate || a.training) && stats && ns==2,"invalid view");
-        require((rate>0 && s.geometry) ? (ranges && countRanges==a.pixels) : countRanges==0,
-                "invalid measurement grid");
+        const bool measured=rate>0 && s.geometry;
+        const bool paged=measured && a.rangePages && countRanges<a.pixels;
+        if (paged) require(ranges && validRangePages(ranges,countRanges,a.tiles),"invalid measurement pages");
+        else require(measured ? (ranges && countRanges==a.pixels) : countRanges==0,"invalid measurement grid");
+        // Layout can change on every view. Both nonzero values keep
+        // geometry active even if the current view has no accepted rays.
+        if (s.geometry) s.geometry=paged ? 2 : 1;
         require(bits ? validTarget(packed,np,bits,denom,a.pixels) : (target && nt==4*a.pixels),
                 "invalid target");
         if (a.degree) {
@@ -359,6 +379,12 @@ int modelBlock(uint32_t first, uint32_t upload, float *rows, size_t n) {
     });
 }
 } // namespace
+
+API int bsplat_vk_range_pages_v1() {
+    if (!session || !session->shape.geometry) return 0;
+    session->rangePages=true;
+    return 1;
+}
 
 // Called only between synchronous steps. Keep the ordinary plugin ABI
 // usable without the state extension and only stage the requested block.
