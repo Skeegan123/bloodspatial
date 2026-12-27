@@ -1,6 +1,6 @@
 namespace bsfm
 
-priv const MASK_USAGE: str = "Usage: bsfm mask-all RIG FRAMES NEW_DIR [--mode accurate|balanced|fast|x5|sam] [--padding 0..128]"
+priv const MASK_USAGE: str = "Usage: bsfm mask-all RIG FRAMES NEW_DIR [--mode accurate|balanced|fast|x5|sam|semantic] [--padding 0..128] [--model PATH]\n  semantic requires PP-MobileSeg Base ADE20K ONNX and BSFM_SEGMENT_LIBRARY.\n  Person masks apply to every stage. Pass NEW_DIR/geometry-masks to --geometry-masks to exclude sky during solving."
 
 priv fn check_mask_input(data: [u8], side: u64) fails { spatial.storage.Invalid } {
     x5_require(data.len() >= 45 && std.bytes.load_u64_be(data,0) == 0x89504e470d0a1a0a &&
@@ -12,23 +12,27 @@ priv fn check_mask_input(data: [u8], side: u64) fails { spatial.storage.Invalid 
 // Operate on prepared images in a fresh job directory. Preserve calibration,
 // frame identities and fields introduced by other importers verbatim.
 priv fn mask_all(args:[str])
-    needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio,std.tasks.Tasks,PersonVision }
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio,std.tasks.Tasks,PersonVision,SemanticVision }
     fails { std.sys.IoError,spatial.storage.Invalid,std.json.Bad } {
     x5_require(args.len() >= 3 && args.len() % 2 == 1,MASK_USAGE)?
     let mode = "accurate"
     let padding:Option<u64> = .None
+    let model = ""
     let flags = Set.new<str>()
     let i = 3u64
     while i < args.len() {
         let key = args[i]
         x5_require(flags.insert(key.clone()),MASK_USAGE)?
         if key == "--mode" { mode = args[i+1].clone() }
+        else if key == "--model" { model = args[i+1].clone() }
         else if key == "--padding" { padding = .Some(spatial_number(args[i+1])?) }
         else { fail spatial.storage.Invalid {message:MASK_USAGE} }
         i += 2
     }
+    let semantic = mode == "semantic"
+    x5_require(semantic == flags.contains("--model") && (!semantic || !model.is_empty()),MASK_USAGE)?
     x5_require((padding ?? 0) <= 128 && (mode == "accurate" || mode == "fast" || mode == "balanced" ||
-               mode == "x5" || mode == "sam"),MASK_USAGE)?
+               mode == "x5" || mode == "sam" || semantic),MASK_USAGE)?
     let file = spatial.storage.absolute(args[0])?
     let src = spatial.storage.absolute(args[1])?
     let dst = spatial.storage.absolute(args[2])?
@@ -41,12 +45,39 @@ priv fn mask_all(args:[str])
         rig.width >= 256 && rig.width <= 3840 && rig.frames.len() >= 2,"Expected at least two separate square lens pairs, side 256–3840")?
     spatial.storage.check_dir(src)?
     if mode == "sam" { let _ = sam_paths()? }
-    else { x5_require(PersonVision.available() == 1,"Vision person masking requires macOS")? }
+    else if !semantic { x5_require(PersonVision.available() == 1,"Vision person masking requires macOS")? }
     if mode == "x5" { let _ = seam_cameras(rig.sensors,rig.width)? }
+    let setup = std.perf.now_ns()
+    let state = SemanticFiles {}
+    let weights = if semantic {
+        semantic_names(rig.frames)?
+        // Pin all prior edits together, including lenses processed last.
+        for frame in rig.frames {
+            for name in frame.masks {
+                let path = "$src/masks/$name"
+                if !state.files.contains(path) {
+                    semantic_pin(mut state,path,spatial.storage.file_hash(path,spatial.storage.IMAGE_LIMIT)?)?
+                }
+            }
+        }
+        semantic_pin(mut state,file,spatial.storage.digest(text))?
+        semantic_model(model,mut state)?
+    } else { std.bytes.Bytes.new() }
+    if semantic {
+        x5_require(SemanticVision.open(weights,state.threads.to_u32()) == 1,
+                   "Could not open segmentation plugin or model. Check BSFM_SEGMENT_LIBRARY and ONNX Runtime")?
+    }
+    defer { if semantic { let _ = SemanticVision.close() } }
+    let setup_ms = elapsed(setup)
     spatial.storage.make_parents(spatial.storage.project_parent(dst))?
     std.sys.Fs.create_dir_mode(dst,0o700)?
     if timed {
         let records = x5_bytes(clocks)?
+        if semantic {
+            let hash = spatial.storage.digest(records)
+            semantic_pin(mut state,clocks,hash)?
+            semantic_pin(mut state,"$dst/source-frames.json",hash)?
+        }
         let _ = spatial.storage.prepared_clock_ids(text,records)?
         std.sys.Fs.write_atomic("$dst/source-frames.json",records)?
     }
@@ -69,6 +100,11 @@ priv fn mask_all(args:[str])
                        "Repeated lens image $name")?
             let bytes = spatial.storage.read_file("$src/$name",spatial.storage.IMAGE_LIMIT)?
             check_mask_input(bytes,rig.width)?
+            if semantic {
+                let hash = spatial.storage.digest(bytes)
+                semantic_pin(mut state,"$src/$name",hash)?
+                semantic_pin(mut state,"$dir/$name",hash)?
+            }
             std.sys.Fs.write_atomic("$dir/$name",bytes)?
         }
         w.begin_object()
@@ -82,6 +118,11 @@ priv fn mask_all(args:[str])
     let first = 0u64
     let n = rig.frames.len()
     let vision = MaskGeometry {}
+    if semantic {
+        semantic_masks(job,src,dst,rig.frames,mut state)?
+        x5_require(SemanticVision.close() == 1,"Segmentation plugin failed to close")?
+        first = n
+    }
     while first<n {
         std.sys.Stdio.eprintln("Progress masks $first/$n")
         let end = if job.mode=="sam" {n} else {std.num.min(n,first+16)}
@@ -95,10 +136,17 @@ priv fn mask_all(args:[str])
             x5_require(data.view_of()[24] == 8 && data.view_of()[25] == 0,"Expected an 8-bit grayscale mask")?
         }
     }
-    let workers = mask_workers(job,n)
+    let workers = if semantic { 1u64 } else { mask_workers(job,n) }
     let report = X5Pipeline { graph_flag:"",job:move job,sensors:[],cache:X5Cache {},
                               masked:n, workers, mask_ms:elapsed(start) }
-    std.sys.Fs.write_atomic("$dst/masking.json",mask_report(report))?
+    let receipt = if semantic {
+        semantic_receipt(report,state,rig.frames,dst,setup_ms,start)?
+    } else { mask_report(report) }
+    if semantic && !timed {
+        x5_require(!std.sys.Fs.exists(clocks)? && !std.sys.Fs.exists("$dst/source-frames.json")?,
+                   "Unexpected source clock file during masking")?
+    }
+    std.sys.Fs.write_atomic("$dst/masking.json",receipt)?
     std.sys.Fs.write_atomic("$dst/rig.json",w.finish())?
     std.sys.Stdio.eprintln("Progress masks $n/$n")
 }

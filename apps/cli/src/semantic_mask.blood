@@ -1,0 +1,155 @@
+namespace bsfm
+
+// The model and ONNX Runtime plugin are local, optional inputs. The app
+// neither downloads weights nor loads a plugin for other masking modes.
+extern service SemanticVision {
+    fn open(model: [u8], threads: u32) -> i32 = "bsfm_segment_open"
+    fn run(input: [f32], mut logits: [f32]) -> i32 = "bsfm_segment_run"
+    fn close() -> i32 = "bsfm_segment_close"
+}
+
+// PP-MobileSeg Base, ADE20K, opset 17. A differently ordered label list
+// with identical tensor dimensions would silently erase the wrong classes.
+priv const MOBILESEG_SHA: str = "7ce5e6dd5ca4496bab5b995dc14b6c5218d48f75c0abbb5c90093473614c033f"
+
+priv fn semantic_leaf(name: str) -> bool {
+    if !rig_basename(name) { return false }
+    for c in name.chars() { if c < 32 { return false } }
+    true
+}
+
+priv fn semantic_names(frames: [Capture]) fails { spatial.storage.Invalid } {
+    let seen = Set.new<str>()
+    for f in frames {
+        x5_require(semantic_leaf(f.name) && seen.insert(std.text.ascii_lower_str(f.name)),
+                   "Expected unique, simple frame names for geometry masks")?
+        x5_require(f.images.len() == 2 && (f.masks.is_empty() || f.masks.len() == 2),
+                   "Expected two images and optionally two masks per frame")?
+        for name in f.images { x5_require(semantic_leaf(name),"Invalid lens filename")? }
+        for name in f.masks { x5_require(semantic_leaf(name),"Invalid mask filename")? }
+    }
+}
+
+priv struct SemanticFiles {
+    plugin: str = "", threads: u64 = 1, files: Map<str,str> = Map.new()
+}
+
+priv fn semantic_pin(mut state: SemanticFiles, key: str, hash: str) fails { spatial.storage.Invalid } {
+    if state.files.lookup(key) is .Some(previous) {
+        x5_require(previous == hash,"An input changed during masking")?
+    } else { state.files.insert(key.clone(),hash.clone()) }
+}
+
+priv fn semantic_model(path: str, mut state: SemanticFiles) -> std.bytes.Bytes
+    needs { std.sys.Fs,std.sys.Env,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let model = spatial.storage.absolute(path)?
+    let bytes = spatial.storage.read_file(model,24139151)?
+    x5_require(bytes.len() == 24139151 && spatial.storage.digest(bytes) == MOBILESEG_SHA,
+               "Expected PP-MobileSeg Base ADE20K ONNX with SHA-256 $MOBILESEG_SHA")?
+    semantic_pin(mut state,model,MOBILESEG_SHA)?
+    let library = std.sys.Env.var("BSFM_SEGMENT_LIBRARY") ?? ""
+    x5_require(std.path.OsPath.from_str(library).is_absolute(),
+               "Set BSFM_SEGMENT_LIBRARY to the absolute path of the ONNX Runtime segmentation plugin")?
+    state.plugin = spatial.storage.absolute(library)?
+    state.threads = std.num.clamp(std.tasks.Tasks.width(),1u64,8u64)
+    let plugin = state.plugin.clone()
+    semantic_pin(mut state,plugin,spatial.storage.file_hash(plugin)?)?
+    move bytes
+}
+
+// Exclude people from all stages. Preserve existing exclusions without
+// dilating them, and keep the sky in its own geometry-only layer.
+priv fn semantic_save(job: MaskJob, name: str, sky_path: str, move people: MaskPlane,
+                      move sky: MaskPlane, previous: [u8], mut state: SemanticFiles)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let pixels = padded_mask(move people,job.side,job.padding)
+    x5_require(previous.is_empty() || previous.len() == pixels.len(),"Mask dimensions differ from lens")?
+    for i in 0..previous.len() { pixels[i] = std.num.min(pixels[i],previous[i]) }
+    let a = spatial.storage.mask_png(job.side,job.side,pixels)
+    let b = spatial.storage.mask_png(job.side,job.side,resize_mask(move sky,job.side).pixels)
+    let path = "${job.dir}/masks/$name"
+    for (key,data) in [(path,move a),(sky_path.clone(),move b)] {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(key),.CreateNew,0o600)?
+        {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd,data)?
+        }
+        std.sys.Fs.close(move fd)?
+        semantic_pin(mut state,key,spatial.storage.digest(data))?
+    }
+}
+
+priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut state: SemanticFiles)
+    needs { std.sys.Fs,std.sys.Stdio,SemanticVision } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let area = MOBILESEG_SIDE*MOBILESEG_SIDE
+    let input = Vec.filled(3*area,0.0f32)
+    let logits = Vec.filled(ADE20K_CLASSES*area,0.0f32)
+    let layer = "$dst/geometry-masks"
+    std.sys.Fs.create_dir_mode(layer,0o700)?
+    for i in 0..frames.len() {
+        let f = frames[i]
+        std.sys.Stdio.eprintln("Progress masks $i/${frames.len()}")
+        for j in 0..2u64 {
+            let name = f.images[j]
+            let raw = mask_source(job,name)?
+            semantic_pin(mut state,"${job.dir}/$name",spatial.storage.digest(raw))?
+            let im = image.decode(raw,image.Caps { max_pixels:job.side*job.side }) catch {
+                _ => fail spatial.storage.Invalid { message:"Cannot decode lens $name" }
+            }
+            semantic_input(im,mut input)?
+            x5_require(SemanticVision.run(input,mut logits) == 1,"Semantic inference failed for $name")?
+            let (people,sky) = semantic_planes(logits)?
+            let prior = if f.masks.is_empty() { Vec.new<u8>() } else {
+                let path = "$src/masks/${f.masks[j]}"
+                let bytes = spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?
+                semantic_pin(mut state,path,spatial.storage.digest(bytes))?
+                spatial.storage.mask_pixels(bytes,job.side,job.side)?
+            }
+            semantic_save(job,name,"$layer/${f.name}-$j.png",vision_mask(MOBILESEG_SIDE,MOBILESEG_SIDE,move people),
+                           vision_mask(MOBILESEG_SIDE,MOBILESEG_SIDE,move sky),prior,mut state)?
+        }
+    }
+}
+
+// Match spatial.storage.pin_lens_masks in capture and sensor order.
+// Bind the receipt to the bytes we emitted, even if a file is replaced
+// temporarily while the rest of the capture is being verified.
+priv fn semantic_layer(state: SemanticFiles, frames: [Capture], dst: str) -> str
+    fails { spatial.storage.Invalid } {
+    let files = Map.new<str,str>()
+    for f in frames {
+        for j in 0..2u64 {
+            let leaf = "${f.name}-$j.png"
+            let .Some(hash) = state.files.lookup("$dst/geometry-masks/$leaf") else {
+                fail spatial.storage.Invalid { message:"Missing generated mask: $leaf" }
+            }
+            files.insert(move leaf,move hash)
+        }
+    }
+    spatial.storage.digest(std.json.encode(files))
+}
+
+priv fn semantic_receipt(report: X5Pipeline, state: SemanticFiles, frames: [Capture], dst: str,
+                         setup_ms: f64, start: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let layer = semantic_layer(state,frames,dst)?
+    for path in state.files.keys_view() {
+        x5_require(state.files.lookup(path) == .Some(spatial.storage.file_hash(path)?),
+                   "A masking input or output changed during inference")?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("mode",report.job.mode)
+    w.field("padding_px",report.job.padding)
+    w.field("workers",report.workers)
+    w.field("inference_threads",state.threads)
+    w.field("frames",report.masked)
+    w.field("images",2*report.masked)
+    w.field_f64("elapsed_s",(setup_ms+elapsed(start))/1000.0)
+    w.field("recipe","pp-mobileseg-base-ade20k-512-v1")
+    w.field("model_sha256",MOBILESEG_SHA)
+    w.field("plugin_sha256",state.files.lookup(state.plugin))
+    w.field("geometry_masks_sha256",layer)
+    w.end_object()
+    w.finish()
+}
