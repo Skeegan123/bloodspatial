@@ -333,10 +333,12 @@ and choose a different output directory.
 python3 benchmarks/check_section_repair.py "$study/repair" --binary bin/bsfm --threads 8 --failures
 ~~~
 
-The starting capture omits six paired exposures. The replay edits one
-lens, inserts the missing exposures and checks `spatial solve --plan`
-before fitting. It compares the incremental and fresh results from the
-same edited parent, including camera values, pairs, landmark shard hashes,
+The starting capture omits six paired exposures. The replay checks
+`spatial solve --plan --cut 54` before and after a lens edit and insertion.
+It verifies both endpoints, the section edits and local support against
+the accepted tracks and checks the default weakest cut. The comparison
+uses incremental and fresh results from the same edited parent and
+covers camera values, pairs, landmark shard hashes,
 timestamps, lens IDs and mask bindings. Cache lookup keys are optional
 in a fresh result. The comparison checks the resulting feature digests.
 
@@ -347,16 +349,22 @@ Center RMS is a percentage of the path span after similarity alignment.
 Local support counts three-view tracks with a measured step of at most
 12 slots. `insertion_support` counts tracks with a step between an inserted
 slot and an inherited slot on either side. A track that skips the entire
-edit can support a cut without supporting the repair. The check also
-scores each new camera against the renderer after alignment on the
-original training split. `minimum` is the lowest support on either side
-of an inserted slot and `weakest` identifies that slot.
+edit can support a cut without supporting the repair. `minimum` is the
+lowest support on either side of an inserted slot and `weakest` identifies
+that slot. `local_errors` scores the inserted cameras and six neighbors
+on each side. All three groups are held out of the same similarity fit
+to the renderer. The maximum center error must stay below 0.1% of path
+span and the maximum rotation error below 0.1° in each group.
 
 `--failures` uses separate copies for a wrong interval, a wrong interval
-with genuine endpoints and a worker that exits during a landmark write.
+with genuine endpoints, a failed section join and a worker killed during
+a landmark write. The join fixture replays both fitted section reports
+with the second section's overlapping poses reversed. Both sections
+register locally, but the shared interval must fail even after both retries.
 Each case checks that the manifest stays unchanged, scratch is clean and
-the prior revision still verifies. Another copy checks that a later
-mask edit on an inserted camera retains its support checks.
+the prior revision still verifies. Another copy checks that masks on
+an inserted camera appear in the plan before acceptance and that a
+later edit retains the support checks.
 
 ## Run
 
