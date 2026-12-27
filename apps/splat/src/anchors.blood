@@ -1,0 +1,103 @@
+namespace bsplat
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ControlPosition {
+    frame: str, position: Geodetic, check: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AnchorFile {
+    version: u64, revision_sha256: str, origin: Geodetic, max_error_m: f64, positions: Vec<ControlPosition>
+}
+
+@derive(std.Json)
+priv struct ControlError { frame: str, check: bool, error_m: f64 }
+
+@derive(std.Json)
+priv struct Georeference {
+    file_sha256: str, origin: Geodetic, crs: str = "EPSG:4979"
+    meters_per_unit: f64, enu_from_world: Vec<f64>
+    controls: u64, checks: u64, tolerance_m: f64, max_error_m: f64, rms_m: f64, check_rms_m: Option<f64>
+    residuals: Vec<ControlError>
+}
+
+priv struct Registration { frame: spatial.geometry.Pose, report: Georeference }
+
+// A control denotes the center of the whole camera rig at one exposure.
+// Never attach a GPS position to individual lens offsets or a sampled row
+// number. Check points participate in validation only.
+priv fn register_positions(names: [str], poses: [Option<spatial.geometry.Pose>], anchors: AnchorFile, hash: str)
+    -> Registration fails { spatial.storage.Invalid } {
+    spatial.storage.require(anchors.version == 1 && anchors.max_error_m.is_finite() &&
+                            anchors.max_error_m > 0.0 && names.len == poses.len,
+                            "Expected a version 1 anchor file with a positive max_error_m")?
+    let ids = Map.new<str,u64>()
+    for i in 0..names.len {
+        spatial.storage.require(!ids.contains(names[i]),"Ambiguous frame name in solution")?
+        ids.insert(names[i].clone(),i)
+    }
+    let origin = tangent(anchors.origin)?
+    let used = Set.new<u64>()
+    let x = Vec.new<spatial.geometry.V3>()
+    let y = Vec.new<spatial.geometry.V3>()
+    let slots = Vec.new<u64>()
+    for item in anchors.positions {
+        let .Some(i) = ids.lookup(item.frame) else {
+            fail spatial.storage.Invalid { message:"Unknown anchor frame ${item.frame}" }
+        }
+        spatial.storage.require(used.insert(i),"Repeated anchor frame ${item.frame}")?
+        let .Some(pose) = poses[i] else {
+            fail spatial.storage.Invalid { message:"Unregistered anchor frame ${item.frame}" }
+        }
+        slots.push(i)
+        if !item.check {
+            x.push(pose.center())
+            y.push(local_point(origin,item.position)?)
+        }
+    }
+    let .Some(fit) = spatial.geometry.fit_centers(x,y) else {
+        fail spatial.storage.Invalid { message:"Use at least three well-separated, non-collinear camera positions" }
+    }
+    let errors = Vec.new<ControlError>()
+    let sum = 0.0f64
+    let checks = 0.0f64
+    let largest = 0.0f64
+    for j in 0..slots.len() {
+        let item = anchors.positions[j]
+        let .Some(pose) = poses[slots[j]] else { fail spatial.storage.Invalid { message:"Missing anchor pose" } }
+        let actual = fit.apply(pose.center())
+        let error = actual.sub(local_point(origin,item.position)?).norm()
+        spatial.storage.require(error <= anchors.max_error_m,
+                                "Anchor ${item.frame} differs by $error m, above max_error_m")?
+        if item.check { checks += error*error } else { sum += error*error }
+        largest = largest.max(error)
+        errors.push(ControlError { frame:item.frame.clone(),check:item.check,error_m:error })
+    }
+    let held = slots.len()-x.len()
+    let matrix = viewer_matrix(spatial.geometry.Pose { r:fit.r.scale(fit.scale),t:fit.t })
+    let report = Georeference { file_sha256:hash.clone(),origin:anchors.origin,meters_per_unit:fit.scale,
+        enu_from_world:move matrix,controls:x.len(),checks:held,tolerance_m:anchors.max_error_m,
+        max_error_m:largest,rms_m:(sum/x.len().to_f64()).sqrt(),
+        check_rms_m:if held == 0 { .None } else { .Some((checks/held.to_f64()).sqrt()) },residuals:move errors }
+    // ENU to Y-down viewer coordinates is a proper rotation (E, -U, N).
+    let axes = spatial.geometry.identity()
+    let down = spatial.geometry.M3 { x:axes.x,y:axes.z.scale(-1.0),z:axes.y }
+    Registration { frame:spatial.geometry.Pose { r:down.mul(fit.r),t:down.apply(fit.t) },
+                   report:move report }
+}
+
+priv fn register_viewer(p: spatial.storage.Photographs, path: str) -> Registration
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid,std.json.Bad } {
+    let bytes = spatial.storage.read_file(spatial.storage.absolute(path)?,spatial.storage.META_LIMIT)?
+    let input = std.json.decode_bytes<AnchorFile>(bytes) catch {
+        std.json.Bad { field,at,expected,.. } => fail spatial.storage.Invalid {
+            message:"Invalid anchor file at $at, ${field ?? "value"} expected $expected" },
+    }
+    spatial.storage.require(input.revision_sha256 == p.record_hash,"Anchor file refers to a different revision")?
+    let frames = std.json.Cursor.new(p.source.header).field("views")?
+    let names = Vec.new<str>()
+    while frames.next_elem()? is .Some(row) { names.push(row.field("name")?.as_str()?) }
+    register_positions(names,p.source.poses()?,input,spatial.storage.digest(bytes))?
+}
