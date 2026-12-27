@@ -11,10 +11,10 @@ priv fn training_preset(name:str) -> spatial.session.Training fails {spatial.sto
     }
 }
 
-priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
-    let f=a.settings.training.clone()
+priv fn fit_options(current:spatial.session.Training,old:SavedFit,e:Command,edge:u64)
+    -> spatial.session.Training fails {spatial.storage.Invalid} {
+    let f=current.clone()
     if e.value=="resume" {
-        let old=a.checkpoint
         need(!old.path.is_empty(),"Open a training checkpoint to resume")?
         need(old.horizon<=100000,"This checkpoint exceeds the trainer's current step budget")?
         let total=if old.completed<old.horizon {old.horizon} else {
@@ -22,15 +22,30 @@ priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
         }
         f=spatial.session.Training {steps:total,size:old.size,capacity:old.capacity,degree:old.degree,interval:f.interval,
             resume:old.path.clone(),digest:old.digest.clone(),saved_steps:old.completed,horizon:old.horizon,saved_capacity:old.capacity,
-            memory:std.num.max(4096u64,f.memory)}
-        a.settings.backend=old.backend.clone()
+            memory:f.memory}
     } else if !e.preset.is_empty() || e.value=="train" {
-        if a.settings.kind==.Train && (e.value=="train" || !f.resume.is_empty()) {
-            a.settings.backend=a.fit_backend.clone()
-        }
         f=training_preset(if e.preset.is_empty() {"preview"} else {e.preset.clone()})?
-        f.size=std.num.min(f.size,std.num.max(a.session.width,a.session.height))
+        f.size=std.num.min(f.size,edge)
     }
+    if e.steps is .Some(n) {f.steps=n}
+    if e.capacity is .Some(n) {f.capacity=n}
+    if e.memory is .Some(n) {f.memory=n}
+    // Presets and checkpoints keep the user's local disk limit.
+    f.scratch=e.scratch ?? current.scratch
+    if e.interval is .Some(n) {f.interval=n}
+    if f.resume.is_empty() {
+        if e.pixels is .Some(n) {f.size=n}
+        if e.sh is .Some(n) {f.degree=n}
+        if e.exposure is .Some(enabled) {f.exposure=enabled}
+    } else {
+        need(e.sh.is_none() && e.exposure.is_none() && e.pixels.is_none() && e.backend.is_empty(),
+             "A checkpoint keeps its training recipe and compute device")?
+    }
+    move f
+}
+
+priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
+    let f=fit_options(a.settings.training,a.checkpoint,e,std.num.max(a.session.width,a.session.height))?
     if f.resume.is_empty() || e.value=="resume" {
         need(!a.scene.is_empty() && a.scene[0].revision==a.session.solution,"Choose a solved revision")?
         let scene=a.scene[0]
@@ -52,23 +67,37 @@ priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
             f.holdout=if count<2 {0u64} else if fallback {scene.cameras.len()} else {8u64}
             f.offset=if fallback {last} else {4u64}
             f.single_position=count==2
+            let n=if fallback {std.num.min(count,1u64)} else {held}
+            f.held_views=n*a.session.lenses
+            f.train_views=(count-n)*a.session.lenses
+        } else if a.checkpoint.foreground is .Some(split) {
+            if valid_holdout(split.holdout,split.offset,split.holdout_width) {
+                for i in 0..scene.cameras.len() {
+                    if !scene.cameras[i].registered {continue}
+                    if held_out(i,split.holdout,split.offset,split.holdout_width) {
+                        f.held_views+=a.session.lenses
+                    } else {f.train_views+=a.session.lenses}
+                }
+            }
         }
     }
     f.trainer=a.trainer.clone()
     f.parent=if a.training_root.is_empty() {a.output.clone()} else {a.training_root.clone()}
-    if e.steps is .Some(n) {f.steps=n}
-    if e.capacity is .Some(n) {f.capacity=n}
-    if e.memory is .Some(n) {f.memory=n}
-    if e.interval is .Some(n) {f.interval=n}
-    if f.resume.is_empty() {
-        if e.pixels is .Some(n) {f.size=n}
-        if e.sh is .Some(n) {f.degree=n}
-        if e.exposure is .Some(enabled) {f.exposure=enabled}
-    } else {
-        need(e.sh.is_none() && e.exposure.is_none() && e.pixels.is_none() && e.backend.is_empty(),
-             "A checkpoint keeps its training recipe and compute device")?
+    if e.value=="resume" {a.settings.backend=a.checkpoint.backend.clone()}
+    else if a.settings.kind==.Train && (e.value=="train" || (!e.preset.is_empty() && !a.settings.training.resume.is_empty())) {
+        a.settings.backend=a.fit_backend.clone()
     }
     a.settings.training=move f
+}
+
+// The click may also commit a pending edit to the memory budget,
+// resolution, or step count. Recheck the amount the user actually saw.
+priv fn allow_temp(mut f:spatial.session.Training,sw:u64,sh:u64,shown:u64) fails {spatial.storage.Invalid} {
+    if spatial.session.temp_disk(f,sw,sh) is .Some(current) && !current.fits && current.mib==shown {
+        f.scratch=shown
+        return
+    }
+    fail spatial.storage.Invalid {message:"The storage estimate changed. Check the new amount."}
 }
 
 priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
@@ -105,15 +134,29 @@ priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
     if fresh && f.single_position {
         y=wrapped("One training position. Geometry constraints and exposure balancing are off.",y,w,GOLD)+16.0
     }
+    let storage=spatial.session.temp_disk(f,a.session.width,a.session.height)
     if problem is .Some(issue) {y=wrapped(issue,y,w,GOLD)}
     else {button(mut u,box(22.0,y-10.0,w-44.0,38.0),title,"start","",false,0,true);y+=53.0}
     y=wrapped(if a.training_root.is_empty() {"Saves a new folder beside the project."} else {"Saves a new run in the selected folder."},y,w,DIM)
     heading("Resources",y+16.0,w)
     y+=54.0
     field(mut u,a,w,y,"fit-memory","Memory · MiB",f.memory)
-    field(mut u,a,w,y+38.0,"interval","Save every",f.interval)
-    field(mut u,a,w,y+76.0,"threads","CPU threads",a.settings.threads)
-    y+=108.0
+    field(mut u,a,w,y+38.0,"scratch","Temp disk · MiB",f.scratch)
+    y+=66.0
+    if storage is .Some(disk) {
+        if !disk.fits && disk.mib<1000000000 {
+            button(mut u,box(22.0,y,w-44.0,32.0),"Allow ${number(disk.mib)} MiB","allow-temp","",false,disk.mib)
+            y+=48.0
+        } else {
+            let hint=if disk.mib==0 {"All target images fit in cache."}
+                     else {"Up to ${number(disk.mib)} MiB of temporary images."}
+            y=wrapped(hint,y,w,INK)
+        }
+    }
+    y=wrapped("0 uses the memory budget. Outputs need extra disk space.",y,w,DIM)+12.0
+    field(mut u,a,w,y,"interval","Save every",f.interval)
+    field(mut u,a,w,y+38.0,"threads","CPU threads",a.settings.threads)
+    y+=70.0
     if fresh {
         button(mut u,box(22.0,y,w-44.0,32.0),"Backend    ${a.settings.backend}  ⌄","pop","backend")
         y+=55.0
