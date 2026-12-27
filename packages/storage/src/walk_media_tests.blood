@@ -1,0 +1,157 @@
+namespace spatial.storage
+
+// Only the requested lens exists on disk. The middle ID represents a coverage
+// supplement, distinct from both its slot and its neighbours on the source grid.
+priv fn media_fixture(masked: bool, side: u32 = 32) -> (Vec<u8>,Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid, image.Error } {
+    let dir = "/walk/prepared"
+    std.sys.Fs.make_dir_all("$dir/frames/masks")?
+    let ids: Vec<u64> = [0,2,5]
+    let stream = spatial.x5.Stream { index:0,width:64,height:32,num:1,den:300,ticks:[0,10,20,30,40,50] }
+    let rec = Recording { source:digest("clip"),count:6,streams:[move stream] }
+    std.sys.write_text("$dir/source-frames.json",exposure_data(rec,ids)?.sidecar)?
+    let photo = image.png_encode(image.Image { w:side,h:32,pixels:Vec.filled(side.to_u64()*32*4,255u8) })?
+    let mask = mask_png(32,32,Vec.filled(1024,0u8)).into_vec()
+    let frames = Vec.new<RigFrame>()
+    let pins = Map.new<str,str>()
+    for id in ids {
+        let name = video_name(id)
+        let images: Vec<str> = ["$name-0.png","$name-1.png"]
+        for leaf in images {
+            pins.insert(leaf.clone(),digest(photo))
+            if masked { pins.insert("masks/$leaf",digest(mask)) }
+        }
+        let masks = if masked { images.clone() } else { [] }
+        frames.push(RigFrame { name:move name,images:move images,masks:move masks })
+    }
+    let leaf = "frame-00000002-1.png"
+    std.sys.Fs.write_atomic("$dir/frames/$leaf",photo)?
+    if masked { std.sys.Fs.write_atomic("$dir/frames/masks/$leaf",mask)? }
+    let rig = r#"{"width":32,"height":32,"layout":"separate","sensors":[{"model":"mei"},{"model":"mei"}],"frames":[]}"#
+    std.sys.write_text("$dir/rig.json",rig.replace("[]",std.json.encode(frames)))?
+    let recipe = if masked { r#"{"mode":"x5"}"# } else { "null" }
+    let manifest = """
+        {"version":2,"legacy_frames":[],"recipe":{"decode":{"side":32,"decoder":"cpu"},"masks":$recipe},
+         "sha256":${std.json.encode(pins)}}
+        """
+    std.sys.write_text("$dir/png-manifest.json",manifest)?
+    let mode = if masked { r#""x5""# } else { "null" }
+    let prep = """
+        {"preparation_version":2,"decoder":"cpu","lens_size":32,"frames":3,"start":0,
+         "mask_mode":$mode,"png_manifest_sha256":"${digest(manifest)}"}
+        """
+    std.sys.write_text("$dir/preparation.json",prep)?
+    let binary = digest("solver")
+    let count = if masked { 6u64 } else { 0 }
+    std.sys.write_text("/walk/measurements.json","""
+        {"status":"incomplete","slam":true,"keyframes":true,"binary_sha256":"$binary","initial":3,
+         "measured":3,"masks":$count,"selected":[0,2,5],"supplement":[2],"source_frames":6,
+         "attempts":[{"positions":3,"error":""}],"preparation":$prep}
+        """)?
+    (move photo,move mask)
+}
+
+priv fn media_clocks(tick: i64 = 20) -> Vec<LensSample> {
+    let stream = spatial.x5.Stream { index:0,width:64,height:32,num:1,den:300,ticks:[0,10,tick] }
+    let rec = Recording { source:digest("clip"),count:3,streams:[move stream] }
+    let samples: Option<Vec<Vec<LensSample>>> = try exposure_rows(rec,[2])
+    let .Some(rows) = samples else { assert false; return [] }
+    rows[0].clone()
+}
+
+priv fn requested_media() -> Option<WalkMedia> needs { std.sys.Fs } {
+    try walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("clip"),media_clocks())
+}
+
+test "walk media binds the original display ID and returns exactly its verified photo and mask" {
+    provide { std.sys.MemFs } {
+        let (photo,mask) = media_fixture(true)?
+        let data = walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("clip"),media_clocks())?
+        assert data.photo == photo && data.mask == mask && data.width == 32 && data.height == 32
+        let dir = "/walk/prepared/frames"
+        let leaf = "frame-00000002-1.png"
+        std.sys.Fs.write_atomic("$dir/masks/$leaf",mask_png(32,32,Vec.filled(1024,255u8)))?
+        assert requested_media().is_none()
+        std.sys.Fs.write_atomic("$dir/masks/$leaf",mask)?
+        let pixels = Vec.filled(32*32*4,255u8)
+        pixels[0] = 0
+        std.sys.Fs.write_atomic("$dir/$leaf",image.png_encode(image.Image { w:32,h:32,pixels:move pixels })?)?
+        assert requested_media().is_none()
+    }
+}
+
+test "walk media without masks rejects another selection, recording, binary or retry" {
+    provide { std.sys.MemFs } {
+        let (photo,_) = media_fixture(false)?
+        let data = walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("clip"),media_clocks())?
+        assert data.photo == photo && data.mask.is_empty()
+        let wrong: Option<WalkMedia> = try walk_media("/walk",2,1,[0,2,4],digest("solver"),digest("clip"),media_clocks())
+        let source: Option<WalkMedia> = try walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("other"),media_clocks())
+        let binary: Option<WalkMedia> = try walk_media("/walk",2,1,[0,2,5],digest("other"),digest("clip"),media_clocks())
+        let tick: Option<WalkMedia> = try walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("clip"),media_clocks(21))
+        assert tick.is_none()
+        assert wrong.is_none() && source.is_none() && binary.is_none()
+        let path = "/walk/measurements.json"
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,text.replace("incomplete","accepted"))?
+        assert requested_media().is_some()
+        std.sys.write_text(path,text.replace("incomplete","rejected"))?
+        assert requested_media().is_none()
+        std.sys.write_text(path,text.replace(r#""error":"""#,r#""error":"weak overlap""#))?
+        assert requested_media().is_none()
+        std.sys.write_text(path,text.replace(r#""attempts":["#,r#""attempts":[{"positions":3,"error":""},"#))?
+        assert requested_media().is_none()
+    }
+}
+
+test "walk media requires the final published receipt and unchanged manifest and clocks" {
+    provide { std.sys.MemFs } {
+        let _ = media_fixture(false)?
+        let dir = "/walk/prepared"
+        let path = "/walk/measurements.json"
+        let before = std.sys.Fs.read_text(path)?.replace(r#"{"positions":3,"error":""}"#,"")
+        let prep = std.sys.Fs.read_text("$dir/preparation.json")?
+        std.sys.write_text(path,before.replace(prep,"null"))?
+        assert requested_media().is_none()
+        std.sys.write_text(path,before)?
+        assert requested_media().is_some()
+        std.sys.Fs.rename("$dir/preparation.json","$dir/partial")?
+        assert requested_media().is_none()
+        std.sys.Fs.rename("$dir/partial","$dir/preparation.json")?
+        for file in ["preparation.json","png-manifest.json","source-frames.json","rig.json"] {
+            let path = "$dir/$file"
+            let text = std.sys.Fs.read_text(path)?
+            let changed = if file == "source-frames.json" { text.replace(",50,",",51,") }
+                else if file == "rig.json" { text.replace("frame-00000005","frame-00000004") }
+                else { "$text " }
+            std.sys.write_text(path,changed)?
+            assert requested_media().is_none()
+            std.sys.write_text(path,text)?
+        }
+        assert requested_media().is_some()
+    }
+}
+
+test "walk media refuses linked directories and files even when the bytes match" {
+    provide { std.sys.MemFs } {
+        let _ = media_fixture(true)?
+        let dir = "/walk/prepared/frames"
+        std.sys.Fs.rename("$dir/masks","/elsewhere")?
+        std.sys.Fs.symlink("/elsewhere","$dir/masks")?
+        assert requested_media().is_none()
+        std.sys.Fs.remove("$dir/masks")?
+        std.sys.Fs.rename("/elsewhere","$dir/masks")?
+        assert requested_media().is_some()
+        let leaf = "$dir/frame-00000002-1.png"
+        std.sys.Fs.rename(leaf,"/elsewhere.png")?
+        std.sys.Fs.symlink("/elsewhere.png",leaf)?
+        assert requested_media().is_none()
+    }
+}
+
+test "walk media rejects a PNG with the right digest but different dimensions" {
+    provide { std.sys.MemFs } {
+        let _ = media_fixture(false,31)?
+        assert requested_media().is_none()
+    }
+}

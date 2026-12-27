@@ -1,0 +1,175 @@
+namespace studio
+
+priv fn walk_action(mut w:Follow,op:str,id:u64=0) {
+    if op=="refresh" {
+        w.files=WalkStamp {}
+        w.media=false
+        w.stage="Refreshing"
+        clear_lens(mut w)
+        return
+    }
+    if w.plan.is_empty() {return}
+    let n=w.plan[0].frames.len()
+    match op {
+        "lens" => {w.lens=id;clear_lens(mut w)},
+        "mask" => {w.show_mask=!w.show_mask},
+        "enlarge" => {w.screen.wide=!w.screen.wide},
+        "fit" => {w.home=false;w.screen.wide=false;follow_home(mut w)},
+        "top" => {w.home=!w.home;w.screen.wide=false;follow_home(mut w)},
+        "follow" => {
+            w.live=!w.live
+            if w.live {follow_select(mut w,n-1)}
+        },
+        "previous" | "next" => {
+            w.live=false
+            follow_select(mut w,step(w.selected,n,op=="next"))
+        },
+        "select" => {w.live=false;follow_select(mut w,id)},
+        _ => return,
+    }
+    w.dirty=true
+}
+
+priv fn walk_seek(mut w:Follow,x:f64) {
+    let b=w.screen.view
+    let t=clamp((x-b.x-116.0)/(b.w-142.0),0.0,1.0)
+    let n=w.plan[0].frames.len()
+    let i=std.num.min((t*n.to_f64()).to_u64(),n-1)
+    walk_action(mut w,"select",i)
+}
+
+priv fn walk_handle(mut w:Follow,k:u32,d:[f64]) -> bool {
+    if k==9 {return true}
+    if k==0 {return false}
+    let mods=d[4].to_u64()
+    if k==7 {
+        let code=d[7].to_u64()
+        if mods%8>=2 && d[8]==113.0 {return true}
+        if code==53 {w.screen.wide=false;w.dirty=true}
+        if code==123 || code==124 {walk_action(mut w,if code==123 {"previous"} else {"next"})}
+        if d[8]==109.0 {walk_action(mut w,"mask")}
+        return false
+    }
+    let x=d[0]
+    let y=d[1]
+    let b=w.screen.view
+    let item=hit(w.screen,x,y)
+    if k==4 {
+        let before=hit(w.screen,w.screen.cursor_x,w.screen.cursor_y)
+        if before.op!=item.op || before.id!=item.id {w.dirty=true}
+    }
+    w.screen.cursor_x=x
+    w.screen.cursor_y=y
+    if k==1 {
+        w.screen.drag=""
+        if item.op=="timeline" {w.screen.drag="timeline";walk_seek(mut w,x)}
+        else if !item.op.is_empty() {walk_action(mut w,item.op,item.id)}
+        else if inside(b,x,y) && !w.plan.is_empty() {
+            w.screen.drag=if mods%2==1 || d[5]==1.0 {"pan"} else {"orbit"}
+            w.screen.moved=false
+            w.screen.drag_x=x; w.screen.drag_y=y
+            w.screen.last_x=x; w.screen.last_y=y
+        }
+    }
+    if w.plan.is_empty() || w.screen.wide {return false}
+    if (k==5 || k==6) && inside(b,x,y) {
+        let power=if k==6 {d[3]} else {d[3]*0.007}
+        w.orbit=spatial.viewport.zoom(w.orbit,clamp(power,-1.0,1.0).exp(),x-b.x,y-b.y,b.w,b.h)
+        w.framed=false
+        w.dirty=true
+    }
+    if (k==2 || k==3) && !w.screen.drag.is_empty() {
+        if w.screen.drag=="timeline" {walk_seek(mut w,x)}
+        else {
+            if (w.screen.drag_x-x).abs()+(w.screen.drag_y-y).abs()>2.0 {w.screen.moved=true}
+            if w.screen.moved {
+                let dx=x-w.screen.last_x
+                let dy=y-w.screen.last_y
+                w.orbit=if w.screen.drag=="orbit" {spatial.viewport.orbit(w.orbit,dx,dy)}
+                        else {spatial.viewport.pan(w.orbit,dx,dy)}
+                w.framed=false
+                w.home=false
+                w.screen.last_x=x; w.screen.last_y=y
+                w.dirty=true
+            } else if k==2 && w.screen.drag=="orbit" {
+                if spatial.viewport.pick_camera(w.orbit,w.cameras,b.w,b.h,x-b.x,y-b.y,14.0) is .Some(i) {
+                    walk_action(mut w,"select",i)
+                }
+            }
+        }
+        if k==2 {w.screen.drag=""}
+    }
+    false
+}
+
+priv fn walk_event(mut w:Follow) -> bool needs {Desktop} fails {spatial.storage.Invalid} {
+    if w.dirty {follow_draw(mut w)?}
+    let data=[0.0f64;12]
+    let k=Desktop.next(mut data,32)
+    let ratio=spatial.viewport.display_ratio(data[9],data[10],data[11])
+    if data[9]>=800.0 && data[10]>=540.0 &&
+       (w.screen.w!=data[9] || w.screen.h!=data[10] || w.screen.ratio!=ratio) {
+        w.screen.w=data[9]
+        w.screen.h=data[10]
+        w.screen.ratio=ratio
+        w.dirty=true
+    }
+    walk_handle(mut w,k,data)
+}
+
+// Keep at most one read in flight. The UI alone touches Desktop. A camera
+// or lens change during decoding invalidates the old result in apply_walk.
+priv fn walk_load(mut w:Follow,root:str,r:WalkRequest) -> bool
+    needs {std.tasks.Tasks,std.sys.Fs,Desktop} fails {spatial.storage.Invalid} {
+    let done=std.sync.Channel.new<WalkUpdate>(1)
+    defer std.sync.Channel.release(move done)
+    let leave=scope {
+        let task=fork { let _=done.try_send(walk_update(root,r)) }
+        let closing=false
+        let error=""
+        while true {
+            if done.recv_timeout(1000000) is .Ok(value) {
+                let files=walk_stat(root)
+                if files==r.files && (r.frame.is_some() || w.files!=files) {apply_walk(mut w,move value)}
+                break
+            }
+            closing=walk_event(mut w) catch {
+                spatial.storage.Invalid {message} => {error=move message;true}
+            }
+            if closing {break}
+        }
+        std.tasks.Task.join_ok(move task)
+        (closing,move error)
+    }
+    need(leave.1.is_empty(),leave.1)?
+    leave.0
+}
+
+priv fn walk_window(mut w:Follow,root:str)
+    needs {std.tasks.Tasks,std.sys.Fs,Desktop} fails {spatial.storage.Invalid} {
+    let last=0u64
+    while !walk_event(mut w)? {
+        if last==0 || elapsed(last)>450.0 {
+            last=stamp()
+            let files=walk_stat(root)
+            if files.selection.is_none() && files.progress.is_none() && files.report.is_none() && (!w.plan.is_empty() || w.stage=="Refreshing") {
+                if w.stage!="Walk snapshot unavailable" {
+                    w.stage="Walk snapshot unavailable"
+                    w.files=WalkStamp {}
+                    w.media=false
+                    clear_lens(mut w)
+                }
+            } else if walk_request(w,files) is .Some(r) {
+                // A newer report invalidates even a fully decoded image.
+                // The replacement read can take several UI frames.
+                if files!=w.files && w.media {
+                    w.media=false
+                    w.stage="Refreshing"
+                    clear_lens(mut w)
+                }
+                if walk_load(mut w,root,r)? {return}
+                last=0
+            }
+        }
+    }
+}
