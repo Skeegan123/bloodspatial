@@ -34,6 +34,17 @@ pub fn preview(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose, wi
     move pixels
 }
 
+// Keep the scalar renderer's operation order in both conic encodings.
+@inline(always)
+priv fn distances(rx: simd<f64,4>, ry: simd<f64,4>, a: f64, b: simd<f64,4>, c: simd<f64,4>)
+    -> simd<f64,4> {
+    if a < 0.0 {
+        let residual = ry-b*rx
+        return std.simd.f64x4.splat(-a)*rx*rx+c*residual*residual
+    }
+    (std.simd.f64x4.splat(a)*rx+b*ry)*rx+(b*rx+c*ry)*ry
+}
+
 // A preview has no target, loss, optimizer or residual statistics. Keep
 // just one 8×8 tile of unrounded accumulators per worker, visit each
 // ellipse once per tile, then write directly to the RGBA output.
@@ -47,6 +58,7 @@ priv fn draw_band(t: Picture,row: u64,mut out: [u32],sky: PreviewSky,rays: SkyRa
         let left = col*TILE
         let w = std.num.min(TILE,t.width-left)
         let transparent = ny*w
+        let active = [((1u32 << w.to_u32())-1).to_u8();8]
         let trans: [f64;64] = [1.0;64]
         let red: [f64;64] = [0.0;64]
         let green: [f64;64] = [0.0;64]
@@ -55,33 +67,41 @@ priv fn draw_band(t: Picture,row: u64,mut out: [u32],sky: PreviewSky,rays: SkyRa
             if transparent == 0 { break }
             let k = STRIDE*t.indices[j].to_u64()
             let v = t.screen[k..k+STRIDE]
-            let x = left.to_f64()+0.5-v[0].to_f64()
+            let x = std.simd.f64x4.splat(left.to_f64()+0.5-v[0].to_f64())
+            let x0 = x+std.simd.f64x4.from_array([0.0,1.0,2.0,3.0])
+            let x4 = x+std.simd.f64x4.from_array([4.0,5.0,6.0,7.0])
             let y = top.to_f64()+0.5-v[1].to_f64()
             let a = v[2].to_f64()
-            let b = v[3].to_f64()
-            let c = v[4].to_f64()
+            let b = std.simd.f64x4.splat(v[3].to_f64())
+            let c = std.simd.f64x4.splat(v[4].to_f64())
             let opacity = v[5].to_f64()
+            let cutoff = std.simd.f64x4.splat(9.0)
             for dy in 0..ny {
-                let ry = y+dy.to_f64()
-                let by = b*ry
-                let cy = c*ry
-                for dx in 0..w {
-                    let rx = x+dx.to_f64()
-                    let distance = if a < 0.0 {
-                        let residual = ry-b*rx
-                        -a*rx*rx+c*residual*residual
-                    } else { (a*rx+by)*rx+(b*rx+cy)*ry }
-                    if distance > 9.0 { continue }
-                    let p = dy*TILE+dx
+                if active[dy] == 0 { continue }
+                let ry = std.simd.f64x4.splat(y+dy.to_f64())
+                let lo = distances(x0,ry,a,b,c)
+                let hi = distances(x4,ry,a,b,c)
+                let outside = (lo > cutoff).bitmask() | ((hi > cutoff).bitmask()<<4)
+                let mask = active[dy] & ~outside.to_u8()
+                if mask == 0 { continue }
+                let distance: [f64;8] = [0.0;8]
+                std.simd.f64x4.store_slice(lo,mut distance,0)
+                std.simd.f64x4.store_slice(hi,mut distance,4)
+                while mask != 0 {
+                    let dx = mask.trailing_zeros()
+                    mask = mask & (mask-1)
+                    let p = dy*TILE+dx.to_u64()
                     let old = trans[p]
-                    if old < MIN_TRANSMITTANCE { continue }
-                    let alpha = opacity*(-0.5*distance).exp()
+                    let alpha = opacity*(-0.5*distance[dx.to_u64()]).exp()
                     let mass = old*alpha
                     red[p] += mass*v[6].to_f64()
                     green[p] += mass*v[7].to_f64()
                     blue[p] += mass*v[8].to_f64()
                     trans[p] = old*(1.0-alpha)
-                    if trans[p] < MIN_TRANSMITTANCE { transparent -= 1 }
+                    if trans[p] < MIN_TRANSMITTANCE {
+                        active[dy] &= ~(1u8 << dx)
+                        transparent -= 1
+                    }
                 }
             }
         }
