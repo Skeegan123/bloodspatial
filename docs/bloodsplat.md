@@ -56,7 +56,7 @@ Previews and models may contain private information.
 The two snapshots are `initial.ply` and `model.ply`. Either works with
 `render`, which puts the replay in `final/` and scores the same held-out
 views. Use the same revision, size, split, cap and backend to reproduce a render.
-Leave `--detail`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
+Leave `--detail`, `--balance-exposure`, `--geometry`, `--surface`, `--clearance`, `--limit-stretch` and `--min-child-px`
 off the render command.
 The trained PLY is published only after all final images are written and
 scored. **Only a directory with a complete `run.json` is a finished run.**
@@ -123,6 +123,39 @@ It also exercises a new revision, damaged input and refinement.
 ~~~sh
 python3 benchmarks/check_splat_resume.py "$out-resume-check"
 ~~~
+
+### Balance changes in camera exposure
+
+Try `--balance-exposure` when a doorway, window or lighting transition
+makes the same wall appear much brighter in some frames. Compare the
+same translated views with a normal fit. Leave it off for a steady capture
+or when the lighting change itself is important.
+
+~~~sh
+bin/bsplat train "$scene" "$out-balanced" --detail --balance-exposure
+~~~
+
+The trainer measures unmasked patches around landmarks shared by
+training photographs. It fits a common brightness for each landmark
+and a relative gain for each participating photograph, including each
+lens of a pair. This works in the input RGB encoding. It assumes a
+single brightness multiplier across each image and cannot undo clipped
+highlights, local tone mapping or changes in white balance.
+
+The fit uses a robust loss on log brightness. The gain stays at one for
+weak measurements and for groups with at most 2% RMS variation in log
+gain. Other gains stay between approximately 0.67 and 1.49. The trainer
+divides training RGB by the gain and clips to the display range. It
+leaves the source, masks and held-out targets unchanged. With a GPU,
+corrected targets use an expanded floating-point upload.
+
+`run.json` records `training_gain` in the training photograph entries.
+The calibration uses all eligible training photographs, even if a short
+run stops before the end of its first epoch. Resuming uses the same
+recipe. Held-out PSNR still compares with the original photographs and
+can fall when their camera exposure differs from the balanced scene.
+The [paired exposure check](../benchmarks/check_splat_exposure.py)
+changes held-out brightness independently and resumes a partial epoch.
 
 ### View-dependent color with spherical harmonics
 
@@ -672,6 +705,7 @@ blocked by the threshold in the corresponding `density` round. Compare
 | `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
 | `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3 on CPU. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
+| `--balance-exposure` | off | Estimate relative brightness from shared training tracks before fitting. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
 | `--clearance` | off | Requires `train` with `--geometry --surface`. Penalize stacked foreground and depth spread. |
