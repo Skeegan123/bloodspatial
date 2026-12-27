@@ -166,6 +166,7 @@ priv struct Photo {
 }
 
 priv struct Dataset {
+    sky_masks_sha256: Option<str> = .None, empty_held: u64 = 0
     cameras: Vec<spatial.camera.Sensor>, width: u64, height: u64
     photos: Vec<Photo>, train: Vec<u64>, eval: Vec<u64>, schedule: Vec<u64>
     bands: spatial.splat.Bands = spatial.splat.dc()
@@ -210,10 +211,22 @@ priv fn decode_source(images: str, root: str, sample: spatial.storage.Photograph
 }
 
 priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, registered: bool,
-                    sw: u64, sh: u64, field: [u8], w: u64, h: u64) -> (Target,u64)
+                    sw: u64, sh: u64, field: [u8], w: u64, h: u64, sky: Option<Foreground>) -> (Target,u64)
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
-    if !registered { let _ = read_source(images,sample)?; return (Target {},0) }
-    let (im,mask) = decode_source(images,root,sample,sw,sh)?
+    let limit = if sky is .Some(f) { f.limit } else { spatial.storage.IMAGE_LIMIT }
+    if !registered {
+        let _ = read_source(images,sample,limit)?
+        if sky is .Some(f) { let _ = foreground_pixels(f,sample,sw,sh)? }
+        return (Target {},0)
+    }
+    let (im,mask) = decode_source(images,root,sample,sw,sh,limit)?
+    if sky is .Some(f) {
+        let pixels = foreground_pixels(f,sample,sw,sh)?
+        if !mask.is_empty() {
+            for i in 0..pixels.len() { if mask[i] < 128 { pixels[i] = 0 } }
+        }
+        return compact(im,pixels,field,w,h)
+    }
     compact(im,mask,field,w,h)
 }
 
@@ -241,7 +254,7 @@ priv fn prepare_view(mut p: Photo, w: u64, h: u64, available: u64, compact_cache
 // Consume in archive order so completion order never changes the shuffle.
 priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
                 samples: [spatial.storage.Photograph], images: str, root: str,
-                poses: [Option<spatial.geometry.Pose>], o: Options)
+                poses: [Option<spatial.geometry.Pose>], o: Options, sky: Option<Foreground> = .None)
     needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
     let sw = data.cameras[0].width
     let sh = data.cameras[0].height
@@ -262,7 +275,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
         let end = std.num.min(first+data.batch,samples.len)
         let batch = std.tasks.par_map(samples[first..end]) { sample =>
             let result: Result<(Target,u64),str> = try {
-                .Ok(read_target(images,root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h)?)
+                .Ok(read_target(images,root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h,sky)?)
             } catch {
                 spatial.storage.Invalid { message } => .Err(move message),
                 std.sys.IoError { path,kind } => .Err("Could not access $path ($kind)"),
@@ -279,7 +292,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
                 .Ok(pair) => {
                     let (target,valid) = move pair
                     if poses[sample.slot].is_none() { continue }
-                    spatial.storage.require(valid > 0 || (sample.mask.is_some() && !withheld(o,sample.slot)),
+                    spatial.storage.require(valid > 0 || sky.is_some() || (sample.mask.is_some() && !withheld(o,sample.slot)),
                                             "No valid pixels: ${sample.name}")?
                     data.photos[i].valid = valid
                     if o.balance_exposure && valid > 0 {
@@ -306,6 +319,12 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
     // only the epoch order so its partner and all later photo IDs survive.
     order = [j for j in order if data.photos[j].valid > 0]
     spatial.storage.require(!order.is_empty(),"No valid training photographs")?
+    if sky.is_some() {
+        let selected = [j for j in data.eval if data.photos[j].valid > 0]
+        spatial.storage.require(!selected.is_empty(),"No held-out foreground pixels")?
+        data.empty_held = data.eval.len()-selected.len()
+        data.eval = move selected
+    }
     data.train = order.clone()
     if o.action != "train" { return }
     // A partial epoch may need a replacement beyond the original prefix.
@@ -316,7 +335,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
         if keep[k] { continue }
         let photo = data.photos[k]
         let sample = samples[photo.slot*data.cameras.len()+photo.lens]
-        let (target,valid) = read_target(images,root,sample,true,sw,sh,fields[photo.lens],w,h)?
+        let (target,valid) = read_target(images,root,sample,true,sw,sh,fields[photo.lens],w,h,sky)?
         spatial.storage.require(valid == photo.valid,"Changed training target")?
         data.photos[k].target = move target
         prepare_view(mut data.photos[k],w,h,data.cache_limit-data.cache_bytes,o.compact_cache)
