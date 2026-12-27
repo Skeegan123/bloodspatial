@@ -147,6 +147,7 @@ int bsplat_surfaces(const float *rows, size_t n) {
     return 1;
 }
 
+int bsplat_exposure_table_available(void) { return 0; }
 int bsplat_state_available(void) { return queue != nil; }
 
 // All steps and reads complete synchronously. In particular, do not use

@@ -13,6 +13,7 @@ static const BSplatDevice *gpu;
 static BSplatState transfer;
 static BSplatSH colors;
 static BSplatRangePages range_pages;
+static int table_available;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
@@ -23,6 +24,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
     transfer = NULL;
     colors = NULL;
     range_pages = NULL;
+    table_available = 0;
     if ((requested != 0 && requested != 2) || !bsplat_valid_policy(policy)) return 0;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
@@ -80,6 +82,17 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
         range_pages = (BSplatRangePages)dlsym(lib, "bsplat_vk_range_pages_v1");
 #endif
     }
+    // Never pass a packed target with a correction table to an old plugin.
+    typedef int (*TableProbe)(void);
+    const char *setting = getenv("BSPLAT_EXPOSURE_TABLE");
+    if (!setting || (setting[0]=='1' && !setting[1])) {
+#ifdef _WIN32
+        TableProbe supported = (TableProbe)GetProcAddress(lib, "bsplat_vk_exposure_table_v1");
+#else
+        TableProbe supported = (TableProbe)dlsym(lib, "bsplat_vk_exposure_table_v1");
+#endif
+        table_available = supported && supported()==1;
+    }
     gpu = api;
     return 2;
 }
@@ -87,6 +100,8 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
 int bsplat_sh(uint32_t first, uint32_t upload, float *rest, size_t n, float *moments, size_t nm) {
     return gpu && colors && colors(first,upload,rest,n,moments,nm)==1;
 }
+
+int bsplat_exposure_table_available(void) { return gpu && table_available; }
 
 int bsplat_state_available(void) { return gpu && transfer; }
 
