@@ -35,6 +35,19 @@ priv fn x5_png_output(mut cmd: std.sys.Command, lens: u64, count: u64, threads: 
     }
 }
 
+// FFmpeg allocates a separate decoder pool per input stream and a PNG
+// pool per lens. Bound queued pictures, especially for full-size outputs.
+// Spaced selections spend more time decoding discarded frames.
+priv fn x5_cpu_threads(workers: u64, streams: u64, span: u64, count: u64) -> (u64,u64) {
+    let sparse = span/count >= 3
+    let limit = if sparse { 4u64 } else { 2u64 }
+    let reserved = if workers >= 8 || (!sparse && workers >= 6) { 4u64 } else { 2u64 }
+    let decode = std.num.max(1u64,std.num.min(limit,workers.saturating_sub(reserved)/streams))
+    let per_lens = workers.saturating_sub(streams*decode)/2
+    let frames = std.num.min(4u64,count)
+    (decode,std.num.max(1u64,std.num.min(frames,per_lens)))
+}
+
 // A sparse extraction grid may share the dense preview decode. Encode
 // candidates directly with the same scale, metadata and PNG settings as
 // regular preparation. Both branches must agree on the decoder origin.
@@ -50,9 +63,19 @@ priv fn x5_decode_grid(opts: X5Options, rec: spatial.storage.Recording, graph_fl
         for arg in ["-seek_timestamp","1","-ss","${us}us","-noaccurate_seek"] { cmd.args.push(arg.clone()) }
     }
     let hw = opts.decoder == "videotoolbox"
+    let threads = "1"
     if hw {
+        threads = if dual { "2" } else { "4" }
         for arg in ["-threads:v","1","-filter_complex_threads","4","-hwaccel","videotoolbox",
                     "-hwaccel_output_format","videotoolbox_vld"] { cmd.args.push(arg.clone()) }
+    } else if gray == 0 || !grid.is_empty() {
+        let span = ids[count-1]-(if seek { ids[0] } else { 0u64 })+1
+        let frames = if gray == 0 { count } else { grid.len() }
+        let workers = if dual { opts.workers/2 } else { opts.workers }
+        let (decode,encode) = x5_cpu_threads(workers,rec.streams.len(),span,frames)
+        threads = "$encode"
+        let filters = std.num.min(2u64,std.num.max(1u64,workers))
+        for arg in ["-threads:v","$decode","-filter_complex_threads","$filters"] { cmd.args.push(arg.clone()) }
     }
     for arg in ["-noautorotate","-i",opts.source.clone(),graph_flag.clone(),"graph"] { cmd.args.push(arg.clone()) }
     if !grid.is_empty() { std.sys.Fs.create_dir_mode("$dir/grid",0o700)? }
@@ -77,7 +100,6 @@ priv fn x5_decode_grid(opts: X5Options, rec: spatial.storage.Recording, graph_fl
             graph.push(",split=2[left][right];[left]crop=ih:ih:0:0:exact=1[lens0];[right]crop=ih:ih:ih:0:exact=1[lens1];")
         }
     }
-    let threads = if hw { if dual { "2" } else { "4" } } else { "1" }
     for i in 0..2u64 {
         if i == 1 { graph.push(";") }
         if gray > 0 {
