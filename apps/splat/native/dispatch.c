@@ -10,11 +10,13 @@
 #endif
 
 static const BSplatDevice *gpu;
+static BSplatState transfer;
 
 // Load only the explicitly configured plugin. In particular, never search
 // the input or working directory for executable code.
 int bsplat_probe(uint32_t requested, uint32_t policy) {
     gpu = NULL;
+    transfer = NULL;
     if ((requested != 0 && requested != 2) || !bsplat_valid_policy(policy)) return 0;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSPLAT_VULKAN_LIBRARY");
@@ -47,8 +49,20 @@ int bsplat_probe(uint32_t requested, uint32_t policy) {
     if (!api || !api->load || !api->surfaces || !api->step || !api->window ||
         !api->gather || !api->replace || !api->finish || !api->model_block || !api->close) return 0;
     if (atexit(api->close)) { api->close(); return 0; }
+#ifdef _WIN32
+    transfer = (BSplatState)GetProcAddress(lib, "bsplat_vk_state_v1");
+#else
+    transfer = (BSplatState)dlsym(lib, "bsplat_vk_state_v1");
+#endif
     gpu = api;
     return 2;
+}
+
+int bsplat_state_available(void) { return gpu && transfer; }
+
+int bsplat_state(uint32_t first, uint32_t active, uint32_t restore, float *rows, size_t n,
+                 float *adam, size_t nm, float *votes, size_t nv) {
+    return gpu && transfer && transfer(first,active,restore,rows,n,adam,nm,votes,nv)==1;
 }
 
 int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, const float *model, size_t n) {

@@ -18,7 +18,7 @@ static id<MTLBuffer> buffers[17];
 static uint32_t maxActive, seedCount;
 static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch; } shape;
 static bool training;
-static uint32_t stagedRows, reloadedRows;
+static uint32_t stagedRows, reloadedRows, restoredRows;
 
 int bsplat_probe(uint32_t requested, uint32_t policy) {
     // A failed session must not expose the last policy or its model.
@@ -71,6 +71,7 @@ static bool fitImage(unsigned i, size_t bytes) {
 int bsplat_load(uint32_t w, uint32_t h, uint32_t mode, uint32_t maxRefs, uint32_t cap, const float *model, size_t n) {
     if (!queue || !w || !h || w>1024 || h>1024 || !model || !n || n%16 || cap>BSPLAT_MAX_SPLATS || n>16*cap) return 0;
     @autoreleasepool {
+        restoredRows=0;
         shape.w=w; shape.h=h; shape.n=(uint32_t)n/16;
         if (!maxRefs || maxRefs>BSPLAT_MAX_REFERENCES || mode>3) return 0;
         shape.limit=maxRefs;
@@ -103,6 +104,40 @@ int bsplat_surfaces(const float *rows, size_t n) {
     for (uint32_t i=0;i<seedCount;i++) model[16*i+15]=(float)i;
     memcpy(buffers[14].contents,rows,n*4);
     shape.geometry=1;
+    return 1;
+}
+
+int bsplat_state_available(void) { return queue != nil; }
+
+// All steps and reads complete synchronously. In particular, do not use
+// bsplat_window here, since it consumes the live evidence.
+int bsplat_state(uint32_t first, uint32_t active, uint32_t restore, float *rows, size_t n,
+                 float *adam, size_t nm, float *votes, size_t nv) {
+    if (!training || !rows || !adam || (nv && !votes) ||
+        !bsplat_state_shape(first,active,restore,n,nm,nv,shape.n,maxActive,shape.collect)) return 0;
+    float *model=(float *)buffers[0].contents+16ull*first;
+    float *moments=(float *)buffers[6].contents+32ull*first;
+    if (!restore) {
+        memcpy(rows,model,n*4);
+        memcpy(adam,moments,nm*4);
+        if (nv) memcpy(votes,(float *)buffers[13].contents+4ull*first,nv*4);
+    } else {
+        if (first!=restoredRows) return 0;
+        if (shape.geometry) {
+            for (size_t j=15;j<n;j+=16) {
+                double index=(double)rows[j];
+                if (!(index>=0 && index<seedCount && index==(uint32_t)index)) return 0;
+            }
+        }
+        memcpy(model,rows,n*4);
+        memcpy(moments,adam,nm*4);
+        if (nv) memcpy((float *)buffers[13].contents+4ull*first,votes,nv*4);
+        restoredRows+=(uint32_t)(n/16);
+        if (restoredRows==active) {
+            shape.n=active;
+            shape.collect=nv!=0;
+        }
+    }
     return 1;
 }
 
