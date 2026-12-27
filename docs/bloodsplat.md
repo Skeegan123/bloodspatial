@@ -68,6 +68,41 @@ A stopped run can leave partial images, a private staging file or even
 `model.ply` if publication finished just before the interruption. Inspect
 the directory and use a fresh output path for the next attempt.
 
+### Fit a distant sky
+
+For an exterior rig with separate Mei or equidistant lens images, use a
+separate layer of [sky exclusions](workflows.md#exclude-sky-from-one-reconstruction).
+Mark **only sky** in black. White means foreground. Exclude people and other
+moving objects with ordinary project masks, which take precedence over sky.
+
+~~~sh
+bin/bsplat sky "$scene" runs/background --geometry-masks runs/sky --height 512
+~~~
+
+This writes a 1024 × 512 `sky.png` and a completion record, `sky.json`.
+If the solve used geometry masks, their names and contents must match.
+Pass the same `--revision`, `--holdout`, `--offset` and `--holdout-width`
+as the foreground fit. The defaults reserve both lenses of position 4
+and every eighth position after it. The command works independently of
+Gaussian training. It leaves the project, training images and PLY unchanged.
+
+Each texel averages the RGB observations of a distant direction in the
+training images. A bilinear sample contributes only if every participating
+pixel is opaque, marked as sky and kept by project masks. Camera rotation
+matters, translation drops out. The 2:1 texture uses the original solution
+frame, before leveling or georeferencing. The center looks along +Z, +X is
+to the right, +Y is down and the seam is at −Z. Unseen directions are
+transparent. Near trees, moving clouds and changing exposure can blur
+the result.
+
+The record includes image and solution hashes, a solid-angle weighted
+`sphere_fraction`, and counts of marked held-out samples and those with
+training coverage. `mse` scores the fitted colors before rounding against
+the covered held-out observations on a 0–1 scale. It is null when no
+observations overlap. A fit with no training sky fails. The default
+`--height` is 256. Larger maps increase working memory quadratically.
+Use `--memory-mib` to budget the map and one source decode.
+
 ### Pause, resume and refine a fit
 
 You can also [train and continue a fit in Studio](../apps/studio/README.md#train-and-refine-a-model).

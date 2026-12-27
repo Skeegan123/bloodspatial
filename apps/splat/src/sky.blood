@@ -1,0 +1,110 @@
+namespace bsplat
+
+/// Fit a distant, direction-only RGB background from a solved camera rig.
+@derive(cli.Command)
+@cli.Command(name:"bsplat sky")
+priv struct SkyOptions {
+    @cli.Command(positional:true,help:"Saved BloodSpatial project")
+    project: str
+    @cli.Command(positional:true,help:"New directory outside the project, photographs and masks")
+    output: str
+    @cli.Command(help:"Sky-only geometry exclusion masks (black is sky)")
+    geometry_masks: str
+    @cli.Command(help:"Solved revision (latest by default)")
+    revision: Option<u64>
+    @cli.Command(default:"256",help:"Height in pixels of the 2:1 RGBA sky panorama")
+    height: u64
+    @cli.Command(default:"8",help:"Hold out every Nth rig position")
+    holdout: u64
+    @cli.Command(default:"4",help:"Zero-based held-out remainder")
+    offset: u64
+    @cli.Command(default:"1",help:"Consecutive held-out positions without wrapping")
+    holdout_width: u64
+    @cli.Command(default:"1024",help:"Working budget for the panorama and one decoded photograph in MiB")
+    memory_mib: u64
+}
+
+@derive(std.Json)
+priv struct SkyFrame { name: str }
+
+@derive(std.Json)
+priv struct SkyHeader {
+    sensors: Vec<Calibration>, views: Vec<SkyFrame>, width: u64, height: u64
+    geometry_masks_sha256: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SkyReport {
+    format: str, version: u64, revision: u64, revision_sha256: str, solution_sha256: str
+    geometry_masks_sha256: str, sky_sha256: str, width: u64, height: u64
+    coordinates: str, holdout: u64, offset: u64, holdout_width: u64
+    training_images: u64, held_images: u64, unregistered_images: u64
+    samples: u64, covered_texels: u64, sphere_fraction: f64
+    held_samples: u64, compared_samples: u64, mse: Option<f64>
+}
+
+priv fn export_sky(o: SkyOptions) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.splat.Invalid } {
+    spatial.storage.require(o.holdout >= 2 && o.offset < o.holdout && o.holdout_width > 0 &&
+        o.holdout_width < o.holdout && o.holdout_width <= o.holdout-o.offset,"Invalid sky holdout interval")?
+    spatial.storage.require(o.memory_mib <= u64.MAX/1048576 && o.height > 0 &&
+        o.height <= u32.MAX.to_u64()/2,"Invalid sky budget or dimensions")?
+    let p = spatial.storage.photographs(o.project,o.revision)?
+    let dest = spatial.storage.inspection_destination(p.source.root,o.output)?
+    let _ = spatial.storage.inspection_destination(p.original,dest)?
+    spatial.storage.check_dir(spatial.storage.project_parent(dest))?
+    let poses = p.source.poses()?
+    let header = std.json.decode<SkyHeader>(p.source.header)?
+    let n = header.sensors.len()
+    spatial.storage.require(n > 0 && poses.len() == header.views.len() && header.width%n == 0,"Invalid sky rig")?
+    let w = header.width/n
+    let h = header.height
+    // One encoded file can also need an IDAT staging buffer. Decode the
+    // photograph and masks in sequence. The grid includes RGBA and PNG output.
+    let budget = o.memory_mib*1048576
+    let fixed = 4*1048576u64
+    spatial.storage.require(h > 0 && w > 0 && budget > fixed && w <= (budget-fixed)/32/h,
+        "Sky input exceeds --memory-mib")?
+    let available = budget-fixed-32*w*h
+    let grid = spatial.splat.sky_bytes(o.height)?
+    spatial.storage.require(grid < available,"Sky exceeds memory budget. Raise --memory-mib or reduce --height.")?
+    let limit = std.num.min(spatial.storage.IMAGE_LIMIT,(available-grid)/2)
+    let sky = spatial.splat.sky(o.height,grid)?
+    let names = [view.name.clone() for view in header.views]
+    let layer = spatial.storage.pin_lens_masks(o.geometry_masks,names,n,limit)?
+    let _ = spatial.storage.inspection_destination(layer.dir,dest)?
+    if header.geometry_masks_sha256 is .Some(hash) {
+        spatial.storage.require(layer.sha256 == hash,"Sky masks differ from the selected solve")?
+    }
+    let train = 0u64
+    let held = 0u64
+    for check in [false,true] {
+        for sample in p.samples {
+            if holdout_slot(sample.slot,o.holdout,o.offset,o.holdout_width) != check { continue }
+            let mask = spatial.storage.geometry_pixels(layer,names[sample.slot],sample.lens,w,h)?
+            let .Some(pose) = poses[sample.slot] else { let _ = read_source(p.images,sample,limit)?; continue }
+            let lens = camera(header.sensors[sample.lens],w,h)?
+            let (photo,keep) = decode_source(p.images,p.source.root,sample,w,h,limit)?
+            sky.observe(lens,pose.r,photo.pixels,mask,keep,check)?
+            if check { held += 1 } else { train += 1 }
+        }
+    }
+    let result = sky.finish()?
+    let png = image.png_encode(image.Image { w:(2*o.height).to_u32(),h:o.height.to_u32(),pixels:move result.pixels }) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot encode sky panorama" }
+    }
+    let report = std.json.encode(SkyReport {
+        format:"bloodsplat-sky",version:1,revision:p.revision,revision_sha256:p.record_hash.clone(),
+        solution_sha256:p.solution.clone(),geometry_masks_sha256:layer.sha256.clone(),sky_sha256:spatial.storage.digest(png),
+        width:2*o.height,height:o.height,coordinates:"solution +x right +y down +z forward",holdout:o.holdout,
+        offset:o.offset,holdout_width:o.holdout_width,training_images:train,held_images:held,
+        unregistered_images:p.samples.len()-train-held,samples:result.samples,covered_texels:result.covered,
+        sphere_fraction:result.coverage,held_samples:result.checks,compared_samples:result.compared,mse:result.mse
+    })
+    spatial.storage.verify_geometry_masks(layer)?
+    p.verify()?
+    std.sys.Fs.create_dir_mode(dest,0o700)?
+    save("$dest/sky.png",png)?
+    save("$dest/sky.json",report)?
+    std.sys.Stdio.write_out("$dest/sky.json\n")?
+}

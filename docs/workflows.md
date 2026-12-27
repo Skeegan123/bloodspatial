@@ -352,6 +352,8 @@ bin/bsfm spatial solve "$scene" --geometry-masks runs/sky
 bin/bsplat train "$scene" runs/exterior-splat
 ~~~
 
+You can also use the same sky-only layer to [fit a separate panoramic background](bloodsplat.md#fit-a-distant-sky).
+
 The solve records a digest of the sky mask names and contents as `geometry_masks_sha256` in its settings and rig report. Project masks stay unchanged, so splat training can still use the sky and exclude people. Keep the PNGs for replay and pass the option again for each solve, including with `--fresh`. Missing or invalid files and edits during a solve cause it to fail. The same option works on `bsfm rig` with or without `--cache`. Sectioned walks and `repair` do not support this layer.
 
 ## Repair a gap in a walk

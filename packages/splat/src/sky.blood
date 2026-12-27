@@ -1,0 +1,148 @@
+namespace spatial.splat
+
+// The least-squares color of a distant direction is the mean of all
+// training samples along that ray. Keep validation statistics separate.
+@derive(Copy)
+priv struct SkyBin {
+    sum: spatial.geometry.V3, count: u64 = 0
+    checks: u64 = 0, error: f64 = 0.0
+}
+
+pub struct Sky {
+    priv rows: Vec<spatial.geometry.V3>, priv columns: Vec<spatial.geometry.V3>
+    priv bins: Vec<SkyBin>, priv checking: bool = false
+}
+
+pub struct SkyImage {
+    pub pixels: Vec<u8>, pub samples: u64, pub covered: u64, pub coverage: f64
+    pub checks: u64, pub compared: u64, pub mse: Option<f64>
+}
+
+/// Allows 128 bytes per texel for the accumulators, angle tables, RGBA,
+/// compressed image and encoder scratch, including a one-row map.
+pub fn sky_bytes(height: u64) -> u64 fails { Invalid } {
+    if height == 0 || height > u64.MAX/256/height { fail Invalid { message:"Invalid sky dimensions" } }
+    256*height*height
+}
+
+/// A 2:1 equirectangular texture. Texel centers use +Z forward, +X right,
+/// +Y down. The two edges meet behind the viewer. The caller budgets the
+/// grid and its result together before allocating either.
+pub fn sky(height: u64, bytes: u64) -> Sky fails { Invalid } {
+    if sky_bytes(height)? > bytes { fail Invalid { message:"Sky exceeds memory budget" } }
+    let width = 2*height
+    let rows = Vec.with_capacity<spatial.geometry.V3>(height)
+    let columns = Vec.with_capacity<spatial.geometry.V3>(width)
+    for y in 0..height {
+        let angle = std.f64.PI*((y.to_f64()+0.5)/height.to_f64()-0.5)
+        rows.push(spatial.geometry.v(angle.cos(),angle.sin(),0.0))
+    }
+    for x in 0..width {
+        let angle = 2.0*std.f64.PI*((x.to_f64()+0.5)/width.to_f64()-0.5)
+        columns.push(spatial.geometry.v(angle.sin(),0.0,angle.cos()))
+    }
+    let empty = SkyBin { sum:spatial.geometry.v(0.0,0.0,0.0) }
+    Sky { rows:move rows,columns:move columns,bins:Vec.filled(width*height,empty) }
+}
+
+// Source coordinates are measured from the image edge. Every nonzero
+// bilinear tap must be sky, opaque, and retained by the ordinary masks.
+priv fn sky_color(rgba: [u8], geometry: [u8], keep: [u8], w: u64, h: u64, p: spatial.geometry.Pixel,
+                  wrap: bool = false)
+    -> Option<spatial.geometry.V3> {
+    let x = if wrap { p.x-0.5 } else { std.num.clamp(p.x-0.5,0.0,(w-1).to_f64()) }
+    let y = std.num.clamp(p.y-0.5,0.0,(h-1).to_f64())
+    let left = if x < 0.0 { w-1 } else { x.to_u64() }
+    let top = y.to_u64()
+    let u = if x < 0.0 { x+1.0 } else { x-left.to_f64() }
+    let v = y-top.to_f64()
+    let color = spatial.geometry.v(0.0,0.0,0.0)
+    for j in 0..2u64 {
+        for i in 0..2u64 {
+            let weight = (if i == 0 { 1.0-u } else { u })*(if j == 0 { 1.0-v } else { v })
+            if weight == 0.0 { continue }
+            let column = if left+i == w { 0u64 } else { left+i }
+            let k = (top+j)*w+column
+            if geometry[k] >= 128 || (!keep.is_empty() && keep[k] < 128) || rgba[4*k+3] != 255 { return .None }
+            let rgb = spatial.geometry.v(rgba[4*k].to_f64(),rgba[4*k+1].to_f64(),rgba[4*k+2].to_f64())
+            color = color.add(rgb.scale(weight))
+        }
+    }
+    .Some(color)
+}
+
+/// Fit training photographs first, then score withheld views. Only lens
+/// orientation matters for a background at infinity.
+pub fn Sky.observe(mut s: Sky, sensor: spatial.camera.Sensor, rig_from_sky: spatial.geometry.M3,
+                   rgba: [u8], geometry: [u8], keep: [u8], check: bool)
+    needs { std.tasks.Tasks } fails { Invalid } {
+    if s.checking && !check { fail Invalid { message:"Cannot fit sky after validation" } }
+    let lens = sensor.clone()
+    lens.sensor_from_rig.t = spatial.geometry.v(0.0,0.0,0.0)
+    let wrap = sensor.lens is .Equirectangular
+    let w = lens.width
+    let h = lens.height
+    if !sensor.valid() || !spatial.geometry.valid_rotation(rig_from_sky) ||
+       h > geometry.len || w > geometry.len/h || geometry.len > rgba.len/4 ||
+       geometry.len != w*h || rgba.len != 4*w*h ||
+       (!keep.is_empty() && keep.len != w*h) {
+        fail Invalid { message:"Invalid sky photograph or calibration" }
+    }
+    s.checking = check
+    let columns = s.columns.view_of()
+    let rows = s.rows.view_of()
+    std.tasks.par_for_chunks_mut(mut s.bins.view_of_mut(),columns.len) { y, mut row =>
+        let latitude = rows[y]
+        for x in 0..row.len {
+            let longitude = columns[x]
+            let direction = spatial.geometry.v(longitude.x*latitude.x,latitude.y,longitude.z*latitude.x)
+            let .Some(p) = lens.project(rig_from_sky.apply(direction)) else { continue }
+            let .Some(color) = sky_color(rgba,geometry,keep,w,h,p,wrap) else { continue }
+            if check {
+                row[x].checks += 1
+                if row[x].count == 0 { continue }
+                let delta = color.sub(row[x].sum.scale(1.0/row[x].count.to_f64()))
+                row[x].error += delta.dot(delta)
+            } else {
+                row[x].sum = row[x].sum.add(color)
+                row[x].count += 1
+            }
+        }
+    }
+}
+
+/// Unknown directions remain transparent. Coverage is the fraction of the
+/// whole sphere observed in training, weighted by row solid angle.
+pub fn Sky.finish(s: Sky) -> SkyImage fails { Invalid } {
+    let pixels = Vec.filled(4*s.bins.len(),0u8)
+    let area = 0.0f64
+    let measured = 0.0f64
+    let samples = 0u64
+    let checks = 0u64
+    let compared = 0u64
+    let covered = 0u64
+    let error = 0.0f64
+    for y in 0..s.rows.len() {
+        let weight = s.rows[y].x
+        area += weight*s.columns.len().to_f64()
+        for x in 0..s.columns.len() {
+            let k = y*s.columns.len()+x
+            let bin = s.bins[k]
+            checks += bin.checks
+            if bin.count == 0 { continue }
+            samples += bin.count
+            compared += bin.checks
+            measured += weight
+            covered += 1
+            error += bin.error
+            for c in 0..3u64 {
+                let value = bin.sum.at(c)/bin.count.to_f64()
+                pixels[4*k+c] = (value.min(255.0)+0.5).to_u8()
+            }
+            pixels[4*k+3] = 255
+        }
+    }
+    if covered == 0 { fail Invalid { message:"No usable sky in training views" } }
+    let mse: Option<f64> = if compared == 0 { .None } else { .Some(error/(3.0*255.0*255.0*compared.to_f64())) }
+    SkyImage { pixels:move pixels,samples,covered,coverage:(measured/area).min(1.0),checks,compared,mse }
+}
