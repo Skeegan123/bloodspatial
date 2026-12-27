@@ -249,7 +249,8 @@ inline uint2 merge_lanes(uint2 a,uint lane,uint span) {
 kernel void order(device const uint *ends [[buffer(2)]], device const uint *offsets [[buffer(3)]], device uint2 *refs [[buffer(4)]],
                   device Stats &stats [[buffer(9)]], uint2 coord [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
                   uint index [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],
-                  uint width [[threads_per_threadgroup]]) {
+                  uint2 extent [[threads_per_threadgroup]]) {
+    const uint width=extent.x;
     if (atomic_load_explicit(&stats.error,memory_order_relaxed)) return;
     uint tile=coord.y*grid.x+coord.x;
     uint first=offsets[tile], n=ends[tile]-first;
