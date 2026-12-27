@@ -1,0 +1,97 @@
+namespace spatial.splat
+
+/// One bias correction clock per slot and band. A newly enabled band
+/// starts at its first contributing view, even when DC has converged.
+pub struct HarmonicAdam {
+    priv moments: Vec<[f32;2]> = []
+    priv clocks: Vec<[f64;2]> = []
+}
+
+pub fn harmonic_optimizer(b: Bands, capacity: u64) -> HarmonicAdam fails { Invalid } {
+    if capacity > MAX_SPLATS { fail Invalid { message:"Invalid SH optimizer capacity" } }
+    HarmonicAdam { moments:Vec.filled(capacity*b.channels(),[0.0f32;2]),
+                   clocks:Vec.filled(capacity*b.degree,[1.0f64;2]) }
+}
+
+priv fn validate_moments(state: HarmonicAdam, b: Bands, count: u64) fails { Invalid } {
+    if count > MAX_SPLATS || state.moments.len() < count*b.channels() || state.clocks.len() < count*b.degree {
+        fail Invalid { message:"Missing SH optimizer slot" }
+    }
+}
+
+// Differentiate the lower clamp for DC and all active bands, then
+// pull the direction gradient back through d = (center-lens)/distance.
+priv fn harmonic_pullback(g: Gaussian, sh: Harmonics, id: u64, active: Bands, lens: spatial.geometry.V3,
+                          mut grad: [f64;13]) -> [f64;15] fails { Invalid } {
+    let (d,r) = sightline(g.center,lens)?
+    let y = basis(d)
+    let color = radiance(g.rgb,sh,id,active,y)?
+    let weights = [0.0f64;15]
+    for c in 0..3u64 {
+        if !grad[10+c].is_finite() { fail Invalid { message:"Nonfinite SH derivative" } }
+        if color[c] < 0.0 { grad[10+c] = 0.0 }
+        let start = (3*id+c)*sh.bands.terms()
+        for j in 0..active.terms() { weights[j] += grad[10+c]*sh.rest[start+j].to_f64() }
+    }
+    let force = basis_gradient(d,weights)
+    let tangent = force.sub(d.scale(force.dot(d))).scale(1.0/r)
+    for c in 0..3u64 { grad[c] += tangent.at(c) }
+    y
+}
+
+priv fn update_harmonics(mut sh: Harmonics, mut state: HarmonicAdam, id: u64, active: Bands,
+                         y: [f64;15], grad: [f64;13], rate: f64) fails { Invalid } {
+    for l in 1..(active.degree+1) {
+        let key = id*sh.bands.degree+l-1
+        state.clocks[key][0] *= 0.9
+        state.clocks[key][1] *= 0.999
+        let clock = state.clocks[key]
+        for c in 0..3u64 {
+            let start = (3*id+c)*sh.bands.terms()
+            for j in (l*l-1)..(l*(l+2)) {
+                let k = start+j
+                let value = grad[10+c]*y[j]
+                let m = 0.9*state.moments[k][0].to_f64()+0.1*value
+                let v = 0.999*state.moments[k][1].to_f64()+0.001*value*value
+                let step = rate*m/(1.0-clock[0])/((v/(1.0-clock[1])).sqrt()+1e-8)
+                if !(step.is_finite() && m.to_f32().is_finite() && v.to_f32().is_finite()) {
+                    fail Invalid { message:"Nonfinite SH optimizer state" }
+                }
+                state.moments[k] = [m.to_f32(),v.to_f32()]
+                let next = sh.rest[k].to_f64()-0.003*step
+                sh.rest[k] = std.num.clamp(next,-MAX_SH_COEFFICIENT,MAX_SH_COEFFICIENT).to_f32()
+            }
+        }
+    }
+}
+
+/// Both children inherit the parent's color function. Reset both histories,
+/// including any moments left by a previous occupant of a recycled slot.
+pub fn refine_harmonics(mut sh: Harmonics, mut state: HarmonicAdam, changes: Plan) fails { Invalid } {
+    let n = sh.bands.channels()
+    if n == 0 { return }
+    let count = sh.rest.len()/n
+    sh.validate(count,sh.bands)?
+    validate_moments(state,sh.bands,changes.active)?
+    if changes.parents.len() != changes.destinations.len() || changes.active < count {
+        fail Invalid { message:"Invalid SH refinement dimensions" }
+    }
+    for i in 0..changes.parents.len() {
+        let a = changes.parents[i].to_u64()
+        let b = changes.destinations[i].to_u64()
+        if a >= count || b > sh.rest.len()/n || b >= changes.active || a == b {
+            fail Invalid { message:"Invalid SH refinement slot" }
+        }
+        for j in 0..n {
+            let value = sh.rest[a*n+j]
+            if b*n+j == sh.rest.len() { sh.rest.push(value) } else { sh.rest[b*n+j] = value }
+            state.moments[a*n+j] = [0.0;2]
+            state.moments[b*n+j] = [0.0;2]
+        }
+        for l in 0..sh.bands.degree {
+            state.clocks[a*sh.bands.degree+l] = [1.0;2]
+            state.clocks[b*sh.bands.degree+l] = [1.0;2]
+        }
+    }
+    sh.validate(changes.active,sh.bands)?
+}

@@ -28,28 +28,39 @@ priv fn viewer_frame(ground: str) -> spatial.geometry.Pose fails { std.json.Bad,
     spatial.geometry.Pose { r,t:r.apply(floor.t).scale(-1.0) }
 }
 
-// The default rigid transform keeps colors, normals, logit and log scales
+// The default rigid transform keeps DC, normals, logit and log scales
 // bit for bit. Optional filtering uses the original world coordinates.
 priv fn orient_vertices(mut data: std.bytes.Bytes, start: u64, frame: spatial.geometry.Pose,
-                        filter: Option<ViewerFilter> = .None) fails { spatial.storage.Invalid,spatial.splat.Invalid } {
+                        filter: Option<ViewerFilter> = .None, bands: spatial.splat.Bands = spatial.splat.dc())
+    fails { spatial.storage.Invalid,spatial.splat.Invalid } {
     let turn = spatial.splat.rotation_from_matrix(frame.r)
+    let rotation = spatial.splat.band_rotation(bands,frame.r)
+    let n = bands.channels()
+    let original = Vec.filled(n,0.0f32)
+    let rotated = Vec.filled(n,0.0f32)
     let at = start
     while at < data.len() {
-        let g = read_vertex(data,at)?
+        let g = read_vertex(data,at,bands)?
+        if n > 0 {
+            for j in 0..n { original[j] = read_coefficient(data,at+36+4*j)? }
+            rotation.apply(original,mut rotated)?
+            for j in 0..n { data.put_u32_le(at+36+4*j,rotated[j].to_bits()) }
+        }
+        let tail = at+4*n
         if filter is .Some(f) {
             let ratio = f.report.sigma_px/f.report.focal_px
             spatial.splat.smooth_footprint(mut g,f.samples.distance_squared(g.center)*ratio*ratio)?
-            data.put_u32_le(at+36,g.logit.to_f32().to_bits())
-            for j in 0..3u64 { data.put_u32_le(at+40+4*j,g.log_scale.at(j).to_f32().to_bits()) }
+            data.put_u32_le(tail+36,g.logit.to_f32().to_bits())
+            for j in 0..3u64 { data.put_u32_le(tail+40+4*j,g.log_scale.at(j).to_f32().to_bits()) }
         }
         let p = frame.apply(g.center)
         let q = turn.compose(g.rotation)
         spatial.storage.require(p.finite() && p.x.abs() < 1e12 && p.y.abs() < 1e12 && p.z.abs() < 1e12,
                                 "Invalid viewer center")?
         for j in 0..3u64 { data.put_u32_le(at+4*j,p.at(j).to_f32().to_bits()) }
-        data.put_u32_le(at+52,q.w.to_f32().to_bits())
-        for j in 0..3u64 { data.put_u32_le(at+56+4*j,q.v.at(j).to_f32().to_bits()) }
-        at += BYTES
+        data.put_u32_le(tail+52,q.w.to_f32().to_bits())
+        for j in 0..3u64 { data.put_u32_le(tail+56+4*j,q.v.at(j).to_f32().to_bits()) }
+        at += vertex_bytes(bands)
     }
 }
 
@@ -81,16 +92,17 @@ priv fn export_viewer(o: ViewerOptions) needs { std.sys.Fs,std.sys.Stdio }
     let input = spatial.storage.absolute(o.model)?
     spatial.storage.check_dir(spatial.storage.project_parent(input))?
     spatial.storage.require(std.sys.Fs.lstat(input)?.len <= budget,"Viewer export exceeds output budget")?
-    let data = spatial.storage.read_file(input,std.num.min(budget,cap*BYTES+1024))?
-    let size = checked_vertices(data,p.record_hash,cap)?.len
+    let bands = model_bands(input,p.record_hash,cap)?
+    let data = spatial.storage.read_file(input,std.num.min(budget,cap*vertex_bytes(bands)+HEADER_LIMIT))?
+    let size = checked_vertices(data,p.record_hash,cap,bands)?.len
     let start = data.len()-size
     let source = spatial.storage.digest(data)
     let filter: Option<ViewerFilter> = if o.filter_px == 0.0 { .None }
         else { .Some(viewer_filter(p,input,source,o.filter_px)?) }
-    orient_vertices(mut data,start,frame,filter)?
-    let count = size/BYTES
+    orient_vertices(mut data,start,frame,filter,bands)?
+    let count = size/vertex_bytes(bands)
     let body = data.view_of()[start..]
-    let prefix = header(p.record_hash,count,spatial.storage.digest(body),true,o.filter_px)
+    let prefix = header(p.record_hash,count,spatial.storage.digest(body),true,o.filter_px,bands)
     let hash = std.crypto.Sha256.new()
     hash.update(prefix)
     hash.update(body)

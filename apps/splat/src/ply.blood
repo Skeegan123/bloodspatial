@@ -3,27 +3,74 @@ namespace bsplat
 priv const SH_DC: f64 = 0.28209479177387814
 priv const BYTES: u64 = 68
 
-// One canonical binary little-endian Gaussian PLY layout. Bind the
-// coordinate system to the project revision in a standard PLY comment.
-priv fn header(record: str, count: u64, checksum: str, viewer: bool = false, filter_px: f64 = 0.0) -> str {
-    let b = std.bytes.Bytes.new()
+priv const HEADER_LIMIT: u64 = 2048
+
+priv fn vertex_bytes(bands: spatial.splat.Bands) -> u64 { BYTES+4*bands.channels() }
+
+priv fn preamble(record: str, viewer: bool) -> str {
     let tag = if viewer { "viewer_y_down from" } else { "revision" }
-    b.push_str("ply\nformat binary_little_endian 1.0\ncomment BloodSplat $tag $record\ncomment vertex_sha256 $checksum\nelement vertex $count\n")
+    "ply\nformat binary_little_endian 1.0\ncomment BloodSplat $tag $record\ncomment vertex_sha256 "
+}
+
+// Each supported degree has one canonical binary little-endian layout.
+// Keep the exact revision binding and header for the original DC model.
+priv fn header(record: str, count: u64, checksum: str, viewer: bool = false, filter_px: f64 = 0.0,
+               bands: spatial.splat.Bands = spatial.splat.dc()) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(preamble(record,viewer))
+    b.push_str("$checksum\nelement vertex $count\n")
     if viewer && filter_px > 0.0 { b.push_str("comment training_filter_sigma_px $filter_px\n") }
-    for key in ["x","y","z","nx","ny","nz","f_dc_0","f_dc_1","f_dc_2","opacity",
-                "scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"] {
+    for key in ["x","y","z","nx","ny","nz","f_dc_0","f_dc_1","f_dc_2"] {
+        b.push_str("property float $key\n")
+    }
+    for j in 0..bands.channels() { b.push_str("property float f_rest_$j\n") }
+    for key in ["opacity","scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"] {
         b.push_str("property float $key\n")
     }
     b.push_str("end_header\n")
     b.to_str() ?? ""
 }
 
-priv fn append_vertex(mut out: std.bytes.Bytes, g: spatial.splat.Gaussian) fails { spatial.storage.Invalid } {
+// Bound the read before allocating model or optimizer buffers. Full
+// validation below repeats the header check against the actual body.
+priv fn model_bands(path: str, record: str, limit: u64) -> spatial.splat.Bands
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
+    spatial.storage.check_dir(spatial.storage.project_parent(path))?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    let at = preamble(record,false).len()
+    spatial.storage.require(meta.kind == .File && meta.len >= at+64,"Truncated Gaussian PLY")?
+    let head = std.sys.Fs.read_exact_at(fd,0,std.num.min(meta.len,HEADER_LIMIT))?
+    let checksum = std.text.from_utf8_slice(head.view_of()[at..at+64]) ?? ""
+    spatial.storage.require(spatial.storage.valid_key(checksum),"Corrupt Gaussian PLY or wrong project revision")?
+    for degree in 0..4u64 {
+        let b = spatial.splat.bands(degree)?
+        let base = header(record,0,checksum,false,0.0,b).len()-1
+        if meta.len <= base { continue }
+        let count = (meta.len-base)/vertex_bytes(b)
+        let expected = header(record,count,checksum,false,0.0,b)
+        if head.len() >= expected.len() && std.bytes.cmp(head.view_of()[..expected.len()],expected) == .Equal {
+            spatial.storage.require(count > 0 && count <= limit,"Gaussian PLY exceeds active count")?
+            return b
+        }
+    }
+    fail spatial.storage.Invalid { message:"Corrupt Gaussian PLY or wrong project revision" }
+}
+
+priv fn append_vertex(mut out: std.bytes.Bytes, g: spatial.splat.Gaussian, rest: [f32]) fails { spatial.storage.Invalid } {
     let p = g.center
     let s = g.log_scale
     let q = g.rotation
-    for x in [p.x,p.y,p.z,0.0,0.0,0.0,(g.rgb.x-0.5)/SH_DC,(g.rgb.y-0.5)/SH_DC,(g.rgb.z-0.5)/SH_DC,
-              g.logit,s.x,s.y,s.z,q.w,q.v.x,q.v.y,q.v.z] {
+    for x in [p.x,p.y,p.z,0.0,0.0,0.0,(g.rgb.x-0.5)/SH_DC,(g.rgb.y-0.5)/SH_DC,(g.rgb.z-0.5)/SH_DC] {
+        if !x.to_f32().is_finite() { fail spatial.storage.Invalid { message:"Nonfinite Gaussian parameter" } }
+        out.push_u32_le(x.to_f32().to_bits())
+    }
+    for x in rest {
+        check_coefficient(x)?
+        out.push_u32_le(x.to_bits())
+    }
+    for x in [g.logit,s.x,s.y,s.z,q.w,q.v.x,q.v.y,q.v.z] {
         if !x.to_f32().is_finite() { fail spatial.storage.Invalid { message:"Nonfinite Gaussian parameter" } }
         out.push_u32_le(x.to_f32().to_bits())
     }
@@ -31,34 +78,53 @@ priv fn append_vertex(mut out: std.bytes.Bytes, g: spatial.splat.Gaussian) fails
 
 // The checksum is always 64 hex digits. Reserve its place and fill
 // the header once the body is complete, without copying the vertices.
-priv fn encode(scene: [spatial.splat.Gaussian], record: str) -> std.bytes.Bytes fails { spatial.storage.Invalid } {
+priv fn encode(scene: [spatial.splat.Gaussian], record: str, sh: spatial.splat.Harmonics = spatial.splat.Harmonics {})
+    -> std.bytes.Bytes fails { spatial.storage.Invalid,spatial.splat.Invalid } {
     let count = scene.len
-    let start = header(record,count,"").len()+64
-    let out = std.bytes.Bytes.with_capacity(start+BYTES*count)
+    sh.validate(count,sh.bands)?
+    let start = header(record,count,"",false,0.0,sh.bands).len()+64
+    let out = std.bytes.Bytes.with_capacity(start+vertex_bytes(sh.bands)*count)
     out.resize(start,0)
-    for g in scene { append_vertex(mut out,g)? }
-    let prefix = header(record,count,spatial.storage.digest(out.view_of()[start..]))
+    let n = sh.bands.channels()
+    for i in 0..count { append_vertex(mut out,scene[i],sh.rest.view_of()[i*n..(i+1)*n])? }
+    let prefix = header(record,count,spatial.storage.digest(out.view_of()[start..]),false,0.0,sh.bands)
     out.copy_from_str(0,prefix,0,prefix.len())
     move out
 }
 
-priv fn checked_vertices(data: [u8], record: str, limit: u64) -> [u8] from data fails { spatial.storage.Invalid } {
-    let base = header(record,0,"").len()+64-1
-    spatial.storage.require(data.len > base+BYTES,"Truncated Gaussian PLY")?
-    let count = (data.len-base)/BYTES
-    let start = data.len-count*BYTES
+priv fn checked_vertices(data: [u8], record: str, limit: u64, bands: spatial.splat.Bands = spatial.splat.dc())
+    -> [u8] from data fails { spatial.storage.Invalid } {
+    let base = header(record,0,"",false,0.0,bands).len()+64-1
+    let stride = vertex_bytes(bands)
+    spatial.storage.require(data.len > base+stride,"Truncated Gaussian PLY")?
+    let count = (data.len-base)/stride
+    let start = data.len-count*stride
     spatial.storage.require(count <= limit && count > 0,"Gaussian PLY exceeds active count")?
-    let expected = header(record,count,spatial.storage.digest(data[start..]))
+    let expected = header(record,count,spatial.storage.digest(data[start..]),false,0.0,bands)
     spatial.storage.require(start == expected.len() &&
         (std.text.from_utf8_slice(data[..expected.len()]) ?? "") == expected,
         "Corrupt Gaussian PLY or wrong project revision")?
     data[start..]
 }
 
-priv fn read_vertex(data: [u8], at: u64) -> spatial.splat.Gaussian fails { spatial.storage.Invalid } {
+priv fn check_coefficient(x: f32) fails { spatial.storage.Invalid } {
+    if !(x.to_f64().abs() <= spatial.splat.MAX_SH_COEFFICIENT) {
+        fail spatial.storage.Invalid { message:"Invalid SH coefficient" }
+    }
+}
+
+priv fn read_coefficient(data: [u8], at: u64) -> f32 fails { spatial.storage.Invalid } {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data,at))
+    check_coefficient(x)?
+    x
+}
+
+priv fn read_vertex(data: [u8], at: u64, bands: spatial.splat.Bands = spatial.splat.dc())
+    -> spatial.splat.Gaussian fails { spatial.storage.Invalid } {
     let a: [f64;17] = [0.0;17]
     for j in 0..17u64 {
-        a[j] = std.f32.from_bits(std.bytes.load_u32_le(data,at+4*j)).to_f64()
+        let offset = if j < 9 { j } else { j+bands.channels() }
+        a[j] = std.f32.from_bits(std.bytes.load_u32_le(data,at+4*offset)).to_f64()
         if !a[j].is_finite() { fail spatial.storage.Invalid { message:"Nonfinite PLY parameter" } }
     }
     let q = spatial.splat.Rotation { w:a[13],v:spatial.geometry.v(a[14],a[15],a[16]) }
@@ -73,14 +139,31 @@ priv fn read_vertex(data: [u8], at: u64) -> spatial.splat.Gaussian fails { spati
             fail spatial.storage.Invalid { message:"Invalid Gaussian color or center" }
         }
     }
+    // A black DC term rounds just below zero in a float32 PLY. At
+    // positive degrees that would suppress the first SH color update.
+    if bands.degree() > 0 {
+        rgb = spatial.geometry.v(std.num.clamp(rgb.x,0.0,1.0),std.num.clamp(rgb.y,0.0,1.0),
+                                 std.num.clamp(rgb.z,0.0,1.0))
+    }
     spatial.splat.Gaussian { center:spatial.geometry.v(a[0],a[1],a[2]),rgb,logit:a[9],
         log_scale:spatial.geometry.v(a[10],a[11],a[12]),rotation:q.unit() }
 }
 
 priv fn decode(data: [u8], record: str, limit: u64) -> Vec<spatial.splat.Gaussian> fails { spatial.storage.Invalid } {
-    let body = checked_vertices(data,record,limit)?
-    let count = body.len/BYTES
-    let scene = Vec.with_capacity<spatial.splat.Gaussian>(count)
-    for i in 0..count { scene.push(read_vertex(body,i*BYTES)?) }
+    let (scene,_) = decode_harmonics(data,record,limit,spatial.splat.dc(),0)?
     move scene
+}
+
+priv fn decode_harmonics(data: [u8], record: str, limit: u64, bands: spatial.splat.Bands, reserve: u64)
+    -> (Vec<spatial.splat.Gaussian>,spatial.splat.Harmonics) fails { spatial.storage.Invalid } {
+    let body = checked_vertices(data,record,limit,bands)?
+    let stride = vertex_bytes(bands)
+    let count = body.len/stride
+    let scene = Vec.with_capacity<spatial.splat.Gaussian>(count)
+    let rest = Vec.with_capacity<f32>(bands.channels()*std.num.max(count,reserve))
+    for i in 0..count {
+        scene.push(read_vertex(body,i*stride,bands)?)
+        for j in 0..bands.channels() { rest.push(read_coefficient(body,i*stride+36+4*j)?) }
+    }
+    (move scene,spatial.splat.Harmonics { bands,rest:move rest })
 }
