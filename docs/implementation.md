@@ -1,101 +1,148 @@
 # Blood SfM phase history
 
-These historical briefs cover phases 0–5 and the [performance and Studio checkpoint](performance.md). Their assignments and review stops applied to those phases. Use the [roadmap](../ROADMAP.md) for future work and the [agent guide](../AGENTS.md) for current working rules.
+Phases 0–5 took the solver from a hand-calculated projection to a repair
+across two saved sections of a walk. The [original design](plan.md) sets
+out the targets. The reports below give the measurements, failure cases
+and replay commands for each build.
+
+[Later milestones](milestones.md) · [Current workflows](workflows.md) · [Roadmap](../ROADMAP.md)
 
 ## From an empty workspace to five photos
 
 ### 0. Establish the shared conventions
 
-The lead pins Blood, creates the workspace and verifies a clean test run. Implement only the small `f64` vector, transform, ray and pixel types needed for the first test. Record transform direction, pixel centers, units, valid depth and numerical tolerances.
+The first test specified shared `f64` vectors, transforms, rays and pixels.
+It required explicit units, valid depth and numerical tolerances alongside
+the [camera convention](plan.md#camera-convention).
 
-Use a hand-calculated example. Two cameras with identity rotations and centers at (0, 0, 0) and (1, 0, 0) look along +Z. With focal lengths of 400 pixels and principal point (320, 240), the world point (0, 0, 4) projects to (320, 240) and (220, 240). The second ray starts one unit to the right and points along (−1, 0, 4) / √17.
+Consider two cameras with identity rotations and centers at (0, 0, 0) and
+(1, 0, 0), looking along +Z. With focal lengths of 400 pixels and principal
+point (320, 240), the world point (0, 0, 4) has these coordinates.
 
-**Ready to split** when both packages can use the types and a test transforms the world point into (0, 0, 4) and (−1, 0, 4) in the two camera frames. The projection and triangulation assertions belong to phase 1. Dataset preparation can start earlier.
+| Camera center | Point in camera frame | Image pixel |
+| --- | --- | --- |
+| (0, 0, 0) | (0, 0, 4) | (320, 240) |
+| (1, 0, 0) | (−1, 0, 4) | (220, 240) |
+
+The second ray starts one unit to the right and points along (−1, 0, 4) / √17.
+Phase 0 required the two camera-frame coordinates. Phase 1 added projection
+and triangulation.
 
 ### 1. Recover a known point
 
-| Worker | Owns | Evidence to return |
-| --- | --- | --- |
-| Geometry | `packages/geometry/` | Triangulate two rays with different origins. Reject coincident centers, near-parallel rays and intersections behind a ray. |
-| Camera | `packages/camera/` | Project and unproject calibrated pixels. Verify an offset sensor, a rotated rig, resize and crop against independently computed values. |
-| Evaluation | `datasets/` and `tools/evaluate/` | Pin the five fountain-P11 inputs, separate intrinsics from reference poses and check projections against EPFL matrices. Deliberately perturb a pose and demonstrate that scoring detects it. |
+Two inverse mistakes can cancel in a round trip. The test therefore checks
+the intermediate pixels and ray origins as well as the recovered 3D point.
 
-The lead connects projection, unprojection and triangulation in one test using the known point. A round trip can hide two inverse mistakes, so also check the intermediate pixels and ray origins. Synthetic work can proceed while real data is prepared. Real-image scores require a verified evaluator.
+| Component | Independent checks |
+| --- | --- |
+| [Geometry](../packages/geometry/) | Triangulation from distinct origins, with rejection of coincident centers, near-parallel rays and intersections behind a ray |
+| [Camera](../packages/camera/) | Calibrated projection and unprojection against computed values for an offset sensor, a rotated rig, resizing and cropping |
+| [Evaluation](../tools/evaluate/) | Five [fountain-P11 inputs](../datasets/), intrinsics separate from reference poses, projections checked against EPFL matrices and a deliberately perturbed pose to test scoring |
 
 ### 2. Recover a real camera pair
 
-First agree on one small example of a feature set, candidate matches and a verified pair. Use stable image and feature IDs, source pixels, an explicit resize transform and a recorded random seed.
+Stable image and feature IDs connected source pixels, resize transforms,
+candidate matches and verified pairs. The example also specified a random seed.
 
-- **Vision** owns `packages/vision/`. Decode and mask images, extract features and return candidate matches. Test a known image transform and a fully masked image.
-- **Pair estimation** owns `packages/sfm/`. Use synthetic correspondences with outliers to estimate relative pose, select inliers and reject pure rotation or insufficient parallax.
-- **CLI** owns `apps/cli/`. Use the agreed example to exercise file loading, overlays, failure messages and the JSON report before real matches arrive.
+- [Vision](../packages/vision/) covered decoding, masks, feature extraction
+  and matching. The controls were a known image transform and a fully masked image.
+- [Pair estimation](../packages/sfm/) used synthetic correspondences with
+  outliers to test relative pose, inlier selection and rejection of pure
+  rotation or insufficient parallax.
+- The [CLI](../apps/cli/) exposed file loading, overlays, failures and a JSON report.
 
-The lead runs all ten real pairs. Require at least one real pair with triangulated inliers. Inspect its overlay and compare relative rotation and translation direction to the reference. Verify rejection separately using a pure rotation. A passing test on supplied correspondences alone does not establish that real photos work.
+Of the ten real pairs, at least one had to yield triangulated inliers
+for overlay inspection and comparison of relative rotation and translation
+direction with the reference.
 
 ### 3. Recover all five views
 
-The lead defines the track and pose input types and supplies a noisy synthetic scene. Mapping and refinement own separate files in `packages/sfm/`. Evaluation stays in `tools/evaluate/`.
+The [five-photo acceptance test](plan.md#get-a-result-we-can-check) required
+registration before refinement and independent scoring.
 
-| Worker | Owns | Evidence to return |
-| --- | --- | --- |
-| Mapping | Tracks and registration | Reject contradictory tracks and register another camera from known 3D points with outliers. |
-| Refinement | Bundle adjustment and its numerical routines | Compare Jacobians with finite differences. Reduce error on noisy data while fixing the first pose and one baseline length. Report degeneracy on weak geometry. |
-| Evaluation | Independent scoring and adversarial cases outside the solver | Detect a dropped view, a wrong transform and a bad scale comparison. Verify that a valid global similarity leaves the aligned score unchanged. |
+| Stage | Check |
+| --- | --- |
+| Tracks and registration | Rejection of contradictory tracks and registration of a camera from known 3D points with outliers |
+| Bundle adjustment | Jacobians checked by finite differences, reduced error on noisy synthetic data with the first pose and one baseline length fixed, and a warning on degenerate geometry |
+| Scoring | Detection of a dropped view, a wrong transform and a bad scale comparison. Invariance of the aligned score under a valid global similarity. |
 
-The lead integrates registration before refinement, connects the CLI outputs and runs the [five-photo acceptance test](plan.md#get-a-result-we-can-check). Save the serial CPU baseline, colored PLY, camera poses, overlays and JSON report together. Use the same image IDs across the files. Keep partial results and rejection reasons when a view fails.
+The serial CPU baseline used consistent image IDs across the saved outputs,
+including partial results and rejection reasons.
 
 ### Phase 3 review
 
-Once the CLI produces a saved run, assign one available worker to a read-only viewer in `apps/studio/`. The lead checks the results independently. The viewer opens the saved run locally without invoking the solver.
+The [five-photo baseline](phase-3.md) registered 5/5 cameras. Masking the
+middle photo dropped registration to 4/5 even as median pixel error fell.
+The read-only viewer opened saved runs locally without the solver. It
+showed camera position and direction in the cloud, with orbit, pan and zoom.
+Each camera linked to its photo and reprojection overlay. Rejected inputs
+stayed selectable without a pose.
 
-1. Orbit, pan and zoom around the colored point cloud. Show where each registered camera was and which way it faced.
-2. Select a camera to see its source photo and toggle the reprojection overlay. List every input, including rejected images with the reason each failed.
-3. Show coverage, track counts, reprojection error, stage times and peak memory from the run report. Keep missing measurements visibly unavailable.
-
-Verify the viewer against the actual five-photo run and the dropped-view test. The displayed counts must match the CLI report. A rejected image must remain selectable without inventing a camera pose. Leave live updates and editing for a later decision.
-
-**Stop for user review.** Hand over the runnable viewer, saved run, replay command and a short assessment. Compare the measured results with the targets, point out visible failures, and summarize what Blood and the agent workflow made easy or difficult. Recommend whether to fix the baseline, try another scene or advance. Pause even if every target passes. Wait for the user's decision before assigning further work.
+Both runs required the viewer to match the CLI report on coverage, track
+counts, reprojection error, stage times and peak memory, with missing
+measurements marked unavailable.
 
 ### Phase 3.5 review
 
-The user approved a validation pass before Phase 4. Keep the [original reconstruction](phase-3.md) as a baseline. Use the same release build mode and score fresh runs against withheld reference poses.
-
-- The fixture worker owns the full 11-view fountain and the independent 8-view Herz-Jesu sequence. The scoring worker owns reference checks and shared metrics. The localization worker owns image patch alignment.
-- The lead owns matching, multi-view consistency, integration and sequential timing. Evaluate total points alongside tracks in three distinct views, coverage and the worst reprojection errors. A fully masked input must still fail registration.
-- Review [the measured tradeoffs and replay commands](phase-3.5.md) with the user. Stop before scheduling Phase 4 or Phase 5.
+The [three-fixture comparison](phase-3.5.md) added the full 11-view Fountain
+and the independent 8-view Herz-Jesu sequence. Sequential trials in the
+same release mode compared matching, multi-view consistency and patch
+alignment against the original solver. Scoring paired withheld reference
+poses with point counts, three-view support, image coverage and the largest
+reprojection errors. The masked photo still failed registration.
 
 ## Phase 4 review
 
-The lead defined the snapshot, calibration and angular solver interfaces. Three workers owned the cache and video extractor, spherical camera models and CLI, and rig pose estimation and refinement. The lead integrated and independently replayed the results, including original X5 video and an unstable selection. See the [handoff](phase-4.md). Pause before Phase 5.
+Adding a fifth photo and editing its mask each met the
+[reuse targets](plan.md#incremental-reconstruction-and-repair).
+Both [cached runs](phase-4.md#incremental-edits) matched clean solves.
+Cancellation left the accepted snapshot intact.
 
-| Work | Parallel tasks | Acceptance check |
-| --- | --- | --- |
-| 4A. Incremental edits | Implement cache invalidation and snapshot persistence separately from the rig work. | Add the fifth image, then edit its mask. Each time reuse four feature sets and six pair results, recompute one set and four pairs, and compare with a clean run. Cancelling must preserve the last accepted reconstruction. |
-| 4B. Native 360° | Implement lens models and rig pose estimation using fixed synthetic observations. | Pass seam, pole and distinct-origin tests. Reconstruct a connected short walk and record coverage by rig frame. |
-| 5. Doorway repair | After 4A and 4B, divide local refinement, diagnostics and independent evaluation. | Recover the withheld connection, reject a false doorway match and report what changed, what was reused and drift against a clean rerun. |
-
-Studio could next follow a running reconstruction. Add COLMAP export when a scene snapshot can be round-tripped. Test bindings on a small stable operation first. These tasks can proceed independently of repair as capacity permits.
+The [360° tests](phase-4.md#replay-the-360-runs) covered stitched panoramas
+and dual-lens X5 video. Both sequences registered 8/8 rig frames. An unstable selection
+registered 4/8 and triggered a scale warning. The [longer walk](phase-4.md#longer-x5-walk)
+tested masks and coverage on low-contrast surfaces.
 
 ## Phase 4.5 review
 
-Use the same masked, calibrated 256-frame walkthrough and five-neighbor window for the CPU comparison. Match the previous cloud byte for byte before changing landmark selection. Compare both total points and three-frame support at shared angular tolerances. Check a known room and score lost coverage alongside error. An unstable walk must still warn, and excluded pixels must stay excluded.
-
-The lead owns bounded frame batches, ordered parallelism, patch alignment, landmark quality and integration. One worker optimizes exact descriptor matching, a second optimizes the triangulation search and a third scores the saved rig reports independently. See the [handoff and replay](phase-4.5.md). Stop for review before Phase 5.
+The [CPU comparison](phase-4.5.md) held the 256 calibrated, masked frames
+and five-neighbor window fixed. Before landmark filtering, the parallel
+solver reproduced the previous cloud byte for byte. The study compared
+total points, three-frame support and coverage at shared angular tolerances.
+A known room exposed the loss of good points alongside outliers. The unstable
+walk still triggered a warning. No retained observation landed on an excluded pixel.
 
 ## Phase 4.6 review
 
-The user approved improving low-texture coverage and long-distance pose consistency before Phase 5. The lead owns the revisit search, verification, final camera solve and integration. Three workers own sparse corner recovery, image coverage scoring and held-out pose scoring. Use the same prepared frames, calibration and masks as Phase 4.5. Check short and long gaps separately, including the worst tenth of pairs. Exclude direct training pairs and check a closed walk with known geometry. A repeated pattern with inconsistent depths must be rejected. See the [handoff](phase-4.6.md). Pause before scheduling Phase 5.
+The [return-visit study](phase-4.6.md) used the same prepared frames,
+calibration and masks. It measured faint corners across the usable image
+and checked camera consistency on short and long gaps, including the worst
+tenth of pairs. Scoring excluded pairs offered to either mapper. A synthetic
+closed walk supplied known geometry. Repeated views with incompatible
+neighboring depths tested false matches.
 
 ## Phase 5 review
 
-The lead reproduced a break, integrated snapshot reuse, camera alignment, distant return checks and track merging, then replayed the combined solver. Three workers owned fixed-boundary refinement, independent scoring and Studio diagnostics. The [repair handoff](phase-5.md) records the negative controls, the short section, the full walk and the remaining accuracy gap. Stop for review. Automatic gap discovery, interactive editing and merging separate visits remain open.
+The [repair study](phase-5.md) compared a restored connection with a clean
+rerun on a short section and the full walk. It measured snapshot reuse,
+camera alignment, fixed-boundary refinement and track merging. Distant
+returns reduced drift but the clean solve still fit the held-out matches
+better. The [replay](phase-5.md#replay) includes a false doorway match
+between unrelated rooms. Automatic gap discovery, interactive correspondence
+editing and merging separate visits were outside this test.
 
 ## Performance and Studio checkpoint
 
-Three workers handled the benchmark harness, person masks and the Studio runner. The lead integrated these paths with the CPU solver, implemented the Metal and Vulkan matchers, and used focused reviews to guide profiling. Recheck the [shared scoring rules](../benchmarks/README.md) before tuning. Preserve the original frames and masks for the cross-tool comparison. Evaluate any new masks separately.
+The [follow-up study](performance.md) timed CPU and Metal matching, tested
+Vulkan through MoltenVK and evaluated person masks and Studio diagnostics.
+The [comparison protocol](../benchmarks/README.md) holds frames and masks
+fixed across tools and evaluates new masks separately. Prepared-image
+timings exclude video decoding and mask generation.
 
 ### Optimization experiments
 
-After the sparse pipeline works, use the profiler to choose one expensive stage. Give two workers the same baseline and different hypotheses, such as row storage versus `@derive(std.SoA)`, or scalar versus SIMD scoring. Give a third worker the unchanged reference and difficult inputs. Keep alternatives isolated, time them one at a time on the same hardware and rerun end-to-end before adopting a change. Keep the simpler implementation if the improvement disappears or accuracy, coverage or memory regress beyond the agreed limits.
-
-Record the hypothesis, commands, result and decision in the private experiment directory so later agents can build on negative results too. Keep comparisons of prepared inputs separate from complete capture-to-export workloads.
+The original profiling plan contrasted row storage with `@derive(std.SoA)`
+and scalar scoring with SIMD. Each comparison called for an unchanged
+reference, difficult inputs and separate timings on the same hardware.
+An optimization had to improve the full workflow within the accuracy,
+coverage and memory limits to justify the extra complexity.

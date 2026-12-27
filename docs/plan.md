@@ -1,23 +1,54 @@
 # Blood SfM design notes
 
-These notes cover the original acceptance criteria, camera conventions and proposed package boundaries. See the [roadmap](../ROADMAP.md) for priorities and the [README](../README.md) for supported workflows.
+The original SfM design targeted [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19).
+The [phase history](implementation.md) records the tests and results.
+See the [architecture](../ARCHITECTURE.md) for the packages in use today,
+the [README](../README.md) for supported workflows and the [roadmap](../ROADMAP.md)
+for current priorities.
 
 ## Get a result we can check
 
-1. **First change.** Pin [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), create the workspace and establish the geometry and camera conventions below. Project known 3D points into two calibrated views, invert pixels to rays and triangulate. Recover the points within a stated tolerance. Reject coincident centers, near-parallel rays and invalid depth. Include an off-axis ray from a second lens with a different origin.
-2. **First photos.** Use views `0003.png` through `0007.png` of [EPFL fountain-P11](https://documents.epfl.ch/groups/c/cv/cvlab-unit/www/data/multiview/denseMVS.html). They share intrinsics at 3072 × 2048. Pin input hashes and the resize transform. Start at 1536 × 1024 with adjusted intrinsics. Give the solver pixels and intrinsics only. Check the evaluator's pose convention against EPFL's projection matrices before scoring.
-3. **First reconstruction.** Decode with [Blood image](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/image), create grayscale pyramids, accept optional masks, detect and describe features, then match all ten pairs. Verify pairs with seeded RANSAC. Start with a well-supported pair with parallax, triangulate tracks, then register each remaining camera from 2D–3D correspondences. Use bundle adjustment to refine poses and points while holding intrinsics, coordinate frame and scale fixed. Follow the [incremental SfM reference](https://demuc.de/papers/schoenberger2016sfm.pdf) for the baseline.
-4. **Visible output.** Write a colored sparse PLY, camera poses, an overlay of reprojected points on each photo and a JSON run report. Show pair inliers, parallax, rejected views and reasons, track lengths, median and p95 reprojection error, time per stage and peak resident memory.
+The [two-camera example](implementation.md#from-an-empty-workspace-to-five-photos)
+required recovery of a known point within a stated tolerance, including
+an off-axis ray from a second origin. Coincident centers, near-parallel
+rays and invalid depth had to fail.
 
-**Provisional acceptance test.** Register 5/5 views in one component with at least 50 tracks seen in three or more views. Aim for median reprojection error under 2 pixels at working resolution and median relative rotation error under 2° across the pairs. Align estimated centers to the reference once by rotation, translation and uniform scale. Target center RMSE below 5% of the largest reference baseline. A low pixel error alone can hide dropped views or wrong geometry.
+The [EPFL fountain-P11](https://documents.epfl.ch/groups/c/cv/cvlab-unit/www/data/multiview/denseMVS.html)
+test used `0003.png` through `0007.png` with shared intrinsics at 3072 × 2048.
+The design fixed input hashes and the resize transform to 1536 × 1024.
+Only pixels and adjusted intrinsics went to the solver. The evaluator
+checked its pose convention against EPFL's projection matrices.
 
-**Visual review.** Inspect the camera positions, point cloud and per-photo overlays together. A convincing cloud from one angle can hide a misplaced camera or a gap in coverage. Compare those observations with the independent pose scores before deciding whether to expand the pipeline.
+The [incremental SfM baseline](https://demuc.de/papers/schoenberger2016sfm.pdf)
+combined [Blood image](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/image)
+decoding, grayscale pyramids, optional masks and feature descriptors.
+Seeded RANSAC verified matches across all ten pairs. A well-supported pair
+with parallax initialized triangulation. Registration used 2D–3D matches.
+Bundle adjustment refined poses and points with intrinsics, coordinate
+frame and scale fixed.
+
+| Provisional acceptance test | Target |
+| --- | --- |
+| Registered views in one component | 5/5 |
+| Tracks seen in three or more views | At least 50 |
+| Median reprojection error at working resolution | Under 2 pixels |
+| Median relative rotation error across pairs | Under 2° |
+| Center RMSE after one rotation, translation and uniform scale alignment | Below 5% of the largest reference baseline |
+
+The [first results](phase-3.md#five-calibrated-photos) paired independent
+pose scores with a colored sparse PLY, camera poses and per-photo overlays.
+A single viewpoint can hide misplaced cameras and gaps. Low pixel error
+can hide dropped views. The JSON report specification included pair inliers, parallax,
+rejection reasons, track lengths, median and p95 reprojection error,
+stage times and peak resident memory.
 
 ## Workspace layout
 
-Keep `workspace.blood`, `AGENTS.md`, `README.md` and the dependency lock at the repository root. Keep the [MIT license](../LICENSE) at the root. Use [one Blood workspace](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/packages.md) with `packages/*` and `apps/*` as they appear. Each Blood member has a `package.blood`. Include Blood bindings explicitly and keep host-language projects outside the member list.
-
-The first five members serve the photo reconstruction. Add each subsequent package with a working caller and test.
+The proposal used [one Blood workspace](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/packages.md)
+under the [MIT license](../LICENSE). Members under `packages/*` and `apps/*`
+each had a `package.blood`. The plan included Blood bindings explicitly
+and excluded host-language projects. The first five rows cover photos.
+Later rows describe proposed packages, each requiring a caller and a test.
 
 | Directory | Owns | Can use |
 | --- | --- | --- |
@@ -32,7 +63,10 @@ The first five members serve the photo reconstruction. Add each subsequent packa
 | `packages/compute` | Device resources, dispatch and shared buffer layouts | No application or solver dependencies |
 | `packages/colmap` | Import, export, model conversion and loss reporting | Scene, camera, geometry |
 
-Keep library package names under `spatial.*`, such as `spatial.camera`. Scene data must remain usable without storage or an SfM run. The host supplies persistence and optional acceleration. Put algorithm-specific kernels with their algorithms. Keep geometry CPU-only and free of host capabilities.
+The proposed `spatial.*` libraries, such as `spatial.camera`, kept geometry
+CPU-only and free of host capabilities. The host supplied persistence and
+optional acceleration. Scene data could stand alone without storage or
+an SfM run. Numerical kernels belonged with their algorithms.
 
 | Other directories | Purpose |
 | --- | --- |
@@ -41,35 +75,69 @@ Keep library package names under `spatial.*`, such as `spatial.camera`. Scene da
 | `datasets/`, `benchmarks/`, `tools/` | Input manifests and permitted small fixtures, repeatable measurements, acquisition and evaluation utilities |
 | `examples/`, `docs/` | Runnable examples, experiment summaries and design decisions |
 
-Keep solvers callable on in-memory data. Split out a detector, matcher or optimizer when another consumer or platform needs it. Keep the GUI out of the CLI binary.
+The design separated the GUI from the CLI binary. In-memory solvers could
+share a detector, matcher or optimizer when a second caller or platform
+needed it.
 
-**Camera convention.** A visit contains timestamped rig frames. Each image belongs to one frame and one calibrated sensor. Use `sensor_from_world = sensor_from_rig × rig_from_world`, with camera axes right, down, forward. Store source pixel coordinates with the first center at (0.5, 0.5) and explicit crop/resize transforms. Unprojection gives an origin and unit direction in the rig frame. Test visibility in each lens's valid domain. A fisheye can see behind its optical plane.
+## Camera convention
 
-Model a drone photo as one perspective sensor, dual fisheye as two synchronized sensors with distinct centers, and a stitched equirectangular panorama as an approximate central camera with horizontal wrap. Test seam crossings, poles and lens overlap early. Use angular errors across lenses. Single-center solvers must reject unsupported multi-center inputs.
+A visit contains timestamped rig frames. Each image belongs to one frame
+and one calibrated sensor. The transform from world to sensor is
+`sensor_from_world = sensor_from_rig × rig_from_world`. Camera axes point
+right, down and forward. Source pixels start at center (0.5, 0.5) with
+explicit crop and resize transforms. Unprojection gives an origin and unit
+direction in the rig frame. Visibility depends on the lens domain. A fisheye
+can see behind its optical plane.
+
+| Input | Model |
+| --- | --- |
+| Drone photo | One perspective sensor |
+| Dual fisheye | Two synchronized sensors with distinct centers |
+| Stitched equirectangular panorama | Approximate central camera with horizontal wrap |
+
+The proposed checks covered seam crossings, poles, lens overlap and
+angular errors across lenses. Single-center solvers must reject unsupported
+multi-center inputs.
 
 ## Incremental reconstruction and repair
 
-**Phase 4 reuse test.** Leave out `0005.png`, then add it. With fixed extraction and matching settings, reuse four feature sets and six pair matches. Compute one feature set and four new pairs. Edit only that image's mask and check the same boundary again. Compare each result with a clean run on identical inputs. Tracks and poses may change globally even when pair matches are reusable.
+The [Phase 4 test](phase-4.md#incremental-edits) inserted `0005.png` and
+then edited its mask with extraction and matching settings fixed. Both
+changes had the same expected cost of one feature set and four pairs, with
+four sets and six pairs reused. Each result needed a clean comparison on
+identical inputs because tracks and poses can change globally.
 
-[COLMAP](https://colmap.github.io/faq.html) already registers new images and merges models sharing registered images. It also supports [rigs and panorama rendering](https://colmap.github.io/rigs.html). Spirula has [a SLAM pass](https://github.com/harry7557558/spirula-studio/releases), [model merging](https://github.com/harry7557558/spirula-studio/blob/master/src/sfm/README.md) and [reuse across runs](https://github.com/harry7557558/spirula-studio/blob/master/docs/notes/dataset-rerun.md). The question for Blood SfM is how little work and how few new observations it takes to fix a specific break reliably.
+[COLMAP](https://colmap.github.io/faq.html) already registers new images and merges models sharing registered images. It also supports [rigs and panorama rendering](https://colmap.github.io/rigs.html). Spirula has [a SLAM pass](https://github.com/harry7557558/spirula-studio/releases), [model merging](https://github.com/harry7557558/spirula-studio/blob/master/src/sfm/README.md) and [reuse across runs](https://github.com/harry7557558/spirula-studio/blob/master/docs/notes/dataset-rerun.md). The Blood SfM design asked how much work and how many new observations a reliable repair would require.
 
-- **Phase 4 spherical baseline.** Start with synchronized lens images and known calibration. Validate rig pose estimation and joint refinement on synthetic rays before a short real walk. Count registered rig frames, including frames where only one lens has useful matches. Test stitched panoramas separately.
-- **Reproduce the break.** Withhold frames from a connected walk until the rooms separate. Plot verified connections over time and identify the last reliable frames on both sides. Let a person suggest a pair, mark a correspondence or change a mask.
-- **Try a local repair.** Restore doorway frames in small batches. Recompute affected features, pairs and tracks. Estimate the transform between the two components from verified overlap before fixing boundary poses for local refinement. Check withheld correspondences, coverage, boundary errors and drift against a full rerun. Show work reused, work repeated and what moved. Widen the window if necessary. Keep the previous solution if evidence is weak. A repeated doorway with no true overlap must stay disconnected.
-- **Keep edits reversible.** Give sources, sensors, frames and observations stable identities. Track input, mask, calibration, settings and algorithm revisions for each derived result. A mask edit can invalidate incident matches and downstream tracks while preserving unrelated features. Save candidate solutions separately. Start with a versioned manifest and arrays. Defer a custom binary format. Verify [COLMAP text export](https://colmap.github.io/format.html) by reading it back and checking projections and track links. Report lossy camera conversions.
-- **Multiple visits.** Preserve visit-specific observations so a new wall does not erase the previous visit. When aligning captures, estimate scale if unknown and check alignment on independent evidence.
+| Proposed test | Evidence |
+| --- | --- |
+| [Spherical cameras](phase-4.md#rig-inputs) | Rig pose and joint refinement on synthetic rays, then a calibrated synchronized walk. Count registered frames even if only one lens contributes. Test stitched panoramas separately. |
+| [Controlled omission](phase-5.md) | Withhold frames until a connected walk splits. Plot verified connections over time to find the last reliable frames on both sides. Proposed manual inputs included suggested pairs, correspondences and masks. |
+| Local repair | Restore doorway frames in batches, recompute affected features, pairs and tracks and fit the components from verified overlap. Refine with fixed boundary poses, widening the window if needed. Compare withheld matches, coverage, boundary errors, drift, reuse and changed poses with a full rerun. Weak evidence must preserve the previous solution. A false doorway must stay disconnected. |
+| [Reversible edits](phase-6a.md) | Stable source, sensor, frame and observation IDs. Each result records input, mask, calibration, settings and algorithm revisions. A mask edit can invalidate incident matches and downstream tracks while preserving unrelated features. Separate candidate solutions use a versioned manifest and arrays. A custom binary format was deferred. |
+| [COLMAP text export](https://colmap.github.io/format.html) | Round-trip a saved scene, check projections and track links and report lossy camera conversions. |
+| Multiple visits | Retain observations from earlier visits when the scene changes. Estimate unknown scale and check alignment on independent evidence. |
 
 ## Use Blood where we can verify the benefit
 
-| Opportunity | First use |
+| Opportunity | Proposed use in Blood 0.0.19 |
 | --- | --- |
-| [Effects and ownership](https://github.com/anomalyco/blood/tree/v0.0.19/docs/guide) | Set `caps: []` on pure geometry. Use typed failures for bad inputs, borrowed image buffers, and linear ownership for resources that must be released exactly once. |
-| [Verification](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/verify) | Property-test projection round trips and compare optimized kernels to a scalar reference. Model-check a small edit/cancel/commit sequence for stale results. Scope proof claims to the model. Contracts also have runtime checks. |
-| [Layout and budgets](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/perf.md) | Compare `@derive(std.SoA)` with rows when scoring observations. Put allocation and copy budgets on warmed test wrappers. Measure elapsed time and peak memory separately. |
-| [Parallelism](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/concurrency.md) | Bound decoded images in flight. Parallelize independent images and pairs, use stable tie breaks and check results against the serial run. |
-| [GPU](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/gpu) and [shared layouts](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/abi) | [Metal and Vulkan](../apps/cli/native/README.md) dispatch tiled descriptor search through a narrow host interface. Blood controls matching policy and owns the CPU reference. Consider generated layouts when moving structured data across the device boundary. |
-| [Embedding](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/ffi.md) | Start on Apple Silicon and Linux CPU. Export a small C ABI and run the same projection cases in Wasm. Track binary size. Try hot reload for the viewer. Treat Windows as experimental. |
+| [Effects and ownership](https://github.com/anomalyco/blood/tree/v0.0.19/docs/guide) | Pure geometry with `caps: []`, typed input failures, borrowed image buffers and linear ownership for resources released exactly once. |
+| [Verification](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/verify) | Property tests for projection round trips, comparisons of optimized kernels with a scalar reference and a finite edit/cancel/commit model for stale results. Proofs apply only to the model. Contracts also have runtime checks. |
+| [Layout and budgets](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/perf.md) | Observation scoring with `@derive(std.SoA)` versus rows. Allocation and copy budgets on warmed test wrappers, with separate elapsed time and peak memory measurements. |
+| [Parallelism](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/concurrency.md) | Bounded image decoding, independent image and pair jobs, stable tie breaks and comparison with the serial run. |
+| [GPU](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/gpu) and [shared layouts](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/abi) | [Metal and Vulkan](../apps/cli/native/README.md) dispatch tiled descriptor search through a narrow host interface. Blood controls matching policy and owns the CPU reference. Generated layouts were an option for structured transfers. |
+| [Embedding](https://github.com/anomalyco/blood/blob/v0.0.19/docs/guide/ffi.md) | The plan started with CPU builds on Apple silicon and Linux, a small C ABI, shared projection tests in Wasm, binary size checks and viewer hot reload. Windows was experimental then. See [current Windows x64 support](workflows.md#windows-x86-64). |
 
-**Numerical risk.** Blood 0.0.19's bundled `math.Vec3` uses `f32`. Start the geometry reference in `f64`. Check the small matrix decompositions needed for pose estimation against an independent solver on both well-conditioned and nearly singular inputs. Keep system math libraries optional.
+**Numerical risk.** Blood 0.0.19's `math.Vec3` used `f32`. The geometry
+reference used `f64`. The design called for independent checks of small
+matrix decompositions on well-conditioned and nearly singular pose problems,
+with optional system math libraries.
 
-**Measure against reference tools.** Use the [dual-rig harness](../benchmarks/README.md) for equivalent inputs and the public controls for geometry. Keep local pairing separate from each engine's normal search policy. Report accuracy, completeness, elapsed time, process memory and executable size together. Time masking, repair and cold reconstruction separately. Track distributions, GPU memory and [global mapping](https://github.com/colmap/glomap) as additional measurements.
+**Reference comparisons.** The [dual-rig harness](../benchmarks/README.md)
+uses equivalent inputs and public geometry controls. The comparison plan
+separated local pairing from each engine's normal search policy, reported
+accuracy, completeness, time, process memory and executable size together,
+and timed masking, repair and cold reconstruction separately. Additional
+measures included track distributions, GPU memory and
+[global mapping](https://github.com/colmap/glomap).

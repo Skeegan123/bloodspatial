@@ -1,6 +1,9 @@
 # Phase 3 review
 
-**Historical baseline.** The [Phase 3.5 review](phase-3.5.md) compares this original solver with the current build. The [replay instructions](../README.md#reproduce-the-five-photo-run) use the current build.
+This is the [original five-photo test](plan.md#get-a-result-we-can-check).
+[Phase 3.5](phase-3.5.md) compares this solver with the next revision on
+three fixtures. The [five-photo quick start](../README.md#reproduce-the-five-photo-run)
+uses the current build.
 
 ## Five calibrated photos
 
@@ -33,5 +36,5 @@ COLMAP recovered about twice as many points and had slightly smaller pose errors
 
 - **Runtime.** One serial release replay on an Apple M4 Pro took 0.96 s wall time with 108.25 MiB peak resident memory as measured by macOS. This includes CLI export and excludes download, reference scoring and Studio packaging. The binary was 1,462,129 bytes. Feature extraction and matching took most of the measured compute time. This is a local observation with warm files.
 - **Blood.** The CPU implementation uses double precision for geometry and pose solving. Seven focused tests cover projection, degeneracy, masks, noisy matching, track merging and refinement. The [track model](../packages/sfm/src/tracks_tests.blood) exercised the actual merge operation across 413 reachable states and 9,912 transitions for three views with two detections each. Both allowing conflicts and refusing every merge failed in isolated mutation checks. This proves the two merge properties only for that finite model. Accuracy rests on numerical checks and independent reference data.
-- **Coordination.** Independent feature, pose and evaluation work could proceed against small agreed interfaces. Separate Blood stores helped concurrent tests, but a partial file in another package could still block workspace loading. Use an isolated checkout for changes that leave the source tree temporarily incomplete. The lead integrated the mapper and verified the saved run and rejected-view behavior.
-- **Recommendation.** Inspect the reprojection overlays and test a second calibrated scene with larger rotations or weaker texture before expanding the solver. The current descriptors assume roughly upright views, registration requires a verified relative pose to an existing view, and the mapper keeps one connected component.
+- **Build limitation.** Separate Blood stores allowed concurrent tests. An incomplete source file in another package could still prevent the workspace from loading.
+- **Scope.** The descriptors assumed roughly upright views. Registration required a verified relative pose to an existing view, and the mapper kept one connected component. The overlays and pose scores on this fixture leave larger rotations and weaker texture untested.

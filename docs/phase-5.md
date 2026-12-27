@@ -1,8 +1,11 @@
 # Phase 5 · Repairing a break in a walk
 
-An eight-frame omission split a private masked X5 walk. The ordinary solve registered 74 of 248 remaining frames. Each side worked independently, 174/174 and 74/74. With those two saved runs and the missing frames, Blood SfM produced a connected 256/256 result. The intact reconstruction was reserved for scoring.
+An eight-frame omission split a masked X5 walk. The ordinary solve registered 74 of 248 remaining frames. Each side worked independently, 174/174 and 74/74. With those two saved runs and the missing frames, Blood SfM produced a connected 256/256 result. The intact reconstruction was reserved for scoring.
 
-This is a controlled omission in a real recording. The user supplies the ordered frames and identifies the two sections. We have not established that this particular gap is a physical doorway, or tested recovery from an unknown camera cut. A separate [synthetic doorway](../tools/evaluate/doorway.py) checks repeated texture.
+The test used a controlled omission in a real recording, with the frame
+order and both sections supplied in advance. The gap location was never
+confirmed as a physical doorway. Recovery from an unknown camera cut was
+outside the test. A separate [synthetic doorway](../tools/evaluate/doorway.py) checks repeated texture.
 
 ## What changed
 
@@ -46,7 +49,7 @@ The shorter section, frames 159–198 inclusive, fell to 16/32 with the same omi
 
 ## Replay
 
-Use fresh outputs. The private X5 walk used 256 masked dual-fisheye frames, 1024 pixels per lens, sampled every 16 source frames. Use the [X5 preparation instructions](workflows.md#insta360-x5) or set `RIG` and `IMAGES` to prepared inputs. `BEARINGS_NPZ` is optional and follows the [Phase 4.6 procedure](phase-4.6.md#reproduce). The scoring command needs NumPy.
+Use fresh outputs. The original recording is unavailable in the repository. The test used 256 masked dual-fisheye frames, 1024 pixels per lens, sampled every 16 source frames. Use the [X5 preparation instructions](workflows.md#insta360-x5) or set `RIG` and `IMAGES` to prepared inputs. `BEARINGS_NPZ` is optional and follows the [Phase 4.6 procedure](phase-4.6.md#reproduce). The scoring command needs NumPy.
 
 ~~~sh
 export BLOOD_THREADS=8
@@ -100,4 +103,13 @@ python3 tools/evaluate/loop.py --score "$d/join/run.json"
 
 All 24 tests passed in debug and release. Workspace check, lint and the release build passed with the same 31 advisory messages as Phase 4.6. The perspective replay and cancellation, synthetic INSP, AIST panorama, short X5 and unstable-scale checks passed. Reversed or partial inputs, a changed boundary mask, incompatible settings, unrelated frames and insufficient overlap produced no new reconstruction. The original component reports retained their hashes. Offline Studio checks covered masked images, support filters, boundary navigation and narrow screens.
 
-Keep this as a candidate workflow. One contiguous gap, two complete snapshots, matching camera calibration and detector settings, at most 64 local and 256 total frames. No automatic recovery of both sides from one partial report, interactive correspondence editing, cross-visit merge or verified absolute scale. The next useful check is a second real walk with repeated rooms and independent poses. Pause for review before expanding scope.
+**Scope.** The experimental workflow covered one contiguous gap, two
+complete snapshots, matching camera calibration and detector settings,
+at most 64 local and 256 total frames. It lacked automatic recovery of
+both sides from one partial report, interactive correspondence editing,
+cross-visit merging and verified absolute scale. A second real walk with
+repeated rooms and independent poses remained untested.
+
+The [performance and Studio study](performance.md#repair-and-failure-cases)
+revisited the same gap. See the [repair guide](workflows.md#repair-a-gap-in-a-walk)
+for the current commands.
