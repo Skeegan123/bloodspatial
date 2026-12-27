@@ -19,21 +19,7 @@ priv struct Evaluation { model_sha256: str, mse: f64, psnr_db: f64, valid: u64, 
 
 priv struct Preview {
     photo: u64, rgb: Vec<f32>
-}
-
-// The CPU forward pass only reads alpha. Leave packed colors in place
-// for scoring and borrow fractional targets without copying them.
-priv fn preview_validity(t: Target, n: u64) -> Vec<f32> {
-    if t.bits == 0 { return [] }
-    let values = Vec.filled(4*n,0.0f32)
-    for group in 0..((n+31)/32) {
-        let bits = t.words[2*group+1]
-        while bits != 0 {
-            values[4*(32*group+bits.trailing_zeros().to_u64())+3] = 1.0
-            bits &= bits-1
-        }
-    }
-    move values
+    result: Result<f64,str> = .Err("Missing preview")
 }
 
 priv fn preview_pixels(rgb: [f32], target: Target, with_mask: bool) -> (Vec<u8>,Vec<u8>,f64)
@@ -79,9 +65,11 @@ priv fn preview_pixels(rgb: [f32], target: Target, with_mask: bool) -> (Vec<u8>,
     (move pixels,move mask,error)
 }
 
-priv fn write_preview(rgb: [f32], photo: Photo, dir: str, masks: str, w: u64, h: u64) -> f64
+priv fn write_preview(mut rgb: Vec<f32>, photo: Photo, dir: str, masks: str, w: u64, h: u64) -> f64
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let (pixels,mask,error) = preview_pixels(rgb,photo.target,!masks.is_empty())?
+    // Drop this view's float buffer before the encoder allocates its scratch.
+    rgb = []
     let png = image.png_encode(image.Image { w:w.to_u32(),h:h.to_u32(),pixels:move pixels }) catch {
         _ => fail spatial.storage.Invalid { message:"Cannot encode rendered view" }
     }
@@ -113,27 +101,24 @@ priv fn evaluate(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, scene: [s
             move rendered
         } else {
             let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,sh.bands,data.references)?
-            let validity = preview_validity(p.target,w*h)
-            let target = if p.target.bits == 0 { p.target.fractional.view_of() } else { validity.view_of() }
-            let none = Vec.new<f32>()
-            let r = spatial.splat.composite_parallel(t,target,false,.Squared,[],mut none,.Nearest)?
-            move r.rgb
+            spatial.splat.masked_rgb(t,p.target.fractional,p.target.words)?
         }
         pending.push(Preview { photo:j,rgb:move rgb })
         if pending.len() < batch && index+1 < data.eval.len() { continue }
         // Score and encode independently. Accumulate in exposure order.
-        let results = std.tasks.par_map(pending) { view =>
+        std.tasks.par_for_chunks_mut(mut pending,1) { _, mut chunk =>
+            let photo = chunk[0].photo
             let result: Result<f64,str> = try {
-                .Ok(write_preview(view.rgb,data.photos[view.photo],dir,masks,w,h)?)
+                .Ok(write_preview(mut chunk[0].rgb,data.photos[photo],dir,masks,w,h)?)
             } catch {
                 spatial.storage.Invalid { message } => .Err(move message),
                 std.sys.IoError { path,kind } => .Err("Could not write $path ($kind)"),
             }
-            move result
+            chunk[0].result = move result
         }
-        for k in 0..pending.len() {
-            let view = data.photos[pending[k].photo]
-            let error = match results[k] {
+        for item in pending {
+            let view = data.photos[item.photo]
+            let error = match item.result {
                 .Ok(value) => value,
                 .Err(message) => fail spatial.storage.Invalid { message:message.clone() },
             }

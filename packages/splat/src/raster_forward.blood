@@ -1,0 +1,96 @@
+namespace spatial.splat
+
+/// Composite on black without an objective. Supply either RGBA floats or
+/// packed pairs of (preceding valid count, 32 validity bits), followed by
+/// optional color data. Mask bits run continuously across scanlines.
+pub fn masked_rgb(t: Tiles, fractional: [f32], packed: [u32]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Invalid } {
+    if !valid_dimensions(t.width,t.height) { fail Invalid { message:"Invalid render dimensions" } }
+    let n = t.width*t.height
+    if packed.len == 0 {
+        if fractional.len != 4*n { fail Invalid { message:"Expected an RGB and validity tuple per pixel" } }
+    } else {
+        let groups = (n+31)/32
+        if fractional.len != 0 || packed.len < 2*groups {
+            fail Invalid { message:"Expected a packed validity header per 32 pixels" }
+        }
+        let valid = 0u32
+        for i in 0..groups {
+            if packed[2*i] != valid { fail Invalid { message:"Invalid packed pixel offset" } }
+            valid += packed[2*i+1].popcount()
+        }
+        if n%32 != 0 && packed[2*groups-1] >> (n%32).to_u32() != 0 {
+            fail Invalid { message:"Validity bits outside the image" }
+        }
+    }
+    let rgb = Vec.filled(3*n,0.0f32)
+    std.tasks.par_for_chunks_mut(mut rgb,3*TILE*t.width) { row, mut dst =>
+        masked_band(t,row,fractional,packed,mut dst)
+    }
+    move rgb
+}
+
+// Visit each reference once per tile, in the same depth order as
+// paint_rows. Only the completed pixel is rounded to f32.
+priv fn masked_band(t: Tiles, row: u64, fractional: [f32], packed: [u32], mut rgb: [f32]) {
+    let nx = (t.width+TILE-1)/TILE
+    let top = row*TILE
+    let h = std.num.min(TILE,t.height-top)
+    for col in 0..nx {
+        let id = row*nx+col
+        let first = t.offsets[id].to_u64()
+        let end = t.offsets[id+1].to_u64()
+        if first == end { continue }
+        let left = col*TILE
+        let w = std.num.min(TILE,t.width-left)
+        let trans: [f64;64] = [0.0;64]
+        let color: [spatial.geometry.V3;64] = [spatial.geometry.v(0.0,0.0,0.0);64]
+        let open = 0u64
+        for y in 0..h {
+            let start = (top+y)*t.width+left
+            for x in 0..w {
+                let i = start+x
+                let valid = if packed.len == 0 { fractional[4*i+3] != 0.0 }
+                    else { packed[2*(i/32)+1] & (1u32 << (i%32).to_u32()) != 0 }
+                if valid {
+                    trans[y*TILE+x] = 1.0
+                    open += 1
+                }
+            }
+        }
+        for j in first..end {
+            if open == 0 { break }
+            let k = STRIDE*t.indices[j].to_u64()
+            let ellipse = t.screen[k..k+STRIDE]
+            let a = ellipse[2].to_f64()
+            let b = ellipse[3].to_f64()
+            let c = ellipse[4].to_f64()
+            let opacity = ellipse[5].to_f64()
+            let source = triple(ellipse,6)
+            for y in 0..h {
+                let dy = (top+y).to_f64()+0.5-ellipse[1].to_f64()
+                for x in 0..w {
+                    let i = y*TILE+x
+                    let old = trans[i]
+                    if old < MIN_TRANSMITTANCE { continue }
+                    let dx = (left+x).to_f64()+0.5-ellipse[0].to_f64()
+                    let (_,_,distance) = conic_sample(a,b,c,dx,dy)
+                    if distance > 9.0 { continue }
+                    let alpha = opacity*(-0.5*distance).exp()
+                    color[i] = color[i].add(source.scale(old*alpha))
+                    trans[i] = old*(1.0-alpha)
+                    if trans[i] < MIN_TRANSMITTANCE { open -= 1 }
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let value = color[y*TILE+x]
+                let i = 3*(y*t.width+left+x)
+                rgb[i] = value.x.to_f32()
+                rgb[i+1] = value.y.to_f32()
+                rgb[i+2] = value.z.to_f32()
+            }
+        }
+    }
+}
