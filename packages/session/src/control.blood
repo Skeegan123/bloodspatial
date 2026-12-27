@@ -1,7 +1,7 @@
 namespace spatial.session
 
 priv struct Stage {
-    phase: str, args: Vec<str>, frames: u64 = 0, partial: bool = false, side: str = ""
+    phase: str, args: Vec<str>, binary: str = "", frames: u64 = 0, partial: bool = false, side: str = ""
 }
 
 priv struct Work {
@@ -28,6 +28,13 @@ pub struct LensMask { pub lens: u64, pub pixels: Vec<u8> }
 priv fn finish(mut s: Session, mut c: Control, status: Status, stage: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let i = s.jobs.len()-1
+    // Cancellation can stop the progress pipe between publication and
+    // notification, even when the viewer is showing a different solution.
+    if s.jobs[i].settings.kind == .Train {
+        let digest = if status == .Done { checkpoint_marker(s.jobs[i],true)? }
+                     else { checkpoint_marker(s.jobs[i],false) ?? "" }
+        s.jobs[i].checkpoint_digest = move digest
+    }
     s.jobs[i].status = status
     s.jobs[i].stage = stage.clone()
     s.jobs[i].elapsed = seconds(c)
@@ -57,6 +64,12 @@ priv fn begin(mut s: Session, mut c: Control, o: Settings) -> u64
     let folder = if s.format is .Legacy { job_dir(s.root,id) } else { "${scratch(s,mut c)?}/job-$id" }
     std.sys.Fs.create_dir_mode(folder,0o700)?
     errdefer { let _ = try std.sys.Fs.remove(folder) }
+    begin_in(mut s,mut c,o,folder)?
+}
+
+priv fn begin_in(mut s: Session, mut c: Control, o: Settings, folder: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let id = s.jobs.len()+1
     let wall = std.sys.Clock.wall().ns.to_f64()/1000000000.0
     c.work = Work { folder:folder.clone(), line:std.bytes.Bytes.new(), began:std.sys.Clock.now(), threads:o.threads }
     s.jobs.push(Job { id, settings:o.clone(), status:.Running, stage:"Preparing", started:wall })
@@ -73,7 +86,8 @@ priv fn hold(mut c: Control, move child: std.sys.IoChild) needs { std.sys.Proces
 priv fn spawn(mut s: Session, mut c: Control)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let phase = c.work.stages[c.work.at].phase.clone()
-    let cmd = std.sys.command(s.binary)
+    let binary = c.work.stages[c.work.at].binary
+    let cmd = std.sys.command(if binary.is_empty() { s.binary.clone() } else { binary.clone() })
     cmd.args = c.work.stages[c.work.at].args.clone()
     let env: Vec<str> = []
     for (key,value) in std.sys.Env.vars() {
@@ -117,6 +131,20 @@ priv fn fraction(text: str) -> Option<(u64,u64)> {
 
 priv fn accept_line(mut job: Job, phase: str, frames: u64, mut rays: u64, line: str) {
     let words = line.split(" ")
+    if job.settings.kind == .Train {
+        if words.len() >= 2 && words[0] == "step" {
+            if fraction(words[1]) is .Some(pair) {
+                if pair.1 == job.settings.training.steps && pair.0 <= pair.1 { count(mut job,"Steps",pair.0,pair.1) }
+            }
+        }
+        if words.len() >= 4 && words[0] == "Saved" && words[1] == "step" && words[3] == "to" {
+            let done = std.num.parse_u64(words[2]) ?? 0
+            if done > job.saved_step && done <= job.settings.training.steps {
+                job.saved_step = done
+                count(mut job,"Steps",done,job.settings.training.steps)
+            }
+        }
+    }
     if words.len() == 3 && words[0] == "Progress" {
         if fraction(words[2]) is .Some(pair) {
             job.stage = "$phase · ${words[1]}"
@@ -185,7 +213,7 @@ priv fn drain(mut s: Session, mut c: Control, mut child: std.sys.IoChild, ended:
 
 // The project removes a finished solve's scratch files. A killed one cannot.
 priv fn clean_scratch(s: Session, pid: u32) needs { std.sys.Fs } {
-    if s.format is .Legacy { return }
+    if s.format is .Legacy || s.jobs[s.jobs.len()-1].settings.kind == .Train { return }
     let folder = "${s.root}/scratch"
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
     for entry in entries {
@@ -219,6 +247,7 @@ pub fn start(mut s: Session, mut c: Control, o: Settings) -> u64
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     if problem(s,o) is .Some(message) { invalid(message)? }
+    if o.kind == .Train { return start_training(mut s,mut c,o)? }
     if s.format is .Versioned { return start_versioned(mut s,mut c,o)? }
     let (text,images) = checked_source(s,o.input)?
     let id = begin(mut s,mut c,o)?
@@ -367,6 +396,10 @@ priv fn advance(mut s: Session, mut c: Control, exit: std.sys.Exit) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let i = s.jobs.len()-1
+    if s.jobs[i].settings.kind == .Train {
+        finish_training(mut s,mut c,exit)?
+        return true
+    }
     if s.format is .Versioned {
         // The project index decides whether a solve was saved.
         if read_history(mut s,c.work.parent)? {
@@ -401,6 +434,13 @@ pub fn poll(mut s: Session, mut c: Control) -> Update
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let .Some(i) = running(s) else { return .Idle }
     let id = s.jobs[i].id
+    if s.jobs[i].settings.kind == .Train {
+        let owned: Option<()> = try check_reservation(s.jobs[i])
+        if owned.is_none() {
+            fail_job(mut s,mut c,"The training folder is no longer available")?
+            return .Finished { job:id }
+        }
+    }
     let taken = std.mem.replace(mut c.child,.None)
     let .Some(child) = move taken else { return .Idle }
     let pid = child.pid()
@@ -440,7 +480,7 @@ pub fn cancel(mut s: Session, mut c: Control, id: u64)
     let .Some(i) = running(s) else { fail spatial.storage.Invalid { message:"Job is no longer active" } }
     need(s.jobs[i].id == id,"Job is no longer active")?
     stop_child(s,mut c)
-    if s.format is .Versioned && read_history(mut s,c.work.parent)? {
+    if s.format is .Versioned && s.jobs[i].settings.kind != .Train && read_history(mut s,c.work.parent)? {
         let revision = s.jobs[i].revision ?? 0
         finish(mut s,mut c,.Done,"Saved revision $revision")?
     } else {

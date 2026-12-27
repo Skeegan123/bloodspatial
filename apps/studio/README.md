@@ -61,6 +61,57 @@ Omit `--run DIR` to start unsolved. Optional `--left DIR` and `--right DIR` prov
 
 To move a versioned project, close Studio and run `bsfm spatial localize PROJECT`, then `bsfm spatial verify PROJECT`. Reopen the whole [localized project](../../docs/project-storage.md) from its new directory. Studio checks each photo against the selected capture when it reads it. Legacy sessions still use their original paths.
 
+### Train and refine a model
+
+Open a solved revision of a versioned project. Choose **Train splats…** in
+Progress or the solution menu. Build `bsplat` from the same checkout as
+Studio and keep it beside `bsfm`, or pass `--trainer PATH`.
+
+| Preset | Long edge (px) | Steps | Gaussian budget | Working buffers (MiB) | Save interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preview | 256 | 1,000 | 150,000 | 2,048 | 125 |
+| Balanced | 512 | 5,000 | 500,000 | 4,096 | 250 |
+| Detail | 1,024 | 15,000 | 1,000,000 | 8,192 | 500 |
+
+Presets stop at the native lens resolution. Click a value to type an exact number.
+New fits use detailed seed spacing, geometry and surface support, clearance
+and stretch limits. The Gaussian budget allows growth from up to 150,000
+seeds. **Auto** uses CPU for checkpointed training. Choose a compatible
+Metal or Vulkan trainer for GPU runs. On CPU, increase SH degree from zero
+to learn view-dependent color. **Balance exposure** is optional. The
+working budget includes a target cache of one quarter of that amount.
+The trainer applies the same allowance separately to output. Allow extra
+space for the viewer, driver and other application memory.
+
+**Train revision** starts a separate process and leaves the selected
+solution intact. Studio checks the revision digest and reserves a folder
+such as `scene-splat` or `scene-splat-2` beside the project. Look in its
+`fit` directory for models and checkpoints. The run folder also holds
+`training.log`. An early cancellation may leave only the log.
+Set `--training-root DIR` to use an
+existing output parent on another drive. The preview follows completed
+saves while you look around. Select a different solution to stop following.
+The Log tab lets you reopen a job's last save in this session. Studio
+checks its digest and refuses to show a replacement as that job's result.
+
+Training needs two or more registered positions. Studio holds out position
+five and every eighth position after it. If that split leaves fewer than
+two training positions or no evaluation positions, Studio holds out only
+the last registered position. With two registered
+positions, just one remains for training. Studio disables triangulated
+geometry constraints and exposure balancing for that case.
+
+**Cancel** stops the job. Work after the latest completed save is lost.
+Choose **Resume** to finish an interrupted schedule, or **Refine** to
+increase the total steps on a completed fit. You can raise the Gaussian
+budget for either. If export was interrupted after the final save, set
+the total steps and Gaussian budget to their saved values and choose
+**Finish export**. The saved recipe, backend and original solution stay
+fixed. Changes to the file after selection require reopening it. To return
+later, open the matching solution and select `checkpoint.bspc`. A PLY
+alone lacks the training state. See [resume and refinement](../../docs/bloodsplat.md#pause-resume-and-refine-a-fit)
+for schedule and storage details.
+
 ### Inspect a Gaussian model
 
 Open the solution menu and choose **Open splats…** or start with a
@@ -103,6 +154,26 @@ memory. A model already open stays loaded while Studio checks a replacement.
 For an offline inspection add `--smoke NEW_DIR`. The optional `--script FILE`
 accepts `cloud`, `splats`, `frame-view` and `overview` alongside the existing
 navigation commands. Frame and lens indices in scripts start at zero.
+
+To exercise the trainer without an interactive window, use a solved
+project on a private copy. This example saves runs inside the new smoke
+directory. `wait-step` waits for a committed checkpoint, so no timing
+assumption is needed.
+
+~~~json
+[
+  {"op":"settings","value":"train","preset":"preview","steps":400,"interval":100},
+  {"op":"start"},
+  {"op":"wait-step","id":100},
+  {"op":"snapshot","name":"preview-fit"},
+  {"op":"wait"},
+  {"op":"expect","value":"done"},
+  {"op":"settings","value":"resume","steps":800,"capacity":200000},
+  {"op":"start"},
+  {"op":"wait"},
+  {"op":"expect","value":"done"}
+]
+~~~
 
 ### Inspect and edit
 
