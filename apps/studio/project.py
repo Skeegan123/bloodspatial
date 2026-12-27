@@ -151,7 +151,8 @@ def same_cameras(report, spec):
 
 def compatible(report, spec, frames):
     # The solver revalidates calibration, features, geometry and boundary pixels.
-    return (report["registered"] == len(frames) and not report.get("suspect_scale")
+    return ("geometry_masks_sha256" not in report
+            and report["registered"] == len(frames) and not report.get("suspect_scale")
             and not report.get("raw_tracks") and same_frames(report["views"], frames)
             and report.get("high_detail") == spec["high_detail"] and report.get("adaptive") == spec["adaptive"]
             and same_cameras(report, spec)

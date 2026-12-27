@@ -343,6 +343,17 @@ bin/bpack runs/walk
 
 The [manifest](phase-4.md#rig-inputs) supports equirectangular, equidistant and unified omnidirectional (Mei) sensors. Studio shows angular residuals and each sensor’s observations in the selected photo. A scale warning means most measured ranges are shorter than the rig diameter. Check the frame interval and calibration before using that result.
 
+### Exclude sky from one reconstruction
+
+For a rig of 2–256 positions, keep person masks in the rig or project and supply a separate directory of sky masks. Use one opaque PNG per lens at the working lens dimensions (1- or 8-bit grayscale or 8-bit RGB). Name each file `<frame name>-<lens>.png` using the exact `frames[].name` from the rig and a zero-based lens number, for example `frame-00000016-0.png`. Frame names must be simple filenames. Paint sky black and everything else white. A feature center must have luminance at least 128 in every supplied mask.
+
+~~~sh
+bin/bsfm spatial solve "$scene" --geometry-masks runs/sky
+bin/bsplat train "$scene" runs/exterior-splat
+~~~
+
+The solve records a digest of the sky mask names and contents as `geometry_masks_sha256` in its settings and rig report. Project masks stay unchanged, so splat training can still use the sky and exclude people. Keep the PNGs for replay and pass the option again for each solve, including with `--fresh`. Missing or invalid files and edits during a solve cause it to fail. The same option works on `bsfm rig` with or without `--cache`. Sectioned walks and `repair` do not support this layer.
+
 ## Repair a gap in a walk
 
 Start with a single ordered rig manifest including the frames you want to restore. Choose the gap using **one-based, inclusive** frame numbers. This example withholds frames 175–182 of a 256-frame walk. Use a new working directory.

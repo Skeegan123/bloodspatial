@@ -4,6 +4,7 @@ pub struct SolveOptions {
     pub binary: str, pub threads: u64, pub window: u64 = 5
     pub backend: str = "cpu", pub detector: str = "default", pub fresh: bool = false
     pub force_revisits: bool = false
+    pub geometry_masks: str = ""
     pub slam_links: str = "", pub slam_route: str = ""
 }
 
@@ -50,7 +51,7 @@ priv fn solver_input(s: Snapshot, rows: [Vec<str>], detector: str, retry: bool, 
 }
 
 priv struct Solver {
-    root: str, work: str, images: str, binary: str, budget: u64
+    root: str, work: str, images: str, binary: str, budget: u64, geometry: Option<GeometryMasks>
 }
 
 /// Studio already captures diagnostics in the owning process group. Stream
@@ -64,13 +65,17 @@ pub fn solver_output(cmd: std.sys.Command) -> std.sys.BytesOutput
 }
 
 priv fn invoke(r: Solver, options: SolveOptions, spec: str, name: str) -> bool
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Invalid } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let config = "${r.work}/$name.json"
     let out = "${r.work}/$name"
     std.sys.Fs.write_atomic(config,spec)?
     let cmd = std.sys.command(r.binary)
     cmd.args = ["rig",config.clone(),r.images.clone(),out.clone(),"--project-masks","${r.root}/masks",
                 "--window","${options.window}","--backend",options.backend.clone()]
+    if r.geometry is .Some(layer) {
+        cmd.args.push("--geometry-masks")
+        cmd.args.push(layer.dir.clone())
+    }
     if !options.slam_route.is_empty() && name == "result" {
         let route = "${r.work}/$name-route.json"
         std.sys.Fs.write_atomic(route,options.slam_route)?
@@ -96,7 +101,14 @@ priv fn invoke(r: Solver, options: SolveOptions, spec: str, name: str) -> bool
     let output = solver_output(cmd)?
     if r.budget > 0 { let _ = trim_cache(r.root,r.budget)? }
     require(!output.truncated,"Solver diagnostic output too large")?
-    if output.status == .Code(3) && std.sys.Fs.exists("$out/run.json")? { return false }
+    if output.status == .Code(3) && std.sys.Fs.exists("$out/run.json")? {
+        if r.geometry is .Some(layer) {
+            let header = section_header("$out/run.json")?
+            require(std.json.Cursor.new(header).field("geometry_masks_sha256")?.as_str()? == layer.sha256,
+                    "Geometry masks changed before retry")?
+        }
+        return false
+    }
     if output.status != .Code(0) {
         let message = utf8(output.stderr) ?? ""
         fail Invalid { message:"Native rig solver failed. $message" }
@@ -110,6 +122,7 @@ priv struct SolverRoute { sha256: str }
 @derive(std.Json)
 priv struct SolverReport {
     slam_route: Option<SolverRoute> = .None
+    geometry_masks_sha256: std.FieldPatch<str> = .Unchanged
     registered: u64, suspect_scale: bool, pair_window: u64, cache_enabled: bool
     backend: str, seed: u64, features_reused: u64, pairs_reused: u64
     lens_features_reused: u64, lens_pairs_reused: u64, cache_write_failures: u64
@@ -125,7 +138,8 @@ priv fn discarded_route(path: str, request: str) -> str needs { std.sys.Fs }
     archive_json(route)?
 }
 
-priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retry: bool, discarded: Option<str>) -> str
+priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retry: bool, discarded: Option<str>,
+                      geometry: Option<GeometryMasks> = .None) -> str
     fails { std.json.Bad, Invalid } {
     let h = std.json.decode<SolverReport>(a.header)?
     require(a.count > 0 && h.registered == a.positions && !h.suspect_scale && h.pair_window == o.window &&
@@ -139,6 +153,10 @@ priv fn solve_lineage(a: Archive, o: SolveOptions, hash: str, cached: bool, retr
     w.field("threads",o.threads)
     w.field("detector",o.detector)
     if o.force_revisits { w.field("loops",true) }
+    if geometry is .Some(layer) {
+        require(h.geometry_masks_sha256 == .Set(layer.sha256.clone()),"Missing or changed geometry mask receipt")?
+        w.field("geometry_masks_sha256",layer.sha256)
+    } else { require(h.geometry_masks_sha256 == .Unchanged,"Unexpected geometry mask receipt")? }
     // Only the parent knows whether it launched an unguided retry.
     // A missing receipt on the first solve cannot establish a fallback.
     require(h.slam_route.is_some() == (!o.slam_route.is_empty() && discarded.is_none()),"Unexpected SLAM route receipt")?
@@ -195,13 +213,14 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions, original: Option<std.sys
     let hash = solver_hash(binary,expected_solver)?
     let images = checked_images(root,s.capture,s.constraints,.Images)?
     let spec = solver_input(s,ids,o.detector,false,o.force_revisits)?
+    let geometry = pin_geometry_masks(o.geometry_masks,spec)?
     let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
     if budget > 0 { ensure_dir("$root/cache")? }
     check_dir("$root/masks")?
     ensure_dir("$root/scratch")?
     let work = scratch_dir("$root/scratch")?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
-    let runner = Solver { root:root.clone(), work:work.clone(), images, binary:binary.clone(), budget }
+    let runner = Solver { root:root.clone(), work:work.clone(), images, binary:binary.clone(), budget, geometry:move geometry }
     let retry = !invoke(runner,o,spec,"result")?
     let path = "$work/result/run.json"
     let discarded: Option<str> = .None
@@ -227,10 +246,11 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions, original: Option<std.sys
         for point in block { count_bridge_tracks(mut bridges,point) }
     }
     require(bridges.pending == 0,"Not enough measured tracks across an omission")?
-    let lineage = solve_lineage(a,o,hash,budget > 0,retry,discarded)?
+    let lineage = solve_lineage(a,o,hash,budget > 0,retry,discarded,runner.geometry)?
     require(checked_images(root,s.capture,s.constraints,.Images)? == runner.images,"Image directory changed during solve")?
     require(file_hash(binary)? == hash,"Solver changed during reconstruction")?
     check_video_stamp(s.capture,original)?
+    if runner.geometry is .Some(layer) { verify_geometry_masks(layer)? }
     let rev = next_revision(p,"rig",.Some(s.rev.id),s.rev.capture,s.rev.constraints)
     rev.solution = .Some(move key)
     append(p,rev,lineage)?

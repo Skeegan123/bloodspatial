@@ -1,0 +1,65 @@
+namespace bsfm
+
+test "geometry masks intersect person masks before lens caching and patch alignment" {
+    provide { std.sys.MemFs } {
+        for dir in ["/images","/masks","/sky","/cache"] { std.sys.Fs.create_dir(dir)? }
+        let spec = SensorSpec { model:"equidistant",f:80.0,cx:64.0,cy:64.0,max_angle_deg:80.0 }
+        let .Some(sensor) = rig_camera(spec,128,128) else { assert false; return }
+        let sensors = [sensor.clone(),sensor.clone()]
+        let frame = Capture { name:"frame-0048",images:["a.png","b.png"],masks:["person.png","white.png"] }
+        let rig = RigInput { width:128,height:128,sensors:[spec.clone(),spec.clone()],frames:[frame.clone()] }
+        let media = RigMedia { images:"/images",masks:"/masks" }
+        let rng = std.rand.seeded(47)
+        let white = Vec.filled(128*128,255u8)
+        let person = white.clone()
+        let sky = white.clone()
+        for i in 0..white.len() {
+            if i%128 < 48 { person[i] = 127 }
+            if i/128 < 48 { sky[i] = 127 } else { sky[i] = 128 }
+        }
+        for name in frame.images {
+            let pixels = [rng.below(256).to_u8() for _ in 0..white.len()]
+            std.sys.Fs.write_atomic("/images/$name",spatial.storage.mask_png(128,128,pixels))?
+        }
+        std.sys.Fs.write_atomic("/masks/person.png",spatial.storage.mask_png(128,128,person))?
+        std.sys.Fs.write_atomic("/masks/white.png",spatial.storage.mask_png(128,128,white))?
+        std.sys.Fs.write_atomic("/sky/frame-0048-0.png",spatial.storage.mask_png(128,128,sky))?
+        std.sys.Fs.write_atomic("/sky/frame-0048-1.png",spatial.storage.mask_png(128,128,white))?
+        let .Ok(original) = load_frame(rig,media,"",0,0) else { assert false; return }
+        let base = frame_features(sensors,original,false,false,"/cache","fixture")
+        assert original[0].allowed == person && original[1].allowed == white
+        media.geometry = spatial.storage.pin_geometry_masks("/sky",std.json.encode(rig),media.masks)?
+        let .Ok(masked) = load_frame(rig,media,"",0,0) else { assert false; return }
+        let bare = rig.clone()
+        bare.frames[0].masks.clear()
+        let sky_only = RigMedia { images:"/images",masks:"",geometry:spatial.storage.pin_geometry_masks("/sky",std.json.encode(bare))? }
+        let .Ok(single) = load_frame(bare,sky_only,"",0,0) else { assert false; return }
+        assert single[0].allowed == sky && single[1].allowed.is_empty()
+        for i in 0..white.len() {
+            assert (masked[0].allowed[i] >= 128) == (i%128 >= 48 && i/128 >= 48)
+        }
+        assert masked[1].allowed == white && masked[0].image.pixels == original[0].image.pixels
+        let first = frame_features(sensors,masked,false,false,"/cache","fixture")
+        let warm = frame_features(sensors,masked,false,false,"/cache","fixture")
+        let fresh = frame_features(sensors,masked,false,false,"","fixture")
+        assert first.hits == 1 && warm.hits == 2 && first.key != base.key
+        assert first.lens_keys[0] != base.lens_keys[0] && first.lens_keys[1] == base.lens_keys[1]
+        assert first.counts[0] > 0 && first.counts[0] < base.counts[0]
+        assert warm.key == fresh.key && warm.counts == fresh.counts && warm.checksum == fresh.checksum
+        for sample in warm.obs {
+            if sample.sensor == 0 { assert sample.pixel.x >= 48.0 && sample.pixel.y >= 48.0 }
+        }
+        let .Ok(_) = read_patches(rig,media,0,warm.checksum,warm.obs,[0]) else { assert false; return }
+        // A change to the person mask behind dark sky leaves the combined pixels identical.
+        let changed = person.clone()
+        changed[64] = 0
+        std.sys.Fs.write_atomic("/masks/person.png",spatial.storage.mask_png(128,128,changed))?
+        assert read_patches(rig,media,0,warm.checksum,warm.obs,[0]).is_err()
+        std.sys.Fs.write_atomic("/masks/person.png",spatial.storage.mask_png(128,128,person))?
+        std.sys.Fs.write_atomic("/sky/frame-0048-0.png",spatial.storage.mask_png(128,128,white))?
+        assert read_patches(rig,media,0,warm.checksum,warm.obs,[0]).is_err()
+        media.geometry = .None
+        let .Ok(again) = load_frame(rig,media,"",0,0) else { assert false; return }
+        assert again[0].allowed == person && frame_features(sensors,again,false,false,"/cache","fixture").hits == 2
+    }
+}
