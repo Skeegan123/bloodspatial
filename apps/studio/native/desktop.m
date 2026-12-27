@@ -256,19 +256,29 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
 }
 
 // Draw synchronously. Never retain a pointer into a Blood buffer.
-void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh,
-                double x,double y,double w,double h) {
+static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh,
+                double x,double y,double w,double h, int filtered) {
     if (!sw || !sh || w<=0 || h<=0 || n/(size_t)sw/4 != sh || n%((size_t)sw*4)) return;
     CGDataProviderRef data = CGDataProviderCreateWithData(NULL,p,n,NULL);
     CGImageRef img = CGImageCreate(sw,sh,8,32,4*(size_t)sw,space,kCGBitmapByteOrder32Big |
-        kCGImageAlphaLast,data,NULL,false,kCGRenderingIntentDefault);
+        kCGImageAlphaLast,data,NULL,filtered!=0,kCGRenderingIntentDefault);
     CGContextSaveGState(bitmap);
     CGContextTranslateCTM(bitmap,x,y+h); CGContextScaleCTM(bitmap,1,-1);
-    CGContextSetInterpolationQuality(bitmap,w>=sw ? kCGInterpolationNone : kCGInterpolationLow);
+    CGContextSetInterpolationQuality(bitmap,!filtered && w>=sw ? kCGInterpolationNone : kCGInterpolationLow);
     CGContextDrawImage(bitmap,CGRectMake(0,0,w,h),img);
     CGContextRestoreGState(bitmap);
     CGImageRelease(img); CGDataProviderRelease(data);
 }
+void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh,
+                double x,double y,double w,double h) {
+    draw_pixels(p,n,sw,sh,x,y,w,h,0);
+}
+
+void bst_preview(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh,
+                double x,double y,double w,double h) {
+    if (n<=SIZE_MAX/4) draw_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h,1);
+}
+
 void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh,
                 double x,double y,double w,double h) {
     bst_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h);
