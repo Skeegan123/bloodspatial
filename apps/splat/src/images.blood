@@ -71,18 +71,61 @@ priv struct Target {
     words: Vec<u32> = [], bits: u64 = 0, denominator: u64 = 0, fractional: Vec<f32> = []
 }
 
-priv fn precision(sw: u64, sh: u64, w: u64, h: u64) -> u64 {
-    if sw%w != 0 || sh%h != 0 { return 0 }
-    let n = sw/w*(sh/h)
-    if n == 1 { 8 } else if n <= 4 { 10 } else if n <= 16 { 12 } else if n <= 256 { 16 } else { 0 }
+// In the common grid of downsample(), every boundary and overlap on an
+// axis is a multiple of gcd(source,target). Cancel that factor before
+// summing. One target bin then spans dx by dy, one source pixel sx by sy.
+priv fn box_axis(source: u64, target: u64) -> (u64,u64) {
+    let a = source
+    let b = target
+    while b != 0 {
+        let r = a%b
+        a = b
+        b = r
+    }
+    (source/a,target/a)
+}
+
+@derive(Copy)
+priv struct BoxScale { dx: u64, dy: u64, sx: u64, sy: u64, bits: u64 }
+
+priv fn box_scale(sw: u64, sh: u64, w: u64, h: u64) -> BoxScale {
+    let (dx,sx) = box_axis(sw,w)
+    let (dy,sy) = box_axis(sh,h)
+    let max_sum = 255*dx*dy
+    let bits = if max_sum <= 255 { 8u64 } else if max_sum <= 1023 { 10 }
+               else if max_sum <= 4095 { 12 } else if max_sum <= 65535 { 16 } else { 0 }
+    BoxScale { dx,dy,sx,sy,bits }
+}
+
+priv fn weighted_bin(im: image.Image, mask: [u8], b: BoxScale, x: u64, y: u64) -> Option<u64> {
+    let left = x*b.dx
+    let top = y*b.dy
+    let right = left+b.dx
+    let bottom = top+b.dy
+    let sum = 0u64
+    for v in (top/b.sy)..((bottom+b.sy-1)/b.sy) {
+        let height = std.num.min((v+1)*b.sy,bottom)-std.num.max(v*b.sy,top)
+        for u in (left/b.sx)..((right+b.sx-1)/b.sx) {
+            let k = v*im.w.to_u64()+u
+            let rgba = std.bytes.load_u32_le(im.pixels,4*k).to_u64()
+            if (mask.len > 0 && mask[k] < 128) || rgba>>24 != 255 { return .None }
+            let width = std.num.min((u+1)*b.sx,right)-std.num.max(u*b.sx,left)
+            // Each channel sum is at most 255*dx*dy, so multiplying and
+            // adding the three channels together cannot carry between them.
+            let rgb = (rgba&255) | (((rgba>>8)&255)<<b.bits) | (((rgba>>16)&255)<<(2*b.bits))
+            sum += rgb*width*height
+        }
+    }
+    .Some(sum)
 }
 
 priv fn compact(im: image.Image, mask: [u8], field: [u8], w: u64, h: u64) -> (Target,u64) {
     let sw = im.w.to_u64()
     let sh = im.h.to_u64()
-    let dx = sw/w
-    let dy = sh/h
-    let bits = precision(sw,sh,w,h)
+    let scale = box_scale(sw,sh,w,h)
+    let dx = scale.dx
+    let dy = scale.dy
+    let bits = scale.bits
     if bits == 0 {
         let (raw,n) = downsample(im,mask,field,w,h)
         return (Target { fractional:move raw },n)
@@ -99,12 +142,15 @@ priv fn compact(im: image.Image, mask: [u8], field: [u8], w: u64, h: u64) -> (Ta
             let base = 2*(index/32)
             if index%32 == 0 { words[base] = valid.to_u32() }
             if field[index] == 0 { continue }
-            let a = if bits == 8 {
+            let a = if sw == w && sh == h {
                 // Native-sized bins cover one pixel. The byte order is RGBA.
                 if mask.len > 0 && mask[index] < 128 { continue }
                 let rgba = std.bytes.load_u32_le(im.pixels,4*index)
                 if rgba >> 24 != 255 { continue }
                 (rgba&0xffffff).to_u64()
+            } else if scale.sx != 1 || scale.sy != 1 {
+                let .Some(rgb) = weighted_bin(im,mask,scale,x,y) else { continue }
+                rgb
             } else {
                 let rgb: [u32;3] = [0;3]
                 let keep = true
@@ -468,7 +514,7 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
     let workers = std.tasks.Tasks.width()
     let base = std.num.min(std.num.min(6u64,workers),std.num.max(1u64,6291456/(sw*sh)))
     let used = if o.action == "train" { std.num.min(registered-held,o.steps) } else { 0u64 }
-    let bits = precision(sw,sh,w,h)
+    let bits = box_scale(sw,sh,w,h).bits
     let bytes = if bits == 0 { 16*w*h } else { 4*(2*((w*h+31)/32)+(3*bits*w*h+31)/32+1) }
     let budget = budget_bytes(o.memory_mib)?
     let cache_limit = budget_bytes(o.cache_mib)?
@@ -498,6 +544,9 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         // growth, compact solve rows and the expanded GPU upload.
         let samples = std.num.min(links,RAYS_PER_SEED*count)
         estimate += 64*samples+32*count+240*registered+16*w*h
+    } else if buffer_limit != 0 && bits != 0 && !shader_division(sw,sh,w,h) {
+        // Without table support, normalize a packed photograph on the CPU.
+        estimate += 16*w*h
     }
     if checkpointing(o) { estimate += 8*1048576+o.steps*768 }
     if o.geometry {
