@@ -11,11 +11,16 @@ static size_t width, height;
 static double scale;
 static bool closed;
 static NSGraphicsContext *saved;
+static uint32_t held;
+static CGKeyCode movementCodes[6];
+static const NSEventModifierFlags shortcuts = NSEventModifierFlagCommand |
+    NSEventModifierFlagControl | NSEventModifierFlagOption;
 
 @interface StudioDelegate : NSObject <NSWindowDelegate>
 @end
 @implementation StudioDelegate
-- (BOOL)windowShouldClose:(NSWindow *)sender { closed = true; return NO; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { held = 0; closed = true; return NO; }
+- (void)windowDidResignKey:(NSNotification *)note { held = 0; }
 @end
 static StudioDelegate *delegate;
 
@@ -59,6 +64,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
 
 void bst_close(void) {
     @autoreleasepool {
+        held = 0;
         [window close]; window = nil; delegate = nil;
         if (bitmap) CGContextRelease(bitmap);
         if (space) CGColorSpaceRelease(space);
@@ -69,6 +75,20 @@ void bst_close(void) {
 uint64_t bst_peak(void) {
     struct rusage r;
     return getrusage(RUSAGE_SELF, &r) ? 0 : (uint64_t)r.ru_maxrss;
+}
+
+uint32_t bst_movement(void) {
+    @autoreleasepool {
+        if (!held) return 0;
+        if (closed || !window.isKeyWindow || !NSApp.isActive || (NSEvent.modifierFlags & shortcuts))
+            return held = 0;
+        // Check only keys pressed in this window, even when keyUp is still queued.
+        for (unsigned i=0; i<6; ++i)
+            if ((held & (1u<<i)) && !CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, movementCodes[i]))
+                held &= ~(1u<<i);
+        if (!(NSEvent.modifierFlags & NSEventModifierFlagShift)) held &= ~64u;
+        return held;
+    }
 }
 
 // Event payload is position, scroll delta/magnification, modifiers, button,
@@ -95,8 +115,26 @@ static uint32_t translate(NSEvent *e, double *out, NSSize size) {
             out[2] = e.scrollingDeltaX*unit; out[3] = e.scrollingDeltaY*unit; return 5;
         }
         case NSEventTypeMagnify: out[3] = e.magnification; return 6;
+        case NSEventTypeFlagsChanged:
+            if (m & shortcuts) held = 0;
+            else if (m & NSEventModifierFlagShift) held |= 64;
+            else held &= ~64u;
+            break;
+        case NSEventTypeKeyUp:
+            for (unsigned i=0; i<6; ++i)
+                if (movementCodes[i] == e.keyCode) held &= ~(1u<<i);
+            break;
         case NSEventTypeKeyDown: {
             NSString *s = e.charactersIgnoringModifiers;
+            if (m & shortcuts) held = 0;
+            else if (!e.isARepeat && window.isKeyWindow && s.length == 1) {
+                unichar letter = [s.lowercaseString characterAtIndex:0];
+                for (unsigned i=0; i<6; ++i) {
+                    if (letter != "wasdqe"[i]) continue;
+                    movementCodes[i] = e.keyCode;
+                    held |= (1u<<i) | ((m & NSEventModifierFlagShift) ? 64 : 0);
+                }
+            }
             out[7] = e.keyCode;
             out[8] = s.length ? [s characterAtIndex:0] : 0;
             return 7;
@@ -240,6 +278,7 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh,
 uint64_t bst_save(uint8_t *out, size_t n) {
     @autoreleasepool {
         if (!window) return 0;
+        held = 0;
         NSSavePanel *panel = NSSavePanel.savePanel;
         panel.nameFieldStringValue = @"landmarks.ply";
         if ([panel runModal] != NSModalResponseOK) return 0;
@@ -252,6 +291,7 @@ uint64_t bst_save(uint8_t *out, size_t n) {
 uint64_t bst_choose_splats(uint8_t *out, size_t n) {
     @autoreleasepool {
         if (!window) return 0;
+        held = 0;
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         panel.title = @"Open BloodSplat model";
         panel.canChooseDirectories = NO;

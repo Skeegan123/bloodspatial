@@ -14,6 +14,8 @@ using namespace Gdiplus;
 static HWND window;
 static ULONG_PTR token;
 static bool closing, dragging, lost;
+static const BYTE movementKeys[] = {'W', 'A', 'S', 'D', 'Q', 'E', VK_SHIFT};
+static uint32_t held;
 static POINT last;
 static BITMAPINFO info;
 static BYTE *bits;
@@ -31,7 +33,11 @@ static RECT frame(int w, int h, UINT dpi) {
 
 static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_KILLFOCUS: case WM_CANCELMODE: case WM_ENTERMENULOOP: case WM_ENTERSIZEMOVE:
+        held = 0;
+        break;
     case WM_CLOSE:
+        held = 0;
         closing = true; // Blood may prompt for unsaved edits or a running job.
         return 0;
     case WM_CAPTURECHANGED:
@@ -71,6 +77,7 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 extern "C" {
 void bst_close() {
+    held = 0;
     if (window) DestroyWindow(window);
     window = nullptr;
     delete pen; pen = nullptr;
@@ -128,13 +135,37 @@ static unsigned navigation(WPARAM key) {
     }
 }
 
+static uint32_t movementBit(WPARAM key) {
+    for (unsigned i=0; i<_countof(movementKeys); ++i)
+        if (key == movementKeys[i]) return 1u<<i;
+    return 0;
+}
+
+uint32_t bst_movement() {
+    if (!held) return 0;
+    if (!window || closing || GetForegroundWindow() != window || GetFocus() != window ||
+        GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 ||
+        GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) return held = 0;
+    // Only a local keydown can start movement. Check for releases even if
+    // the corresponding messages are still behind pointer or repeat events.
+    for (unsigned i=0; i<_countof(movementKeys); ++i)
+        if ((held & (1u<<i)) && GetAsyncKeyState(movementKeys[i]) >= 0) held &= ~(1u<<i);
+    return held;
+}
+
 static unsigned input(const MSG &m, double *v) {
     WPARAM flags = m.wParam;
     bool alt = GetKeyState(VK_MENU) < 0;
+    if (m.message == WM_KEYUP || m.message == WM_SYSKEYUP) held &= ~movementBit(flags);
     if (m.message == WM_KEYDOWN) {
         BYTE keys[256] = {};
         GetKeyboardState(keys);
         v[4] = (keys[VK_SHIFT] >> 7) + 4*(keys[VK_CONTROL] >> 7) + 8*alt;
+        if (alt || ((keys[VK_CONTROL] | keys[VK_LWIN] | keys[VK_RWIN]) & 128)) held = 0;
+        else if (!(m.lParam & (1L<<30)) && GetFocus() == window) {
+            uint32_t bit = movementBit(flags);
+            if (bit) held |= bit | ((keys[VK_SHIFT] & 128) ? 64 : 0);
+        }
         v[7] = navigation(flags);
         // Ctrl+Q and Ctrl+Z need letters, not control characters.
         keys[VK_CONTROL] = keys[VK_LCONTROL] = keys[VK_RCONTROL] = 0;
@@ -207,7 +238,7 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
     if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
     if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
-    if (closing) { closing = false; return 9; }
+    if (closing) { held = 0; closing = false; return 9; }
     if (lost) {
         lost = false;
         out[0] = last.x/scale; out[1] = last.y/scale;
@@ -375,6 +406,7 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
 
 static uint64_t choose(uint8_t *out, size_t n, bool save) {
     if (!window) return 0;
+    held = 0;
     WCHAR path[32768] = {};
     if (save) wcscpy_s(path, L"landmarks.ply");
     OPENFILENAMEW dialog = {sizeof(dialog)};

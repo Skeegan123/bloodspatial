@@ -14,6 +14,30 @@ static cairo_t *pen;
 static double scale, pinch;
 static struct { guint32 time; guint button; double x,y; } previous;
 static GQueue events = G_QUEUE_INIT;
+static const guint movement_keys[] = {GDK_KEY_w,GDK_KEY_a,GDK_KEY_s,GDK_KEY_d,GDK_KEY_q,GDK_KEY_e,
+                                     GDK_KEY_Shift_L,GDK_KEY_Shift_R};
+static const guint shortcuts = GDK_CONTROL_MASK|GDK_MOD1_MASK|GDK_META_MASK|GDK_SUPER_MASK|
+                               GDK_MOD4_MASK|GDK_MOD5_MASK;
+static guint16 movement_codes[G_N_ELEMENTS(movement_keys)];
+static uint32_t held;
+
+static void clear_keys(void) {
+    held=0;
+    memset(movement_codes,0,sizeof(movement_codes));
+}
+
+uint32_t bst_movement(void) {
+    if (!window || !gtk_window_has_toplevel_focus(GTK_WINDOW(window))) {
+        clear_keys();
+        return 0;
+    }
+    if (!held || gdk_events_pending()) return 0;
+    GdkKeymap *map=gdk_keymap_get_for_display(gtk_widget_get_display(window));
+    guint state=gdk_keymap_get_modifier_state(map);
+    if (state&shortcuts) return held=0;
+    // Either Shift key enables sprint.
+    return (held&63) | ((held&192) || (state&GDK_SHIFT_MASK) ? 64 : 0);
+}
 
 // Match the physical navigation keys used by the shared host interface.
 // Text shortcuts use the separate, layout-aware character field.
@@ -40,7 +64,10 @@ static gboolean event(GtkWidget *widget, GdkEvent *e, gpointer user) {
     v[4] = !!(state&GDK_SHIFT_MASK) + 2*!!(state&GDK_META_MASK) +
            4*!!(state&GDK_CONTROL_MASK) + 8*!!(state&GDK_MOD1_MASK);
     switch (e->type) {
-        case GDK_DELETE: input.kind=9; break;
+        case GDK_FOCUS_CHANGE:
+            if (!e->focus_change.in) clear_keys();
+            return FALSE;
+        case GDK_DELETE: clear_keys(); input.kind=9; break;
         case GDK_BUTTON_PRESS: case GDK_BUTTON_RELEASE:
             input.kind=e->type==GDK_BUTTON_RELEASE ? 2 : 1;
             v[5]=e->button.button==3 ? 1 : e->button.button==1 ? 0 : 2;
@@ -89,11 +116,28 @@ static gboolean event(GtkWidget *widget, GdkEvent *e, gpointer user) {
                 v[3]*=0.003;
             }
             break;
-        case GDK_KEY_PRESS:
+        case GDK_KEY_RELEASE:
+            for (unsigned i=0;i<G_N_ELEMENTS(movement_keys);i++) {
+                if (movement_codes[i]!=e->key.hardware_keycode) continue;
+                movement_codes[i]=0;
+                held&=~(1u<<i);
+            }
+            return FALSE;
+        case GDK_KEY_PRESS: {
+            guint key=gdk_keyval_to_lower(e->key.keyval);
+            if (state&shortcuts) held=0;
+            for (unsigned i=0;i<G_N_ELEMENTS(movement_keys);i++) {
+                if (movement_keys[i]!=key || movement_codes[i]) continue;
+                if (!gtk_window_has_toplevel_focus(GTK_WINDOW(window))) break;
+                // Remember shortcuts too, so auto-repeat cannot start a walk.
+                movement_codes[i]=e->key.hardware_keycode;
+                if (!(state&shortcuts)) held|=1u<<i;
+            }
             input.kind=7;
             v[7]=key_code(e->key.keyval);
-            v[8]=gdk_keyval_to_unicode(gdk_keyval_to_lower(e->key.keyval));
+            v[8]=gdk_keyval_to_unicode(key);
             break;
+        }
         default: return FALSE;
     }
     Input *next=g_new(Input,1);
@@ -127,6 +171,8 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     gtk_container_add(GTK_CONTAINER(window),canvas);
     g_signal_connect(window,"delete-event",G_CALLBACK(event),NULL);
     g_signal_connect(window,"key-press-event",G_CALLBACK(event),NULL);
+    g_signal_connect(window,"key-release-event",G_CALLBACK(event),NULL);
+    g_signal_connect(window,"focus-out-event",G_CALLBACK(event),NULL);
     g_signal_connect(canvas,"event",G_CALLBACK(event),NULL);
     g_signal_connect(canvas,"draw",G_CALLBACK(present),NULL);
     gtk_widget_show_all(window);
@@ -134,6 +180,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
 }
 
 void bst_close(void) {
+    clear_keys();
     if (window) gtk_widget_destroy(window);
     window=canvas=NULL;
     g_queue_clear_full(&events,g_free);
@@ -155,8 +202,9 @@ static gboolean expire(gpointer active) {
 
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n<12) return 9;
-    // Do not starve frame rendering under a stream of window events.
-    for (int i=0;i<32 && g_queue_is_empty(&events);i++)
+    // Process releases ahead of the Blood input queue. If a native backlog
+    // remains after the frame budget, bst_movement suspends motion.
+    for (int i=0;i<32 && (held || g_queue_is_empty(&events));i++)
         if (!g_main_context_iteration(NULL,FALSE)) break;
     if (wait && g_queue_is_empty(&events)) {
         gboolean active=TRUE;
@@ -320,6 +368,7 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
 
 static uint64_t choose(uint8_t *out, size_t n, gboolean save) {
     if (!window) return 0;
+    clear_keys();
     GtkWidget *dialog=gtk_file_chooser_dialog_new(save?"Save landmarks":"Open BloodSplat model",
         GTK_WINDOW(window),save?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,
         "_Cancel",GTK_RESPONSE_CANCEL,save?"_Save":"_Open",GTK_RESPONSE_ACCEPT,NULL);
