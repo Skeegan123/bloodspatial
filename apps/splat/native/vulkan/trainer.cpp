@@ -122,7 +122,7 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         gpu.reserve(Coefficients,a.degree ? 4ull*a.channels()*a.cap : 4);
         gpu.reserve(BandMoments,a.training && a.degree ? 4ull*a.moments()*a.cap : 8);
         gpu.reserve(Transfers,4*n);
-        gpu.reserve(Counts,16);
+        gpu.reserve(Counts,16+3*sizeof(VkDispatchIndirectCommand));
         gpu.reserve(Frame,sizeof(Shape));
         gpu.reserve(Scores,s.collect ? 16*a.cap : 16);
         // Keep valid descriptors even for edits before the first view.
@@ -276,7 +276,13 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             // one more than the portable single-axis dispatch limit.
             gpu.dispatch(Order,(s.w+7)/8,(s.h+7)/8);
             gpu.dispatch(s.surface==2 && rate>0 && rate<1 ? LateTiles : Tiles,(s.w+7)/8,(s.h+7)/8);
-            if (rate>0) gpu.dispatch(Optimize,grid.x,grid.y);
+            if (rate>0) {
+                // The scan chose the dispatches for this view, even if the
+                // camera just changed or the model came from a checkpoint.
+                gpu.dispatch(Reduce,0);
+                gpu.dispatch(ReducedOptimize,0);
+                gpu.dispatch(Optimize,0);
+            }
             gpu.barrier();
             gpu.copy(Counts,Transfers,16);
             gpu.copy(Render,Transfers,renderBytes,0,16);

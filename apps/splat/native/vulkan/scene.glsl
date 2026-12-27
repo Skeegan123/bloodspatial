@@ -41,7 +41,12 @@ layout(std430, binding=4) buffer Gradients { Gradient gradients[]; };
 layout(std430, binding=5) buffer History { Moments moments[]; };
 layout(std430, binding=7) readonly buffer Targets { uint target[]; };
 layout(std430, binding=8) writeonly buffer Render { float rgb[]; };
-layout(std430, binding=9) buffer Counts { uint total, updated, error, invalidStep; } stats;
+layout(std430, binding=9) buffer Counts {
+    uint total, updated, error, invalidStep;
+    // Three tightly packed VkDispatchIndirectCommand records. A failed
+    // projection leaves all three zero from the initial buffer clear.
+    uint work[9];
+} stats;
 layout(std430, binding=10) readonly buffer Frame {
     uint w, h, n, capacity;
     float rate;
@@ -66,6 +71,9 @@ uint rowId() { return gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWork
 
 uint columns() { return (s.w+7)/8; }
 uint tileCount() { return columns()*((s.h+7)/8); }
+// Larger rows are reduced by a full subgroup before the Adam dispatch.
+const uint serialGradientLimit=16u;
+
 uint area(uvec4 b) { return (b.z-b.x)*(b.w-b.y); }
 uint slot(Ellipse e, uvec2 tile) {
     uvec4 b=e.bounds;

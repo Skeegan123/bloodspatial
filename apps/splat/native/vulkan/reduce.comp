@@ -1,0 +1,76 @@
+#version 450
+#include "scene.glsl"
+layout(local_size_x=32) in;
+
+// A subgroup owns one Gaussian. Copying a column into each low lane
+// lets the eleven independent accumulators run concurrently. Lane 7
+// holds the peak weight, and the other ten add in row-major tile order.
+
+// Transpose the gradient rows in each half-subgroup. Each exchange
+// swaps one bit of the row index with the corresponding component bit.
+vec4 transpose4(vec4 v) {
+    uint lane=gl_SubgroupInvocationID;
+    bool odd=(lane&1)!=0;
+    vec2 a=subgroupShuffleXor(odd ? v.xz : v.yw,1);
+    if (odd) v.xz=a; else v.yw=a;
+    bool high=(lane&2)!=0;
+    vec2 b=subgroupShuffleXor(high ? v.xy : v.zw,2);
+    if (high) v.xy=b; else v.zw=b;
+    return v;
+}
+
+void exchange(inout vec4 a, inout vec4 b, uint bit) {
+    bool high=(gl_SubgroupInvocationID&bit)!=0;
+    vec4 x=subgroupShuffleXor(high ? a : b,bit);
+    if (high) a=x; else b=x;
+}
+
+void accumulate(inout float sum, vec4 v, uint mask) {
+    bool peak=gl_SubgroupInvocationID==7;
+    if ((mask&1)!=0) sum=peak ? max(sum,v.x) : sum+v.x;
+    if ((mask&2)!=0) sum=peak ? max(sum,v.y) : sum+v.y;
+    if ((mask&4)!=0) sum=peak ? max(sum,v.z) : sum+v.z;
+    if ((mask&8)!=0) sum=peak ? max(sum,v.w) : sum+v.w;
+}
+
+[[maximally_reconverges]] void main() {
+    uint id=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if (stats.error!=0 || id>=s.n) return;
+    Ellipse q=ellipses[id];
+    uint n=area(q.bounds);
+    if (n<=serialGradientLimit) return;
+    uint lane=gl_SubgroupInvocationID;
+    float sum=0;
+    for (uint base=0;base<n;base+=32) {
+        uint j=q.first+base+lane;
+        bool valid=base+lane<n && refs[j].key!=0;
+        uint mask=subgroupBallot(valid).x;
+        if (mask==0) continue;
+        Gradient g=Gradient(vec4(0),vec4(0),vec4(0));
+        if (valid) g=gradients[j];
+        vec4 a=transpose4(g.xyA), b=transpose4(g.bcOpacity);
+        vec4 c=transpose4(g.color), d=vec4(0);
+        exchange(a,b,4);
+        exchange(c,d,4);
+        exchange(a,c,8);
+        exchange(b,d,8);
+
+        // Each low lane now holds one component for slots 0..15.
+        // Read slots 16..31 from the matching high lane, never adding partial sums.
+        accumulate(sum,a,mask);
+        accumulate(sum,b,mask>>4);
+        accumulate(sum,c,mask>>8);
+        accumulate(sum,d,mask>>12);
+        accumulate(sum,subgroupShuffleXor(a,16),mask>>16);
+        accumulate(sum,subgroupShuffleXor(b,16),mask>>20);
+        accumulate(sum,subgroupShuffleXor(c,16),mask>>24);
+        accumulate(sum,subgroupShuffleXor(d,16),mask>>28);
+    }
+    vec4 a=vec4(subgroupShuffle(sum,0),subgroupShuffle(sum,1),subgroupShuffle(sum,2),subgroupShuffle(sum,3));
+    vec4 b=vec4(subgroupShuffle(sum,4),subgroupShuffle(sum,5),subgroupShuffle(sum,6),subgroupShuffle(sum,7));
+    vec4 c=vec4(subgroupShuffle(sum,8),subgroupShuffle(sum,9),subgroupShuffle(sum,10),0);
+    // Each row has an exclusive interval. Lane zero also owns the only
+    // possible read of its first slot. The next dispatch sees this write
+    // through the ordinary compute barrier.
+    if (lane==0) gradients[q.first]=Gradient(a,b,c);
+}
