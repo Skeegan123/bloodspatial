@@ -1,0 +1,128 @@
+namespace spatial.splat
+
+priv struct Picture {
+    width: u64, screen: Vec<f32>, offsets: Vec<u32>, indices: Vec<u32>
+}
+
+priv const BLOCK: u64 = 4096
+
+// Screen-space data only. Preview never backpropagates a camera Jacobian.
+@derive(Copy)
+priv struct Sprite {
+    values: [f32;9], depth: u32
+    left: u16, right: u16, top: u16, bottom: u16
+}
+
+priv struct Projection { values: Vec<Sprite>, references: u64 }
+
+// One contiguous run of model rows. The inspector has a rectilinear
+// camera with equal focal lengths and no distortion.
+priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
+                width: u64,height: u64,focal: f64,first: u64,last: u64,limit: u64)
+    -> Projection fails { Invalid } {
+    let rt = pose.r.transpose()
+    let lens = rt.apply(pose.t).scale(-1.0)
+    let cx = width.to_f64()*0.5
+    let cy = height.to_f64()*0.5
+    let cutoff = 1.5707963f64.cos()
+    let references = 0u64
+    let out = Vec.with_capacity<Sprite>((last-first)/4)
+    for i in first..last {
+        let g = scene[i]
+        let p = pose.apply(g.center)
+        if !(p.z > 0.0) { continue }
+        let k = 1.0/p.z
+        let dx = p.x*k
+        let dy = p.y*k
+        let u = cx+focal*dx
+        let v = cy+focal*dy
+        if !(u >= 0.0 && v >= 0.0 && u < width.to_f64() && v < height.to_f64()) { continue }
+        let distance = p.dot(p)
+        let length = distance.sqrt()
+        if !(length > 1e-12 && length.is_finite() && p.z >= length*cutoff) { continue }
+        let du = rt.apply(spatial.geometry.v(k*focal,0.0,-dx*k*focal))
+        let dv = rt.apply(spatial.geometry.v(0.0,k*focal,-dy*k*focal))
+        let (xx,yy,a,b,c) = footprint(g,du,dv)?
+        let left = tile(u-3.0*xx.sqrt(),width)
+        let right = tile(u+3.0*xx.sqrt(),width)+1
+        let top = tile(v-3.0*yy.sqrt(),height)
+        let bottom = tile(v+3.0*yy.sqrt(),height)+1
+        references += (right-left)*(bottom-top)
+        if references > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
+        let opacity = 1.0/(1.0+(-g.logit).exp())
+        let rgb = if sh.bands.degree == 0 { g.rgb } else { shade(g,sh,i,sh.bands,lens)? }
+        out.push(Sprite { values:[u.to_f32(),v.to_f32(),a.to_f32(),b.to_f32(),c.to_f32(),
+            opacity.to_f32(),rgb.x.to_f32(),rgb.y.to_f32(),rgb.z.to_f32()],depth:distance.to_f32().to_bits(),
+            left:left.to_u16(),right:right.to_u16(),top:top.to_u16(),bottom:bottom.to_u16() })
+    }
+    Projection { values:move out,references }
+}
+
+priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
+                width: u64, height: u64, focal: f64) -> Picture
+    needs { std.tasks.Tasks } fails { Invalid } {
+    let limit = reference_budget(width,height,scene.len)
+    let blocks = (scene.len+BLOCK-1)/BLOCK
+    let total = 0u64
+    let count = 0u64
+    let parts = Vec.with_capacity<Vec<Sprite>>(blocks)
+    let start = 0u64
+    // Check the budget one bounded group at a time. A close-up can exhaust
+    // it in a few thousand footprints even for a very large model.
+    while start < blocks {
+        let stop = std.num.min(blocks,start+32)
+        let batches = [i for i in start..stop]
+        let rows = std.tasks.par_map_dynamic(batches,1) { i =>
+            let first = i*BLOCK
+            let batch: Result<Projection,Invalid> = try {
+                .Ok(sprites(scene,sh,pose,width,height,focal,first,std.num.min(scene.len,first+BLOCK),limit)?)
+            } catch { Invalid { message } => .Err(Invalid { message:move message }) }
+            move batch
+        }
+        for batch in move rows {
+            match move batch {
+                .Err(Invalid { message }) => fail Invalid { message:move message },
+                .Ok(part) => {
+                    total += part.references
+                    if total > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
+                    count += part.values.len()
+                    parts.push(move part.values)
+                },
+            }
+        }
+        start = stop
+    }
+    let nx = (width+TILE-1)/TILE
+    let ny = (height+TILE-1)/TILE
+    let cursor = Vec.filled(nx*ny+1,0u32)
+    let screen = Vec.with_capacity<f32>(STRIDE*count)
+    let order = Vec.with_capacity<u64>(count)
+    let spans = Vec.with_capacity<[u16;4]>(count)
+    // Collect in input order so the original row breaks depth ties.
+    for values in move parts {
+        for a in values {
+            for row in a.top.to_u64()..a.bottom.to_u64() {
+                for col in a.left.to_u64()..a.right.to_u64() { cursor[row*nx+col+1] += 1 }
+            }
+            order.push((a.depth.to_u64() << 32) | spans.len())
+            spans.push([a.left,a.right,a.top,a.bottom])
+            for c in a.values { screen.push(c) }
+        }
+    }
+    for i in 1..cursor.len() { cursor[i] += cursor[i-1] }
+    let offsets = cursor.clone()
+    let indices = Vec.filled(total,0u32)
+    order.sort()
+    for key in order {
+        let j = key & 0xffffffff
+        let a = spans[j]
+        for row in a[2].to_u64()..a[3].to_u64() {
+            for col in a[0].to_u64()..a[1].to_u64() {
+                let k = row*nx+col
+                indices[cursor[k].to_u64()] = j.to_u32()
+                cursor[k] += 1
+            }
+        }
+    }
+    Picture { width,screen:move screen,offsets:move offsets,indices:move indices }
+}
