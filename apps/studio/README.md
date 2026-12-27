@@ -50,9 +50,14 @@ To move a versioned project, close Studio and run `bsfm spatial localize PROJECT
 
 ### Inspect a Gaussian model
 
-Open the solution menu and choose **Open Gaussian PLY…** or start with a
+Open the solution menu and choose **Open splats…** or start with a
 [BloodSplat training result](../../docs/bloodsplat.md). Select the same solved
-revision you trained. Both `initial.ply` and `model.ply` work.
+revision you trained. Open `initial.ply`, `model.ply`, or the latest committed
+`checkpoint.bspc` from a CPU, Vulkan or Metal training run. The step number
+identifies the snapshot on wide windows. Reopen the checkpoint to refresh it.
+Studio reads only completed saves. It verifies the checksum and streams past
+optimizer state, leaving the training file untouched. Only `bsplat resume`
+verifies that the complete optimizer and source images can be reused.
 
 ~~~sh
 bin/studio "$HOME/BloodSpatial/Projects/scene" --revision 1 \
