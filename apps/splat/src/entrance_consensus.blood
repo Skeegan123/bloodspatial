@@ -1,0 +1,292 @@
+namespace bsplat
+
+priv const ENTRANCE_ENUM_LIMIT: u64 = 16
+
+// Neither a split track nor a second ID at the very same landmark may
+// vote twice. Compare coordinates numerically, including signed zeros.
+priv fn unique_entrance_points(pairs: [TrackPair], reference: bool) -> bool {
+    let ids = Set.new<u64>()
+    let points = Vec.with_capacity<spatial.geometry.V3>(pairs.len)
+    for p in pairs {
+        let point = if reference { p.y } else { p.x }
+        let id = if reference { p.reference } else { p.source }
+        if !point.finite() || !ids.insert(id) { return false }
+        points.push(point)
+    }
+    points.sort_by { a,b =>
+        if a.x != b.x { a.x.cmp(b.x) }
+        else if a.y != b.y { a.y.cmp(b.y) }
+        else { a.z.cmp(b.z) }
+    }
+    for i in 1..points.len() {
+        let a = points[i-1]
+        let b = points[i]
+        if a.x == b.x && a.y == b.y && a.z == b.z { return false }
+    }
+    true
+}
+
+// In both visits the shortest principal RMS extent must resolve depth
+// beyond the error budget and exceed 5% of the longest. A reflected plane
+// would otherwise admit a proper rotation with equally good residuals.
+priv fn entrance_spread(points: [spatial.geometry.V3], scale: f64, tolerance: f64) -> bool
+    requires points.len > 0 {
+    let offset = spatial.geometry.v(0.0,0.0,0.0)
+    for p in points { offset = offset.add(p.sub(points[0])) }
+    offset = offset.scale(1.0/points.len.to_f64())
+    let scatter = spatial.geometry.identity().scale(0.0)
+    for p in points {
+        let d = p.sub(points[0]).sub(offset).scale(scale)
+        scatter = scatter.add(spatial.geometry.outer(d,d))
+    }
+    let a: [f64;9] = [scatter.x.x,scatter.x.y,scatter.x.z,
+                      scatter.y.x,scatter.y.y,scatter.y.z,
+                      scatter.z.x,scatter.z.y,scatter.z.z]
+    let axes: [f64;9] = [0.0;9]
+    spatial.geometry.symmetric_eigen(mut a,mut axes,3)
+    let lo = a[0].min(a[4]).min(a[8])
+    let hi = a[0].max(a[4]).max(a[8])
+    hi.is_finite() && lo > 0.0025*hi && (lo/points.len.to_f64()).sqrt() > tolerance
+}
+
+priv fn entrance_error(fit: spatial.geometry.CenterFit, p: TrackPair) -> f64 {
+    fit.apply(p.x).sub(p.y).norm()
+}
+
+priv fn entrance_fit(pairs: [TrackPair]) -> Option<spatial.geometry.CenterFit> {
+    let x = [p.x for p in pairs]
+    let y = [p.y for p in pairs]
+    spatial.geometry.fit_centers(x,y)
+}
+
+priv fn entrance_trial(mut trials: Vec<spatial.geometry.CenterFit>, a: TrackPair, b: TrackPair, c: TrackPair,
+                       tolerance: f64) {
+    let .Some(fit) = spatial.geometry.fit_centers([a.x,b.x,c.x],[a.y,b.y,c.y]) else { return }
+    for p in [a,b,c] { if !(entrance_error(fit,p) <= tolerance) { return } }
+    trials.push(fit)
+}
+
+// Six votes are required for a control model. A joint fit can meet
+// the threshold even if no defining triple captures all six. In small
+// pools test every such fit, at most C(16,6) = 8008. This also covers
+// a competing rotation with four noisy measurements on a shared edge.
+priv fn entrance_sixes(mut trials: Vec<spatial.geometry.CenterFit>, pairs: [TrackPair], tolerance: f64) {
+    if pairs.len <= 6 || pairs.len > ENTRANCE_ENUM_LIMIT { return }
+    let indices: [u64;6] = [0,1,2,3,4,5]
+    while true {
+        let group = [pairs[i] for i in indices]
+        if entrance_fit(group) is .Some(fit) {
+            let (count,_) = entrance_score(fit,group,tolerance)
+            if count == 6 { trials.push(fit) }
+        }
+        let next = 6u64
+        while next > 0 && indices[next-1] == pairs.len-6+(next-1) { next -= 1 }
+        if next == 0 { break }
+        indices[next-1] += 1
+        for i in next..6u64 { indices[i] = indices[i-1]+1 }
+    }
+}
+
+// A joint fit can meet the tolerance even when no triple explains the
+// whole pool. Also enumerate small pools (at most 560 triples), or sample
+// larger ones with a fixed seed. Every match still gets a vote.
+priv fn entrance_trials(pairs: [TrackPair], tolerance: f64) -> Vec<spatial.geometry.CenterFit> {
+    let trials = Vec.new<spatial.geometry.CenterFit>()
+    if entrance_fit(pairs) is .Some(fit) { trials.push(fit) }
+    let n = pairs.len
+    if n <= ENTRANCE_ENUM_LIMIT {
+        for i in 0..n {
+            for j in (i+1)..n {
+                for k in (j+1)..n { entrance_trial(mut trials,pairs[i],pairs[j],pairs[k],tolerance) }
+            }
+        }
+    } else {
+        let rng = std.rand.seeded(0)
+        for _ in 0..512u64 {
+            let i = rng.below(n)
+            let j = rng.below(n)
+            let k = rng.below(n)
+            if i != j && i != k && j != k { entrance_trial(mut trials,pairs[i],pairs[j],pairs[k],tolerance) }
+        }
+    }
+    move trials
+}
+
+// Two rejected points can belong to a rival rotation about a shared
+// edge. Rank possible third points by how closely one positive scale
+// matches all three side lengths in reference units. Keep one per
+// strided group so one nearly collinear choice cannot block the rest.
+priv fn shared_entrance_trials(mut trials: Vec<spatial.geometry.CenterFit>, a: TrackPair, b: TrackPair,
+                              controls: [TrackPair], tolerance: f64) {
+    let ab = a.x.sub(b.x).norm()
+    let target = a.y.sub(b.y).norm()
+    let best: [f64;4] = [std.f64.INFINITY;4]
+    let index: [u64;4] = [0;4]
+    for i in 0..controls.len {
+        let c = controls[i]
+        let x = spatial.geometry.v(ab,a.x.sub(c.x).norm(),b.x.sub(c.x).norm())
+        let y = spatial.geometry.v(target,a.y.sub(c.y).norm(),b.y.sub(c.y).norm())
+        let residual = x.scale(x.dot(y)/x.dot(x)).sub(y)
+        let error = residual.dot(residual)
+        let k = i%4
+        if error < best[k] {
+            best[k] = error
+            index[k] = i
+        }
+    }
+    // Each side can change by 2*tolerance, so the sum of the three
+    // squared discrepancies cannot exceed 12*tolerance^2 for a valid fit.
+    for k in 0..4u64 {
+        if best[k] <= 12.0*tolerance*tolerance {
+            entrance_trial(mut trials,a,b,controls[index[k]],tolerance)
+        }
+    }
+}
+
+// At most 128 linear scans and 512 extra fits regardless of track count.
+priv fn mixed_entrance_trials(mut trials: Vec<spatial.geometry.CenterFit>, controls: [TrackPair],
+                             rejected: [TrackPair], tolerance: f64) {
+    let n = rejected.len
+    if n+controls.len <= ENTRANCE_ENUM_LIMIT { return } // All mixed triples were already tried.
+    if n <= ENTRANCE_ENUM_LIMIT {
+        for i in 0..n {
+            for j in (i+1)..n { shared_entrance_trials(mut trials,rejected[i],rejected[j],controls,tolerance) }
+        }
+    } else {
+        let rng = std.rand.seeded(0)
+        for _ in 0..128u64 {
+            let i = rng.below(n)
+            let j = rng.below(n)
+            if i != j { shared_entrance_trials(mut trials,rejected[i],rejected[j],controls,tolerance) }
+        }
+    }
+}
+
+priv fn entrance_score(fit: spatial.geometry.CenterFit, pairs: [TrackPair], tolerance: f64) -> (u64,f64) {
+    let count = 0u64
+    let cost = 0.0f64
+    for p in pairs {
+        let error = entrance_error(fit,p)
+        if error <= tolerance {
+            count += 1
+            cost += error*error
+        }
+    }
+    (count,cost)
+}
+
+// A borderline point may enter or leave a model under small perturbations.
+// Only disjoint prediction balls establish a distinct vote for a rival.
+priv fn distinct_entrance_votes(winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                               rejected: [TrackPair], tolerance: f64) -> u64 {
+    let votes = 0u64
+    for p in rejected {
+        let prediction = other.apply(p.x)
+        if prediction.sub(p.y).norm() <= tolerance && prediction.sub(winner.apply(p.x)).norm() > 2.0*tolerance {
+            votes += 1
+        }
+    }
+    votes
+}
+
+// A second door needs four distinct votes. Rotations about a shared
+// edge may reuse points on that edge. In that case require six votes,
+// including two disjoint predictions that survive refitting the support.
+priv fn rival_entrance(winner: spatial.geometry.CenterFit, trials: [spatial.geometry.CenterFit],
+                      controls: [TrackPair], rejected: [TrackPair], tolerance: f64) -> bool {
+    for other in trials {
+        let extra = distinct_entrance_votes(winner,other,rejected,tolerance)
+        if extra >= 4 { return true }
+        if extra < 2 { continue }
+        let support = [p for p in controls if entrance_error(other,p) <= tolerance]
+        // A triple pulled toward a couple of noisy measurements can
+        // still explain many controls. Give those controls equal weight.
+        for p in rejected {
+            if entrance_error(other,p) <= tolerance { support.push(p) }
+        }
+        if support.len() < 6 { continue }
+        let .Some(refit) = entrance_fit(support) else { continue }
+        let distinct = distinct_entrance_votes(winner,refit,rejected,tolerance)
+        if distinct >= 4 { return true }
+        if distinct < 2 { continue }
+        let (shared,_) = entrance_score(refit,controls,tolerance)
+        let (other_votes,_) = entrance_score(refit,rejected,tolerance)
+        if other_votes+shared >= 6 { return true }
+    }
+
+    // Scattered mismatches can spoil the joint fit of a small rejected
+    // pool. Check each four-vote subset directly, at most 1820 fits of
+    // four points each, without rescoring the full set of controls.
+    let n = rejected.len
+    if n > 4 && n <= ENTRANCE_ENUM_LIMIT {
+        for i in 0..n {
+            for j in (i+1)..n {
+                for k in (j+1)..n {
+                    for l in (k+1)..n {
+                        let four = [rejected[i],rejected[j],rejected[k],rejected[l]]
+                        let .Some(fit) = entrance_fit(four) else { continue }
+                        if distinct_entrance_votes(winner,fit,four,tolerance) == 4 { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Controls only. The caller withholds checks before this search. Fit a
+/// proper source-to-reference similarity and score 3D distances in reference
+/// units. Preserve both track IDs, coordinates and input order. Sampling
+/// is deterministic for a given order and can miss rare competing groups.
+priv fn entrance_consensus(pairs: [TrackPair], tolerance: f64) -> Vec<TrackPair> fails { spatial.storage.Invalid } {
+    spatial.storage.require(tolerance.is_finite() && tolerance > 0.0,
+                            "Expected a positive entrance tolerance in reference units")?
+    spatial.storage.require(pairs.len >= 6,"Need at least six candidate entrance controls")?
+    spatial.storage.require(unique_entrance_points(pairs,false) && unique_entrance_points(pairs,true),
+                            "Entrance matches need distinct tracks and finite, unique positions in both visits")?
+    let trials = entrance_trials(pairs,tolerance)
+    entrance_sixes(mut trials,pairs,tolerance)
+    let best: Option<spatial.geometry.CenterFit> = .None
+    let support = 0u64
+    let cost = 0.0f64
+    for fit in trials {
+        let (n,error) = entrance_score(fit,pairs,tolerance)
+        if n > support || (n == support && error < cost) {
+            best = .Some(fit)
+            support = n
+            cost = error
+        }
+    }
+    let .Some(fit) = best else { fail spatial.storage.Invalid { message:"No consistent entrance geometry" } }
+    // Return only a fixed point of classification and equal-weight refitting.
+    for _ in 0..8u64 {
+        let controls = [p for p in pairs if entrance_error(fit,p) <= tolerance]
+        spatial.storage.require(controls.len() >= 6 && 10*controls.len() >= 7*pairs.len,
+                                "Weak entrance consensus (${controls.len()} of ${pairs.len} controls)")?
+        let x = [p.x for p in controls]
+        let y = [p.y for p in controls]
+        let .Some(refit) = spatial.geometry.fit_centers(x,y) else { break }
+        let stable = true
+        for p in pairs {
+            let error = entrance_error(refit,p)
+            if !error.is_finite() { fail spatial.storage.Invalid { message:"Nonfinite entrance residual" } }
+            if (entrance_error(fit,p) <= tolerance) != (error <= tolerance) { stable = false }
+        }
+        fit = refit
+        if !stable { continue }
+        spatial.storage.require(entrance_spread(x,fit.scale,tolerance) && entrance_spread(y,1.0,tolerance),
+                                "Entrance controls must span three dimensions beyond the error tolerance")?
+
+        // Sample the rejected pool separately so a small repeated door
+        // can veto a dominant match even when no initial trial sampled it.
+        let rejected = [p for p in pairs if entrance_error(fit,p) > tolerance]
+        if rejected.len() >= 2 {
+            trials.append_move(entrance_trials(rejected,tolerance))
+            mixed_entrance_trials(mut trials,controls,rejected,tolerance)
+            spatial.storage.require(!rival_entrance(fit,trials,controls,rejected,tolerance),
+                                    "Ambiguous entrance matches support competing similarities")?
+        }
+        return move controls
+    }
+    fail spatial.storage.Invalid { message:"Unstable or degenerate entrance consensus" }
+}

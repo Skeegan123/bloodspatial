@@ -1,0 +1,211 @@
+namespace bsplat
+
+priv struct EntranceFeatures {
+    features: spatial.vision.Features, indices: Vec<u64>
+}
+
+// Sample the detector's 1-2-1 blur two pixels apart. A spread of eight
+// gray levels near the measurement guarantees a nonzero central difference
+// even when high-frequency texture disappears under the blur.
+priv fn entrance_texture(gray: [u8], w: u64, k: u64) -> bool {
+    let low = 255u32
+    let high = 0u32
+    for row in 0..3u64 {
+        for col in 0..3u64 {
+            let i = k-2*w-2+2*(row*w+col)
+            let sum = 0u32
+            for j in [i-w,i,i+w] {
+                let v = gray[j-1].to_u32()+2*gray[j].to_u32()+gray[j+1].to_u32()
+                sum += if j == i { 2*v } else { v }
+            }
+            let value = (sum+8)/16
+            low = std.num.min(low,value)
+            high = std.num.max(high,value)
+        }
+    }
+    high-low >= 8
+}
+
+// describe_flow uses floor(pixel) and offsets -12..11, plus a pixel
+// each for central differences and blur. Check the whole footprint in
+// this lens before trusting a descriptor, including near a fisheye rim.
+priv fn entrance_patch(im: image.Image, mask: [u8], sensor: spatial.camera.Sensor,
+                       p: spatial.geometry.Pixel, mut gray: [u8], stride: u64, offset: u64) -> bool {
+    let w = sensor.width
+    let h = sensor.height
+    if !(p.x >= 14.0 && p.y >= 14.0 && p.x < w.to_f64()-14.0 && p.y < h.to_f64()-14.0) { return false }
+    let x = p.x.to_u64()
+    let y = p.y.to_u64()
+    for v in [y-14,y+13] {
+        for u in [x-14,x+13] {
+            if sensor.ray(spatial.geometry.Pixel { x:u.to_f64()+0.5,y:v.to_f64()+0.5 }).is_none() { return false }
+        }
+    }
+    for v in (y-14)..(y+14) {
+        for u in (x-14)..(x+14) {
+            let i = v*w+u
+            if im.pixels[4*i+3] != 255 || (mask.len > 0 && mask[i] < 128) { return false }
+            let luma = 77*im.pixels[4*i].to_u32()+150*im.pixels[4*i+1].to_u32()+29*im.pixels[4*i+2].to_u32()
+            gray[v*stride+offset+u] = ((luma+128)/256).to_u8()
+        }
+    }
+    entrance_texture(gray,stride,y*stride+offset+x)
+}
+
+// Retain the archive's side-by-side coordinates for guided matching.
+// Pad only the right and bottom for flow_image. Decode one lens at a time
+// and release all RGBA and mask storage before building the flow pyramid.
+priv fn entrance_features(p: spatial.storage.Photographs, rig: TieRig, slot: u64, marks: [EntranceMark])
+    -> Option<EntranceFeatures> needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let n = rig.sensors.len()
+    spatial.storage.require(n > 0 && slot < p.samples.len()/n,"Unknown entrance exposure")?
+    let w = rig.sensors[0].width
+    let h = rig.sensors[0].height
+    spatial.storage.require(w >= 32 && h >= 32 && h <= 65535 && n <= 65535/w && n*w*h <= 33554432,
+                            "Invalid entrance rig dimensions")?
+    let groups = [Vec.new<u64>() for _ in rig.sensors]
+    for i in 0..marks.len {
+        spatial.storage.require(marks[i].sensor < n,"Unknown entrance sensor")?
+        groups[marks[i].sensor].push(i)
+    }
+    let stride = std.num.max(40u64,(n*w+3)/4*4)
+    let rows = std.num.max(40u64,(h+3)/4*4)
+    let gray = Vec.filled(stride*rows,0u8)
+    let indices = Vec.new<u64>()
+    for lens in 0..n {
+        if groups[lens].is_empty() { continue }
+        let sample = p.samples[slot*n+lens]
+        let sensor = rig.sensors[lens]
+        spatial.storage.require(sample.slot == slot && sample.lens == lens && sensor.width == w && sensor.height == h,
+                                "Entrance photo differs from its rig")?
+        let (im,mask) = decode_source(p.images,p.source.root,sample,w,h)?
+        for i in groups[lens] {
+            if entrance_patch(im,mask,sensor,marks[i].pixel,mut gray,stride,lens*w) { indices.push(i) }
+        }
+    }
+    if indices.len() < 2 { return .None }
+    // Large pairs seed the motion field from a prefix. Mix the lenses
+    // deterministically so one busy sensor cannot monopolize that prefix.
+    let seed = 0u64
+    shuffle(mut indices,mut seed)
+    let pixels = [spatial.geometry.Pixel { x:marks[i].pixel.x+(marks[i].sensor*w).to_f64(),
+                                           y:marks[i].pixel.y } for i in indices]
+    let .Some(flow) = spatial.vision.flow_image(gray,stride,rows) else { return .None }
+    let .Some(features) = spatial.vision.describe_flow(flow,pixels) else { return .None }
+    .Some(EntranceFeatures { features:move features,indices:move indices })
+}
+
+priv fn entrance_row(rows: [u8], i: u64) -> [u8] { rows[128*i..128*i+128] }
+
+// A second identical row anywhere on either side vetoes a link. For
+// zero-distance links this entirely replaces the two global scans.
+priv fn entrance_repeats(rows: [u8]) -> Vec<bool> {
+    let order = [i for i in 0..(rows.len/128)]
+    order.sort_by { i,j => std.bytes.cmp(entrance_row(rows,i),entrance_row(rows,j)) }
+    let repeated = Vec.filled(order.len(),false)
+    for k in 1..order.len() {
+        let i = order[k-1]
+        let j = order[k]
+        if std.bytes.eq(entrance_row(rows,i),entrance_row(rows,j)) {
+            repeated[i] = true
+            repeated[j] = true
+        }
+    }
+    move repeated
+}
+
+// Partial sums are lower bounds. Each unsigned difference is in 0..255
+// and the full sum is at most 128*255².
+@overflow(wrap)
+priv fn entrance_distance(a: [u8], b: [u8], limit: u32) -> u32 {
+    let sum = std.simd.u32x4.splat(0)
+    for k in 0..8u64 {
+        let x = std.simd.u8x16.load(a,k*16)
+        let y = std.simd.u8x16.load(b,k*16)
+        let d = std.simd.u8x16.max(x,y)-std.simd.u8x16.min(x,y)
+        sum = std.simd.u8x16.udot(sum,d,d)
+        if std.simd.u32x4.reduce_add(sum) > limit { break }
+    }
+    std.simd.u32x4.reduce_add(sum)
+}
+
+priv fn entrance_distinct(query: [u8], rows: [u8], chosen: u64, limit: u32, mut remaining: u64)
+    -> bool fails { spatial.storage.Invalid } {
+    for i in 0..(rows.len/128) {
+        if i == chosen { continue }
+        if remaining == 0 {
+            fail spatial.storage.Invalid { message:"Entrance comparison budget exhausted. Choose frames with fewer landmarks" }
+        }
+        remaining -= 1
+        if entrance_distance(query,entrance_row(rows,i),limit) <= limit { return false }
+    }
+    true
+}
+
+priv fn entrance_links(a: spatial.vision.Features, b: spatial.vision.Features)
+    -> Vec<spatial.vision.Link> fails { spatial.storage.Invalid } {
+    let (x,y) = spatial.vision.search_extent(a,b)
+    let guided = x < a.pixels.len() || y < b.pixels.len()
+    // Budget one seed prefix against a full tie index per direction.
+    // With fewer than eight seeds match_features falls back to all pairs.
+    let remaining = (x+y)*TIE_INDEX_LIMIT
+    if guided && a.pixels.len()*b.pixels.len() > remaining {
+        let seeds = spatial.vision.match_features(spatial.vision.feature_prefix(a,x),spatial.vision.feature_prefix(b,y))
+        spatial.storage.require(seeds.len() >= 8,"Too few motion hints for this many entrance descriptors")?
+    }
+    let links = spatial.vision.match_features(a,b)
+    if links.is_empty() { return [] }
+    let left = a.descriptor_bytes()
+    let right = b.descriptor_bytes()
+    let repeated_a = if guided { entrance_repeats(left) } else { [] }
+    let repeated_b = if guided { entrance_repeats(right) } else { [] }
+    let accepted = Vec.new<spatial.vision.Link>()
+    for link in links {
+        if guided && (repeated_a[link.a] || repeated_b[link.b]) { continue }
+        let p = entrance_row(left,link.a)
+        let q = entrance_row(right,link.b)
+        // Same absolute ceiling as bearing_links. Exhaustive matches
+        // already passed the global ratio in both directions.
+        let ceiling = 16256u32
+        let distance = entrance_distance(p,q,ceiling)
+        if distance >= ceiling { continue }
+        if guided && distance > 0 {
+            // mutual requires distance / runner-up < 0.72, strictly.
+            let limit = distance*25/18
+            if !entrance_distinct(p,right,link.b,limit,mut remaining)? ||
+               !entrance_distinct(q,left,link.a,limit,mut remaining)? { continue }
+        }
+        accepted.push(link)
+    }
+    move accepted
+}
+
+priv fn entrance_claim(mut partners: Map<u64,u64>, track: u64, other: u64) {
+    let first = partners.lookup(track) ?? other
+    partners.insert(track,if first == other { other } else { std.u64.MAX })
+}
+
+// Match all lenses together. Preserve the native distinctiveness ranking,
+// counting agreeing lenses once and vetoing conflicting partners either way.
+priv fn match_entrances(a: spatial.storage.Photographs, source: TieRig, slot: u64, x: [EntranceMark],
+                        b: spatial.storage.Photographs, reference: TieRig, other: u64, y: [EntranceMark])
+    -> Vec<TrackPair> needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    if x.len < 2 || y.len < 2 { return [] }
+    let .Some(left) = entrance_features(a,source,slot,x)? else { return [] }
+    let .Some(right) = entrance_features(b,reference,other,y)? else { return [] }
+    let pairs = Vec.new<TrackPair>()
+    let forward = Map.new<u64,u64>()
+    let reverse = Map.new<u64,u64>()
+    for link in entrance_links(left.features,right.features)? {
+        let p = x[left.indices[link.a]]
+        let q = y[right.indices[link.b]]
+        if !forward.contains(p.track) {
+            pairs.push(TrackPair { source:p.track,reference:q.track,x:p.xyz,y:q.xyz })
+        }
+        entrance_claim(mut forward,p.track,q.track)
+        entrance_claim(mut reverse,q.track,p.track)
+    }
+    pairs.retain { pair => forward.lookup(pair.source) == .Some(pair.reference) &&
+                           reverse.lookup(pair.reference) == .Some(pair.source) }
+    move pairs
+}

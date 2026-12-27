@@ -1,0 +1,206 @@
+namespace bsplat
+
+// A compact patch away from the world origin. Independently rotate a
+// quarter turn about Z, scale by 2.5 and translate in reference units.
+priv fn consensus_example(n: u64) -> Vec<TrackPair> {
+    let rng = std.rand.seeded(29)
+    let pairs = Vec.new<TrackPair>()
+    for i in 0..n {
+        let x = spatial.geometry.v(30.0+0.04*rng.unit(),-10.0+0.03*rng.unit(),5.0+0.02*rng.unit())
+        let y = spatial.geometry.v(7.0-2.5*x.y,2.5*x.x-4.0,9.0+2.5*x.z)
+        pairs.push(TrackPair { source:5000+3*i,reference:7*(n-i),x,y })
+    }
+    move pairs
+}
+
+priv fn rejects_entrance(pairs: [TrackPair], tolerance: f64 = 1e-4, reason: str = "") -> bool {
+    let _ = entrance_consensus(pairs,tolerance) catch {
+        spatial.storage.Invalid { message } => return reason.is_empty() || message.contains(reason),
+    }
+    false
+}
+
+test "entrance consensus preserves all original inliers and their order with noisy controls and scattered outliers" {
+    for n in [8u64,30,1000] {
+        let pairs = consensus_example(n)
+        let stride = if n == 30 { 10u64 } else { 4u64 }
+        let rng = std.rand.seeded(91)
+        for i in 0..n {
+            let noise = spatial.geometry.v(rng.unit()-0.5,rng.unit()-0.5,rng.unit()-0.5)
+            let amplitude = if i%stride == 0 { 0.3f64 } else { 0.00004f64 }
+            pairs[i].y = pairs[i].y.add(noise.scale(amplitude))
+        }
+        let a = entrance_consensus(pairs,1e-4)?
+        let b = entrance_consensus(pairs,1e-4)?
+        let k = 0u64
+        for i in 0..n {
+            if i%stride == 0 { continue }
+            for p in [a[k],b[k]] {
+                assert p.source == pairs[i].source && p.reference == pairs[i].reference
+                assert p.x.sub(pairs[i].x).norm() == 0.0 && p.y.sub(pairs[i].y).norm() == 0.0
+            }
+            k += 1
+        }
+        assert a.len() == k && b.len() == k
+    }
+}
+
+test "entrance consensus scores in reference units and fails without strong support" {
+    let pairs = consensus_example(20)
+    let clean = entrance_consensus(pairs,1e-4)?
+    assert clean.len() == pairs.len()
+    pairs[19].y.z += 0.00020
+    let controls = entrance_consensus(pairs,1e-4)?
+    assert controls.len() == 19 && controls[18].source == pairs[18].source
+    let rng = std.rand.seeded(15)
+    for i in 0..20u64 {
+        pairs[i].y = spatial.geometry.v(rng.unit(),rng.unit(),rng.unit())
+        if i == 6 { assert rejects_entrance(pairs,1e-4,"Weak") }
+    }
+    assert rejects_entrance(pairs)
+}
+
+test "entrance consensus does not mistake scattered near-threshold errors for a second door" {
+    let pairs = consensus_example(1600)
+    let rng = std.rand.seeded(123)
+    for i in 0..pairs.len() {
+        let noise = spatial.geometry.v(rng.unit()-0.5,rng.unit()-0.5,rng.unit()-0.5)
+        let magnitude = if i%40 == 0 { 0.00017f64 } else { 0.00002f64 }
+        pairs[i].y = pairs[i].y.add(noise.scale(magnitude/noise.norm()))
+    }
+    let controls = entrance_consensus(pairs,1e-4)?
+    assert controls.len() == 1560
+}
+
+test "entrance consensus refuses repeated doors even with a dominant match and a rival at the tail" {
+    for n in [8u64,16,1000] {
+        let pairs = consensus_example(n)
+        for i in (n-4)..n { pairs[i].y.x += 3.0 }
+        assert rejects_entrance(pairs,1e-4,if n == 8 { "Weak" } else { "Ambiguous" })
+    }
+}
+
+test "entrance consensus accepts a joint fit when every triple misses a control" {
+    let pairs = Vec.new<TrackPair>()
+    for s in [-1.0f64,1.0] {
+        for x in [spatial.geometry.v(s,0.0,0.0),spatial.geometry.v(0.0,s,0.0),spatial.geometry.v(0.0,0.0,s)] {
+            let y = spatial.geometry.v(1.009*x.x,0.991*x.y,x.z)
+            let id = pairs.len()
+            pairs.push(TrackPair { source:id,reference:id,x,y })
+        }
+    }
+    let controls = entrance_consensus(pairs,0.01)?
+    assert controls.len() == 6
+    pairs.push(TrackPair { source:19,reference:19,x:spatial.geometry.v(1.0,2.0,3.0),y:spatial.geometry.v(9.0,1.0,0.0) })
+    assert entrance_consensus(pairs,0.01)?.len() == 6
+}
+
+test "entrance consensus rejects a four-point rival visible only in a joint fit" {
+    let points = Vec.new<spatial.geometry.V3>()
+    for x in [-0.5f64,0.5] {
+        for y in [-0.5f64,0.5] {
+            for z in [-0.5f64,0.5] { points.push(spatial.geometry.v(x,y,z)) }
+        }
+    }
+    points.push(spatial.geometry.v(0.0,0.0,0.0))
+    points.push(spatial.geometry.v(0.25,0.25,0.25))
+    let pairs = [TrackPair { source:i,reference:i,x:points[i],y:points[i] } for i in 0..points.len()]
+    // Translating by 0.3 leaves sqrt(2)*0.006 error at each vertex.
+    for x in [-1.0f64,1.0] {
+        for y in [-1.0f64,1.0] {
+            let id = pairs.len()
+            pairs.push(TrackPair { source:id,reference:id,x:spatial.geometry.v(x,y,x*y),
+                                   y:spatial.geometry.v(1.006*x+0.3,0.994*y,x*y) })
+        }
+    }
+    assert rejects_entrance(pairs,0.01,"Ambiguous")
+    // An unrelated mismatch should not mask the same rival.
+    for t in [-0.25f64,0.125] {
+        let id = pairs.len()
+        let x = spatial.geometry.v(t,t,t)
+        pairs.push(TrackPair { source:id,reference:id,x,y:x })
+    }
+    let id = pairs.len()
+    pairs.push(TrackPair { source:id,reference:id,x:spatial.geometry.v(1.0,2.0,3.0),
+                           y:spatial.geometry.v(9.0,1.0,0.0) })
+    assert rejects_entrance(pairs,0.01,"Ambiguous")
+}
+
+test "entrance consensus rejects rival rotations sharing four points along a common edge" {
+    for n in [8u64,1000,10001] {
+        let rng = std.rand.seeded(34)
+        let pairs = Vec.new<TrackPair>()
+        for i in 0..n {
+            let x = if i < 4 { spatial.geometry.v(0.0,0.0,i.to_f64()) }
+                    else if i < 8 { spatial.geometry.v((i%2).to_f64(),((i+1)%2).to_f64(),i.to_f64()-4.0) }
+                    else { spatial.geometry.v(rng.unit(),rng.unit(),rng.unit()) }
+            let y = if i == 6 || i == 7 { spatial.geometry.v(-x.y,x.x,x.z) } else { x }
+            pairs.push(TrackPair { source:i,reference:i,x,y })
+        }
+        assert rejects_entrance(pairs,1e-4,"Ambiguous")
+    }
+}
+
+test "entrance consensus rejects reflections, unresolved depth and nearly linear controls" {
+    let pairs = consensus_example(24)
+    for i in 0..pairs.len() { pairs[i].y.x = -pairs[i].y.x }
+    assert rejects_entrance(pairs)
+    for depth in [0.0f64,1e-6] {
+        for i in 0..pairs.len() {
+            pairs[i].x.z = (i%3).to_f64()*depth
+            pairs[i].y = pairs[i].x
+        }
+        assert rejects_entrance(pairs,1e-9,"three dimensions")
+    }
+    for i in 0..pairs.len() {
+        pairs[i].x.y = 1e-7*(i%5).to_f64()
+        pairs[i].y = pairs[i].x
+    }
+    assert rejects_entrance(pairs,1e-9)
+    assert rejects_entrance(consensus_example(24),1.0,"three dimensions")
+}
+
+test "entrance consensus cannot discard invalid or duplicate votes as outliers" {
+    let pairs = consensus_example(12)
+    let clean = entrance_consensus(pairs,1e-4)?
+    assert clean.len() == 12
+    assert rejects_entrance(pairs[..5])
+    for limit in [0.0f64,-1.0,std.f64.NAN,std.f64.INFINITY] { assert rejects_entrance(pairs,limit) }
+    for i in 0..6u64 {
+        let bad = pairs.clone()
+        if i == 0 { bad[0].x.y = std.f64.NAN }
+        if i == 1 { bad[0].y.z = std.f64.INFINITY }
+        if i == 2 { bad[0].source = bad[1].source }
+        if i == 3 { bad[0].reference = bad[1].reference }
+        if i == 4 { bad[0].x = bad[1].x }
+        if i == 5 { bad[0].y = bad[1].y }
+        assert rejects_entrance(bad,1e-4,"distinct tracks")
+    }
+    pairs[0].x.z = 1e308
+    assert rejects_entrance(pairs,1e-4,"Nonfinite")
+}
+
+test "entrance refuses two noisy rotations supported by different six-point sets" {
+    let points = [spatial.geometry.v(0.0,0.0,z) for z in [-0.9f64,-0.8,0.8,0.9]]
+    points.push(spatial.geometry.v(1.0,0.0,0.2))
+    points.push(spatial.geometry.v(0.0,1.0,0.2))
+    let pairs = [TrackPair { source:i,reference:i,x:points[i],y:points[i] } for i in 0..points.len()]
+    for s in [-1.0f64,1.0] {
+        let i = pairs.len()
+        pairs.push(TrackPair {source:i,reference:i,x:spatial.geometry.v(s,0.1,0.0),
+                              y:spatial.geometry.v(-0.1015,s*1.015,0.0)})
+    }
+    assert rejects_entrance(pairs,0.01,"Ambiguous")
+}
+
+test "entrance counts residual support near a shared edge separately from disjoint votes" {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let axes = spatial.geometry.identity()
+    let points = [zero,axes.x,axes.y,axes.z,axes.x.scale(-1.0),axes.y.scale(-1.0),axes.z.scale(-1.0)]
+    let pairs = [TrackPair { source:i,reference:i,x:points[i],y:points[i] } for i in 0..points.len()]
+    for x in [spatial.geometry.v(1.0,1.0,0.0),spatial.geometry.v(1.0,-1.0,0.0),spatial.geometry.v(0.01,0.0,0.5)] {
+        let id = pairs.len()
+        pairs.push(TrackPair { source:id,reference:id,x,y:spatial.geometry.v(-x.y,x.x,x.z) })
+    }
+    assert rejects_entrance(pairs,0.01,"Ambiguous")
+}

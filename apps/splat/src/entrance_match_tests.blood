@@ -1,0 +1,175 @@
+namespace bsplat
+
+// A 40x40 grid with identical motion in every cell. Swap consecutive
+// indices in the reference and put two unmatched rows 640 pixels away.
+priv fn entrance_grid(side: u64) -> Option<spatial.vision.Features> {
+    let bytes = Vec.with_capacity<u8>(16+144*1602)
+    bytes.push_u64_le(704)
+    bytes.push_u64_le(704)
+    for row in 0..1602u64 {
+        let i = row ^ side
+        bytes.push_u64_le((16.5+16.0*(i%40).to_f64()).to_bits())
+        bytes.push_u64_le((16.5+16.0*(i/40).to_f64()).to_bits())
+    }
+    for row in 0..1602u64 {
+        let i = row ^ side
+        let id = if i == 1600 { side } else if i == 1601 { 2+side } else { i }
+        let d: [u8;128] = [0;128]
+        d[id%40] = 180
+        d[40+id/40] = 180
+        if i == 2+side { d[126] = 3; d[127] = 3 }
+        if i == 1601 { d[126] = side.to_u8(); d[127] = 5 }
+        bytes.push_bytes(d)
+    }
+    spatial.vision.decode_features(bytes,704,704)
+}
+
+test "splat entrance links reject remote repeats and ratio ties in guided searches" {
+    let .Some(a) = entrance_grid(0) else { assert false; return }
+    let .Some(b) = entrance_grid(1) else { assert false; return }
+    // IDs 0 and 1 repeat exactly in opposite visits. For IDs 2 and 3
+    // the squared ratios are 18/25 (reject) and 18/26 (accept).
+    let links = entrance_links(a,b)?
+    assert links.len() == 1597
+    for link in links {
+        assert link.a >= 3 && link.a < 1600 && link.b == (link.a ^ 1)
+    }
+    assert links[links.len()-1].a == 3
+}
+
+test "splat entrance verification cannot accept a link after a partial search" {
+    let query: [u8;128] = [0;128]
+    let rows: [u8;384] = [0;384]
+    rows[0] = 1
+    rows[128] = 255
+    rows[383] = 1
+    let remaining = 1u64
+    let partial: Option<bool> = try entrance_distinct(query,rows,0,1,mut remaining)
+    assert partial.is_none()
+    remaining = 2
+    assert !entrance_distinct(query,rows,0,1,mut remaining)?
+}
+
+// Two independently named visits. Move the texture, change its gain and
+// offset, swap lenses and reverse the track order. Only one slot has detail.
+priv fn entrance_visit(slot: u64) -> (spatial.storage.Photographs,Vec<EntranceMark>)
+    needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let root = "/input-$slot"
+    std.sys.Fs.make_dir_all(root)?
+    let marks = Vec.new<EntranceMark>()
+    let frames = Vec.new<str>()
+    for frame in 0..2u64 {
+        for lens in 0..2u64 {
+            let gray = Vec.filled(119*81,127u8)
+            if frame == slot {
+                for j in 0..6u64 {
+                    let i = 6*(if slot == 0 { lens } else { 1-lens })+j
+                    let x = 18+38*(j%3)+4*slot
+                    let y = 19+38*(j/3)+2*slot
+                    // Two different tracks have the same patch, on opposite lenses.
+                    let seed = if i == 11 { 5u64 } else { i }
+                    for v in 0..28u64 {
+                        for u in 0..28u64 {
+                            let value = (u*(seed+3)+v*(17-seed)+u*v%13)%47
+                            gray[(y+v-14)*119+x+u-14] = (20+29*slot+(4-slot)*value).to_u8()
+                        }
+                    }
+                    let track = if slot == 0 { 10+3*i } else { 90-2*i }
+                    let dx = if i == 1 && slot == 1 { 1.0 } else { 0.0 }
+                    marks.push(EntranceMark { track,sensor:lens,xyz:spatial.geometry.v(track.to_f64(),i.to_f64(),3.0),
+                        pixel:spatial.geometry.Pixel { x:x.to_f64()+0.25+dx,y:y.to_f64()+0.75 } })
+                }
+            }
+            std.sys.Fs.write("$root/$frame-$lens.png",spatial.storage.mask_png(119,81,gray).into_vec())?
+        }
+        frames.push("""
+            {"name":"frame-$frame","images":["$frame-0.png","$frame-1.png"],
+             "registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[$frame,0,0]}
+            """)
+    }
+    let rows = std.text.join(frames,",")
+    let lens = std.json.encode(Calibration { model:"equidistant",cx:59.5,cy:40.5,f:65.0,max_angle_deg:90.0 })
+    std.sys.write_text("$root/rig.json","""
+        {"width":119,"height":81,"sensors":[$lens,$lens],"frames":[$rows]}
+        """)?
+    std.sys.write_text("$root/run.json","""
+        {"schema":2,"model":"rig","layout":"separate","width":238,"height":81,
+         "sensors":[$lens,$lens],"views":[$rows],"points":[]}
+        """)?
+    let input = spatial.storage.Prepared { rig:"$root/rig.json",images:root.clone() }
+    let _ = spatial.storage.initialize("/visit-$slot",input,root,0)?
+    if slot == 1 { marks.reverse() }
+    (spatial.storage.photographs("/visit-$slot",.None)?,move marks)
+}
+
+test "splat entrance matches preserve track identities across lens, exposure and pixel changes" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+        let (a,x) = entrance_visit(0)?
+        let (b,y) = entrance_visit(1)?
+        let source = tie_rig(a)?
+        let reference = tie_rig(b)?
+        let pairs = match_entrances(a,source,0,x,b,reference,1,y)?
+        assert pairs.len() == 10
+        let seen = Set.new<u64>()
+        for pair in pairs {
+            let i = (pair.source-10)/3
+            assert i != 5 && i < 11 && seen.insert(i)
+            assert pair.source == 10+3*i && pair.reference == 90-2*i
+            assert pair.x.sub(x[i].xyz).norm() == 0.0
+            assert pair.y.sub(spatial.geometry.v(pair.reference.to_f64(),i.to_f64(),3.0)).norm() == 0.0
+        }
+        assert match_entrances(a,source,1,x,b,reference,1,y)?.is_empty()
+        assert match_entrances(a,source,0,x,b,reference,1,y[..1])?.is_empty()
+
+        // On the reference's first lens, exclude one sample on the edge
+        // of track 78's support. The other lens has detail at the same pixel.
+        let mask = Vec.filled(119*81,255u8)
+        mask[21*119+8] = 0
+        let bytes = spatial.storage.mask_png(119,81,mask)
+        let key = spatial.storage.digest(bytes)
+        std.sys.Fs.write("/visit-1/masks/$key.png",bytes.into_vec())?
+        b.samples[2].mask = .Some(move key)
+        let masked = match_entrances(a,source,0,x,b,reference,1,y)?
+        assert masked.len() == 9
+        for pair in masked { assert pair.reference != 78 }
+        b.samples[2].mask = .None
+
+        // The first two observations agree across lenses. The other two
+        // pairs of observations conflict, once in each direction.
+        x[6].track = x[0].track
+        x[6].xyz = x[0].xyz
+        y[11].track = y[5].track
+        y[11].xyz = y[5].xyz
+        x[7].track = x[1].track
+        x[7].xyz = x[1].xyz
+        y[9].track = y[3].track
+        y[9].xyz = y[3].xyz
+        let unique = match_entrances(a,source,0,x,b,reference,1,y)?
+        assert unique.len() == 5
+        for pair in unique { assert pair.source != 13 && pair.reference != 86 }
+        std.sys.write_text("/input-1/1-1.png","changed")?
+        let changed: Option<Vec<TrackPair>> = try match_entrances(a,source,0,x,b,reference,1,y)
+        assert changed.is_none()
+    }
+}
+
+test "splat entrance patches require visible detail and an intact calibrated stencil" {
+    let sensor = camera(Calibration { model:"equidistant",cx:32.5,cy:32.5,f:17.0,max_angle_deg:90.0 },64,64)?
+    let im = image.Image { w:64,h:64,pixels:Vec.filled(4*64*64,255u8) }
+    let mask = Vec.filled(64*64,255u8)
+    let gray = Vec.filled(64*64,0u8)
+    let p = spatial.geometry.Pixel { x:32.5,y:32.5 }
+    assert !entrance_patch(im,mask,sensor,p,mut gray,64,0)
+    for i in 0..(64*64u64) { im.pixels[4*i+1] = ((i%13)*20).to_u8() }
+    assert entrance_patch(im,mask,sensor,p,mut gray,64,0)
+    for x in [13.99f64,14.5,50.0,std.f64.NAN] {
+        assert !entrance_patch(im,mask,sensor,spatial.geometry.Pixel { x,y:p.y },mut gray,64,0)
+    }
+    let edge = 32*64+18u64
+    mask[edge] = 127
+    assert !entrance_patch(im,mask,sensor,p,mut gray,64,0)
+    mask[edge] = 128
+    assert entrance_patch(im,mask,sensor,p,mut gray,64,0)
+    im.pixels[4*edge+3] = 254
+    assert !entrance_patch(im,mask,sensor,p,mut gray,64,0)
+}
