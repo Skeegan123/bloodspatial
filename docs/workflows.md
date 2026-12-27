@@ -209,19 +209,37 @@ After a mask edit, repeat `bin/bsfm spatial solve runs/new-walk/project --thread
 
 ### Check a long repair before solving
 
-For more than 256 positions, use the same options for the plan and the solve.
-Choose the edited revision in both commands if you have since made other edits.
+For more than 256 positions, run `bin/bsfm spatial solve "$scene" --threads 8 --plan`.
+The `connection` field shows the weakest local cut saved by the nearest
+solved revision on this branch (`changes.prior`). It is null without a
+saved minimum or if accepted cameras were removed. To inspect another
+connection, add `--cut N`. This reads the accepted tracks and counts
+three-view tracks crossing the cut in steps of at most 12 slots.
+Only planning accepts `--cut`.
+
+In the [generated walk](../benchmarks/README.md#check-a-section-repair),
+cut 54 separates slots 53 and 54 in the accepted walk. After inserting
+six exposures, the same cut maps to slots 53 and 60. Use a denser manifest
+that keeps every existing camera in order with the same pixels and clocks.
 
 ~~~sh
-bin/bsfm spatial solve "$scene" --threads 8 --plan
+bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
+bin/bsfm spatial insert "$scene" "$denser/rig.json" "$denser/frames"
+bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
 bin/bsfm spatial solve "$scene" --threads 8 --all-sections
 ~~~
 
-The plan lists the prior solved revision on this branch, inserted slots,
-changed mask files and section ranges. All slots and lens indices are zero
-based. Add one to a slot when using `mask --frame`. Use `source_frames` on
-timed recordings to look up each original exposure. The first brush on an
-unmasked pair also creates a white mask on its sibling.
+`connection.left_slot` and `right_slot` index the current capture.
+Look up their original exposures in `source_frames` on timed recordings.
+`connection.sections` lists the sections spanning any part of that
+interval. Each section's `edited_slots` lists insertions and mask changes
+within it, including edits shared by overlapping sections.
+`changes.changed_masks` identifies each affected lens, including masks on
+inserted cameras and the white sibling mask created by a first brush.
+Slots, sections and lenses start at zero. Add one to a slot for `mask --frame`.
+Use the same solver options for preview and solve, and pin `--revision N`
+in both if later edits exist.
+
 The `guidance` field shows whether the prior rotations are `restored`,
 `inactive` for this request or `absent` from the project.
 Edits are relative to the nearest solved ancestor, or the initial import

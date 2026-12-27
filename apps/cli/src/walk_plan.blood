@@ -2,7 +2,7 @@ namespace bsfm
 
 @derive(std.Json)
 priv struct SectionPlan {
-    start: u64, count: u64, narrow: str, wide: Option<str>
+    start: u64, count: u64, narrow: str, wide: Option<str>, edited_slots: Vec<u64>
 }
 
 // Actual retries depend on earlier fits. Check each eligible local request
@@ -16,20 +16,87 @@ priv fn planned_request(r: Walk, slots: [u64], wide: bool) -> str
     if hit.exit == 0 { "cached" } else { "cached_failure" }
 }
 
-priv fn preview_sections(r: Walk) -> str
+@derive(std.Json)
+priv struct PlannedConnection {
+    cut: u64, local_tracks3: u64, left_slot: u64, right_slot: u64, sections: Vec<u64>
+}
+
+// The accepted cut is immediately before slot k. Insertions preserve the
+// relative order of inherited lens IDs, even when clocks are out of order.
+priv fn map_connection(floor: FusionFloor, inherited: [u64], windows: [Span]) -> PlannedConnection
+    fails { spatial.storage.Invalid } {
+    let k = floor.cut
+    x5_require(k > 0 && k < inherited.len,"Cut outside the accepted walk")?
+    let left = inherited[k-1]
+    let right = inherited[k]
+    // Include every section covering at least one cut between these cameras.
+    let sections = [i for i in 0..windows.len if windows[i].start < right && windows[i].end > left+1]
+    PlannedConnection { cut:k,local_tracks3:floor.support,left_slot:left,right_slot:right,sections:move sections }
+}
+
+priv fn saved_floor(header: str) -> Option<FusionFloor> fails { std.json.Bad } {
+    let .Some(walk) = std.json.Cursor.new(header).opt_field("walk")? else { return .None }
+    let .Some(summary) = walk.opt_field("fusion")? else { return .None }
+    let .Some(floor) = summary.opt_field("local_floor")? else { return .None }
+    floor.decode<Option<FusionFloor>>()?
+}
+
+// The archive's ordinary crossing counts also include remote visits. For
+// a selected cut use fusion's local step rule on the original measurements.
+priv fn planned_connection(root: str, prior: Option<u64>, requested: Option<u64>, inherited: [u64], windows: [Span])
+    -> Option<PlannedConnection> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if prior.is_none() {
+        x5_require(requested.is_none(),"A cut needs an earlier solution")?
+        return .None
+    }
+    let source = spatial.storage.inspection_project(root,prior)?
+    let .Some(summary) = source.support()? else { fail spatial.storage.Invalid { message:"Missing archive support" } }
+    if summary.crossing3.len()+1 != inherited.len {
+        x5_require(requested.is_none(),"Cannot map a cut after removing accepted positions")?
+        return .None
+    }
+    if requested is .Some(k) {
+        x5_require(k > 0 && k < inherited.len,"Cut outside the accepted walk")?
+        let delta = Vec.filled(inherited.len,0i64)
+        while !source.done() {
+            let tracks = source.read()?
+            for track in tracks {
+                let obs = track.point.obs
+                if obs.len() < 3 { continue }
+                for j in 1..obs.len() { count_local_step(mut delta,obs[j-1].i,obs[j].i) }
+            }
+        }
+        let _ = source.finish()?
+        let support = 0i64
+        for d in delta[0..k] { support += d }
+        return .Some(map_connection(FusionFloor { cut:k,support:support.to_u64() },inherited,windows)?)
+    }
+    let .Some(floor) = saved_floor(source.header)? else { return .None }
+    .Some(map_connection(floor,inherited,windows)?)
+}
+
+priv fn preview_sections(r: Walk, cut: Option<u64>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let changes = spatial.storage.walk_changes(r.job)?
+    let edited = Vec.filled(r.indices.len(),false)
+    for slot in changes.inserted { edited[slot] = true }
+    let inherited = [i for i in 0..edited.len() if !edited[i]]
+    let connection = planned_connection(r.job.root,changes.prior,cut,inherited,r.history.windows)?
+    for mask in changes.changed_masks { edited[mask.slot] = true }
     let sections: Vec<SectionPlan> = []
     for span in r.history.windows {
         let slots = walk_slots(span.start,span.end,1)
         let narrow = planned_request(r,slots,false)?
         let wide: Option<str> = if r.options.window == 5 { .Some(planned_request(r,slots,true)?) } else { .None }
-        sections.push(SectionPlan { start:span.start,count:slots.len(),narrow:move narrow,wide:move wide })
+        let edited_slots = [i for i in slots if edited[i]]
+        sections.push(SectionPlan { start:span.start,count:slots.len(),narrow:move narrow,wide:move wide,
+                                    edited_slots:move edited_slots })
     }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("revision",r.job.id)
     w.field("changes",changes)
+    w.field("connection",connection)
     w.field("checked_insertions",r.inserted)
     w.field("positions",r.indices.len())
     w.field("guidance",if r.guidance.is_empty() { "absent" } else if r.route.is_empty() { "inactive" } else { "restored" })
