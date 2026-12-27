@@ -1,5 +1,95 @@
 namespace spatial.sfm
 
+// B from A translates the finite points by -1/8 along X in arbitrary
+// scene units. Parallel bearings also satisfy the epipolar constraint.
+priv fn gyro_depth_matches(finite: u64) -> Vec<Correspondence> {
+    let matches: Vec<Correspondence> = []
+    for i in 0..96u64 {
+        let z = 2.0+0.25*(i%7).to_f64()
+        let x = ((37*i%97).to_f64()-48.0)/48.0
+        let y = if i%2 == 0 { 0.0 } else { z/2.0 }
+        let a = spatial.geometry.v(x,y,z)
+        let b = if i < finite { spatial.geometry.v(x-0.125,y,z) } else { a }
+        matches.push(Correspondence { a:a.scale(1.0/a.norm()),b:b.scale(1.0/b.norm()) })
+    }
+    move matches
+}
+
+test "gyro seeds need forward depth on three quarters of all epipolar inliers in either direction" {
+    let r = spatial.geometry.identity()
+    for finite in [60u64,71,72,96,0] {
+        let matches = gyro_depth_matches(finite)
+        let pose = gyro_seed(matches,0.006,3571,r)
+        assert pose.is_some() == (finite >= 72)
+        if pose is .Some(p) { assert p.t.x < -0.9999 }
+        let reverse = [Correspondence { a:m.b,b:m.a } for m in matches]
+        let inverse = gyro_seed(reverse,0.006,3571,r)
+        assert inverse.is_some() == (finite >= 72)
+        if inverse is .Some(p) { assert p.t.x > 0.9999 }
+    }
+}
+
+test "a match behind one camera supports neither sign of gyro translation" {
+    let matches = gyro_depth_matches(96)
+    for i in 71..96u64 { matches[i].b = matches[i].b.scale(-1.0) }
+    assert gyro_seed(matches,0.006,3571,spatial.geometry.identity()).is_none()
+}
+
+test "nearly parallel bearings cannot provide the twelfth forward triangulation" {
+    let r = spatial.geometry.identity()
+    let matches = gyro_depth_matches(12)
+    assert gyro_seed(matches[0..12],0.006,3571,r).is_some()
+    let b = matches[11].a.sub(spatial.geometry.v(1e-7,0.0,0.0))
+    matches[11].b = b.scale(1.0/b.norm())
+    assert gyro_seed(matches[0..12],0.006,3571,r).is_none()
+}
+
+test "gyro refinement must retain depth support after correcting a small yaw error" {
+    // The biased turn makes even the parallel rays appear to converge.
+    let matches = gyro_depth_matches(60)
+    let r = exp_rotation(spatial.geometry.v(0.0,0.005,0.0))
+    let p = spatial.geometry.Pose { r,t:spatial.geometry.v(-1.0,0.0,0.0) }
+    assert gyro_has_depth(p,matches,[i for i in 0..96u64])
+    assert gyro_seed(matches,0.006,3571,r).is_none()
+}
+
+priv fn gyro_depth_route(matches: [Correspondence]) -> RouteVerification needs { std.tasks.Tasks } {
+    let r = spatial.geometry.identity()
+    let origin = spatial.geometry.v(0.0,0.0,0.0)
+    let a = [spatial.geometry.Ray { origin,direction:m.a } for m in matches]
+    let b = [spatial.geometry.Ray { origin,direction:m.b } for m in matches]
+    verify_from_route([move a,move b],[slam_links(0,1)],0.006,3571,[],[.Some(r),.Some(r)])
+}
+
+test "route guidance cannot credit parallel bearings as translation support" {
+    for finite in [60u64,71,72,96,0] {
+        let result = provide { std.tasks.PoolTasks } { gyro_depth_route(gyro_depth_matches(finite)) }
+        assert result.attempted == 1 && result.gyro == 0
+        if finite < 72 {
+            assert result.seeded.is_empty()
+            if finite == 0 { assert result.edges.is_empty() }
+        } else {
+            assert result.seeded == [1u64] && result.edges.len() == 1
+            assert result.edges[0].links.len() == finite && result.edges[0].pose.t.x < -0.9999
+        }
+    }
+}
+
+test "a rejected gyro seed leaves ordinary visual verification available" {
+    // Spread the rays over more epipolar planes so the eight-point fit
+    // can independently recover the same translation along X.
+    let matches = gyro_depth_matches(60)
+    for i in 0..matches.len() {
+        let turn = exp_rotation(spatial.geometry.v(0.11*(i%13).to_f64(),0.0,0.0))
+        matches[i].a = turn.apply(matches[i].a)
+        matches[i].b = turn.apply(matches[i].b)
+    }
+    let result = provide { std.tasks.PoolTasks } { gyro_depth_route(matches) }
+    assert result.attempted == 1 && result.gyro == 0 && result.seeded.is_empty()
+    assert result.edges.len() == 1 && result.edges[0].links.len() == 60
+    assert result.edges[0].pose.t.x < -0.9999
+}
+
 // One in three descriptors is correct. Use a nonidentity reference
 // attitude to catch a reversed or absolute rotation convention.
 test "gyro retry recovers a turning pair but cannot provide translation for a stationary rig" {
