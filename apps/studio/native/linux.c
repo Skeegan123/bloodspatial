@@ -1,13 +1,23 @@
 // GTK owns the window, event dispatch and native file dialogs. The same
 // Cairo surface backs interactive rendering and offline smoke captures.
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/resource.h>
 
-typedef struct { uint32_t kind; double value[9]; } Input;
+typedef struct { gint64 earliest; guint32 down,up; } Tap;
+typedef struct {
+    uint32_t kind;
+    double value[9];
+    unsigned movement; // One-based index, zero for ordinary input.
+    guint generation;
+    Tap tap;
+} Input;
 static GtkWidget *window, *canvas;
 static cairo_surface_t *image;
 static cairo_t *pen;
@@ -19,11 +29,43 @@ static const guint movement_keys[] = {GDK_KEY_w,GDK_KEY_a,GDK_KEY_s,GDK_KEY_d,GD
 static const guint shortcuts = GDK_CONTROL_MASK|GDK_MOD1_MASK|GDK_META_MASK|GDK_SUPER_MASK|
                                GDK_MOD4_MASK|GDK_MOD5_MASK;
 static guint16 movement_codes[G_N_ELEMENTS(movement_keys)];
-static uint32_t held;
+// Borrowed from events until key release, discard or dequeue, whichever comes first.
+static Input *queued[G_N_ELEMENTS(movement_keys)];
+static guint generation;
+static uint32_t held, pressed;
+static Tap pressed_at[6];
+static gint64 last_drain;
+static gboolean drained;
+
+// Retain hardware codes until release so repeat events cannot restart a walk.
+void bst_discard_movement(void) {
+    held=pressed=0;
+    ++generation;
+    memset(queued,0,sizeof(queued));
+}
 
 static void clear_keys(void) {
-    held=0;
+    bst_discard_movement();
     memset(movement_codes,0,sizeof(movement_codes));
+}
+
+static guint32 server_time(void) {
+#ifdef GDK_WINDOWING_X11
+    // The X server can run on another machine with a different time origin.
+    GdkWindow *w=gtk_widget_get_window(window);
+    if (GDK_IS_X11_WINDOW(w)) return gdk_x11_get_server_time(w);
+#endif
+    return GDK_CURRENT_TIME;
+}
+
+// Wayland timestamps have an unspecified origin. Compare only intervals
+// within each clock. X11 also supplies the current time on the event clock.
+static gboolean fresh_tap(Tap tap, gint64 now, guint32 server) {
+    if (tap.down && tap.up && tap.up-tap.down>250) return FALSE;
+    if (server && tap.down) return server-tap.down<=250;
+    // A short press and release may have waited together through a long
+    // render. Without a server clock, bound their age by the previous poll.
+    return now-tap.earliest<=250*G_TIME_SPAN_MILLISECOND;
 }
 
 uint32_t bst_movement(void) {
@@ -31,12 +73,22 @@ uint32_t bst_movement(void) {
         clear_keys();
         return 0;
     }
-    if (!held || gdk_events_pending()) return 0;
+    if (!(held|pressed) || !drained || gdk_events_pending()) return 0;
     GdkKeymap *map=gdk_keymap_get_for_display(gtk_widget_get_display(window));
     guint state=gdk_keymap_get_modifier_state(map);
-    if (state&shortcuts) return held=0;
+    if (state&shortcuts) { bst_discard_movement(); return 0; }
+    // A press and release may both run in one GTK dispatch batch. Count
+    // the press once, but do not replay old taps after a stall.
+    uint32_t taps=pressed&~held;
+    pressed=0;
+    if (taps) {
+        guint32 server=server_time();
+        gint64 now=g_get_monotonic_time();
+        for (unsigned i=0;i<G_N_ELEMENTS(pressed_at);i++)
+            if ((taps&(1u<<i)) && !fresh_tap(pressed_at[i],now,server)) taps&=~(1u<<i);
+    }
     // Either Shift key enables sprint.
-    return (held&63) | ((held&192) || (state&GDK_SHIFT_MASK) ? 64 : 0);
+    return taps | (held&63) | ((held&192) || (state&GDK_SHIFT_MASK) ? 64 : 0);
 }
 
 // Match the physical navigation keys used by the shared host interface.
@@ -117,21 +169,30 @@ static gboolean event(GtkWidget *widget, GdkEvent *e, gpointer user) {
             }
             break;
         case GDK_KEY_RELEASE:
+            if (state&shortcuts) bst_discard_movement();
             for (unsigned i=0;i<G_N_ELEMENTS(movement_keys);i++) {
                 if (movement_codes[i]!=e->key.hardware_keycode) continue;
+                if (queued[i]) queued[i]->tap.up=e->key.time;
+                else if (i<G_N_ELEMENTS(pressed_at)) pressed_at[i].up=e->key.time;
+                queued[i]=NULL;
                 movement_codes[i]=0;
                 held&=~(1u<<i);
             }
             return FALSE;
         case GDK_KEY_PRESS: {
             guint key=gdk_keyval_to_lower(e->key.keyval);
-            if (state&shortcuts) held=0;
+            if (state&shortcuts) bst_discard_movement();
             for (unsigned i=0;i<G_N_ELEMENTS(movement_keys);i++) {
                 if (movement_keys[i]!=key || movement_codes[i]) continue;
                 if (!gtk_window_has_toplevel_focus(GTK_WINDOW(window))) break;
                 // Remember shortcuts too, so auto-repeat cannot start a walk.
                 movement_codes[i]=e->key.hardware_keycode;
-                if (!(state&shortcuts)) held|=1u<<i;
+                if (state&shortcuts) break;
+                input.movement=i+1;
+                input.generation=generation;
+                input.tap.down=e->key.time;
+                input.tap.earliest=last_drain;
+                break;
             }
             input.kind=7;
             v[7]=key_code(e->key.keyval);
@@ -142,6 +203,7 @@ static gboolean event(GtkWidget *widget, GdkEvent *e, gpointer user) {
     }
     Input *next=g_new(Input,1);
     *next=input;
+    if (next->movement) queued[next->movement-1]=next;
     g_queue_push_tail(&events,next);
     return TRUE;
 }
@@ -162,6 +224,8 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     if (!mode) return 1;
     if (!gtk_init_check(NULL,NULL)) return 0;
     window=gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    // Required by gdk_x11_get_server_time for the property notification.
+    gtk_widget_add_events(window,GDK_PROPERTY_CHANGE_MASK);
     gtk_window_set_title(GTK_WINDOW(window),"BloodSpatial Studio");
     gtk_window_set_default_size(GTK_WINDOW(window),(int)w,(int)h);
     canvas=gtk_drawing_area_new();
@@ -175,6 +239,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     g_signal_connect(window,"focus-out-event",G_CALLBACK(event),NULL);
     g_signal_connect(canvas,"event",G_CALLBACK(event),NULL);
     g_signal_connect(canvas,"draw",G_CALLBACK(present),NULL);
+    last_drain=g_get_monotonic_time();
     gtk_widget_show_all(window);
     return 1;
 }
@@ -202,21 +267,49 @@ static gboolean expire(gpointer active) {
 
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n<12) return 9;
-    // Process releases ahead of the Blood input queue. If a native backlog
-    // remains after the frame budget, bst_movement suspends motion.
-    for (int i=0;i<32 && (held || g_queue_is_empty(&events));i++)
-        if (!g_main_context_iteration(NULL,FALSE)) break;
+    // Pointer events can wake each timed wait. Poll once before blocking
+    // so a stream of those events does not age the next tap artificially.
+    gint64 poll_start=g_get_monotonic_time();
+    if (g_queue_is_empty(&events) && !g_main_context_iteration(NULL,FALSE))
+        last_drain=poll_start;
     if (wait && g_queue_is_empty(&events)) {
         gboolean active=TRUE;
         guint timer=g_timeout_add(wait,expire,&active);
         while (active && g_queue_is_empty(&events)) g_main_context_iteration(NULL,TRUE);
         if (active) g_source_remove(timer);
     }
+    gint64 start=g_get_monotonic_time();
+    // A release can still be unread on the display socket when its press
+    // reaches the front of the application queue. Suspend movement if the
+    // native queue cannot be drained within this iteration's budget.
+    drained=FALSE;
+    for (int i=0;i<32;i++) {
+        const Input *front=g_queue_peek_head(&events);
+        if (front && !front->movement && !(held|pressed)) break;
+        if (!g_main_context_iteration(NULL,FALSE)) {
+            last_drain=start;
+            drained=TRUE;
+            break;
+        }
+    }
     out[9]=gtk_widget_get_allocated_width(canvas);
     out[10]=gtk_widget_get_allocated_height(canvas);
     out[11]=gtk_widget_get_scale_factor(canvas);
     Input *next=g_queue_pop_head(&events);
     if (!next) return 0;
+    // GTK can dispatch a field click and a key in the same batch. Only
+    // expose the press when Blood reaches that key, after earlier clicks.
+    if (next->movement && next->generation==generation) {
+        unsigned i=next->movement-1;
+        if (queued[i]==next) {
+            queued[i]=NULL;
+            held|=1u<<i;
+        }
+        if (i<G_N_ELEMENTS(pressed_at)) {
+            pressed_at[i]=next->tap;
+            pressed|=1u<<i;
+        }
+    }
     uint32_t kind=next->kind;
     memcpy(out,next->value,sizeof(next->value));
     g_free(next);
