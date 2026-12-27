@@ -1,0 +1,139 @@
+namespace spatial.splat
+
+/// A masked, nonsaturated training measurement. Value is the natural log
+/// of display-space intensity, shared across lenses by landmark ID.
+pub struct ExposureRow { pub track: u32, pub photo: u32, pub value: f32, weight: f32 = 1.0 }
+
+// A small identity prior fixes the log-gain gauge in each connected
+// component and shrinks poorly measured photographs toward unit exposure.
+priv const ANCHOR: f64 = 3.0
+
+priv fn dot_gains(x: [f64],y: [f64]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..x.len { sum += x[i]*y[i] }
+    sum
+}
+
+// Schur complement of the per-landmark radiance, applied without
+// materializing a dense photograph graph.
+priv fn apply_gains(rows: [ExposureRow],weight: [f64],x: [f64],mut tmp: [f64],mut out: [f64]) {
+    for j in 0..tmp.len { tmp[j] = 0.0 }
+    for j in 0..out.len { out[j] = ANCHOR*x[j] }
+    for r in rows { tmp[r.track.to_u64()] += r.weight.to_f64()*x[r.photo.to_u64()] }
+    for r in rows {
+        let i = r.photo.to_u64()
+        let t = r.track.to_u64()
+        out[i] += r.weight.to_f64()*(x[i]-tmp[t]/weight[t])
+    }
+}
+
+// Eight Huber fits with a 4% residual threshold. The diagonal of the
+// reduced system preconditions the conjugate-gradient iterations.
+priv fn fit_gain(mut rows: [ExposureRow],n: u64,k: u64) -> Vec<f64> {
+    let photo = Vec.filled(n,0.0f64)
+    let weight = Vec.filled(k,0.0f64)
+    let sum = Vec.filled(k,0.0f64)
+    let diagonal = Vec.filled(n,ANCHOR)
+    let b = Vec.filled(n,0.0f64)
+    let p = Vec.filled(n,0.0f64)
+    let q = Vec.filled(n,0.0f64)
+    let z = Vec.filled(n,0.0f64)
+    for _ in 0..8u64 {
+        for i in 0..k { weight[i] = 0.0; sum[i] = 0.0 }
+        for i in 0..n { b[i] = 0.0; diagonal[i] = ANCHOR }
+        for r in rows {
+            let j = r.track.to_u64()
+            let w = r.weight.to_f64()
+            weight[j] += w
+            sum[j] += w*(r.value.to_f64()-photo[r.photo.to_u64()])
+        }
+        for r in rows {
+            let i = r.photo.to_u64()
+            let j = r.track.to_u64()
+            let w = r.weight.to_f64()
+            diagonal[i] += w*(1.0-w/weight[j])
+            b[i] += w*(r.value.to_f64()-photo[i]-sum[j]/weight[j])
+        }
+        for i in 0..n {
+            b[i] -= ANCHOR*photo[i]
+            z[i] = b[i]/diagonal[i]
+            p[i] = z[i]
+        }
+        let rho = dot_gains(z,b)
+        for _ in 0..48u64 {
+            if rho < 1e-12 { break }
+            apply_gains(rows,weight,p,mut sum,mut q)
+            let alpha = rho/dot_gains(p,q)
+            for i in 0..n {
+                photo[i] += alpha*p[i]
+                b[i] -= alpha*q[i]
+                z[i] = b[i]/diagonal[i]
+            }
+            let next = dot_gains(z,b)
+            let beta = next/rho
+            for i in 0..n { p[i] = z[i]+beta*p[i] }
+            rho = next
+        }
+        for j in 0..k { sum[j] = 0.0 }
+        for r in rows {
+            sum[r.track.to_u64()] += r.weight.to_f64()*(r.value.to_f64()-photo[r.photo.to_u64()])
+        }
+        for r in mut rows {
+            let j = r.track.to_u64()
+            let e = r.value.to_f64()-photo[r.photo.to_u64()]-sum[j]/weight[j]
+            r.weight = (0.04/e.abs().max(0.04)).to_f32()
+        }
+    }
+    for i in 0..n {
+        if diagonal[i]-ANCHOR < 6.0 || !photo[i].is_finite() { photo[i] = 0.0 }
+    }
+    move photo
+}
+
+priv fn component(mut parents: [u64], photo: u64) -> u64 {
+    let i = photo
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+/// Estimate a relative multiplier for each photograph. Input rows must
+/// have distinct (photo,track) pairs. A disconnected group with less
+/// than 2% RMS log variation stays exactly unchanged. The returned gain
+/// is divided out of training pixels only, leaving masks untouched.
+pub fn exposure_gains(mut rows: [ExposureRow], photos: u64, tracks: u64) -> Vec<f32> fails { Invalid } {
+    let parents = [i for i in 0..photos]
+    let first = Vec.filled(tracks,photos)
+    for row in mut rows {
+        let i = row.photo.to_u64()
+        let t = row.track.to_u64()
+        if i >= photos || t >= tracks || !row.value.is_finite() || row.value > 0.0 || row.value < -3.0 {
+            fail Invalid { message:"Invalid exposure observation" }
+        }
+        row.weight = 1.0
+        if first[t] == photos { first[t] = i }
+        else {
+            let a = component(mut parents,first[t])
+            let b = component(mut parents,i)
+            parents[std.num.max(a,b)] = std.num.min(a,b)
+        }
+    }
+    let log_gain = fit_gain(mut rows,photos,tracks)
+    let energy = Vec.filled(photos,0.0f64)
+    let count = Vec.filled(photos,0u64)
+    for i in 0..photos {
+        let c = component(mut parents,i)
+        energy[c] += log_gain[i]*log_gain[i]
+        count[c] += 1
+    }
+    let gains = Vec.filled(photos,1.0f32)
+    for i in 0..photos {
+        let c = component(mut parents,i)
+        if energy[c] > 0.0004*count[c].to_f64() {
+            gains[i] = std.num.clamp(log_gain[i],-0.4,0.4).exp().to_f32()
+        }
+    }
+    move gains
+}
