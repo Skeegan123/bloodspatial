@@ -47,7 +47,6 @@ struct Session {
 
     void reserveReferences(uint32_t count) {
         gpu.reserve(References,8ull*count);
-        gpu.ensure(Gradients,training ? 48ull*count : 48);
         shape.capacity=count;
     }
 
@@ -113,22 +112,24 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         s.collect=a.cap>s.n;
         a.pixels=w*h;
         a.tiles=((w+7)/8)*((h+7)/8);
+        gpu.reserve(Model,64ull*a.cap);
+        gpu.reserve(Projections,64ull*s.n);
+        gpu.reserve(Bins,8*(a.tiles+1));
         // Grow only after a checked overflow, using the ordinary per-step
         // readback. Smaller scenes do not pay for worst-case magnification.
-        gpu.reserve(Model,64ull*a.cap);
-        gpu.reserve(Projections,64ull*a.cap);
-        gpu.reserve(Bins,8*(a.tiles+1));
         a.reserveReferences(std::min(a.limit,std::max(65536u,2*s.n)));
         gpu.reserve(History,a.training ? 128ull*a.cap : 128);
         gpu.reserve(Coefficients,a.degree ? 4ull*a.channels()*a.cap : 4);
         gpu.reserve(BandMoments,a.training && a.degree ? 4ull*a.moments()*a.cap : 8);
-        gpu.reserve(Transfers,std::max(64ull*s.n,20ull*a.pixels+16));
-        gpu.reserve(Targets,16*a.pixels);
-        gpu.reserve(Render,12*a.pixels);
+        gpu.reserve(Transfers,4*n);
         gpu.reserve(Counts,16);
         gpu.reserve(Frame,sizeof(Shape));
-        gpu.reserve(Derivatives,a.training ? 32*a.cap : 32);
         gpu.reserve(Scores,s.collect ? 16*a.cap : 16);
+        // Keep valid descriptors even for edits before the first view.
+        gpu.reserve(Gradients,48);
+        gpu.reserve(Derivatives,32);
+        gpu.reserve(Targets,4);
+        gpu.reserve(Render,4);
         gpu.reserve(Planes,32);
         gpu.reserve(Bounds,4);
         std::memcpy(gpu.host(),model,4*n);
@@ -158,7 +159,7 @@ int surfaces(const float *rows, size_t n) {
         require(a.training && !s.geometry && s.n==a.seeds && rows && n==8*s.n && finite(rows,n),
                 "invalid geometry support");
         gpu.reserve(Planes,n*4);
-        gpu.reserve(Bounds,a.pixels*4);
+        gpu.ensure(Transfers,4*n);
         a.ancestry.resize(a.cap);
         for (uint32_t i=0;i<s.n;i++) a.ancestry[i]=i;
         std::memcpy(gpu.host(),rows,4*n);
@@ -233,7 +234,6 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             s.bands=uint32_t(camera[31]);
             std::memcpy(s.lens,camera+32,sizeof(s.lens));
         }
-        s.rate=rate;
         s.bits=bits;
         // The host supplies the original denominator for validation. The
         // shader needs the table offset, including the packed lookahead.
@@ -242,19 +242,33 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         const size_t packedBytes=bits ? 4*np : 0;
         const size_t floatBytes=(!bits || hasTable) ? 4*nt : 0;
         const size_t bytes=packedBytes+floatBytes;
+        const size_t rangeBytes=4*countRanges, renderBytes=4*nr;
+        // The readback reuses the upload mapping. Drop full RGB scratch
+        // on entry to training, then grow only as larger views arrive.
+        const size_t staging=std::max(bytes+rangeBytes,16+renderBytes);
+        gpu.reserve(Render,renderBytes);
+        if (rate>0 && s.rate==0) gpu.reserve(Transfers,staging);
+        else gpu.ensure(Transfers,staging);
+        gpu.ensure(Targets,bytes);
+        gpu.ensure(Bounds,rangeBytes);
+        // A restore or a split can change the active prefix between views.
+        gpu.ensure(Projections,64ull*s.n);
+        if (rate>0) gpu.ensure(Derivatives,32ull*s.n);
+        s.rate=rate;
         s.count=a.limit;
         const auto grid=bsplat_grid(s.n);
         for (;;) {
+            if (rate>0) gpu.ensure(Gradients,48ull*s.capacity);
             // Each readback overwrites the previous input staging bytes.
             if (packedBytes) std::memcpy(gpu.host(),packed,packedBytes);
             if (floatBytes) std::memcpy(gpu.host()+packedBytes,target,floatBytes);
-            if (countRanges) std::memcpy(gpu.host()+bytes,ranges,4*countRanges);
+            if (rangeBytes) std::memcpy(gpu.host()+bytes,ranges,rangeBytes);
             gpu.begin();
             gpu.update(&s,sizeof(s));
             gpu.clear(Counts);
             gpu.clear(Bins);
             gpu.copy(Transfers,Targets,bytes);
-            if (countRanges) gpu.copy(Transfers,Bounds,4*countRanges,bytes);
+            if (rangeBytes) gpu.copy(Transfers,Bounds,rangeBytes,bytes);
             gpu.dispatch(Project,grid.x,grid.y);
             gpu.dispatch(Scan,1);
             gpu.dispatch(Scatter,grid.x,grid.y);
@@ -265,7 +279,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             if (rate>0) gpu.dispatch(Optimize,grid.x,grid.y);
             gpu.barrier();
             gpu.copy(Counts,Transfers,16);
-            gpu.copy(Render,Transfers,4*nr,0,16);
+            gpu.copy(Render,Transfers,renderBytes,0,16);
             gpu.submit();
             auto *data=reinterpret_cast<const uint32_t *>(gpu.host());
             if (data[2]&2) return -2;
@@ -278,7 +292,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             }
             require(!data[2] && !data[3] && data[0]<=s.capacity && data[1]<=s.n,"invalid projection or Adam state");
             std::memcpy(stats,data,8);
-            std::memcpy(rgb,gpu.host()+16,4*nr);
+            std::memcpy(rgb,gpu.host()+16,renderBytes);
             return 1;
         }
     });
