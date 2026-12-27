@@ -39,7 +39,7 @@ mkdir -p bin runs
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 ```
 
-The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. Studio requires macOS.
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS and GTK 3 on Linux.
 
 ### Windows x86-64
 
@@ -151,10 +151,9 @@ Inspect the held-out views in `initial/` and `final/` under the output directory
 
 Keep durable projects in `$HOME/BloodSpatial/Projects` and [disposable benchmarks](../benchmarks/README.md#experiment-storage) in `$HOME/BloodSpatial/Experiments`. Choose private directories outside Git worktrees.
 
-For prepared rigs with separate lens images, the [native project CLI](phase-6n1.md) keeps masks, source clocks when available, poses and tracks together. On macOS build the solver above and the separate Studio executable. Choose a new directory. Include `--run runs/walk/result` on import if you already solved the rig. Omit the solve step in that case.
+For prepared rigs with separate lens images, the [native project CLI](phase-6n1.md) keeps masks, source clocks when available, poses and tracks together. Build the solver above and the [Studio executable](../apps/studio/README.md) for your platform. Choose a new directory. Include `--run runs/walk/result` on import if you already solved the rig. Omit the solve step in that case.
 
 ~~~sh
-blood build --release --opt 3 --lto full studio.main -o bin/studio
 scene="$HOME/BloodSpatial/Projects/scene"
 bin/bsfm spatial init "$scene" runs/walk/rig.json runs/walk/frames
 bin/bsfm spatial localize "$scene"

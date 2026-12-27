@@ -62,7 +62,8 @@ The existing required check named `macOS arm64` runs on Ubuntu and reports
 the combined result of the selected jobs.
 
 Use **Checks → Run workflow** for the hosted Apple silicon build. This
-always runs Linux and Windows checks too. The Apple job builds both CLIs
+also runs the Windows checks and builds Studio with GTK 3 on Linux.
+The Apple job builds both CLIs
 and Studio, probes devices and checks all three shader policies when the
 offline Metal compiler is available. Test affected adapters locally before
 merging. The optional

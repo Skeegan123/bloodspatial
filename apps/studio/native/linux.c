@@ -1,0 +1,341 @@
+// GTK owns the window, event dispatch and native file dialogs. The same
+// Cairo surface backs interactive rendering and offline smoke captures.
+#include <gtk/gtk.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/resource.h>
+
+typedef struct { uint32_t kind; double value[9]; } Input;
+static GtkWidget *window, *canvas;
+static cairo_surface_t *image;
+static cairo_t *pen;
+static double scale, pinch;
+static struct { guint32 time; guint button; double x,y; } previous;
+static GQueue events = G_QUEUE_INIT;
+
+// Match the physical navigation keys used by the shared host interface.
+// Text shortcuts use the separate, layout-aware character field.
+static unsigned key_code(guint key) {
+    switch (key) {
+        case GDK_KEY_Escape: return 53;
+        case GDK_KEY_Return: case GDK_KEY_KP_Enter: return 36;
+        case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab: return 48;
+        case GDK_KEY_BackSpace: return 51;
+        case GDK_KEY_Left: return 123;
+        case GDK_KEY_Right: return 124;
+        case GDK_KEY_Down: return 125;
+        case GDK_KEY_Up: return 126;
+        default: return 0;
+    }
+}
+
+static gboolean event(GtkWidget *widget, GdkEvent *e, gpointer user) {
+    Input input = {0};
+    double *v = input.value;
+    GdkModifierType state = 0;
+    gdk_event_get_state(e,&state);
+    gdk_event_get_coords(e,v,v+1);
+    v[4] = !!(state&GDK_SHIFT_MASK) + 2*!!(state&GDK_META_MASK) +
+           4*!!(state&GDK_CONTROL_MASK) + 8*!!(state&GDK_MOD1_MASK);
+    switch (e->type) {
+        case GDK_DELETE: input.kind=9; break;
+        case GDK_BUTTON_PRESS: case GDK_BUTTON_RELEASE:
+            input.kind=e->type==GDK_BUTTON_RELEASE ? 2 : 1;
+            v[5]=e->button.button==3 ? 1 : e->button.button==1 ? 0 : 2;
+            // GTK emits a second ordinary press before GDK_2BUTTON_PRESS.
+            // Emit one action per press, including for toolbar buttons.
+            if (e->type==GDK_BUTTON_PRESS) {
+                int ms,dist;
+                g_object_get(gtk_settings_get_default(),"gtk-double-click-time",&ms,
+                             "gtk-double-click-distance",&dist,NULL);
+                gboolean twice=previous.button==e->button.button && e->button.time-previous.time<=(guint)ms &&
+                    fabs(previous.x-v[0])<=dist && fabs(previous.y-v[1])<=dist;
+                v[6]=twice ? 2 : 1;
+                previous.time=e->button.time;
+                previous.button=twice ? 0 : e->button.button;
+                previous.x=v[0]; previous.y=v[1];
+            }
+            break;
+        case GDK_MOTION_NOTIFY:
+            input.kind=(state&(GDK_BUTTON1_MASK|GDK_BUTTON2_MASK|GDK_BUTTON3_MASK)) ? 3 : 4;
+            break;
+        case GDK_TOUCHPAD_PINCH: {
+            // GDK reports scale since BEGIN. The shared handler expects
+            // log increments so a gesture can be applied one event at a time.
+            const GdkEventTouchpadPinch *p=&e->touchpad_pinch;
+            if (p->phase==GDK_TOUCHPAD_GESTURE_PHASE_BEGIN) pinch=1;
+            else if (p->phase!=GDK_TOUCHPAD_GESTURE_PHASE_UPDATE) pinch=0;
+            if (!pinch || !isfinite(p->scale) || p->scale<=0 || p->scale==pinch) return TRUE;
+            input.kind=6;
+            v[0]=p->x; v[1]=p->y; v[3]=log(p->scale/pinch);
+            pinch=p->scale;
+            break;
+        }
+        case GDK_SCROLL:
+            input.kind=5;
+            if (gdk_event_get_scroll_deltas(e,v+2,v+3)) { v[2]*=-40; v[3]*=-40; }
+            else switch (e->scroll.direction) {
+                case GDK_SCROLL_LEFT: v[2]=40; break;
+                case GDK_SCROLL_RIGHT: v[2]=-40; break;
+                case GDK_SCROLL_UP: v[3]=40; break;
+                case GDK_SCROLL_DOWN: v[3]=-40; break;
+                default: return FALSE;
+            }
+            if (v[2]==0 && v[3]==0) return TRUE;
+            if ((state&GDK_CONTROL_MASK) && v[3]!=0) {
+                input.kind=6;
+                v[3]*=0.003;
+            }
+            break;
+        case GDK_KEY_PRESS:
+            input.kind=7;
+            v[7]=key_code(e->key.keyval);
+            v[8]=gdk_keyval_to_unicode(gdk_keyval_to_lower(e->key.keyval));
+            break;
+        default: return FALSE;
+    }
+    Input *next=g_new(Input,1);
+    *next=input;
+    g_queue_push_tail(&events,next);
+    return TRUE;
+}
+
+static gboolean present(GtkWidget *widget, cairo_t *context, gpointer user) {
+    if (!image) return FALSE;
+    cairo_save(context);
+    cairo_scale(context,1/scale,1/scale);
+    cairo_set_source_surface(context,image,0,0);
+    cairo_paint(context);
+    cairo_restore(context);
+    return TRUE;
+}
+
+int32_t bst_open(double w, double h, uint32_t mode) {
+    previous.button=0;
+    pinch=0;
+    if (!mode) return 1;
+    if (!gtk_init_check(NULL,NULL)) return 0;
+    window=gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(window),"BloodSpatial Studio");
+    gtk_window_set_default_size(GTK_WINDOW(window),(int)w,(int)h);
+    canvas=gtk_drawing_area_new();
+    gtk_widget_set_size_request(canvas,800,540);
+    gtk_widget_add_events(canvas,GDK_POINTER_MOTION_MASK|GDK_BUTTON_PRESS_MASK|GDK_BUTTON_RELEASE_MASK|
+                                 GDK_SCROLL_MASK|GDK_SMOOTH_SCROLL_MASK|GDK_TOUCHPAD_GESTURE_MASK);
+    gtk_container_add(GTK_CONTAINER(window),canvas);
+    g_signal_connect(window,"delete-event",G_CALLBACK(event),NULL);
+    g_signal_connect(window,"key-press-event",G_CALLBACK(event),NULL);
+    g_signal_connect(canvas,"event",G_CALLBACK(event),NULL);
+    g_signal_connect(canvas,"draw",G_CALLBACK(present),NULL);
+    gtk_widget_show_all(window);
+    return 1;
+}
+
+void bst_close(void) {
+    if (window) gtk_widget_destroy(window);
+    window=canvas=NULL;
+    g_queue_clear_full(&events,g_free);
+    if (pen) cairo_destroy(pen);
+    if (image) cairo_surface_destroy(image);
+    pen=NULL;
+    image=NULL;
+}
+
+uint64_t bst_peak(void) {
+    struct rusage r;
+    return getrusage(RUSAGE_SELF,&r) ? 0 : (uint64_t)r.ru_maxrss*1024;
+}
+
+static gboolean expire(gpointer active) {
+    *(gboolean *)active=FALSE;
+    return G_SOURCE_REMOVE;
+}
+
+uint32_t bst_next(double *out, size_t n, uint32_t wait) {
+    if (!window || !out || n<12) return 9;
+    // Do not starve frame rendering under a stream of window events.
+    for (int i=0;i<32 && g_queue_is_empty(&events);i++)
+        if (!g_main_context_iteration(NULL,FALSE)) break;
+    if (wait && g_queue_is_empty(&events)) {
+        gboolean active=TRUE;
+        guint timer=g_timeout_add(wait,expire,&active);
+        while (active && g_queue_is_empty(&events)) g_main_context_iteration(NULL,TRUE);
+        if (active) g_source_remove(timer);
+    }
+    out[9]=gtk_widget_get_allocated_width(canvas);
+    out[10]=gtk_widget_get_allocated_height(canvas);
+    out[11]=gtk_widget_get_scale_factor(canvas);
+    Input *next=g_queue_pop_head(&events);
+    if (!next) return 0;
+    uint32_t kind=next->kind;
+    memcpy(out,next->value,sizeof(next->value));
+    g_free(next);
+    return kind;
+}
+
+int32_t bst_begin(uint32_t w, uint32_t h, double ratio) {
+    if (!w || !h || w>32767 || h>32767 || !isfinite(ratio) || ratio<=0 || pen) return 0;
+    if (image && (cairo_image_surface_get_width(image)!=(int)w || cairo_image_surface_get_height(image)!=(int)h)) {
+        cairo_surface_destroy(image);
+        image=NULL;
+    }
+    if (!image) image=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,w,h);
+    if (cairo_surface_status(image)!=CAIRO_STATUS_SUCCESS) return 0;
+    scale=ratio;
+    pen=cairo_create(image);
+    cairo_scale(pen,ratio,ratio);
+    cairo_set_line_cap(pen,CAIRO_LINE_CAP_ROUND);
+    return cairo_status(pen)==CAIRO_STATUS_SUCCESS;
+}
+
+void bst_end(void) {
+    cairo_destroy(pen);
+    pen=NULL;
+    if (canvas) gtk_widget_queue_draw(canvas);
+}
+
+void bst_capture(uint8_t *out, size_t n) {
+    if (!image || !out) return;
+    int w=cairo_image_surface_get_width(image),h=cairo_image_surface_get_height(image);
+    if (n!=(size_t)w*h*4) return;
+    cairo_surface_flush(image);
+    const unsigned char *data=cairo_image_surface_get_data(image);
+    int stride=cairo_image_surface_get_stride(image);
+    for (int y=0;y<h;y++) {
+        const uint32_t *p=(const uint32_t *)(data+(size_t)y*stride);
+        for (int x=0;x<w;x++) {
+            uint32_t c=p[x];
+            *out++=c>>16; *out++=c>>8; *out++=c; *out++=c>>24;
+        }
+    }
+}
+
+static void color(uint32_t c) {
+    cairo_set_source_rgba(pen,((c>>16)&255)/255.,((c>>8)&255)/255.,(c&255)/255.,(c>>24)/255.);
+}
+
+void bst_shape(uint32_t op, double x, double y, double w, double h, double r, uint32_t c) {
+    if (op==3) { cairo_save(pen); cairo_rectangle(pen,x,y,w,h); cairo_clip(pen); return; }
+    if (op==4) { cairo_restore(pen); return; }
+    color(c);
+    if (op==2) {
+        cairo_set_line_width(pen,r);
+        cairo_move_to(pen,x,y); cairo_line_to(pen,w,h); cairo_stroke(pen);
+        return;
+    }
+    if (w<=0 || h<=0) return;
+    if (op==1) {
+        cairo_save(pen);
+        cairo_translate(pen,x+w/2,y+h/2);
+        cairo_scale(pen,w/2,h/2);
+        cairo_arc(pen,0,0,1,0,2*G_PI);
+        cairo_restore(pen);
+    } else if (r>0) {
+        r=MIN(r,MIN(w,h)/2);
+        cairo_arc(pen,x+w-r,y+r,r,-G_PI_2,0);
+        cairo_arc(pen,x+w-r,y+h-r,r,0,G_PI_2);
+        cairo_arc(pen,x+r,y+h-r,r,G_PI_2,G_PI);
+        cairo_arc(pen,x+r,y+r,r,G_PI,G_PI+G_PI_2);
+        cairo_close_path(pen);
+    } else cairo_rectangle(pen,x,y,w,h);
+    cairo_fill(pen);
+}
+
+void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double px, uint32_t style, uint32_t c) {
+    if (w<=0 || !n || n>INT_MAX || !p || !g_utf8_validate((const char *)p,n,NULL)) return;
+    PangoLayout *line=pango_cairo_create_layout(pen);
+    PangoFontDescription *font=pango_font_description_new();
+    pango_font_description_set_family(font,(style&32)?"Monospace":"Sans");
+    pango_font_description_set_weight(font,(style&2)?PANGO_WEIGHT_SEMIBOLD:(style&1)?PANGO_WEIGHT_MEDIUM:PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_absolute_size(font,px*PANGO_SCALE);
+    pango_layout_set_font_description(line,font);
+    pango_font_description_free(font);
+    pango_layout_set_text(line,(const char *)p,n);
+    pango_layout_set_width(line,(int)(MIN(w,1000000.)*PANGO_SCALE));
+    pango_layout_set_single_paragraph_mode(line,TRUE);
+    pango_layout_set_ellipsize(line,PANGO_ELLIPSIZE_END);
+    pango_layout_set_alignment(line,(style&4)?PANGO_ALIGN_CENTER:(style&8)?PANGO_ALIGN_RIGHT:PANGO_ALIGN_LEFT);
+    int height;
+    pango_layout_get_pixel_size(line,NULL,&height);
+    color(c);
+    cairo_move_to(pen,x,y-height/2.);
+    pango_cairo_show_layout(pen,line);
+    cairo_new_path(pen);
+    g_object_unref(line);
+}
+
+// Convert the caller's RGBA bytes to Cairo's native premultiplied ARGB.
+// No pointer into a Blood buffer survives the call.
+void bst_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (!p || !sw || !sh || sw>INT_MAX || sh>INT_MAX || w<=0 || h<=0 || n!=(size_t)sw*sh*4) return;
+    // Cairo image surfaces accept at most 32,767 pixels per edge.
+    // Convert only the visible source region. The small photo inset
+    // never needs a second full-resolution RGBA image on each redraw.
+    double x0,y0,x1,y1;
+    cairo_clip_extents(pen,&x0,&y0,&x1,&y1);
+    x0=MAX(x0,x); y0=MAX(y0,y); x1=MIN(x1,x+w); y1=MIN(y1,y+h);
+    if (x1<=x0 || y1<=y0) return;
+    uint32_t left=MAX(0,floor((x0-x)*sw/w)-1), top=MAX(0,floor((y0-y)*sh/h)-1);
+    uint32_t cols=MIN(sw,ceil((x1-x)*sw/w)+1)-left;
+    uint32_t rows=MIN(sh,ceil((y1-y)*sh/h)+1)-top;
+    if (!cols || !rows) return;
+    double dx=w/sw, dy=h/sh;
+    uint32_t cw=MIN(cols,MIN(32767,ceil(2*scale*cols*dx)));
+    uint32_t ch=MIN(rows,MIN(32767,ceil(2*scale*rows*dy)));
+    cairo_surface_t *source=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,cw,ch);
+    if (cairo_surface_status(source)==CAIRO_STATUS_SUCCESS) {
+        unsigned char *data=cairo_image_surface_get_data(source);
+        int stride=cairo_image_surface_get_stride(source);
+        for (uint32_t j=0;j<ch;j++) {
+            uint32_t *dst=(uint32_t *)(data+(size_t)j*stride);
+            size_t row=top+((2*j+1)*(uint64_t)rows)/(2*ch);
+            const uint8_t *line=p+4*(row*sw+left);
+            for (uint32_t i=0;i<cw;i++) {
+                size_t col=cw==cols ? i : ((2*i+1)*(uint64_t)cols)/(2*cw);
+                const uint8_t *rgba=line+4*col;
+                uint32_t a=rgba[3];
+                dst[i]=(a<<24)|(((rgba[0]*a+127)/255)<<16)|(((rgba[1]*a+127)/255)<<8)|((rgba[2]*a+127)/255);
+            }
+        }
+        cairo_surface_mark_dirty(source);
+        cairo_save(pen);
+        cairo_translate(pen,x+left*dx,y+top*dy);
+        cairo_scale(pen,cols*dx/cw,rows*dy/ch);
+        cairo_rectangle(pen,0,0,cw,ch);
+        cairo_clip(pen);
+        cairo_set_source_surface(pen,source,0,0);
+        cairo_pattern_set_extend(cairo_get_source(pen),CAIRO_EXTEND_PAD);
+        cairo_pattern_set_filter(cairo_get_source(pen),dx*scale>=1 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
+        cairo_paint(pen);
+        cairo_restore(pen);
+    }
+    cairo_surface_destroy(source);
+}
+
+void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h) {
+    if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h);
+}
+
+uint64_t bst_save(uint8_t *out, size_t n) {
+    if (!window) return 0;
+    GtkWidget *dialog=gtk_file_chooser_dialog_new("Save landmarks",
+        GTK_WINDOW(window),GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel",GTK_RESPONSE_CANCEL,"_Save",GTK_RESPONSE_ACCEPT,NULL);
+    GtkFileChooser *picker=GTK_FILE_CHOOSER(dialog);
+    gtk_file_chooser_set_local_only(picker,TRUE);
+    gtk_file_chooser_set_current_name(picker,"landmarks.ply");
+    gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
+    uint64_t size=0;
+    if (gtk_dialog_run(GTK_DIALOG(dialog))==GTK_RESPONSE_ACCEPT) {
+        char *path=gtk_file_chooser_get_filename(picker);
+        if (path) {
+            size=strlen(path);
+            if (size<=n) memcpy(out,path,size);
+            g_free(path);
+        }
+    }
+    gtk_widget_destroy(dialog);
+    return size;
+}
