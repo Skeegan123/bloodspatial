@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use --unit to skip the generated room and video integration tests.
+# --focused FILE... checks Blood changes. --unit also builds and runs Python tests.
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -10,8 +10,10 @@ case "$version" in
     *) echo 'Expected Blood 0.0.22 as pinned in workspace.blood.' >&2; exit 1 ;;
 esac
 python3 --version
-python3 -c 'import numpy, PIL, scipy'
-if [ "${1:-}" != --unit ] && ! ffmpeg -hide_banner -encoders | grep -F ' libx264 ' >/dev/null; then
+if [ "${1:-}" != --focused ]; then
+    python3 -c 'import numpy, PIL, scipy'
+fi
+if [ "${1:-}" != --unit ] && [ "${1:-}" != --focused ] && ! ffmpeg -hide_banner -encoders | grep -F ' libx264 ' >/dev/null; then
     echo 'The generated video tests require FFmpeg with libx264.' >&2
     exit 1
 fi
@@ -33,12 +35,31 @@ blood --frozen pkg fetch
 
 # A new store needs one accepted head before frozen verdicts can run.
 blood --db "$work/store" check
+if [ "${1:-}" = --focused ]; then
+    shift
+    test "$#" -gt 0
+    status=0
+    blood --db "$work/store" --frozen test --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
+    cat "$work/tests"
+    if [ "$status" -ne 0 ]; then
+        # Blood 0.0.22 also uses status 2 for compiler refusals. Never mask one.
+        if [ "$status" -ne 2 ] || ! grep -Fxq 'refused : no matching tests' "$work/tests"; then
+            exit "$status"
+        fi
+        echo 'No matching tests. Running all Blood tests.'
+        blood --db "$work/store" --frozen test
+    fi
+    blood --db "$work/store" --frozen lint
+    cmp "$work/package.lock" package.lock
+    exit 0
+fi
 blood --db "$work/store" --frozen test
 blood --db "$work/store" --frozen lint
 export PYTHONDONTWRITEBYTECODE=1
 if [ "${1:-}" = --unit ]; then
     blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
     blood --db "$work/store" --frozen build bsplat.main -o "$work/bsplat"
+    BSFM_VULKAN_LIBRARY='' "$work/bsfm" --devices
     BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
     cmp "$work/package.lock" package.lock
     # NativeWalk skips when BSFM_BINARY is empty, even with a local bin/bsfm.
