@@ -8,10 +8,12 @@
 #extension GL_EXT_maximal_reconvergence : require
 
 struct Gaussian { vec4 centerLogit, scaleBase, spin, color; };
+// 64-byte std430 stride. Store exclusive tile bounds without narrowing.
 struct Ellipse {
     vec4 centerAB, colorC;
     float opacity, depth2;
-    uint bounds, first;
+    uint first;
+    uvec4 bounds;
 };
 struct Reference { uint key, id; };
 struct Gradient { vec4 xyA, bcOpacity, color; };
@@ -58,12 +60,15 @@ layout(std430, binding=14) buffer BandMoments { vec2 history[]; };
 layout(std430, binding=14) readonly buffer Bounds { float ranges[]; };
 #endif
 
+// Project, scatter, optimize and all density edits use 128 lanes per
+// group. The caller pads only the last row of the two-dimensional grid.
+uint rowId() { return gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128u; }
+
 uint columns() { return (s.w+7)/8; }
 uint tileCount() { return columns()*((s.h+7)/8); }
-uvec4 box(uint word) { return (uvec4(word) >> uvec4(0,8,16,24)) & 255u; }
 uint area(uvec4 b) { return (b.z-b.x)*(b.w-b.y); }
 uint slot(Ellipse e, uvec2 tile) {
-    uvec4 b=box(e.bounds);
+    uvec4 b=e.bounds;
     return e.first+(tile.y-b.y)*(b.z-b.x)+tile.x-b.x;
 }
 

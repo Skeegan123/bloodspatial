@@ -1,7 +1,7 @@
 namespace bsplat
 
 extern service Device {
-    fn probe(requested: u32, policy: u32) -> i32 = "bsplat_probe"
+    fn probe(requested: u32, policy: u32, mut buffer: [u32]) -> i32 = "bsplat_probe"
     fn load(w: u32, h: u32, mode: u32, limit: u32, capacity: u32, model: [f32]) -> i32 = "bsplat_load"
     fn harmonics(first: u32,upload: u32,mut rest: [f32],mut history: [f32]) -> i32 = "bsplat_sh"
     fn surfaces(rows: [f32]) -> i32 = "bsplat_surfaces"
@@ -28,7 +28,8 @@ priv struct Devices { cpu: bool = true, metal: bool, vulkan: bool, preferred: st
 
 // The platform adapter exposes at most one GPU backend.
 priv fn devices() -> Devices needs { Device } {
-    let found = Device.probe(0,0)
+    let bytes: [u32;1] = [0]
+    let found = Device.probe(0,0,mut bytes)
     Devices { metal:found == 1,vulkan:found == 2,preferred:backend_name(found) }
 }
 
@@ -43,13 +44,15 @@ priv fn device_policy(o: Options,bands: spatial.splat.Bands = spatial.splat.dc()
     policy | (if o.limit_stretch { 4u32 } else { 0u32 }) | (bands.degree().to_u32() << 3)
 }
 
-priv fn choose_backend(o: Options, bands: spatial.splat.Bands) -> str needs { Device } fails { spatial.storage.Invalid } {
-    if (bands.degree() > 0 && o.backend == "auto") || o.backend == "cpu" { return "cpu" }
+priv fn choose_backend(o: Options, bands: spatial.splat.Bands) -> (str,u64) needs { Device } fails { spatial.storage.Invalid } {
+    if (bands.degree() > 0 && o.backend == "auto") || o.backend == "cpu" { return ("cpu",0) }
     let requested = if o.backend == "metal" { 1u32 } else if o.backend == "vulkan" { 2u32 } else { 0u32 }
-    let found = Device.probe(requested,device_policy(o,bands))
+    let bytes: [u32;1] = [0]
+    let found = Device.probe(requested,device_policy(o,bands),mut bytes)
     let backend = backend_name(found)
     spatial.storage.require(o.backend == "auto" || backend == o.backend,"${o.backend} not available")?
-    move backend
+    spatial.storage.require(found == 0 || bytes[0] > 0,"Missing GPU buffer limit")?
+    (move backend,if found == 0 { 0u64 } else { bytes[0].to_u64() })
 }
 
 // Four float4 records per Gaussian. Store the initial log radius separately
@@ -70,17 +73,14 @@ priv fn upload_training(scene: [spatial.splat.Gaussian], data: Dataset, o: Optio
     for g in scene { pack_gaussian(mut model,g,g.log_scale.x) }
     let grow = adaptive(o,scene.len)
     let mode = if !o.detail { 1u32 } else if grow { 3u32 } else { 2u32 }
-    upload_model(model,data,mode,o.steps)?
+    upload_model(model,data,mode)?
 }
 
-priv fn upload_model(model: [f32], data: Dataset, mode: u32, steps: u64 = 0) needs { Device } fails { spatial.storage.Invalid } {
-    let limit = spatial.splat.reference_budget(data.width,data.height,data.capacity)
-    // Keep the requested reference budget. Reserve optimizer state only
-    // for slots that can actually exist before the last density window.
-    let cap = reachable(model.len/16,data.capacity,steps)
-    spatial.storage.require(cap <= data.capacity,"Invalid GPU training capacity")?
-    let ok = Device.load(data.width.to_u32(),data.height.to_u32(),mode,limit.to_u32(),cap.to_u32(),model)
-    spatial.storage.require(ok == 1,"Cannot allocate GPU scene")?
+priv fn upload_model(model: [f32], data: Dataset, mode: u32) needs { Device } fails { spatial.storage.Invalid } {
+    let cap = data.capacity
+    spatial.storage.require(model.len/16 <= cap && cap <= spatial.splat.MAX_SPLATS,"Invalid GPU training capacity")?
+    let ok = Device.load(data.width.to_u32(),data.height.to_u32(),mode,data.references.to_u32(),cap.to_u32(),model)
+    spatial.storage.require(ok == 1,"Cannot allocate GPU scene. Reduce --limit, --max-splats or --size.")?
 }
 
 priv fn unpack_vertices(mut model: Vec<f32>, body: [u8],bands: spatial.splat.Bands = spatial.splat.dc()) fails { spatial.storage.Invalid } {
@@ -109,6 +109,17 @@ priv fn upload_surfaces(patches: [spatial.splat.Surface]) needs { Device } fails
     spatial.storage.require(Device.surfaces(rows) == 1,"Cannot allocate GPU surface constraints")?
 }
 
+// IDs through 2^24 stay byte-compatible with existing GPU checkpoints.
+// Above that, the color lane stores the negative excess. Decode in f64
+// so adjacent integers remain distinct across the f32 precision boundary.
+priv fn surface_index(lane: f32, count: u64) -> u64 fails { spatial.storage.Invalid } {
+    let code = lane.to_f64()
+    let index = if code < 0.0 { 16777216.0-code } else { code }
+    spatial.storage.require(code <= 16777216.0 && index < count.to_f64() && code == code.floor(),
+                            "Invalid GPU surface index")?
+    index.to_u64()
+}
+
 priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surface]) needs { Device } fails { spatial.storage.Invalid } {
     let n = changes.parents.len()
     if n == 0 { return }
@@ -122,9 +133,8 @@ priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surf
         ids.push(changes.destinations[i])
         let base = spatial.splat.child_base(input[16*i+7].to_f64())
         if patches.len != 0 {
-            let key = input[16*i+15]
-            spatial.storage.require(key >= 0.0 && key < patches.len.to_f32(),"Invalid GPU surface index")?
-            let patch = patches[key.to_u64()]
+            let key = surface_index(input[16*i+15],patches.len)?
+            let patch = patches[key]
             spatial.splat.constrain(mut a,patch,base)
             spatial.splat.constrain(mut b,patch,base)
         }
@@ -181,7 +191,7 @@ priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: 
         let corrected = expanded_training(p,data.width*data.height)
         Device.step(camera,corrected,[],0,0,rate.to_f32(),ranges,mut rgb,mut stats)
     }
-    spatial.storage.require(ok != -2,"Tile budget exceeded. Reduce --limit or --size.")?
+    spatial.storage.require(ok != -2,"Tile budget exceeded (${data.references} references). Reduce --size or splats, or raise --memory-mib if memory-bound.")?
     spatial.storage.require(ok == 1,"GPU projection, raster or optimizer failed")?
     (stats[0].to_u64(),stats[1].to_u64())
 }

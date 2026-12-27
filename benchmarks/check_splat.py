@@ -145,8 +145,8 @@ def dense_tile(args, project, cpu):
                                 for p in sorted((dest/'final').glob('*.png'))]))
     assert images[0].max() > 150
     assert np.abs(images[0]-images[1]).max() <= 1
-    # A single visible image with 16 x 16 tiles now exceeds 2^21
-    # references. Retrying with a larger buffer must still respect the cap.
+    # A full 16 x 16 grid of broad footprints exceeds two million
+    # references. Enforce an explicit memory budget on buffer retries.
     rows = np.repeat(vertices[:1], 8500, axis=0)
     rows[:, 10:13] += 6.
     huge = args.output/'huge.ply'
@@ -154,7 +154,7 @@ def dense_tile(args, project, cpu):
     for backend in backends(args.gpu):
         dest = args.output/f'huge-{backend}'
         run(args.bsplat, 'render', project, dest, '--model', huge,
-            '--backend', backend, '--size', '128', reject='Tile budget exceeded')
+            '--backend', backend, '--size', '128', '--memory-mib', '360', reject='Tile budget exceeded')
         assert not (dest/'run.json').exists()
 
 
@@ -189,14 +189,27 @@ def adaptive_check(args, project, photos=None, spec=None):
              '--detail', '--limit', '1024', '--seed', '3571']
     render = [args.bsplat, 'render', project, '--size', size, '--model']
     bad = args.output/'rejected-growth'
-    run(args.bsplat, 'train', project, bad, '--limit', '1000001', reject='Invalid size, steps, limit')
-    run(*train, bad, '--max-splats', '0', reject='between 1 and 4000000')
+    for option in ('--limit', '--max-splats'):
+        for value in (0, 1 << 25, (1 << 64)-1):
+            run(args.bsplat, 'train', project, bad, option, str(value), reject=option)
+    for option in ('--memory-mib', '--cache-mib', '--scratch-mib', '--output-mib'):
+        run(*train, bad, option, str(1 << 44), reject='overflows')
     run(*train, bad, '--max-splats', '1023', reject='below initial count')
-    run(*train, bad, '--max-splats', '4000001', reject='between 1 and 4000000')
-    run(*train, bad, '--max-splats', '4000000', '--memory-mib', '2048', reject='--memory-mib')
-    run(*train, bad, '--max-splats', '1000000', '--memory-mib', '1024', reject='--memory-mib')
-    run(*train, bad, '--max-splats', '1000000', '--memory-mib', '3072', '--output-mib', '32',
-        reject='--output-mib')
+    run(*train, bad, '--cache-mib', '0', '--scratch-mib', '0', reject='--scratch-mib')
+    # Raising allowances alone must not cause a large allocation.
+    small = args.output/f'{name}-wide-budgets'
+    run(args.bsplat, 'train', project, small, '--backend', 'cpu', '--size', size, '--steps', '1',
+        '--limit', '10000000', '--max-splats', '10000000', '--memory-mib', '98304',
+        '--cache-mib', '65537', '--output-mib', '81920', '--scratch-mib', '131072')
+    preview = json.loads((small/'run.json').read_bytes())
+    assert preview['planned_splats'] == preview['active'] == preview['landmarks']
+    assert preview['working_buffer_bytes'] < 1024 << 20
+    # A long schedule can really reach 10M. Reject before creating files.
+    full = [args.bsplat, 'train', project, bad, '--steps', '60000', '--size', size, '--limit', '1024',
+            '--max-splats', '10000000', '--backend', 'cpu']
+    run(*full, '--memory-mib', '2048', reject='--memory-mib')
+    run(*full, '--memory-mib', '32768', '--output-mib', '512', reject='--output-mib')
+    assert not bad.exists()
     results = []
     for backend in backends(args.gpu):
         out = args.output/f'{name}-growth-{backend}'
@@ -231,12 +244,16 @@ def adaptive_check(args, project, photos=None, spec=None):
                 # Only three windows can grow the model. Exercise a device
                 # allocation below the requested cap, including staged reload.
                 roomy = args.output/f'{out.name}-roomy'
-                run(*train, roomy, '--backend', backend, '--max-splats', '4000')
+                run(*train, roomy, '--backend', backend, '--max-splats', '10000000',
+                    '--memory-mib', '512', '--output-mib', '2')
                 result = json.loads((roomy/'run.json').read_bytes())
-                assert result['max_splats'] == 4000 and result['active'] == 1187
+                assert result['max_splats'] == 10000000 and result['planned_splats'] == result['active'] == 1187
+                assert result['working_buffer_bytes'] <= 512 << 20 and result['output_budgeted_bytes'] <= 2 << 20
                 assert [r['active'] for r in result['density']] == [1076, 1130, 1187]
                 replay = args.output/f'{out.name}-roomy-replay'
-                run(*render, roomy/'model.ply', replay, '--backend', backend, '--max-splats', '4000')
+                run(*render, roomy/'model.ply', replay, '--backend', backend, '--max-splats', '10000000',
+                    '--memory-mib', '512', '--output-mib', '1')
+                assert json.loads((replay/'run.json').read_bytes())['planned_splats'] == 1187
                 for directory in ('final', 'masks'):
                     assert snapshot(replay/directory) == snapshot(roomy/directory)
         else:
@@ -263,10 +280,10 @@ def large_replay(args, project, cpu):
     for backend in backends(args.gpu):
         dest = args.output/f'large-reader-{backend}'
         run(args.bsplat, 'render', project, dest, '--size', '16', '--model', source,
-            '--backend', backend, '--limit', '1000000', '--max-splats', '4000000', '--memory-mib', '6144')
+            '--backend', backend, '--limit', '10000000', '--max-splats', '10000000', '--memory-mib', '2048')
         report = json.loads((dest/'run.json').read_bytes())
         assert report['active'] == report['initial_active'] == len(rows)
-        assert report['reference_limit'] == 16000000 and report['density'] == []
+        assert report['reference_limit'] == 4*len(rows) and report['density'] == []
         assert report['final']['model_sha256'] == digest(source)
     # 500 pixels produce 63 x 63 tiles. Make the total cross 2**32,
     # with a wrapped value that would look eligible for a buffer retry.
@@ -346,8 +363,8 @@ def fountain(args):
                 assert snapshot(dest/'final') == snapshot(out/stage)
         assert np.max(np.abs(np.subtract(scores[0], scores[-1]))) < .02
 
-    # Fill all 81 x 54 tiles at 648 x 432. Cross the larger ceiling only
-    # in the second case, exercising on-device growth and final refusal.
+    # Both fit the memory budget. Replay must grow beyond the old
+    # 4,194,304-reference cutoff, even when the model is small.
     cpu = args.output/'fountain-cpu'
     head = (cpu/'initial.ply').read_bytes().split(b'end_header\n', 1)[0]
     vertices = model(cpu, 'initial')
@@ -359,10 +376,165 @@ def fountain(args):
         write_model(source, head, rows)
         for backend in engines:
             dest = args.output/f'wide-{count}-{backend}'
-            over = count*81*54 > 4194304
-            run(args.bsplat, 'render', project, dest, '--size', '648',
-                '--backend', backend, '--model', source, reject='Tile budget exceeded' if over else None)
-            assert (dest/'run.json').exists() == (not over)
+            run(args.bsplat, 'render', project, dest, '--size', '648', '--max-splats', '400000',
+                '--backend', backend, '--model', source)
+            report = json.loads((dest/'run.json').read_bytes())
+            assert report['planned_splats'] == count
+            assert report['reference_limit'] == count * 81 * 54
+
+
+def capacity_project(args):
+    """Stream ten million distinct two-view tracks without a resident JSON tree."""
+    photos, project = args.output/'grid', args.output/'grid-project'
+    photos.mkdir()
+    lens = dict(model='mei', xi=0., fx=40., fy=40., cx=64., cy=64.,
+                max_angle_deg=80., d=[0.]*13)
+    base = dict(width=128, height=128, sensors=[lens], layout='separate')
+    frames = [dict(name=str(i), images=[f'{i}.png']) for i in range(2)]
+    views = []
+    for i, frame in enumerate(frames):
+        Image.new('RGB', (128, 128), 'black').save(photos/frame['images'][0])
+        views.append(dict(**frame, registered=True, r=np.eye(3).ravel().tolist(), t=[i/40, 0., 0.]))
+    (photos/'rig.json').write_text(json.dumps(dict(**base, frames=frames)))
+    header = dict(**base, schema=2, model='rig', views=views)
+    # Z=1, world to camera translation +1/40 on X in the held-out view.
+    # Use an isolated foreground marker in the very last optimizer slot.
+    row = ('{"xyz":[%s,%s,1],"rgb":[255,0,0],"obs":['
+           '{"i":0,"sensor":0,"x":%s,"y":%s,"u":%s,"v":%s,"error_deg":0},'
+           '{"i":1,"sensor":0,"x":%s,"y":%s,"u":%s,"v":%s,"error_deg":0}]}')
+    columns = [(str((i-1600)/2000), str(32+i/50), str(33+i/50)) for i in range(3200)]
+    with (photos/'run.json').open('x', encoding='ascii') as stream:
+        stream.write(json.dumps(header)[:-1]+',"points":[')
+        for j in range(3125):
+            y, v = str((j-1562)/2000), str((3200+j-1562)/50)
+            stream.write(''.join(row % (x, y, a, v, a, v, b, v, b, v)+','
+                                 for x, a, b in columns[:3199 if j == 3124 else 3200]))
+        stream.write(row % (-1.3875, .0125, 8.5, 64.5, 8.5, 64.5, 9.5, 64.5, 9.5, 64.5)+']}')
+    run(args.bsfm, 'spatial', 'init', project, photos/'rig.json', photos, '--run', photos)
+    return project
+
+
+def capacity_check(args, project):
+    """Check actual projection, optimizer tail, PLY publication and replay."""
+    count = 10_000_000
+    results = []
+    for backend in backends(args.gpu):
+        out = args.output/f'capacity-{backend}'
+        bad = args.output/'capacity-refused'
+        flags = ['--backend', backend, '--size', '128', '--offset', '1', '--max-splats', str(count)]
+        train = [args.bsplat, 'train', project, *flags, '--limit', str(count), '--steps', '1']
+        run(*train, bad, '--memory-mib', '8192', '--output-mib', '1536', reject='--memory-mib')
+        run(*train, bad, '--memory-mib', '12288', '--output-mib', '512', reject='--output-mib')
+        assert not bad.exists()
+        run(*train, out, '--memory-mib', '12288', '--output-mib', '1536')
+        report = json.loads((out/'run.json').read_bytes())
+        assert report['backend'] == backend and report['initial_active'] == report['active'] == count
+        step, = report['training']
+        assert step['active'] == count and step['references'] > 16_000_000 and step['updated'] > 4_000_000
+        assert step['references'] <= report['reference_limit']
+        rows = []
+        for name, stage in [('initial.ply', 'initial'), ('model.ply', 'final')]:
+            with (out/name).open('rb') as stream:
+                assert hashlib.file_digest(stream, 'sha256').hexdigest() == report[stage]['model_sha256']
+                stream.seek(0)
+                header = stream.read(1024).split(b'end_header\n', 1)[0]
+                assert f'element vertex {count}\n'.encode() in header
+                assert (out/name).stat().st_size == len(header)+len(b'end_header\n')+68*count
+                stream.seek(-68, 2)
+                rows.append(np.frombuffer(stream.read(), '<f4'))
+        np.testing.assert_allclose(rows[0][:3], [-1.3875, .0125, 1.])
+        assert rows[1][9] < rows[0][9]-.04 and rows[1][6] < rows[0][6]-.04
+        replay = args.output/f'capacity-replay-{backend}'
+        run(args.bsplat, 'render', project, replay, *flags, '--memory-mib', '12288',
+            '--output-mib', '1', '--model', out/'model.ply')
+        assert json.loads((replay/'run.json').read_bytes())['final'] == report['final']
+        for folder in ('masks', 'final'):
+            assert snapshot(out/folder) == snapshot(replay/folder)
+        results.append(report['final']['psnr_db'])
+        print(out.name, step['updated'], 'updates,', step['references'], 'references, last slot updated')
+    assert abs(results[0]-results[-1]) < .05
+
+
+def native_corner(args):
+    """The last partial tile needs both coordinates above 255 and a grid larger than 65535."""
+    photos, project = args.output/'corner', args.output/'corner-project'
+    photos.mkdir()
+    w, h = 2051, 2049
+    lens = dict(model='mei', xi=0., fx=1024., fy=1024., cx=1024.5, cy=1024.5,
+                max_angle_deg=80., d=[0.]*13)
+    base = dict(width=w, height=h, sensors=[lens], layout='separate')
+    frames = [dict(name=str(i), images=[f'{i}.png']) for i in range(2)]
+    views, obs = [], []
+    for i, frame in enumerate(frames):
+        Image.new('RGB', (w, h), 'black').save(photos/frame['images'][0])
+        # World to camera, in scene units. Slot 1 sees the point at the last pixel center.
+        views.append(dict(**frame, registered=True, r=np.eye(3).ravel().tolist(), t=[(i-1)/32, 0., 0.]))
+        x, y = w-.5+32*(i-1), h-.5
+        obs.append(dict(i=i, sensor=0, x=x, y=y, u=x, v=y, error_deg=0.))
+    point = dict(xyz=[1026/1024, 1., 1.], rgb=[255, 0, 0], obs=obs)
+    (photos/'rig.json').write_text(json.dumps(dict(**base, frames=frames)))
+    report = dict(**base, schema=2, model='rig', views=views, points=[point])
+    (photos/'run.json').write_text(json.dumps(report))
+    run(args.bsfm, 'spatial', 'init', project, photos/'rig.json', photos, '--run', photos)
+    bad = args.output/'bad-size'
+    for flags, error in [(['--size', str(w+1)], '--size'),
+                         (['--size', str(w), '--memory-mib', '512'], '--memory-mib'),
+                         (['--size', str(w), '--output-mib', '1'], '--output-mib')]:
+        run(args.bsplat, 'train', project, bad, '--offset', '1', *flags, reject=error)
+        assert not bad.exists()
+    for backend in backends(args.gpu):
+        out = args.output/f'corner-{backend}'
+        dest = args.output/f'corner-{backend}-replay'
+        flags = ['--backend', backend, '--size', str(w), '--offset', '1']
+        run(args.bsplat, 'train', project, out, *flags, '--steps', '1')
+        with Image.open(out/'initial'/'1-0.png') as image:
+            assert image.size == (w, h) and image.getpixel((w-1, h-1))[:3] == (57, 0, 0)
+        run(args.bsplat, 'render', project, dest, *flags, '--model', out/'model.ply')
+        assert snapshot(dest/'final') == snapshot(out/'final')
+        assert snapshot(dest/'masks') == snapshot(out/'masks')
+
+    # 245 full-frame footprints need 16,182,005 references. Resource
+    # limits must reject the tight run before publishing a score.
+    head, body = (args.output/'corner-cpu'/'initial.ply').read_bytes().split(b'end_header\n', 1)
+    # Two nearly parallel rows lose the 0.3 variance floor in float32.
+    # An accurate determinant alone still leaves a singular rounded
+    # inverse. Check both axes of the ellipse, away from the center.
+    oblique = np.frombuffer(body, '<f4').reshape(1, 17).copy()
+    oblique[0, :3] = (3/8, 3/8, 3/8)
+    oblique[0, 9:13] = (0, -12, -12, 0)
+    oblique[0, 13:] = (1, 0, 0, 0)
+    thin = args.output/'corner-oblique.ply'
+    write_model(thin, head, oblique)
+    for backend in backends(args.gpu):
+        dest = args.output/f'corner-oblique-{backend}'
+        run(args.bsplat, 'render', project, dest, '--backend', backend, '--size', str(w),
+            '--offset', '1', '--model', thin)
+        with Image.open(dest/'final'/'1-0.png') as image:
+            # Along the diagonal d² = (2048 * 3/8 / 1024)²,
+            # so the far corner should have red 127.5*exp(-0.5625/2).
+            assert 95 <= image.getpixel((0, 0))[0] <= 97
+            assert 41 <= image.getpixel((1, 0))[0] <= 43
+            red, green, blue = image.getpixel((2048, 2048))[:3]
+            assert 126 <= red <= 129 and green == blue == 0
+
+    rows = np.repeat(np.frombuffer(body, '<f4').reshape(1, 17), 245, axis=0)
+    rows[:, 9:13] = 5.
+    single = args.output/'one-wide.ply'
+    write_model(single, head, rows[:1])
+    for mib in (818, 819):
+        dest = args.output/f'corner-decoder-{mib}'
+        run(args.bsplat, 'render', project, dest, '--backend', 'cpu', '--size', str(w), '--offset', '1',
+            '--model', single, '--memory-mib', str(mib), env=dict(os.environ, BLOOD_THREADS='2'))
+        assert json.loads((dest/'run.json').read_bytes())['reference_limit'] == 66049
+    source = args.output/'corner-wide.ply'
+    write_model(source, head, rows)
+    for backend in backends(args.gpu):
+        for mib in (1300, 2048):
+            dest = args.output/f'corner-wide-{backend}-{mib}'
+            run(args.bsplat, 'render', project, dest, '--backend', backend, '--size', str(w), '--offset', '1',
+                '--model', source, '--max-splats', '245', '--memory-mib', str(mib),
+                reject='Tile budget exceeded' if mib == 1300 else None)
+            assert (dest/'run.json').exists() == (mib == 2048)
 
 
 def check_devices(args, train, cpu):
@@ -436,6 +608,12 @@ def replay(args):
     corrupt[-4] ^= 1
     (root / 'corrupt.ply').write_bytes(corrupt)
     run(*render, root / 'corrupt.ply', bad, reject='Corrupt')
+    # Header-only counts must never drive allocation or publish a replay.
+    head, body = (cpu/'model.ply').read_bytes().split(b'end_header\n', 1)
+    forged = root/'giant-count.ply'
+    forged.write_bytes(head.replace(b'element vertex ', b'element vertex 18446744073709551616')+
+                       b'end_header\n'+body)
+    run(*render, forged, bad, '--max-splats', '10000000', reject='Corrupt')
     interrupted(args, project)
     assert not bad.exists() and before == snapshot(project)
     run(args.bsfm, 'spatial', 'mask', project, '--frame', '1', '--lens', '0',
@@ -470,7 +648,13 @@ if __name__ == '__main__':
     gpu.add_argument('--vulkan', dest='gpu', action='store_const', const='vulkan')
     cli.add_argument('--adaptive', action='store_true', help='Check bounded splits, replay and larger PLYs')
     cli.add_argument('--fountain', action='store_true', help='Also run the local hash-pinned Fountain images')
+    cli.add_argument('--capacity', action='store_true', help='Also train and replay 10M generated rows (reserve 8 GiB disk)')
+    cli.add_argument('--native-corner', action='store_true', help='Also check a native 2051 by 2049 border tile')
     options = cli.parse_args()
     replay(options)
+    if options.capacity:
+        capacity_check(options, capacity_project(options))
+    if options.native_corner:
+        native_corner(options)
     if options.fountain:
         fountain(options)

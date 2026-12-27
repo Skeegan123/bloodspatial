@@ -1,24 +1,42 @@
 namespace spatial.splat
 
 /// CPU reference layout for projected ellipses and tile-local derivatives.
-/// Each record holds u,v, inverse covariance (xx,xy,yy), opacity and RGB.
+/// Each record holds u,v, an inverse covariance, opacity and RGB.
+/// A negative first coefficient signals the factored form below.
 pub const STRIDE: u64 = 9
 pub const TILE: u64 = 8
-pub const MAX_EDGE: u64 = 1024
-pub const MAX_SPLATS: u64 = 4000000
-pub const MAX_REFERENCES: u64 = 16000000
+// Shared training layout: 128 bytes per Adam state, 48 per gradient.
+// Keep the entire byte range addressable by a u32 on both adapters.
+pub const MAX_SPLATS: u64 = 4294967295/128
+pub const MAX_REFERENCES: u64 = 4294967295/48
 
-/// Bound storage before allocating lists, using the same ceiling on Metal.
-/// Higher-resolution images spread the same ellipse over more 8x8 tiles.
-pub fn reference_limit(width: u64, height: u64) -> u64 {
-    if width*height > 512*512 { 4194304 } else { 2097152 }
+/// Match the solved rig format. Even the largest 48-bit packed RGB
+/// payload and the 20-byte-per-pixel GPU staging buffer fit u32 offsets.
+pub fn valid_dimensions(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= 65535 && height <= 65535 && width*height <= 33554432
 }
 
-/// Preserve the small-scene guard. Large fits reserve headroom for
-/// the tile footprint of added primitives, up to 16 million references.
-pub fn reference_budget(width: u64, height: u64, capacity: u64) -> u64 {
-    let baseline = reference_limit(width,height)
-    if capacity <= 300000 { baseline } else { std.num.max(baseline,16*std.num.min(capacity,MAX_REFERENCES/16)) }
+/// Maximum addressable tile entries on the shared CPU and device layout.
+pub fn reference_limit(width: u64, height: u64) -> u64 {
+    if valid_dimensions(width,height) { MAX_REFERENCES } else { 0 }
+}
+
+/// Each Gaussian can touch a tile at most once. Increasing the allowance
+/// never reserves full model storage or allocates the entire reference list.
+pub fn reference_budget(width: u64, height: u64, capacity: u64, available: u64 = MAX_REFERENCES) -> u64 {
+    let limit = reference_limit(width,height)
+    if limit == 0 || capacity > MAX_SPLATS { return 0 }
+    let tiles = ((width+TILE-1)/TILE)*((height+TILE-1)/TILE)
+    std.num.min(tiles*capacity,std.num.min(available,limit))
+}
+
+/// Admit at least one full-screen footprint and four tile entries per
+/// reachable Gaussian, up to physical grid and shared indexing limits.
+pub fn reference_floor(width: u64, height: u64, capacity: u64, device: u64 = MAX_REFERENCES) -> u64 {
+    let full = reference_budget(width,height,capacity,device)
+    if full == 0 { return 0 }
+    let tiles = ((width+TILE-1)/TILE)*((height+TILE-1)/TILE)
+    std.num.min(full,std.num.max(tiles,4*capacity))
 }
 
 priv struct Visible {
@@ -33,6 +51,25 @@ pub struct Tiles {
     priv lens: spatial.geometry.V3, priv active: Bands
 }
 
+// An eccentric footprint can lose all falloff along its major axis if
+// the three entries of its inverse round independently to float32.
+// For those cases complete the square: -a*dx² + c*(dy-b*dx)².
+// Expand the Gram determinant so the 0.3 pixel variance survives.
+priv fn conic(x: spatial.geometry.V3,y: spatial.geometry.V3,xx: f64,xy: f64,yy: f64)
+    -> (f64,f64,f64) fails { Invalid } {
+    let det = xx*yy-xy*xy
+    let factor = det < 0.001*xx*yy
+    if factor {
+        // Beyond 2^126 the negative marker becomes a subnormal f32.
+        // A device that flushes it to zero would use the wrong formula.
+        if xx > 8.507059173023462e37 { fail Invalid { message:"Gaussian footprint exceeds f32 range" } }
+        let normal = x.cross(y)
+        det = normal.dot(normal)+0.3*(x.dot(x)+y.dot(y))+0.09
+    }
+    if !(det > 0.0 && det.is_finite()) { fail Invalid { message:"Singular Gaussian footprint" } }
+    if factor { (-1.0/xx,xy/xx,xx/det) } else { (yy/det,-xy/det,xx/det) }
+}
+
 // The screen-space ellipse is shared between optimization and inspection.
 priv fn footprint(g: Gaussian, du: spatial.geometry.V3, dv: spatial.geometry.V3)
     -> (f64,f64,f64,f64,f64) fails { Invalid } {
@@ -42,9 +79,8 @@ priv fn footprint(g: Gaussian, du: spatial.geometry.V3, dv: spatial.geometry.V3)
     let xx = x.dot(x)+0.3
     let xy = x.dot(y)
     let yy = y.dot(y)+0.3
-    let det = xx*yy-xy*xy
-    if !(det > 0.0 && det.is_finite()) { fail Invalid { message:"Singular Gaussian footprint" } }
-    (xx,yy,yy/det,-xy/det,xx/det)
+    let (a,b,c) = conic(x,y,xx,xy,yy)?
+    (xx,yy,a,b,c)
 }
 
 priv fn tile(x: f64, limit: u64) -> u64 {
@@ -59,16 +95,17 @@ pub fn project(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.c
 }
 
 pub fn project_bounded(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.camera.Sensor,
-                       width: u64, height: u64, capacity: u64) -> Tiles fails { Invalid } {
-    project_harmonics(scene,pose,sensor,width,height,capacity,Harmonics {},Bands {})?
+                       width: u64, height: u64, capacity: u64, references: u64 = MAX_REFERENCES) -> Tiles fails { Invalid } {
+    project_harmonics(scene,pose,sensor,width,height,capacity,Harmonics {},Bands {},references)?
 }
 
 /// Evaluate color from the individual lens center in world coordinates.
 /// Only the projected RGB changes. Tile ordering and visibility stay geometric.
 pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.camera.Sensor,
-                         width: u64, height: u64, capacity: u64, sh: Harmonics, active: Bands) -> Tiles fails { Invalid } {
+                         width: u64, height: u64, capacity: u64, sh: Harmonics, active: Bands,
+                         references: u64 = MAX_REFERENCES) -> Tiles fails { Invalid } {
     sh.validate(scene.len,active)?
-    if !sensor.valid() || width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE || scene.len > capacity || capacity > MAX_SPLATS {
+    if !sensor.valid() || !valid_dimensions(width,height) || scene.len > capacity || capacity > MAX_SPLATS {
         fail Invalid { message:"Invalid sensor, output dimensions or active Gaussian count" }
     }
     let ext = sensor.sensor_from_rig
@@ -84,7 +121,7 @@ pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor:
     let screen = Vec.with_capacity<f32>(scene.len*STRIDE)
     let order = Vec.with_capacity<u64>(scene.len)
     let visible = Vec.with_capacity<Visible>(scene.len)
-    let limit = reference_budget(width,height,capacity)
+    let limit = reference_budget(width,height,capacity,references)
     let total: u64 = 0
     for i in 0..scene.len {
         let g = scene[i]
@@ -100,7 +137,7 @@ pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor:
         let top = tile(v-3.0*yy.sqrt(),height)
         let bottom = tile(v+3.0*yy.sqrt(),height)+1
         total += (right-left)*(bottom-top)
-        if total > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
+        if total > limit { fail Invalid { message:"Tile budget exceeded ($limit references). Reduce --size or splats, or raise --memory-mib if memory-bound." } }
         for row in top..bottom {
             for col in left..right { cursor[row*nx+col+1] += 1 }
         }

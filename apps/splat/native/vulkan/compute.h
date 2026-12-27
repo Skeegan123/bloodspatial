@@ -55,7 +55,8 @@ class Compute {
     VkPipelineLayout pipelineLayout{};
     VkPipeline pipelines[KernelCount]{};
     Buffer buffers[BufferCount]{};
-    VkDeviceSize peakBytes{};
+    VkDeviceSize peakBytes{}, maxAllocation{};
+    uint32_t bufferRange{};
     VkQueryPool queries{};
     double elapsed[KernelCount]{};
     uint32_t samples[KernelCount]{};
@@ -75,8 +76,10 @@ class Compute {
         VK_CHECK(vkEnumeratePhysicalDevices(instance,&count,devices.data()));
         int best=0;
         for (auto candidate:devices) {
+            VkPhysicalDeviceMaintenance4Properties sizes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+            VkPhysicalDeviceMaintenance3Properties alloc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,&sizes};
             VkPhysicalDeviceSubgroupSizeControlProperties control{
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,&alloc};
             VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,&control};
             VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&sub};
             vkGetPhysicalDeviceProperties2(candidate,&p);
@@ -111,6 +114,9 @@ class Compute {
                 gpu=candidate;
                 family=i;
                 props=d;
+                maxAllocation=alloc.maxMemoryAllocationSize;
+                bufferRange=uint32_t(std::min<VkDeviceSize>(d.limits.maxStorageBufferRange,
+                                     std::min(sizes.maxBufferSize,maxAllocation)));
                 timestampBits=queues[i].timestampValidBits;
                 best=score;
                 break;
@@ -251,6 +257,8 @@ public:
         std::fprintf(stderr,"BloodSplat Vulkan: %s\n",props.deviceName);
     }
 
+    uint32_t maxBufferRange() const { return bufferRange; }
+
     // Grow scratch between submissions. No old contents survive reallocation.
     void ensure(Binding index, VkDeviceSize bytes) {
         if (bytes>buffers[index].bytes) reserve(index,bytes);
@@ -259,7 +267,7 @@ public:
     void reserve(Binding index, VkDeviceSize bytes) {
         Buffer &b=buffers[index];
         if (bytes==b.bytes) return;
-        if (!bytes || bytes>props.limits.maxStorageBufferRange)
+        if (!bytes || bytes>bufferRange)
             throw std::runtime_error("storage buffer exceeds GPU limit");
         release(b);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -268,6 +276,7 @@ public:
         VK_CHECK(vkCreateBuffer(device,&bi,nullptr,&b.handle));
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device,b.handle,&req);
+        if (req.size>maxAllocation) throw std::runtime_error("aligned allocation exceeds GPU limit");
         const auto wanted=index==Transfers ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT :
                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -326,13 +335,16 @@ public:
     void clear(Binding i) { vkCmdFillBuffer(cmd,buffers[i].handle,0,VK_WHOLE_SIZE,0); }
     void update(const void *frame, size_t bytes) { vkCmdUpdateBuffer(cmd,buffers[Frame].handle,0,bytes,frame); }
     void copy(Binding src, Binding dst, size_t bytes, size_t from=0, size_t to=0) {
-        if (from+bytes>buffers[src].bytes || to+bytes>buffers[dst].bytes || !bytes)
+        if (!bytes || from>buffers[src].bytes || bytes>buffers[src].bytes-from ||
+            to>buffers[dst].bytes || bytes>buffers[dst].bytes-to)
             throw std::runtime_error("invalid Vulkan copy bounds");
         VkBufferCopy region{from,to,bytes};
         vkCmdCopyBuffer(cmd,buffers[src].handle,buffers[dst].handle,1,&region);
     }
 
-    void dispatch(Kernel k, uint32_t groups) {
+    void dispatch(Kernel k, uint32_t groups, uint32_t rows=1) {
+        if (groups>props.limits.maxComputeWorkGroupCount[0] || rows>props.limits.maxComputeWorkGroupCount[1])
+            throw std::runtime_error("Vulkan dispatch exceeds device limits");
         barrier();
         VkDescriptorSet set=sets[k==Optimize || k==Edit ? 1 : 0];
         if (bound!=set) {
@@ -341,7 +353,7 @@ public:
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[k]);
         if (queries) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount);
-        vkCmdDispatch(cmd,groups,1,1);
+        vkCmdDispatch(cmd,groups,rows,1);
         if (queries) {
             vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,queries,2*dispatchCount+1);
             dispatches[dispatchCount++]=k;

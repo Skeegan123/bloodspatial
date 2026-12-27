@@ -43,8 +43,8 @@ struct Session {
     std::vector<uint32_t> ancestry;
 
     void reserveReferences(uint32_t count) {
-        gpu.reserve(References,8*count);
-        gpu.ensure(Gradients,training ? 48*count : 48);
+        gpu.reserve(References,8ull*count);
+        gpu.ensure(Gradients,training ? 48ull*count : 48);
         shape.capacity=count;
     }
 
@@ -62,7 +62,8 @@ struct Session {
         gpu.update(&shape,sizeof(shape));
         if (op==2) gpu.copy(Transfers,Gradients,4*n);
         if (op==3) gpu.copy(Transfers,Gradients,68*n);
-        gpu.dispatch(Edit,(uint32_t(n)+127)/128);
+        const auto grid=bsplat_grid(shape.count);
+        gpu.dispatch(Edit,grid.x,grid.y);
         if (op!=3) {
             gpu.barrier();
             if (op==1) gpu.copy(Gradients,Transfers,20*n);
@@ -94,29 +95,31 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
     return invoke([&](Session &a) {
         auto &s=a.shape;
         auto &gpu=a.gpu;
-        require(!s.n && !a.staged && w && h && w<=1024 && h<=1024 && model && n && n%16==0 &&
-                cap<=BSPLAT_MAX_SPLATS && n<=16*cap && refs && refs<=BSPLAT_MAX_REFERENCES && mode<=3 && finite(model,n),
+        require(!s.n && !a.staged && bsplat_valid_dimensions(w,h) && model && n && n%16==0 &&
+                cap<=BSPLAT_MAX_SPLATS && n<=16ull*cap && refs && refs<=BSPLAT_MAX_REFERENCES && mode<=3 &&
+                cap<=gpu.maxBufferRange()/(mode ? 128u : 64u) && 20ull*w*h+16<=gpu.maxBufferRange() &&
+                refs<=gpu.maxBufferRange()/(mode ? 48u : 8u) && finite(model,n),
                 "invalid model or training bounds");
         s.w=w;
         s.h=h;
         s.n=a.seeds=uint32_t(n/16);
-        a.limit=refs;
         s.robust=mode>1 ? mode-1 : 0;
         a.training=mode!=0;
+        a.limit=refs;
         a.cap=a.training ? cap : s.n;
         s.collect=a.cap>s.n;
         a.pixels=w*h;
         a.tiles=((w+7)/8)*((h+7)/8);
         // Grow only after a checked overflow, using the ordinary per-step
         // readback. Smaller scenes do not pay for worst-case magnification.
-        gpu.reserve(Model,64*a.cap);
-        gpu.reserve(Projections,48*a.cap);
+        gpu.reserve(Model,64ull*a.cap);
+        gpu.reserve(Projections,64ull*a.cap);
         gpu.reserve(Bins,8*(a.tiles+1));
-        a.reserveReferences(std::min(refs,std::max(65536u,2*s.n)));
-        gpu.reserve(History,a.training ? 128*a.cap : 128);
+        a.reserveReferences(std::min(a.limit,std::max(65536u,2*s.n)));
+        gpu.reserve(History,a.training ? 128ull*a.cap : 128);
         gpu.reserve(Coefficients,a.degree ? 4ull*a.channels()*a.cap : 4);
         gpu.reserve(BandMoments,a.training && a.degree ? 4ull*a.moments()*a.cap : 8);
-        gpu.reserve(Transfers,std::max(64*s.n,20*a.pixels+16));
+        gpu.reserve(Transfers,std::max(64ull*s.n,20ull*a.pixels+16));
         gpu.reserve(Targets,16*a.pixels);
         gpu.reserve(Render,12*a.pixels);
         gpu.reserve(Counts,16);
@@ -130,7 +133,7 @@ int load(uint32_t w, uint32_t h, uint32_t mode, uint32_t refs, uint32_t cap, con
         // host subsequently uploads surface constraints.
         if (a.training) {
             auto *rows=reinterpret_cast<float *>(gpu.host());
-            for (uint32_t i=0;i<s.n;i++) rows[16*i+15]=float(i);
+            for (uint32_t i=0;i<s.n;i++) rows[16*i+15]=bsplat_seed(i);
         }
         gpu.begin();
         gpu.copy(Transfers,Model,4*n);
@@ -207,7 +210,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         std::memcpy(s.camera,camera,sizeof(s.camera));
         size_t bytes=4*(bits ? np : nt);
         s.count=a.limit;
-        uint32_t groups=(s.n+127)/128;
+        const auto grid=bsplat_grid(s.n);
         for (;;) {
             // Each readback overwrites the previous input staging bytes.
             std::memcpy(gpu.host(),bits ? static_cast<const void *>(packed) : target,bytes);
@@ -218,12 +221,14 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             gpu.clear(Bins);
             gpu.copy(Transfers,Targets,bytes);
             if (countRanges) gpu.copy(Transfers,Bounds,4*countRanges,bytes);
-            gpu.dispatch(Project,groups);
+            gpu.dispatch(Project,grid.x,grid.y);
             gpu.dispatch(Scan,1);
-            gpu.dispatch(Scatter,groups);
-            gpu.dispatch(Order,a.tiles);
-            gpu.dispatch(s.surface==2 && rate>0 && rate<1 ? LateTiles : Tiles,a.tiles);
-            if (rate>0) gpu.dispatch(Optimize,groups);
+            gpu.dispatch(Scatter,grid.x,grid.y);
+            // A flat 2048-square image already needs 65536 tile groups,
+            // one more than the portable single-axis dispatch limit.
+            gpu.dispatch(Order,(s.w+7)/8,(s.h+7)/8);
+            gpu.dispatch(s.surface==2 && rate>0 && rate<1 ? LateTiles : Tiles,(s.w+7)/8,(s.h+7)/8);
+            if (rate>0) gpu.dispatch(Optimize,grid.x,grid.y);
             gpu.barrier();
             gpu.copy(Counts,Transfers,16);
             gpu.copy(Render,Transfers,4*nr,0,16);
@@ -290,7 +295,7 @@ int replace(const uint32_t *ids, size_t n, const float *rows, size_t nr, uint32_
             used[id]=1;
             if (s.geometry) {
                 uint32_t parent=ids[i&~size_t(1)];
-                require(rows[16*i+15]==float(a.ancestry[parent]),"lost surface lineage");
+                require(rows[16*i+15]==bsplat_seed(a.ancestry[parent]),"lost surface lineage");
                 a.ancestry[id]=a.ancestry[parent];
             }
         }
@@ -381,7 +386,7 @@ API int bsplat_vk_state_v1(uint32_t first, uint32_t active, uint32_t restore, fl
                     "invalid restoration sequence or nonfinite state");
             if (s.geometry) {
                 for (size_t j=0;j<n/16;j++) {
-                    double id=double(rows[16*j+15]);
+                    double id=bsplat_seed_id(rows[16*j+15]);
                     require(id>=0 && id<a.seeds && id==uint32_t(id),"lost constraint lineage");
                     a.ancestry[first+j]=uint32_t(id);
                 }
@@ -437,15 +442,16 @@ API int bsplat_vk_sh_v1(uint32_t first, uint32_t upload, float *rest, size_t n, 
     });
 }
 
-API const BSplatDevice *bsplat_vk_init_v1(uint32_t policy) {
+API const BSplatDevice *bsplat_vk_init_v2(uint32_t policy, uint32_t *buffer) {
     static const BSplatDevice api{load,surfaces,step,window,gather,replace,finish,modelBlock,[]{session.reset();}};
-    if (!bsplat_valid_policy(policy)) return nullptr;
+    if (!buffer || !bsplat_valid_policy(policy)) return nullptr;
     try {
         session=std::make_unique<Session>();
         session->shape.surface=policy & 3u;
         session->degree=(policy & BSPLAT_DEGREE)>>3;
         session->shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
         session->gpu.init(session->shape.surface==2,session->degree);
+        *buffer=session->gpu.maxBufferRange();
         return &api;
     } catch (const std::exception &e) {
         std::fprintf(stderr,"BloodSplat Vulkan: %s\n",e.what());

@@ -168,7 +168,9 @@ def reject(args, project, root, options):
             run(*render, '--model', source, '--backend', backend, reject='not available')
     run(*render, '--model', source, '--sh-degree', '0', reject='training only')
     run(*train, '--sh-degree', '4', reject='--sh-degree')
-    run(*train, '--sh-degree', '3', '--max-splats', '5000', '--output-mib', '1', reject='--output-mib')
+    # One seed can reach 4,326 rows in 121 growth windows. Four MiB
+    # fits the DC snapshots, report and previews. Degree three needs 4.09.
+    run(*train, '--sh-degree', '3', '--steps', '15000', '--max-splats', '5000', '--output-mib', '4', reject='--output-mib')
     run(*train, '--sh-degree', '3', '--max-splats', '1000000', '--steps', '50000',
         '--memory-mib', '2048', '--output-mib', '4096', reject='--memory-mib')
     head = source.read_bytes().split(b'end_header\n', 1)[0]

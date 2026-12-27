@@ -1,6 +1,37 @@
 namespace bsplat
 
+test "splat size is bounded by the lens before rounding the shorter edge" {
+    let o = cli.parse<Options>(["train","study","out","--size","3840"])?
+    validate(o)?
+    let (w,h) = dimensions(3840,3840,o.size)?
+    assert w == 3840 && h == 3840
+    let (x,y) = dimensions(1024,1536,1025)?
+    assert x == 683 && y == 1025
+    for size in [15u64,3841,std.u64.MAX] {
+        let rejected: Option<(u64,u64)> = try dimensions(3840,3840,size)
+        assert rejected.is_none()
+    }
+}
+
+test "splat Vulkan initial upload for training and resume must fit even for two tiles" {
+    let sh = spatial.splat.bands(3)?
+    let n = 5000000u64
+    let floor = spatial.splat.reference_floor(16,8,n)
+    assert floor == 2*n
+    let model = training_bytes(n,n,n,sh,true,false)
+    let minimum = memory(0,16,8,model,128)+64*floor
+    // 424 host bytes and 1,028 Vulkan bytes per seed including both references.
+    assert model+64*floor >= n*(424+1028)
+    assert minimum > 6750*1048576u64
+    assert training_bytes(n,n,n,spatial.splat.dc(),true,false) == 640*n
+}
+
 test "splat capacity includes every possible split and no unused windows" {
+    // A 700-to-701 refinement has no pending windows. A small PLY may
+    // also come from a solution with many more landmarks than vertices.
+    assert model_bytes(249999,250000,250000,true) == 160000000
+    assert model_bytes(249999,250000,250001,true) == 320001280
+    assert model_bytes(500000,500000,1,false) == 56000000
     assert reachable(101,1000000,665) == 101
     assert reachable(101,1000000,666) == 107
     assert reachable(101,1000000,800) == 113
@@ -9,6 +40,79 @@ test "splat capacity includes every possible split and no unused windows" {
     assert reachable(1,1000000,666) == 2
     assert reachable(1000000,1000000,100000) == 1000000
     assert reachable(94712,1000000,15000) == 1000000
+    assert reachable(150000,10000000,60000) == 10000000
+    assert reachable(1024,10000000,1000) == 1187
+    assert reachable(1024,10000000,20001,20000) == 1024
+    assert reachable(1024,10000000,1000,499) == 1187
+    assert reachable(1024,10000000,1000,500) == 1130
+    assert reachable(1024,10000000,1000,700) == 1024
+}
+
+test "splat preflight checks the selected device and independent 64 bit budgets" {
+    let o = cli.parse<Options>(["train","study","out","--limit","10000000","--max-splats","10000000",
+        "--steps","60000","--memory-mib","98304","--cache-mib","65537","--scratch-mib","131072","--output-mib","81920"])?
+    validate(o)?
+    assert budget_bytes(o.memory_mib)? == 103079215104
+    let last = std.u64.MAX/1048576
+    assert budget_bytes(last)? == std.u64.MAX-1048575
+    let wrapped: Option<u64> = try budget_bytes(last+1)
+    assert wrapped.is_none()
+    let range = 1280000000u64
+    assert device_references(true,10000000,128*128,range,false)? == range/48
+    assert device_references(true,10000000,128*128,range,true)? == range/36
+    assert device_references(false,10000000,128*128,range,false)? == range/8
+    let adam: Option<u64> = try device_references(true,10000000,1,range-1,false)
+    let narrow = device_references(true,800000,1024*1024,128*1048576,false)?
+    assert narrow == 2796202 && spatial.splat.reference_floor(1024,1024,800000,narrow) == narrow
+    let high = spatial.splat.bands(3)?
+    let moments: Option<u64> = try device_references(true,10000000,1,3839999999,false,high)
+    let replay: Option<u64> = try device_references(false,10000000,1,1799999999,true,high)
+    assert moments.is_none() && replay.is_none()
+    assert device_references(true,10000000,1,3840000000,true,high)? == 3840000000u64/36
+    assert device_references(false,10000000,1,1800000000,false,high)? == 1800000000u64/8
+    let image: Option<u64> = try device_references(false,1,33554432,536870912,false)
+    assert adam.is_none() && image.is_none()
+    assert scratch_bytes(8000000000,3000000000,1000) == 5000000000
+    assert scratch_bytes(8000000000,3000000999,1000) == 5000000000
+    assert scratch_bytes(32*1048576,16*1048576,16*1048576) == 16*1048576
+    assert scratch_bytes(8000000000,0,1000) == 8000000000
+    assert scratch_bytes(8000000000,std.u64.MAX,1000) == 0
+}
+
+test "splat GPU lineage remains exact across the f32 integer boundary" {
+    let n = spatial.splat.MAX_SPLATS
+    for i in [0u64,1,16777215,16777216,16777217,n-2,n-1] {
+        let lane = if i > 16777216 { -(i-16777216).to_f32() } else { i.to_f32() }
+        let b = device_block(1,false)
+        b.model[11] = 1.0
+        b.model[15] = lane
+        let raw = std.bytes.Bytes.new()
+        store_device(mut raw,b,0)
+        let copy = device_block(1,false)
+        read_device(mut copy,raw,0)
+        validate_device(copy,n,true)?
+        assert surface_index(copy.model[15],n)? == i
+    }
+    // -2^-31 would round away if added to 2^24 before validation.
+    let tiny = std.f32.from_bits(0xb0000000)
+    for lane in [-16777215.0f32,-0.5,tiny,0.5,16777218.0,std.f32.from_bits(0x7fc00000)] {
+        let rejected: Option<u64> = try surface_index(lane,n)
+        assert rejected.is_none()
+    }
+}
+
+test "splat PLY lengths above signed 32 bit round trip without allocating the body" {
+    let n = spatial.splat.MAX_SPLATS
+    for degree in [0u64,3u64] {
+        let bands = spatial.splat.bands(degree)?
+        let stride = spatial.splatfile.vertex_bytes(bands)
+        let size = spatial.splatfile.header("abc",n,"",false,0.0,bands).len()+64+stride*n
+        assert size > 2147483647 && spatial.splatfile.vertex_count(size,"abc",n,bands)? == n
+        for bad in [size-1,size+1,size+stride,std.u64.MAX] {
+            let rejected: Option<u64> = try spatial.splatfile.vertex_count(bad,"abc",n,bands)
+            assert rejected.is_none()
+        }
+    }
 }
 
 test "splat extra decode and preview batches share the same spare memory" {
@@ -21,6 +125,11 @@ test "splat extra decode and preview batches share the same spare memory" {
     assert e == 12 && f == 3 && used == 192*n
     let (g,h,same) = batches(1,n*16,n,32,1,1024*n)
     assert g == 1 && h == 1 && same == 0
+    let native = 3840u64*3840
+    let (i,j,tight) = batches(8,native,native,4,1,0)
+    assert i == 1 && j == 1 && tight == 0
+    let (_,k,second) = batches(8,native,native,4,1,96*native)
+    assert k == 2 && second == 96*native
 }
 
 test "splat preview validates every channel before quantizing even outside the scoring mask" {
@@ -370,7 +479,7 @@ test "splat cache admission and refill respect photo order across missing regist
             let entry = if o.compact_cache { 4u64*(128+128+1024+1)+2 } else { full }
             let cache_limit = 2*entry+4*(256+1+1)
             let data = Dataset { cameras,photos,width:64,height:64,train:[0,1,2,3,4,5,6,7],eval:[8,9],schedule:[],
-                estimate:0,export_bytes:0,batch:3,preview_batch:1,capacity:1,cache_limit,may_spill:true }
+                estimate:0,export_bytes:0,batch:3,preview_batch:1,capacity:1,references:1,cache_limit,scratch_limit:5*full,may_spill:true }
             let cache = open_cache("/study",true)?
             defer close_cache(move cache)
             if pooled {
@@ -565,4 +674,16 @@ test "splat nearest squares mask their centres and take the closest overlapping 
     prepare_nearest(mut idle,Target {},384,3,false)
     finish_ranges(mut idle)
     assert idle.nearest.is_empty() && idle.range_counts.measured == 4 && idle.range_counts.accepted == 0
+}
+
+test "splat spare decoder scratch cannot reduce the renderable tile range" {
+    let pixels = 2051u64*2049
+    let grid = 66049u64*64
+    let threshold = pixels*20
+    let (a,_,first) = batches(2,pixels,pixels,1,1,threshold-1,grid)
+    let (b,_,second) = batches(2,pixels,pixels,1,1,threshold,grid)
+    assert a == 1 && b == 2 && first == grid && second == threshold
+    let floor = spatial.splat.reference_floor(1024,1024,1)
+    let refs = device_references(true,1,1048576,128*1048576,false)?
+    assert refs >= floor && floor == 16384
 }
