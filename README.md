@@ -2,6 +2,15 @@
 
 Reconstruct a 3D scene from photos or an unstitched 360° video. Inspect camera paths, repair gaps and train Gaussian splats locally. The [Blood](https://github.com/anomalyco/blood) reconstruction CLI is about 7 MiB on Apple silicon.
 
+<a href="docs/media/studio.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/studio-still.jpg">
+    <img alt="BloodSpatial Studio shows a sparse point cloud, successive training checkpoints and a walk through a glass-walled interior." src="docs/media/studio.webp" width="768">
+  </picture>
+</a>
+
+[Watch the 12-second Studio demo](docs/media/studio.mp4) · Windows · 2 million Gaussians. The demo cuts between training checkpoints. Playback speed is independent of rendering time.
+
 | Reconstruction on an Apple M4 Pro | Wall time | Result |
 | --- | ---: | --- |
 | [5 photos from EPFL Fountain](#reproduce-the-five-photo-run) · CPU | **0.324 s** | 5/5 cameras · 13,425 points |
