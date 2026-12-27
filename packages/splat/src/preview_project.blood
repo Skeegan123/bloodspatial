@@ -1,16 +1,23 @@
 namespace spatial.splat
 
 priv struct Picture {
-    width: u64, screen: Vec<f32>, offsets: Vec<u32>, indices: Vec<u32>
+    width: u64, screen: Vec<f32>, corrections: Vec<RayCorrection>, offsets: Vec<u32>, indices: Vec<u32>
 }
 
 priv const BLOCK: u64 = 4096
 priv const DEPTH_RADIX_MIN: u64 = 1024
 
+// Fractional depth conditioned on pixel displacement, using the same
+// basis as the conic: (dx,dy) or (dx,dy-b*dx) for a factored inverse.
+@derive(Copy)
+priv struct RayCorrection {
+    x: f32, y: f32, variance: f32, weight: f32
+}
+
 // Screen-space data only. Preview never backpropagates a camera Jacobian.
 @derive(Copy)
 priv struct Sprite {
-    values: [f32;9], depth: u32
+    values: [f32;9], correction: RayCorrection, depth: u32
     left: u16, right: u16, top: u16, bottom: u16
 }
 
@@ -71,6 +78,47 @@ priv fn crosses_side(x: f64, y: f64, half_x: f64, half_y: f64, det: f64, b: f64,
     det*dx*dx+residual*residual <= (9.0+1e-12)*c
 }
 
+// The facing plane passes through the outer pixel center expanded by
+// the full three-sigma filter. Keep near tangencies on the raster path.
+priv fn misses_plane(axes: spatial.geometry.M3, side: spatial.geometry.V3, forward: spatial.geometry.V3,
+                     offset: f64, z: f64, slope: f64) -> bool {
+    let gap = offset.abs()-slope*z
+    if gap <= 0.0 { return false }
+    let normal = side.sub(forward.scale(if offset < 0.0 { -slope } else { slope }))
+    let extent = 3.0*axes.apply(normal).norm()
+    gap > extent+1e-12*(offset.abs()+slope*z+extent)
+}
+
+// x,y are the scaled projection derivatives in pixels, d the scaled
+// depth derivative divided by camera z. Regress d on x,y with the same
+// 0.3 px² filter as the conic. The residual norm avoids cancellation
+// when pixel displacement almost completely determines depth.
+priv fn ray_correction(x: spatial.geometry.V3, y: spatial.geometry.V3, d: spatial.geometry.V3,
+                       depth2: f64, a: f64, b: f64, c: f64) -> RayCorrection fails { Invalid } {
+    if depth2 <= 0.02*0.02 { return RayCorrection { x:0.0,y:0.0,variance:0.0,weight:0.0 } }
+    let bx = x.dot(d)
+    let (px,py,residual) = if a < 0.0 {
+        // Orthogonalize both y and d against x in the filtered Gram
+        // matrix. The two residuals share the x filter component. Keep
+        // the factored basis through f32 packing to avoid cancellation.
+        let first = -a*bx
+        let ry = y.sub(x.scale(b))
+        let rd = d.sub(x.scale(first))
+        let second = c*(ry.dot(rd)+0.3*b*first)
+        (first,second,rd.sub(ry.scale(second)))
+    } else {
+        let by = y.dot(d)
+        let u = a*bx+b*by
+        let v = b*bx+c*by
+        (u,v,d.sub(x.scale(u)).sub(y.scale(v)))
+    }
+    let ux = if a < 0.0 { px-b*py } else { px }
+    let h = residual.dot(residual)+0.3*(ux*ux+py*py)
+    if !h.to_f32().is_finite() { fail Invalid { message:"Nonfinite preview depth variance" } }
+    let t = std.num.clamp((depth2.sqrt()-0.02)*10.0,0.0,1.0)
+    RayCorrection { x:px.to_f32(),y:py.to_f32(),variance:h.to_f32(),weight:(t*t*(3.0-2.0*t)).to_f32() }
+}
+
 // Preview dimensions are at most 65535. The saturating conversion
 // already clamps negative coordinates and truncates subpixel offsets.
 priv fn preview_tile(x: f64, limit: u64) -> u64 {
@@ -116,10 +164,22 @@ priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
         let du = rt.apply(spatial.geometry.v(k*focal,0.0,-dx*k*focal))
         let dv = rt.apply(spatial.geometry.v(0.0,k*focal,-dy*k*focal))
         let g = scene[i]
-        let (xx,yy,a,b,c) = footprint(g,du,dv)?
+        let axes = lengths(g)
+        let xu = axes.apply(du)
+        let xv = axes.apply(dv)
+        let xx = xu.dot(xu)+0.3
+        let yy = xv.dot(xv)+0.3
+        let (a,b,c) = conic(xu,xv,xx,xu.dot(xv),yy)?
+        let depth = axes.apply(pose.r.z).scale(k)
+        let depth2 = depth.dot(depth)
         let mx = u
         let my = v
         if outside {
+            // Only fully corrected rows can be rejected on a physical
+            // plane. Validate the original conic before this early exit.
+            if depth2 >= 0.12*0.12 &&
+               (misses_plane(axes,pose.r.x,pose.r.z,p.x,p.z,(cx-0.5+3.0*0.3f64.sqrt())/focal) ||
+                misses_plane(axes,pose.r.y,pose.r.z,p.y,p.z,(cy-0.5+3.0*0.3f64.sqrt())/focal)) { continue }
             // Match the rasterizer's rounding at a three-sigma tangent.
             // Compute the determinant directly for factored conics.
             let x = u.to_f32().to_f64()-cx
@@ -154,8 +214,9 @@ priv fn sprites(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
         if references > limit { fail Invalid { message:"Tile budget exceeded. Reduce --limit or --size." } }
         let opacity = 1.0/(1.0+(-g.logit).exp())
         let rgb = if sh.bands.degree == 0 { g.rgb } else { shade(g,sh,i,sh.bands,lens)? }
+        let correction = ray_correction(xu,xv,depth,depth2,a,b,c)?
         out.push(Sprite { values:[u.to_f32(),v.to_f32(),a.to_f32(),b.to_f32(),c.to_f32(),
-            opacity.to_f32(),rgb.x.to_f32(),rgb.y.to_f32(),rgb.z.to_f32()],depth:distance.to_f32().to_bits(),
+            opacity.to_f32(),rgb.x.to_f32(),rgb.y.to_f32(),rgb.z.to_f32()],correction,depth:distance.to_f32().to_bits(),
             left:left.to_u16(),right:right.to_u16(),top:top.to_u16(),bottom:bottom.to_u16() })
     }
     Projection { values:move out,references }
@@ -301,6 +362,7 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
     let nx = (width+TILE-1)/TILE
     let ny = (height+TILE-1)/TILE
     let screen = Vec.with_capacity<f32>(STRIDE*count)
+    let corrections = Vec.with_capacity<RayCorrection>(count)
     let order = Vec.with_capacity<u64>(count)
     let spans = Vec.with_capacity<[u16;4]>(count)
     // Collect in input order so the original row breaks depth ties.
@@ -309,6 +371,7 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
             order.push((a.depth.to_u64() << 32) | spans.len())
             spans.push([a.left,a.right,a.top,a.bottom])
             screen.items.copy_from_slice(screen.len(),a.values,0,STRIDE)
+            corrections.push(a.correction)
         }
     }
     // Release the sort scratch before allocating the tile index.
@@ -320,5 +383,5 @@ priv fn picture(scene: [Gaussian], sh: Harmonics, pose: spatial.geometry.Pose,
         let runs = tile_runs(move order,move spans,nx,nx*ny,lanes)
         merge_tiles(runs,total)
     }
-    Picture { width,screen:move screen,offsets:move bins.offsets,indices:move bins.indices }
+    Picture { width,screen:move screen,corrections:move corrections,offsets:move bins.offsets,indices:move bins.indices }
 }
