@@ -42,13 +42,13 @@ pub fn composite(t: Tiles, target: [f32], train: bool, loss: Loss, mut evidence:
 /// finite footprints and small triangulation errors.
 priv fn occlusion(depth: f64, measured: f64, surface: bool = true) -> f64 {
     if measured <= 0.0 { return 0.0 }
-    if !surface { return 2.0*std.num.clamp((0.95-depth/measured)/0.15,0.0,1.0) }
+    let ratio = depth/measured
+    let free = 2.0*((0.95-ratio)/0.15).clamp(0.0,1.0)
+    if !surface { return free }
     // A measured surface can hide valid layers behind it. Charge a
     // small cost only to their visible mass. A miss pays the same
     // surcharge so removing the back layer cannot beat covering a ray.
-    let ratio = depth/measured
-    2.0*std.num.clamp((0.95-ratio)/0.15,0.0,1.0)+
-        0.12*std.num.clamp((ratio-1.10)/0.20,0.0,1.0)
+    free+0.12*((ratio-1.10)/0.20).clamp(0.0,1.0)
 }
 
 /// Clearance adds a per-layer free-space charge and discourages
@@ -168,6 +168,41 @@ priv fn conic_sample(a: f64, b: f64, c: f64, dx: f64, dy: f64) -> (f64,f64,f64) 
     }
 }
 
+@derive(Copy)
+priv struct ScanPrefix {
+    rgb: spatial.geometry.V3, trans: f64 = 1.0
+    depth: f64 = 0.0, inverse: f64 = 0.0, penalty: f64 = 0.0, spread: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct ScanTarget {
+    measured: f64 = 0.0, error: spatial.geometry.V3, energy: f64 = 0.0
+}
+
+// Use the affine branch of the inspection kernel for the exact same
+// three-sigma test as conic_sample. Subtract the center after forming
+// each pixel coordinate, even for a center far outside the tile.
+@inline(always)
+priv fn scan_mask(ellipse: [f32], x0: simd<f64,4>, x4: simd<f64,4>, dy: f64,
+                  active: u8, mut distance: [f64]) -> u8 {
+    let cx = std.simd.f64x4.splat(ellipse[0].to_f64())
+    let ry = std.simd.f64x4.splat(dy)
+    let a = ellipse[2].to_f64()
+    let b = std.simd.f64x4.splat(ellipse[3].to_f64())
+    let c = std.simd.f64x4.splat(ellipse[4].to_f64())
+    let affine = RayCorrection { x:0.0,y:0.0,variance:0.0,weight:0.0 }
+    let low = distances(x0-cx,ry,a,b,c,affine)
+    let high = distances(x4-cx,ry,a,b,c,affine)
+    let cutoff = std.simd.f64x4.splat(9.0)
+    let outside = (low > cutoff).bitmask() | ((high > cutoff).bitmask()<<4)
+    let mask = active & ~outside.to_u8()
+    if mask != 0 {
+        std.simd.f64x4.store_slice(low,mut distance,0)
+        std.simd.f64x4.store_slice(high,mut distance,4)
+    }
+    mask
+}
+
 // A tile row owns contiguous pixels and tile references. Only the serial
 // path has direct access to the statistics shared by different rows.
 priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
@@ -193,116 +228,150 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
     let terminal = Vec.filled(if train { std.num.min(TILE,t.height)*t.width } else { 0 },zero)
     for row in first..end {
         let start = row*TILE*t.width
-        let next = std.num.min(last,(row+1)*TILE)*t.width
+        let height = std.num.min(last,(row+1)*TILE)-row*TILE
+        let next = start+height*t.width
         let passes = if train { 2u64 } else { 1u64 }
         for pass in 0..passes {
             let extra = if pass == 1 && loss is .Structural {
-                structure(out.rgb[3*(start-base)..3*(next-base)],target[4*start..4*next],t.width,(next-start)/t.width)
+                structure(out.rgb[3*(start-base)..3*(next-base)],target[4*start..4*next],t.width,height)
             } else { Vec.new<f32>() }
-            for pixel in start..next {
-                if target[4*pixel+3] == 0.0 { continue }
-                let y = pixel/t.width
-                let x = pixel%t.width
-                let q = if pass == 0 { zero } else { terminal[pixel-start] }
-                if pass == 1 && q.first == q.end { continue }
-                let tile_id = row*nx+x/TILE
-                let error = zero.rgb
-                let energy = 0.0f64
-                if pass == 1 {
-                    error = q.rgb.sub(triple(target,4*pixel))
-                    if collect { energy = error.dot(error).min(0.27) }
-                    if !(loss is .Squared) {
-                        error = spatial.geometry.v(robust(error.x),robust(error.y),robust(error.z))
-                        if loss is .Structural { error = error.add(triple(extra,3*(pixel-start))) }
-                    }
-                }
-                let measured = if ranges.len != 0 { ranges[pixel].to_f64() } else { 0.0 }
-                let trans = 1.0f64
-                let penalty = 0.0f64
-                let depth_prefix = 0.0f64
-                let inverse_prefix = 0.0f64
-                let spread = 0.0f64
-                let prefix = spatial.geometry.v(0.0,0.0,0.0)
-                // The backward pass can skip the rejected prefix and suffix.
-                // Keep all interior references in their original depth order.
-                let lo = if pass == 0 { t.offsets[tile_id] } else { q.first }
-                let hi = if pass == 0 { t.offsets[tile_id+1] } else { q.end }
-                let first_hit = hi
-                let end_hit = hi
-                for j in lo.to_u64()..hi.to_u64() {
-                    if trans < MIN_TRANSMITTANCE { break }
-                    let k = STRIDE*t.indices[j].to_u64()
-                    let ellipse = t.screen[k..k+STRIDE]
-                    let dx = x.to_f64()+0.5-ellipse[0].to_f64()
-                    let dy = y.to_f64()+0.5-ellipse[1].to_f64()
-                    let a = ellipse[2].to_f64()
-                    let b = ellipse[3].to_f64()
-                    let c = ellipse[4].to_f64()
-                    let (u,v,distance) = conic_sample(a,b,c,dx,dy)
-                    if distance > 9.0 { continue }
-                    let opacity = ellipse[5].to_f64()
-                    let alpha = opacity*(-0.5*distance).exp()
-                    let weight = trans*alpha
-                    let color = spatial.geometry.v(ellipse[6].to_f64(),ellipse[7].to_f64(),ellipse[8].to_f64())
-                    prefix = prefix.add(color.scale(weight))
-                    if pass == 0 {
-                        first_hit = std.num.min(first_hit,j.to_u32())
-                        end_hit = j.to_u32()+1
-                        if measured <= 0.0 && strength == 0.0 {
-                            trans *= 1.0-alpha
-                            continue
-                        }
-                    }
-                    let depth = t.visible[t.indices[j].to_u64()].depth
-                    let raw = if measured > 0.0 { occlusion(depth,measured,surface) } else { 0.0 }
-                    let price = raw
-                    if strength > 0.0 {
-                        // For z_i <= z_j charge w_i w_j (1 - z_i/z_j).
-                        // Prefix moments give the sum in one pass. The
-                        // second pass needs its partial with respect to w_j.
-                        if pass == 0 { spread += weight*(1.0-trans-depth_prefix/depth).max(0.0) }
-                        depth_prefix += weight*depth
-                        inverse_prefix += weight/depth
-                        if pass == 1 {
-                            let partial = q.mass-depth_prefix/depth-depth*(q.inverse-inverse_prefix)
-                            price += strength*std.num.clamp(partial,0.0,1.0)
-                        }
-                    }
-                    penalty += weight*price
+            // Reuse one tile across scanlines unless recording density.
+            // A Gaussian occurs at most once per tile. For votes, visiting
+            // columns left to right and lanes low to high preserves the
+            // pixel order of each Gaussian, even across tile boundaries.
+            let ordered = pass == 1 && collect
+            for group in 0..nx*height {
+                let (col,line) = if ordered { (group%nx,group/nx) } else { (group/height,group%height) }
+                let y = row*TILE+line
+                let id = row*nx+col
+                let first_ref = t.offsets[id]
+                let end_ref = t.offsets[id+1]
+                if first_ref == end_ref { continue }
+                let left = col*TILE
+                let width = std.num.min(TILE,t.width-left)
+                let pixel = y*t.width+left
+                let targets = [ScanTarget { error:zero.rgb };8]
+                let ends = [zero;8]
+                let active = 0u8
+                let lo = if pass == 0 { first_ref } else { end_ref }
+                let hi = if pass == 0 { end_ref } else { first_ref }
+                for x in 0..width {
+                    let i = pixel+x
+                    if target[4*i+3] == 0.0 { continue }
                     if pass == 1 {
+                        let q = terminal[i-start]
+                        if q.first == q.end { continue }
+                        // Only the union of the lanes' depth spans matters.
+                        // The same cutoff and transmittance tests apply again.
+                        lo = std.num.min(lo,q.first)
+                        hi = std.num.max(hi,q.end)
+                        ends[x] = q
+                        let error = q.rgb.sub(triple(target,4*i))
+                        if collect { targets[x].energy = error.dot(error).min(0.27) }
+                        if !(loss is .Squared) {
+                            error = spatial.geometry.v(robust(error.x),robust(error.y),robust(error.z))
+                            if loss is .Structural { error = error.add(triple(extra,3*(i-start))) }
+                        }
+                        targets[x].error = error
+                    } else {
+                        ends[x].first = end_ref
+                        ends[x].end = end_ref
+                    }
+                    if ranges.len != 0 { targets[x].measured = ranges[i].to_f64() }
+                    active |= 1u8 << x.to_u8()
+                }
+                if active == 0 { continue }
+                let edge = std.simd.f64x4.splat(left.to_f64())
+                let x0 = edge+std.simd.f64x4.from_array([0.5,1.5,2.5,3.5])
+                let x4 = edge+std.simd.f64x4.from_array([4.5,5.5,6.5,7.5])
+                let rays = [ScanPrefix { rgb:zero.rgb };8]
+                let values: [f64;8] = [0.0;8]
+                for j in lo.to_u64()..hi.to_u64() {
+                    if active == 0 { break }
+                    let index = t.indices[j]
+                    let k = STRIDE*index.to_u64()
+                    let ellipse = t.screen[k..k+STRIDE]
+                    let dy = y.to_f64()+0.5-ellipse[1].to_f64()
+                    let mask = scan_mask(ellipse,x0,x4,dy,active,mut values)
+                    if mask == 0 { continue }
+                    let opacity = ellipse[5].to_f64()
+                    let color = triple(ellipse,6)
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros()
+                        mask &= mask-1
+                        let x = lane.to_u64()
+                        let distance = values[x]
+                        let trans = rays[x].trans
+                        let alpha = opacity*(-0.5*distance).exp()
+                        let weight = trans*alpha
+                        rays[x].rgb = rays[x].rgb.add(color.scale(weight))
+                        rays[x].trans = trans*(1.0-alpha)
+                        if rays[x].trans < MIN_TRANSMITTANCE { active &= ~(1u8 << lane) }
+                        let measured = targets[x].measured
+                        if pass == 0 {
+                            ends[x].first = std.num.min(ends[x].first,j.to_u32())
+                            ends[x].end = j.to_u32()+1
+                            if measured <= 0.0 && strength == 0.0 { continue }
+                        }
+                        let depth = t.visible[index.to_u64()].depth
+                        let raw = if measured > 0.0 { occlusion(depth,measured,surface) } else { 0.0 }
+                        let price = raw
+                        if strength > 0.0 {
+                            // For z_i <= z_j charge w_i w_j (1 - z_i/z_j).
+                            // Prefix moments give the sum in one pass. The
+                            // second pass needs its partial with respect to w_j.
+                            if pass == 0 { rays[x].spread += weight*(1.0-trans-rays[x].depth/depth).max(0.0) }
+                            rays[x].depth += weight*depth
+                            rays[x].inverse += weight/depth
+                            if pass == 1 {
+                                let q = ends[x]
+                                let partial = q.mass-rays[x].depth/depth-depth*(q.inverse-rays[x].inverse)
+                                price += strength*partial.clamp(0.0,1.0)
+                            }
+                        }
+                        rays[x].penalty += weight*price
+                        if pass == 0 { continue }
+
                         if collect {
-                            // Test only visible two-sigma cores in measured
-                            // free space. This vote never changes a gradient.
+                            // Only visible two-sigma cores in measured free space vote against density.
+                            let energy = targets[x].energy
                             let vote = if surface && raw > 0.6 && distance <= 4.0 && weight >= 0.005 {
                                 energy-0.5*(raw-0.6)
                             } else { energy }
-                            let sample = Vote { index:t.indices[j],residual:(weight*vote).to_f32(),peak:weight.to_f32() }
+                            let sample = Vote { index,residual:(weight*vote).to_f32(),peak:weight.to_f32() }
                             if stats.len == 0 { votes.push(sample) }
                             else { sample.record(mut stats) }
                         }
-                        let d = error.dot(color.scale(trans).sub(q.rgb.sub(prefix).scale(1.0/(1.0-alpha))))*alpha
+                        let q = ends[x]
+                        let error = targets[x].error
+                        let suffix = q.rgb.sub(rays[x].rgb).scale(1.0/(1.0-alpha))
+                        let d = error.dot(color.scale(trans).sub(suffix))*alpha
                         if ranges.len != 0 {
-                            d += alpha*(trans*price-(q.cost-penalty)/(1.0-alpha))
-                            // Stacked opaque foreground can hide the
-                            // measured surface and cancel the suffix term.
-                            // Penalize each visited violating alpha directly.
+                            d += alpha*(trans*price-(q.cost-rays[x].penalty)/(1.0-alpha))
+                            // Charge violating alpha even when an opaque stack cancels the suffix.
                             if clearance { d += alpha*LAYER_VIOLATION*(raw-0.6).max(0.0) }
                         }
+                        let dx = (left+x).to_f64()+0.5-ellipse[0].to_f64()
+                        let (u,v,_) = conic_sample(ellipse[2].to_f64(),ellipse[3].to_f64(),ellipse[4].to_f64(),dx,dy)
                         let g = [d*u,d*v,0.5*d*u*u,d*u*v,0.5*d*v*v,d*(1.0-opacity),
                                  weight*error.x,weight*error.y,weight*error.z]
                         let offset = (j-begin)*STRIDE
                         add_gradient(mut out.gradient[offset..offset+STRIDE],g)
                     }
-                    trans *= 1.0-alpha
                 }
                 if pass == 0 {
-                    for c in 0..3u64 { out.rgb[3*(pixel-base)+c] = prefix.at(c).to_f32() }
-                    if train {
-                        let empty = if !surface { 0.12 } else if measured > 0.0 { 0.36 } else { 0.24 }
-                        // Each pair occurs twice in the sum of w_i dL/dw_i.
-                        let missing = if clearance { empty+COVER_BONUS } else { empty }
-                        terminal[pixel-start] = Terminal { rgb:prefix,mass:1.0-trans,inverse:inverse_prefix,
-                            cost:penalty+missing*trans+2.0*strength*spread,first:first_hit,end:end_hit }
+                    for x in 0..width {
+                        let i = pixel+x
+                        let ray = rays[x]
+                        for c in 0..3u64 { out.rgb[3*(i-base)+c] = ray.rgb.at(c).to_f32() }
+                        if train {
+                            let empty = if !surface { 0.12 } else if targets[x].measured > 0.0 { 0.36 } else { 0.24 }
+                            // Each pair occurs twice in the sum of w_i dL/dw_i.
+                            let missing = if clearance { empty+COVER_BONUS } else { empty }
+                            terminal[i-start] = Terminal { rgb:ray.rgb,mass:1.0-ray.trans,inverse:ray.inverse,
+                                cost:ray.penalty+missing*ray.trans+2.0*strength*ray.spread,
+                                first:ends[x].first,end:ends[x].end }
+                        }
                     }
                 }
             }
