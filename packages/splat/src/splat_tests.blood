@@ -183,26 +183,33 @@ test "splat parallel rows preserve masked SH pixels, structural gradients and si
 test "splat every pixel in a tile can contribute a density vote" {
     let g = spot(2.0,0.5)
     g.log_scale = spatial.geometry.v(1.0,1.0,1.0)
-    let t = project([g],origin(),pinhole(),8,8)?
+    let t = project([g.clone()],origin(),pinhole(),8,8)?
     let target = Vec.filled(4*TILE*TILE,1.0f32)
     let empty = Vec.new<f32>()
     let band = paint_rows(t,target,true,.Squared,[],mut empty,true,.Nearest,0,1)
     assert band.votes.len() == TILE*TILE
-    let local = BATCH_PIXELS*(std.mem.size_of<Terminal>()+6*4)
-    let votes = VOTING_REFERENCES*(TILE*TILE*std.mem.size_of<Vote>()+STRIDE*4)
-    assert local+std.num.max(votes,PLAIN_REFERENCES*STRIDE*4) <= reference_limit(8,8)*16
+    assert band_bytes(TILE,1,1,true)-band_bytes(TILE,1,1,false) == band.votes.len()*std.mem.size_of<Vote>()
+    // Three references request 192 votes, which a growing vector rounds to 256.
+    let narrow = project([g.clone(),g.clone(),g],origin(),pinhole(),1,8)?
+    let line = paint_rows(narrow,target[0..32],true,.Squared,[],mut empty,true,.Nearest,0,1)
+    assert line.votes.cap() == 3*TILE*TILE
+    assert band_bytes(1,1,3,true) == std.mem.size_of<u64>()+std.mem.size_of<RasterBand>()+
+        4*(line.output.rgb.cap()+line.output.gradient.cap())+std.mem.size_of<Vote>()*line.votes.cap()+
+        TILE*(std.mem.size_of<Terminal>()+3*4)
 }
 
-test "splat parallel batches preserve the last serial row and fall back for an oversized row" {
+test "splat dense rows can use spare tile space without changing ordered votes" {
     let w = 512u64
     let h = 17u64
     let g = spot(2.0,0.5)
     g.log_scale = spatial.geometry.v(1.0,1.0,1.0)
-    let scene = [g.clone() for _ in 0..180u64]
+    let scene = [g.clone() for _ in 0..220u64]
     let t = project(scene,origin(),pinhole(),w,h)?
     // Two full tile rows fit the voting budget together. The last
     // image scanline needs a second batch with direct accumulation.
-    assert t.indices.len() > VOTING_REFERENCES && t.offsets[128].to_u64() <= VOTING_REFERENCES
+    let base = batch_budget(6,0)
+    assert row_end(t,0,64,3,true,base) == 2
+    assert row_end(t,2,64,3,true,base) == 3
     let target = Vec.filled(4*w*h,0.0f32)
     for y in 0..h { target[4*(y*w+w/2)+3] = 1.0 }
     let signed = Vec.filled(4*scene.len(),0.0f32)
@@ -216,8 +223,22 @@ test "splat parallel batches preserve the last serial row and fall back for an o
     assert pooled.rgb[3*((h-1)*w+w/2)] > 0.0 && signed[0] < 0.0
     let dense = [g.clone() for _ in 0..513u64]
     let wide = project(dense,origin(),pinhole(),w,h)?
-    assert !parallel_rows(wide,6,VOTING_REFERENCES)
-    assert parallel_rows(wide,6,PLAIN_REFERENCES)
+    let needed = band_bytes(w,2,wide.offsets[128].to_u64(),true)
+    assert needed > base
+    let one = band_bytes(w,1,wide.offsets[64].to_u64(),false)
+    assert !parallel_rows(wide,6,one-1) && parallel_rows(wide,6,one)
+    assert !parallel_rows(wide,1,base)
+    let spare = needed-base
+    assert batch_budget(6,spare) == needed
+    assert row_end(wide,0,64,3,true,batch_budget(6,spare-1)) == 1
+    assert row_end(wide,0,64,3,true,batch_budget(6,spare)) == 2
+    let direct = Vec.filled(4*dense.len(),0.0f32)
+    let grown = direct.clone()
+    let a = composite_visibility(wide,target,true,.Squared,ranges,mut direct,.Surface)?
+    let b = provide { std.tasks.PoolTasks } {
+        composite_parallel(wide,target,true,.Squared,ranges,mut grown,.Surface,spare)?
+    }
+    assert a.rgb == b.rgb && a.gradient == b.gradient && direct == grown
 }
 
 test "splat projection rejects a factored ellipse whose sign marker would vanish" {
