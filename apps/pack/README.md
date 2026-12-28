@@ -18,7 +18,7 @@ This writes `runs/walk/result/studio.html` and prints its path. Open the page in
 sh tools/build_pack.sh
 ~~~
 
-Run this from the repository root with Blood 0.0.22. It builds the [viewer](../viewer) as WebAssembly, writes its bytes to `apps/pack/native/viewer.inc` and builds `bin/bpack`. The viewer needs a Clang with the `wasm32` target and a `wasm-ld` linker. The script finds the linker on PATH or in a Rust toolchain.
+Run this from the repository root with Blood 0.0.26. It builds the [viewer](../viewer) as WebAssembly, writes its bytes to `apps/pack/native/viewer.inc` and builds `bin/bpack`. The viewer needs a Clang with the `wasm32` target and a `wasm-ld` linker. The script finds the linker on PATH or in a Rust toolchain.
 
 If `clang --print-targets` omits `wasm32`, select a second compiler for the viewer only. On macOS with Homebrew, run the following from the repository root.
 

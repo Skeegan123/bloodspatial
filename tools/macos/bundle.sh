@@ -25,7 +25,7 @@ printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
 printf '%s\n' "$build" | grep -Eq '^[1-9][0-9]*$'
 compiler=${BLOOD_DISTRIBUTION:-$(dirname "$(command -v blood)")}
 case "$(blood --version)" in
-    "blood 0.0.22"|"blood 0.0.22 "*) ;;
+    "blood 0.0.26"|"blood 0.0.26 "*) ;;
     *) echo "Expected the pinned Blood toolchain" >&2; exit 1 ;;
 esac
 for name in studio bsfm bsplat; do

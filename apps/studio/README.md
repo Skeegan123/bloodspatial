@@ -29,7 +29,7 @@ publishes anything or replaces an installed app.
 
 ## Native desktop app
 
-Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.22 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
+Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.26 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
 
 ~~~sh
 blood pkg fetch
@@ -47,7 +47,7 @@ blood build --release --opt 3 --lto full studio.main -o bin/studio
 On Linux, let the compiler wrapper find GTK with pkg-config. It forwards other C sources to the existing compiler.
 
 ~~~sh
-STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-cc.sh" \
+STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-clang" \
   blood build --release --opt 3 --lto full studio.main -o bin/studio
 ~~~
 

@@ -7,7 +7,7 @@ Python or an external trainer.
 
 ## Train, inspect and replay
 
-Build with [Blood 0.0.22](../README.md#build). Choose a solved project with
+Build with [Blood 0.0.26](../README.md#build). Choose a solved project with
 available prepared photographs. A [localized project](project-storage.md)
 also works after the originals move. Pick a fresh output directory with an
 existing parent outside the project and the image directory.
