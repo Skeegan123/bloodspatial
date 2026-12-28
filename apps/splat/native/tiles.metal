@@ -44,6 +44,11 @@ struct Samples {
     float mass[2], inverseDepth[2];
 };
 
+inline float uncoveredCost(bool measured) {
+    float empty=BSPLAT_SURFACE ? (measured ? 0.36f : 0.24f) : 0.12f;
+    return BSPLAT_SURFACE==2 ? empty+0.12f : empty;
+}
+
 // Specialize the color and derivative traversals of the same layer
 // equation. The forward loop never needs a gradient or a scatter slot.
 template<bool differentiate, bool haveRanges, bool collect>
@@ -122,8 +127,14 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                         residual+=weight*vote;
                         peak=max(peak,weight);
                     }
-                    float v=a*dot(p.error[i],trans[i]*color-(p.result[i]-prefix[i])/(1.0f-a));
-                    if (s.geometry) v+=a*(trans[i]*price-(p.cost[i]-penalty[i])/(1.0f-a));
+                    // A fully opaque sample leaves only the uncovered-ray cost.
+                    float3 suffix=a==1.0f ? float3(0) : (p.result[i]-prefix[i])/(1.0f-a);
+                    float v=a*dot(p.error[i],trans[i]*color-suffix);
+                    if (s.geometry) {
+                        float cost=a==1.0f ? trans[i]*uncoveredCost(haveRanges && p.measured[i]>0)
+                                           : (p.cost[i]-penalty[i])/(1.0f-a);
+                        v+=a*(trans[i]*price-cost);
+                    }
                     if (BSPLAT_SURFACE==2) v+=a*0.35f*violation;
                     centerGrad+=v*q;
                     covGrad+=v*float3(0.5f*q.x*q.x,q.x*q.y,0.5f*q.y*q.y);
@@ -154,10 +165,9 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
         }
     }
     if (!differentiate) for (uint i=0;i<2;i++) {
-        float terminal=BSPLAT_SURFACE ? (haveRanges && p.measured[i]>0 ? 0.36f : 0.24f) : 0.12f;
+        float terminal=uncoveredCost(haveRanges && p.measured[i]>0);
         p.mass[i]=1.0f-trans[i];
         p.inverseDepth[i]=inversePrefix[i];
-        if (BSPLAT_SURFACE==2) terminal+=0.12f;
         p.cost[i]=penalty[i]+terminal*trans[i]+2.0f*strength*spread[i];
         p.result[i]=prefix[i];
     }
