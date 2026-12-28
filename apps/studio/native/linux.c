@@ -37,6 +37,40 @@ static Tap pressed_at[6];
 static gint64 last_drain;
 static gboolean drained;
 
+uint32_t bst_system_icons(void) { return 0; }
+
+void bst_title(const uint8_t *text, size_t n) {
+    if (!window) return;
+    gchar *label = n ? g_strdup_printf("%.*s — BloodSpatial Studio", (int)n, (const char *)text) : NULL;
+    gtk_window_set_title(GTK_WINDOW(window), label ? label : "BloodSpatial Studio");
+    g_free(label);
+}
+
+uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
+    if (!window) return 0;
+    held = pressed = 0;
+    GtkWidget *d = gtk_dialog_new_with_buttons("Project name", GTK_WINDOW(window), GTK_DIALOG_MODAL,
+                                             "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_OK, NULL);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry), 38);
+    gchar *initial = g_strndup((const gchar *)name, len);
+    gtk_entry_set_text(GTK_ENTRY(entry), initial);
+    g_free(initial);
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))), entry);
+    gtk_widget_show_all(d);
+    uint64_t count = 0;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+        const gchar *s = gtk_entry_get_text(GTK_ENTRY(entry));
+        count = strlen(s);
+        if (!count) count = UINT64_MAX;
+        if (count <= n) memcpy(out,s,count);
+    }
+    gtk_widget_destroy(d);
+    return count;
+}
+
 // Retain hardware codes until release so repeat events cannot restart a walk.
 void bst_discard_movement(void) {
     held=pressed=0;

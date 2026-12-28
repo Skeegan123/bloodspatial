@@ -10,6 +10,8 @@ static CGColorSpaceRef space;
 static size_t width, height;
 static double scale;
 static bool closed;
+static NSInteger projectCommand;
+static NSString *droppedPath;
 static NSGraphicsContext *saved;
 static uint32_t held, pressed;
 static CGKeyCode movementCodes[6];
@@ -17,11 +19,56 @@ static NSTimeInterval pressedAt[6];
 static const NSEventModifierFlags shortcuts = NSEventModifierFlagCommand |
     NSEventModifierFlagControl | NSEventModifierFlagOption;
 
-@interface StudioDelegate : NSObject <NSWindowDelegate>
+static NSInteger drop_command(NSString *path) {
+    if ([path.pathExtension.lowercaseString isEqualToString:@"insv"]) return 5;
+    BOOL dir = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&dir] && dir ? 6 : 0;
+}
+
+static BOOL accept_path(NSString *path) {
+    NSInteger command = drop_command(path);
+    if (!command) return NO;
+    droppedPath = [path copy];
+    projectCommand = command;
+    return YES;
+}
+
+@interface StudioContent : NSView
+@end
+@implementation StudioContent
+- (NSURL *)fileFrom:(id<NSDraggingInfo>)sender {
+    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    return urls.count == 1 ? urls.firstObject : nil;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSURL *url = [self fileFrom:sender];
+    return url && drop_command(url.path) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSURL *url = [self fileFrom:sender];
+    return url && accept_path(url.path);
+}
+@end
+
+@interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 @implementation StudioDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; closed = true; return NO; }
 - (void)windowDidResignKey:(NSNotification *)note { held = pressed = 0; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    // The Blood loop confirms unsaved edits and reaps an owned solver.
+    held = pressed = 0; closed = true;
+    return NSTerminateCancel;
+}
+- (void)project:(NSMenuItem *)sender { projectCommand = sender.tag; held = pressed = 0; }
+- (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)files {
+    BOOL ok = files.count == 1 && accept_path(files.firstObject);
+    [application replyToOpenOrPrint:ok ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
+}
+- (void)releaseNotes:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/Skeegan123/bloodspatial/releases"]];
+}
 @end
 static StudioDelegate *delegate;
 
@@ -29,11 +76,92 @@ static NSString *utf8(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+// Loading an SF Symbol registers the process with WindowServer. An
+// offscreen capture must also work in a session without that service.
+uint32_t bst_system_icons(void) { return window != nil; }
+
+void bst_title(const uint8_t *text, size_t n) {
+    @autoreleasepool {
+        if (!window) return;
+        window.title = n ? [utf8(text,n) stringByAppendingString:@" — BloodSpatial Studio"] : @"BloodSpatial Studio";
+    }
+}
+
+uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
+    @autoreleasepool {
+        if (!window) return 0;
+        held = pressed = 0;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Project name";
+        alert.informativeText = @"Choose a name for this project in Studio.";
+        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,310,25)];
+        field.stringValue = utf8(name,len);
+        field.placeholderString = @"Project name";
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"Save"];
+        [alert addButtonWithTitle:@"Cancel"];
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] != NSAlertFirstButtonReturn) return 0;
+        NSData *data = [field.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data.length) return UINT64_MAX;
+        if (data.length <= n) memcpy(out,data.bytes,data.length);
+        return data.length;
+    }
+}
+
+static NSMenu *group(NSString *title) {
+    NSMenuItem *item = [NSApp.mainMenu addItemWithTitle:title action:nil keyEquivalent:@""];
+    item.submenu = [[NSMenu alloc] initWithTitle:title];
+    return item.submenu;
+}
+
+static void install_menus(void) {
+    NSApp.mainMenu = [NSMenu new];
+    NSMenu *app = group(@"BloodSpatial Studio");
+    [app addItemWithTitle:@"About BloodSpatial Studio" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [app addItemWithTitle:@"Releases on GitHub…" action:@selector(releaseNotes:) keyEquivalent:@""].target = delegate;
+    [app addItem:NSMenuItem.separatorItem];
+    [app addItemWithTitle:@"Hide BloodSpatial Studio" action:@selector(hide:) keyEquivalent:@"h"];
+    [app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask =
+        NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+    [app addItemWithTitle:@"Quit BloodSpatial Studio" action:@selector(terminate:) keyEquivalent:@"q"];
+
+    NSMenu *file = group(@"File");
+    NSArray *titles = @[@"Projects", @"New Project…", @"Open Project…", @"Rename Project…"];
+    NSArray *keys = @[@"O", @"n", @"o", @"R"];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        NSMenuItem *item = [file addItemWithTitle:titles[i] action:@selector(project:) keyEquivalent:keys[i]];
+        item.target = delegate;
+        item.tag = i + 1;
+    }
+    [file addItem:NSMenuItem.separatorItem];
+    [file addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    NSMenu *edit = group(@"Edit");
+    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenu *view = group(@"View");
+    [view addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask =
+        NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    NSMenu *windows = group(@"Window");
+    [windows addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [windows addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    NSApp.windowsMenu = windows;
+}
+
 static void start_app(BOOL probe) {
     static BOOL launched;
     if (launched) return;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:probe ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    delegate = [StudioDelegate new];
+    NSApp.delegate = delegate;
+    install_menus();
     [NSApp finishLaunching];
     launched = YES;
 }
@@ -41,6 +169,7 @@ static void start_app(BOOL probe) {
 int32_t bst_open(double w, double h, uint32_t mode) {
     @autoreleasepool {
         closed = false;
+        projectCommand = 0;
         space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!mode) return 1;
         BOOL probe = mode == 2;
@@ -52,13 +181,16 @@ int32_t bst_open(double w, double h, uint32_t mode) {
         window = [[NSWindow alloc] initWithContentRect:rect styleMask:flags backing:NSBackingStoreBuffered defer:NO];
         if (!window) return 0;
         window.releasedWhenClosed = NO;
+        window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        window.tabbingMode = NSWindowTabbingModeDisallowed;
         window.title = @"BloodSpatial Studio";
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         window.contentMinSize = NSMakeSize(800,540);
         window.acceptsMouseMovedEvents = YES;
+        window.contentView = [[StudioContent alloc] initWithFrame:window.contentView.bounds];
+        [window.contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         window.contentView.wantsLayer = YES;
         window.contentView.layer.contentsGravity = kCAGravityResize;
-        delegate = [StudioDelegate new];
         window.delegate = delegate;
         [window center];
         if (probe) [window orderFront:nil];
@@ -76,12 +208,13 @@ static struct { double px; uint32_t face; NSFont *font; } fonts[64];
 static size_t font_count;
 
 static NSFont *studio_font(double px, uint32_t style) {
-    uint32_t face = style & 35u;
+    uint32_t face = style & 99u;
     for (size_t i=0;i<font_count;i++)
         if (fonts[i].px==px && fonts[i].face==face) return fonts[i].font;
     NSFontWeight weight = (face&2) ? NSFontWeightSemibold : (face&1) ? NSFontWeightMedium : NSFontWeightRegular;
     NSFont *font = (face&32) ? [NSFont monospacedSystemFontOfSize:px weight:weight] :
         [NSFont monospacedDigitSystemFontOfSize:px weight:weight];
+    if (face&64) font = [NSFont fontWithName:@"AvenirNextCondensed-Heavy" size:px] ?: font;
     if (font && font_count < sizeof(fonts)/sizeof(fonts[0])) {
         fonts[font_count].px = px;
         fonts[font_count].face = face;
@@ -94,7 +227,8 @@ void bst_close(void) {
     @autoreleasepool {
         held = pressed = 0;
         while (font_count) fonts[--font_count].font = nil;
-        [window close]; window = nil; delegate = nil;
+        window.delegate = nil;
+        [window close]; window = nil;
         if (bitmap) CGContextRelease(bitmap);
         if (space) CGColorSpaceRelease(space);
         space = NULL; bitmap = NULL;
@@ -192,20 +326,28 @@ void bst_dimensions(double *out, size_t n) {
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     @autoreleasepool {
         if (!window || n < 12) return 9;
-        if (closed) { closed=false; return 9; }
         NSDate *until = [NSDate dateWithTimeIntervalSinceNow:wait/1000.0];
         for (;;) {
             bst_dimensions(out,n);
+            if (closed) { closed=false; projectCommand=0; return 9; }
+            if (projectCommand) { out[7] = projectCommand; projectCommand=0; return 10; }
             NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
                                                inMode:NSDefaultRunLoopMode dequeue:YES];
-            if (!e) return closed ? 9 : 0;
+            if (!e) {
+                if (closed || projectCommand) continue;
+                return 0;
+            }
             if (e.window == window) {
+                if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand) &&
+                    [NSApp.mainMenu performKeyEquivalent:e]) {
+                    until = NSDate.distantPast;
+                    continue;
+                }
                 uint32_t kind = translate(e,out,NSMakeSize(out[9],out[10]));
                 if (kind) return kind;
             }
             [NSApp sendEvent:e];
             [NSApp updateWindows];
-            if (closed) { closed=false; return 9; }
             until = NSDate.distantPast;
         }
     }
@@ -357,6 +499,12 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
 
 uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
     @autoreleasepool {
+        if (purpose == 3) {
+            NSData *bytes = [droppedPath dataUsingEncoding:NSUTF8StringEncoding];
+            droppedPath = nil;
+            if (bytes.length && bytes.length <= n) memcpy(out,bytes.bytes,bytes.length);
+            return bytes.length;
+        }
         if (!out || !n || !window || purpose > 2) return UINT64_MAX;
         bst_discard_movement();
         NSOpenPanel *panel = NSOpenPanel.openPanel;

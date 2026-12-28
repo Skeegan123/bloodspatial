@@ -32,7 +32,7 @@ priv fn mask_source(job: MaskJob, name: str) -> std.bytes.Bytes
     move file
 }
 
-priv fn vision_pair(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frame: Capture)
+priv fn vision_pair(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frame: Capture, preview: bool) -> Vec<u8>
     needs { std.sys.Fs, PersonVision } fails { std.sys.IoError, spatial.storage.Invalid } {
     let stride = if maps.is_empty() { 0u64 } else { 4*job.side*job.side }
     let rgbx = Vec.filled(2*stride,0u8)
@@ -52,14 +52,18 @@ priv fn vision_pair(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frame: C
         let plane = detect_people(quality,SEAM_SIDE,true,bitmap,mut empty)?
         merge_seam(map,resize_mask(move plane,SEAM_SIDE).pixels,mut native)
     }
+    let sample=Vec.new<u8>()
     if !maps.is_empty() {
+        if preview {sample.reserve(8*spatial.inspection.MASK_PREVIEW_SIDE*spatial.inspection.MASK_PREVIEW_SIDE)}
         for j in 0..2u64 {
             let .Some(plane) = native.try_remove(0) else {
                 fail spatial.storage.Invalid { message:"Missing X5 prediction" }
             }
-            save_mask(job,frame.images[j],move plane)?
+            let saved=saved_mask_pixels(job,frame.images[j],move plane)?
+            if preview {mask_tile(rgbx[j*stride..(j+1)*stride],saved,job.side,mut sample)}
         }
     }
+    move sample
 }
 
 priv fn mask_workers(job: MaskJob, count: u64) -> u64 {
@@ -86,7 +90,7 @@ priv fn vision_geometry(mut pass: MaskGeometry, job: MaskJob, sensors: Vec<Senso
     pass = MaskGeometry { calibration:move key, maps:[seam_map(pair,1.0),seam_map(pair,-1.0)] }
 }
 
-priv fn vision_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry)
+priv fn vision_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry, stream: Option<MaskStream> = .None)
     needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     let quality = if job.mode == "accurate" { 0u32 }
                   else if job.mode == "balanced" || job.mode == "x5" { 1u32 }
@@ -94,33 +98,43 @@ priv fn vision_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], 
                   else { fail spatial.storage.Invalid { message:"Unknown person masking mode" } }
     spatial.storage.require(PersonVision.available() == 1, "Vision person masking requires macOS")?
     vision_geometry(mut pass,job,sensors)?
-    vision_group(job,quality,pass.maps,frames)?
+    vision_group(job,quality,pass.maps,frames,stream)?
 }
 
-priv fn vision_group(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames: [Capture])
+priv fn vision_group(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames: [Capture], stream: Option<MaskStream> = .None)
     needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     // Keep the first pair serial for model initialization and preserve its
     // I/O errors. The prefetch worker may fall back on Invalid only.
-    vision_pair(job,quality,maps,frames[0])?
+    let sample=vision_pair(job,quality,maps,frames[0],stream.is_some())?
+    publish_mask_preview(stream,frames[0].name,1,sample)
+    let last=std.perf.now_ns()
     let workers = mask_workers(job,frames.len())
     let first = 1u64
     while first < frames.len() {
         let end = std.num.min(first+workers,frames.len())
-        let errors = std.tasks.par_map(frames[first..end]) { frame =>
-            try {
-                vision_pair(job,quality,maps,frame)?
-                ""
+        let show=stream.is_some() && (end==frames.len() || std.perf.now_ns()-last>=125000000)
+        let target=frames[end-1].name
+        let results = std.tasks.par_map(frames[first..end]) { frame =>
+            let result:Result<Vec<u8>,str>=try {
+                .Ok(vision_pair(job,quality,maps,frame,show && frame.name==target)?)
             } catch {
-                std.sys.IoError { path, .. } => "Could not read or write $path",
-                spatial.storage.Invalid { message } => "Masking ${frame.name} failed. $message",
+                std.sys.IoError { path, .. } => .Err("Could not read or write $path"),
+                spatial.storage.Invalid { message } => .Err("Masking ${frame.name} failed. $message"),
             }
+            move result
         }
-        for message in errors { spatial.storage.require(message.is_empty(),message)? }
+        for result in results {
+            if result is .Err(message) {fail spatial.storage.Invalid {message:message.clone()}}
+        }
+        if show && results[results.len()-1] is .Ok(pixels) {
+            publish_mask_preview(stream,target,end,pixels)
+            last=std.perf.now_ns()
+        }
         first = end
     }
 }
 
-priv fn mask_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry)
+priv fn mask_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mut pass: MaskGeometry, stream: Option<MaskStream> = .None)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     spatial.storage.require(!frames.is_empty() && job.side >= 256 && job.side <= 3840 &&
                             (job.padding ?? 0) <= 128, "Invalid masking dimensions or padding")?
@@ -137,6 +151,6 @@ priv fn mask_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], mu
     if job.mode == "sam" {
         sam_masks(job,frames)?
     } else {
-        vision_batch(job,sensors,frames,mut pass)?
+        vision_batch(job,sensors,frames,mut pass,stream)?
     }
 }

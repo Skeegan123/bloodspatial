@@ -1,0 +1,59 @@
+namespace bsfm
+
+// A walk owns a fresh private directory. Drop only its ephemeral section
+// file after a rejected component or attempt. No project data depends on it.
+priv fn clear_solving(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove("$dir/solving-preview.json") catch {
+        std.sys.IoError { kind:.NotFound,.. } => return,
+        std.sys.IoError { path,kind } => std.sys.Stdio.eprintln("Could not clear provisional section at $path ($kind)"),
+    }
+}
+
+// The bundle has more points than the export. Resample the actual report
+// after patch recovery, reprojection, depth and quality filtering. Never
+// leave an earlier trial standing in for a rejected or partial section.
+priv fn measured_section(req: SolvingRequest, fixed: Option<u64>, report: RigReport) -> Option<SolvingState> {
+    let .Some(anchor) = fixed else { return .None }
+    let n = report.views.len()
+    if report.suspect_scale || report.registered != n || req.frames.len() != n ||
+       anchor >= n || report.points.is_empty() { return .None }
+    let frames = Vec.with_capacity<spatial.sfm.Frame>(n)
+    for i in 0..n {
+        let view = report.views[i]
+        if !view.registered || !route_name(view.name,req.frames[i]) { return .None }
+        let pose = fusion_pose(view.r,view.t)?
+        frames.push(spatial.sfm.Frame { registered:true,pose })
+    }
+    let count = std.num.min(spatial.inspection.SOLVING_POINTS,report.points.len())
+    let points = Vec.with_capacity<spatial.geometry.V3>(count)
+    let colors = Vec.with_capacity<u8>(3*count)
+    for i in 0..count {
+        let p = report.points[i*report.points.len()/count]
+        if p.xyz.len() != 3 || p.rgb.len() != 3 { return .None }
+        points.push(triple(p.xyz,0))
+        for c in p.rgb {
+            if c > 255 { return .None }
+            colors.push(c.to_u8())
+        }
+    }
+    .Some(SolvingState { stage:"refine",anchor,selected:.None,frames:move frames,
+                         landmarks:report.points.len(),points:move points,colors:move colors })
+}
+
+// Publish the independent display copy alongside normal export. The
+// authoritative export's error and exit code always win.
+priv fn publish_measured(out: str, mut report: RigReport, guidance: str, inline_check: bool,
+                         request: Option<SolvingRequest>, fixed: Option<u64>) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if request is .Some(req) && measured_section(req,fixed,report) is .Some(state) {
+        let (saved,live) = scope {
+            let task = fork { solving_write(req,state) }
+            let saved = try publish_rig(out,mut report,guidance,inline_check)
+            (move saved,std.tasks.Task.join_ok(move task))
+        }
+        if saved is .Err(error) { fail move error }
+        return live
+    }
+    publish_rig(out,mut report,guidance,inline_check)?
+    false
+}

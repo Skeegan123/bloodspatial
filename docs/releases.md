@@ -9,11 +9,14 @@ separate decision from merging a PR. There is no scheduled publishing.
    ship. Reusing a tag or release is an error.
 2. The macOS job downloads the pinned toolchain, checks the source, runs the
    full CPU reconstruction and rejection tests, and builds the other
-   four executables and the embedded WebAssembly viewer. It packages an
-   allowlist of files and tests the extracted archive from a path with spaces.
+   four executables and the embedded WebAssembly viewer. It also creates
+   **BloodSpatial Studio.app** from the same Studio, solver and trainer
+   binaries. It checks the extracted signature, launches all three executables
+   with a minimal search path and tests the archive in a path with spaces.
    A generated 24-position room exercises reconstruction, map and HTML export,
-   headless Studio, and a short CPU training and replay. The check verifies
-   that the saved project stays unchanged. It does not evaluate splat quality.
+   headless Studio, a four-step Detail fit using the app's bundled trainer
+   and a separate CPU training and replay. The check verifies that the
+   saved project stays unchanged. It does not evaluate splat quality.
 3. A separate job with release permission verifies the archive checksum and
    creates a **draft prerelease**. It never runs the downloaded programs.
    Pull requests do not trigger this workflow.

@@ -1,0 +1,94 @@
+namespace spatial.inspection
+
+/// A complete provisional section, never a delta. Frames and cameras have the
+/// same order, including holes. Poses map section world coordinates to the rig.
+/// Only this snapshot's points share that section's current scale and origin.
+pub struct SolvingPreview {
+    pub source: str, pub binary_sha256: str, pub calibration_sha256: str
+    pub section: str, pub stage: str, pub attempt: u64, pub anchor: u64
+    pub registered: u64, pub total: u64, pub landmarks: u64
+    pub frames: Vec<u64>, pub cameras: Vec<Camera>, pub points: Vec<Point>
+    pub selected: Option<u64>
+}
+
+pub const SOLVING_PREVIEW_BYTES: u64 = 1024*1024
+pub const SOLVING_POINTS: u64 = 16384
+
+@derive(std.Json)
+priv struct SolvingView { frame: u64, r: Vec<f64>, t: Vec<f64> }
+
+@derive(std.Json)
+priv struct SolvingData {
+    version: u64, source: str, binary_sha256: str, calibration_sha256: str
+    section: str, stage: str, attempt: u64, anchor: u64, selected: Option<u64>
+    registered: u64, total: u64, landmarks: u64, views: Vec<SolvingView>, xyz_f32: str, rgb: str = ""
+}
+
+priv fn solving_section(name: str) -> bool {
+    if !name.starts_with("section-") || name.len() > 32 { return false }
+    if name == "section-0-unguided" || name == "section-0-retry" { return true }
+    let end = if name.ends_with("-wide") { name.len()-5 } else { name.len() }
+    if end <= 8 { return false }
+    let id = std.num.parse_u64(name[8..end]) ?? std.u64.MAX
+    id < 100000000 && name[8..end] == "$id"
+}
+
+pub fn solving_preview(data: [u8]) -> SolvingPreview fails { std.json.Bad, spatial.storage.Invalid } {
+    spatial.storage.require(data.len <= SOLVING_PREVIEW_BYTES,"Oversized reconstruction preview")?
+    let s = std.json.decode_bytes<SolvingData>(data)?
+    spatial.storage.require(s.version == 1 && spatial.storage.valid_key(s.source) &&
+                            spatial.storage.valid_key(s.binary_sha256) && spatial.storage.valid_key(s.calibration_sha256),
+                            "Invalid reconstruction preview identity")?
+    spatial.storage.require(solving_section(s.section) && s.attempt <= 10 &&
+                            (s.stage == "mapping" || s.stage == "adjustment" || s.stage == "refine") &&
+                            s.total == s.views.len() && s.total <= 256 && s.registered >= 2 && s.registered <= s.total,
+                            "Invalid reconstruction section")?
+    let frames = Vec.with_capacity<u64>(s.total)
+    let cameras = Vec.with_capacity<Camera>(s.total)
+    let count = 0u64
+    let anchored = false
+    let selected = false
+    for v in s.views {
+        spatial.storage.require(v.frame < 100000000 && (frames.is_empty() || frames[frames.len()-1] < v.frame),
+                                "Invalid section exposure order")?
+        frames.push(v.frame)
+        if v.r.is_empty() && v.t.is_empty() {
+            let pose = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(0.0,0.0,0.0) }
+            cameras.push(Camera { pose,registered:false })
+            continue
+        }
+        let pose = spatial.storage.archive_pose(v.r,v.t)?
+        spatial.storage.require(pose.center().finite(),"Invalid section camera center")?
+        cameras.push(Camera { pose,registered:true })
+        if s.anchor == v.frame { anchored = true }
+        if s.selected == .Some(v.frame) { selected = true }
+        count += 1
+    }
+    spatial.storage.require(count == s.registered && anchored && (s.selected.is_none() || selected),
+                            "Missing registered section camera")?
+    // Packed little-endian triples are a display sample. Only the final
+    // measured set has colors. Point IDs and residuals belong to the archive.
+    let n = std.num.min(SOLVING_POINTS,s.landmarks)
+    spatial.storage.require(s.landmarks <= 0xffffffff && s.xyz_f32.len() == 16*n,"Invalid section sample size")?
+    let bytes = std.enc.base64_decode_vec(s.xyz_f32,.Standard) ?? []
+    spatial.storage.require(bytes.len() == 12*n,"Invalid section landmarks")?
+    let colors = Vec.new<u8>()
+    if !s.rgb.is_empty() {
+        spatial.storage.require(s.stage == "refine" && s.rgb.len() == 4*n,"Invalid section color count")?
+        colors = std.enc.base64_decode_vec(s.rgb,.Standard) ?? []
+        spatial.storage.require(colors.len() == 3*n,"Invalid section colors")?
+    }
+    let points = Vec.with_capacity<Point>(n)
+    for i in 0..n {
+        let p = trail_vector(bytes,i*12)
+        spatial.storage.require(p.finite(),"Nonfinite section landmark")?
+        let rgba = if colors.is_empty() { 0xfff5d8bfu32 } else {
+            0xff000000u32 | colors[3*i].to_u32() | (colors[3*i+1].to_u32()<<8) | (colors[3*i+2].to_u32()<<16)
+        }
+        points.push(Point { x:p.x.to_f32(),y:p.y.to_f32(),z:p.z.to_f32(),rgba,
+                            count:2,first:0,last:0,strict:false,rms:0.0 })
+    }
+    SolvingPreview { source:move s.source,binary_sha256:move s.binary_sha256,calibration_sha256:move s.calibration_sha256,
+        section:move s.section,stage:move s.stage,attempt:s.attempt,anchor:s.anchor,registered:s.registered,total:s.total,
+        landmarks:s.landmarks,frames:move frames,cameras:move cameras,points:move points,selected:s.selected }
+}

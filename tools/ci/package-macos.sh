@@ -31,6 +31,7 @@ for file in LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md; do
 done
 
 revision=$(git rev-parse HEAD)
+build=$(git rev-list --count "$revision")
 sh tools/ci/check-public-files.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodspatial-alpha.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -47,6 +48,9 @@ for tool in bsplat bmap studio; do
     blood --frozen build --release --opt 3 --lto full "$tool.main" -o "$root/bin/$tool"
 done
 sh tools/build_pack.sh "$root/bin/bpack"
+version=${tag#v}
+STUDIO_BUILD_NUMBER="$build" \
+    sh tools/macos/bundle.sh "$root/bin" "$root/BloodSpatial Studio.app" "${version%%-*}"
 
 cp LICENSE "$root/"
 cp docs/INSTALL.md "$root/"
@@ -66,6 +70,12 @@ tar -czf "$name.tar.gz" "$name"
 mkdir "clean install"
 tar -xzf "$name.tar.gz" -C "clean install"
 cd "clean install/$name"
+app="BloodSpatial Studio.app"
+codesign --verify --deep --strict "$app"
+for tool in studio bsfm bsplat; do
+    PATH=/usr/bin:/bin "./$app/Contents/MacOS/$tool" --help > "$work/help" 2>&1
+    test -s "$work/help"
+done
 for tool in bsfm bsplat bmap bpack studio; do
     path="bin/$tool"
     test -x "$path"

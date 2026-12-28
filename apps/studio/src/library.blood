@@ -1,0 +1,250 @@
+namespace studio
+
+// Names live outside immutable history. Moving a folder would break links
+// to source recordings, checkpoints and saved jobs.
+@derive(std.Json)
+priv struct DisplayName { format:str, name:str }
+
+@derive(std.Json)
+priv struct RecentFiles { format:str, roots:Vec<str> }
+
+priv struct ProjectCard {
+    root:str, title:str, modified:i64, entries:u64, rank:u64=100
+    record:str="", cover:Vec<u8>=[], checked:bool=false, positions:u64=0
+}
+
+@derive(std.Json)
+priv struct ProjectIndex { format:str, version:u64, history:Vec<str> }
+
+priv fn project_folder(create:bool) -> str needs {std.sys.Fs,std.sys.Env}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let profile=if std.path.host_flavor()==.Windows {"USERPROFILE"} else {"HOME"}
+    let path=std.sys.Env.var(profile) ?? ""
+    need(std.path.OsPath.from_str(path).is_absolute(),"Choose a project location on this computer.")?
+    let home=spatial.storage.absolute(path)?
+    let base="$home/BloodSpatial"
+    if create {
+        spatial.storage.ensure_dir(base)?
+        spatial.storage.ensure_dir("$base/Projects")?
+    }
+    "$base/Projects"
+}
+
+priv fn valid_title(s:str) -> bool {
+    if s.is_empty() || s.len()>180 || s.starts_with(".") || s.ends_with(".") {return false}
+    for c in s.chars() {
+        if c<32 || c==127 || c==47 || c==92 || c==58 || c==34 || c==60 || c==62 || c==63 || c==42 || c==124 {return false}
+    }
+    true
+}
+
+priv fn choose_title(name:str) -> Option<str> needs {Desktop} fails {spatial.storage.Invalid} {
+    let bytes=Vec.filled(512,0u8)
+    let n=Desktop.rename(name,mut bytes)
+    if n==0 {return .None}
+    need(n<=bytes.len(),"Enter a short project name.")?
+    let title=(std.text.from_utf8_slice(bytes[..n]) ?? "").trim()
+    need(valid_title(title),"Use a short name without slashes or filename punctuation.")?
+    .Some(move title)
+}
+
+priv fn walk_title(root:str) -> str {
+    let leaf=std.path.file_name(root) ?? ""
+    if leaf=="project" {return std.path.file_name(spatial.storage.project_parent(root)) ?? leaf}
+    move leaf
+}
+
+priv fn stored_title(root:str) -> str needs {std.sys.Fs} {
+    let data:Option<std.bytes.Bytes>=try spatial.storage.read_file("$root/.studio-name.json",1024)
+    let .Some(bytes)=data else {return ""}
+    let .Ok(s)=try std.json.decode_bytes<DisplayName>(bytes) else {return ""}
+    if s.format!="studio/title/1" || !valid_title(s.name) {return ""}
+    s.name.clone()
+}
+
+priv fn display_title(root:str) -> str needs {std.sys.Fs} {
+    let saved=stored_title(root)
+    if saved.is_empty() {walk_title(root)} else {move saved}
+}
+
+priv fn save_title(root:str,title:str) needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(valid_title(title),"Enter a short project name.")?
+    let lock=spatial.storage.walk_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let path="$root/.studio-name.json"
+    need(std.sys.Fs.lstat("$root/project.json")?.kind==.File,"Choose an existing project.")?
+    need(!std.sys.Fs.exists(path)? || !stored_title(root).is_empty(),"The project name file is not readable. No changes were made.")?
+    std.sys.Fs.write_atomic(path,std.json.encode(DisplayName {format:"studio/title/1",name:title.clone()}))?
+}
+
+priv fn rename_current(mut a:App) needs {Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(in_versioned(a.session),"Rename is available in saved projects.")?
+    if choose_title(a.project_title)? is .Some(name) {
+        save_title(a.session.root,name)?
+        a.project_title=move name
+        Desktop.title(a.project_title)
+        a.dirty=true
+    }
+}
+
+priv fn project_in(path:str) -> str needs {std.sys.Fs} {
+    if (std.sys.Fs.exists("$path/project.json") ?? false) {return path.clone()}
+    if (std.sys.Fs.exists("$path/project/project.json") ?? false) {return "$path/project"}
+    ""
+}
+
+priv fn recent_paths(folder:str) -> Vec<str> needs {std.sys.Fs} {
+    if folder.is_empty() {return []}
+    let data:Option<std.bytes.Bytes>=try spatial.storage.read_file("$folder/.studio-recent.json",131072)
+    let .Some(bytes)=data else {return []}
+    let .Ok(items)=try std.json.decode_bytes<RecentFiles>(bytes) else {return []}
+    if items.format!="studio/recent/1" || items.roots.len()>20 {return []}
+    [p.clone() for p in items.roots if !p.contains("\0") && std.path.OsPath.from_str(p).is_absolute()]
+}
+
+priv fn remember_project(root:str) needs {std.sys.Fs,std.sys.Env} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let folder=project_folder(true)?
+    let path="$folder/.studio-recent.json"
+    let recent=recent_paths(folder)
+    if recent.is_empty() && std.sys.Fs.exists(path)? {return}
+    let roots:Vec<str>=[root.clone()]
+    for p in recent {
+        if roots.len()<20 && !roots.contains(p) {roots.push(p.clone())}
+    }
+    let notes=std.json.encode(RecentFiles {format:"studio/recent/1",roots:move roots})
+    if notes.len()<=131072 {std.sys.Fs.write_atomic(path,notes)?}
+}
+
+priv fn inspect_card(path:str) -> Option<ProjectCard> needs {std.sys.Fs} {
+    if path.is_empty() {return .None}
+    let absolute:Option<str>=try spatial.storage.absolute(path)
+    let .Some(root)=absolute else {return .None}
+    let .Ok(stat)=try std.sys.Fs.lstat("$root/project.json") else {return .None}
+    if stat.kind!=.File {return .None}
+    let data:Option<std.bytes.Bytes>=try spatial.storage.read_file("$root/project.json",1048576)
+    let .Some(bytes)=data else {return .None}
+    let .Ok(index)=try std.json.decode_bytes<ProjectIndex>(bytes) else {return .None}
+    if index.format!="bloodspatial" || index.version!=1 || index.history.is_empty() {return .None}
+    let title=display_title(root)
+    .Some(ProjectCard {root:move root,title:move title,entries:index.history.len(),modified:stat.modified.ns,
+                       record:index.history[index.history.len()-1].clone()})
+}
+
+priv fn project_cards(folder:str) -> Vec<ProjectCard> needs {std.sys.Fs} {
+    let out:Vec<ProjectCard>=[]
+    if folder.is_empty() {return move out}
+    let seen=Set.new<str>()
+    for path in recent_paths(folder) {
+        if seen.insert(path.clone()) && inspect_card(path) is .Some(card) {
+            card.rank=out.len()
+            out.push(move card)
+        }
+    }
+    let entries=std.sys.Fs.list(folder) ?? []
+    for item in entries {
+        if item.kind!=.Dir || item.name.starts_with(".") {continue}
+        let path=project_in("$folder/${item.name}")
+        if !path.is_empty() && seen.insert(path.clone()) && inspect_card(path) is .Some(card) {out.push(move card)}
+    }
+    out.sort_by {a,b =>
+        if a.rank!=b.rank {a.rank.cmp(b.rank)}
+        else if a.modified!=b.modified {b.modified.cmp(a.modified)}
+        else {a.title.cmp(b.title)}
+    }
+    move out
+}
+
+// The solver still creates the directory exclusively at launch.
+priv fn named_walk(folder:str,name:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    spatial.storage.check_dir(folder)?
+    need(valid_title(name),"Choose a project name without path separators.")?
+    let i=1u64
+    while i<10000 {
+        let root=if i==1 {"$folder/$name"} else {"$folder/$name $i"}
+        if !std.sys.Fs.exists(root)? {return spatial.storage.absolute(root)?}
+        i+=1
+    }
+    fail spatial.storage.Invalid {message:"Choose another project name."}
+}
+
+priv fn file_command(key:u64) -> str {
+    match key {1=>"projects",2=>"recording",3=>"open",4=>"rename",5=>"drop-video",6=>"drop-folder",_=>""}
+}
+
+priv fn save_walk_log(root:str,record:str,lines:[str])
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(spatial.storage.valid_key(record),"Invalid walk log identity")?
+    spatial.storage.check_dir(root)?
+    let path="$root/.studio-$record.log"
+    if !std.sys.Fs.exists(path)? {
+        let text=std.bytes.Bytes.new()
+        for entry in lines {text.push_str(entry);text.push_byte(10)}
+        std.sys.Fs.write_atomic(path,text)?
+    }
+}
+
+priv fn load_walk_log(root:str,record:str) -> Vec<str> needs {std.sys.Fs} {
+    if !spatial.storage.valid_key(record) {return []}
+    let data:Option<std.bytes.Bytes>=try spatial.storage.read_file("$root/.studio-$record.log",131072)
+    let .Some(bytes)=data else {return []}
+    let logs:Vec<str>=[]
+    for entry in (bytes.to_str() ?? "").lines() {
+        if logs.len()==100 {break}
+        if !entry.is_empty() {logs.push(entry[..entry.floor_char_boundary(std.num.min(1024u64,entry.len()))].clone())}
+    }
+    move logs
+}
+
+@derive(std.Json)
+priv struct LibraryRevision { capture:str }
+
+@derive(std.Json)
+priv struct LibraryShot { images:Vec<str> }
+
+@derive(std.Json)
+priv struct LibraryRig { frames:Vec<LibraryShot> }
+
+@derive(std.Json)
+priv struct LibraryMedia { hashes:Map<str,str>, spec:LibraryRig, images:str }
+
+// Only read a digest-checked image inside this walk or its localized store.
+// A project record alone cannot authorize fetching arbitrary original paths.
+priv fn card_cover(mut card:ProjectCard) needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let dir="${card.root}/records"
+    let r=std.json.decode_bytes<LibraryRevision>(spatial.storage.get_object(dir,card.record,".json",4194304)?)?
+    let m=std.json.decode_bytes<LibraryMedia>(spatial.storage.get_object(dir,r.capture,".json",16777216)?)?
+    let frames=m.spec.frames
+    card.positions=frames.len()
+    if frames.is_empty() || frames[0].images.is_empty() {return}
+    let first=frames[0].images[0]
+    if !first.ends_with(".png") || first.contains("/") || first.contains("\\") || first.contains(":") || first.contains("\0") {return}
+    let root=spatial.storage.capture_images(card.root,r.capture,m.images)?
+    let parent=spatial.storage.project_parent(card.root)
+    if root==m.images && (std.path.file_name(card.root) ?? "")!="project" {return}
+    if root==m.images && root!="$parent/prepared/frames" {return}
+    let data=spatial.storage.read_file("$root/$first",16777216)?
+    need(m.hashes.lookup(first)==.Some(spatial.storage.digest(data)),"Photo changed")?
+    let .Ok(im)=try decode_photo(data,16777216) else {return}
+    let w=im.w.to_u64();let h=im.h.to_u64()
+    if w<2 || h<2 {return}
+    let thumb=Vec.with_capacity<u8>(132*84*4)
+    for y in 0..84u64 {
+        let row=((y+24)*h/132)*w
+        for x in 0..132u64 {
+            let k=(row+x*w/132)*4
+            for i in 0..4u64 {thumb.push(im.pixels[k+i])}
+        }
+    }
+    card.cover=move thumb
+}
+
+priv fn fill_projects(mut s:Welcome) needs {std.sys.Fs} {
+    for i in s.offset..std.num.min(s.cards.len(),s.offset+s.rows) {
+        if s.cards[i].checked {continue}
+        s.cards[i].checked=true
+        let filled:Option<()> = try card_cover(mut s.cards[i])
+        if filled.is_some() || s.cards[i].positions!=0 {s.dirty=true}
+        return
+    }
+}

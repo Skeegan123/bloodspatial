@@ -1,11 +1,12 @@
 namespace spatial.viewport
 
-/// Orthographic orbit camera. Pan and all pointer arguments are logical units
+/// Orbit camera with an optional perspective fly view. Pan and pointer arguments are logical units
 /// with the origin at the top left and y down. Display axes are right, down and
 /// forward, so a smaller depth is nearer. Basis rows map world to display axes.
 @derive(Copy)
 pub struct Orbit {
     pub yaw: f64, pub pitch: f64, pub pan_x: f64, pub pan_y: f64, pub zoom: f64
+    pub flying: bool = false
     basis: spatial.geometry.M3, pivot: spatial.geometry.V3
     center: spatial.geometry.V3, grid: spatial.geometry.V3
     span: f64, wide: f64, high: f64, home: f64
@@ -41,7 +42,7 @@ fn extent(pts: [spatial.inspection.Point], cams: [spatial.inspection.Camera], ax
     let path = Range.none()
     for c in cams { if c.registered { path = path.include(c.pose.center().dot(axis)) } }
     let step = (pts.len()+SAMPLES-1)/SAMPLES
-    let sample: Vec<f64> = Vec.with_capacity<f64>(SAMPLES)
+    let sample: Vec<f64> = Vec.with_capacity<f64>(std.num.min(pts.len(),SAMPLES))
     let full = path
     let next: u64 = 0
     for i in 0..pts.len() {
@@ -102,7 +103,7 @@ fn Orbit.fit(o: Orbit, pts: [spatial.inspection.Point], cams: [spatial.inspectio
     }
     let small = o.span*1e-9
     let pivot = o.center.add(axes.x.scale(x.mid()-o.center.dot(axes.x))).add(axes.y.scale(y.mid()-o.center.dot(axes.y)))
-    Orbit { pivot, wide:if x.size() > small { x.size() } else { o.span },
+    Orbit { pivot, flying:false, wide:if x.size() > small { x.size() } else { o.span },
             high:if y.size() > small { y.size() } else { o.span }, zoom:1.0, pan_x:0.0, pan_y:0.0, ..o }
 }
 
@@ -203,13 +204,14 @@ pub fn focus(o: Orbit, point: spatial.geometry.V3) -> Orbit {
 }
 
 /// World to continuous screen coordinates, at `ratio` raster pixels per unit.
-/// Rows are already scaled. The depth stays in world units from the pivot.
+/// Depth is in world units from the pivot, or from the eye in perspective.
 struct View {
     right: spatial.geometry.V3, down: spatial.geometry.V3, forward: spatial.geometry.V3
     pivot: spatial.geometry.V3, x: f64, y: f64
+    near_clip: f64 = 0.0
 }
 
-fn Orbit.view(o: Orbit, width: f64, height: f64, ratio: f64) -> View {
+fn Orbit.parallel(o: Orbit, width: f64, height: f64, ratio: f64) -> View {
     let axes = o.axes()
     let fit = std.num.min(std.num.max(20.0,width-24.0)/o.wide,std.num.max(20.0,height-98.0)/o.high)
     let scale = 0.9*o.zoom*fit*ratio
@@ -217,12 +219,40 @@ fn Orbit.view(o: Orbit, width: f64, height: f64, ratio: f64) -> View {
            x:(width/2.0+o.pan_x)*ratio, y:(height/2.0+10.0+o.pan_y)*ratio }
 }
 
-fn View.apply(a: View, world: spatial.geometry.V3) -> Screen {
-    let p = world.sub(a.pivot)
-    Screen { x:a.x+a.right.dot(p), y:a.y+a.down.dot(p), depth:a.forward.dot(p) }
+// Same 70-degree field of view along the long axis as the splat preview.
+fn fly_focal(width: f64, height: f64) -> f64 { std.num.max(width,height)*0.7140740033710573 }
+
+fn Orbit.eye(o: Orbit, width: f64, height: f64, focal: f64) -> spatial.geometry.V3 {
+    // Compute a local offset instead of repeatedly rotating world coordinates
+    // through a saved basis, which can be slightly rounded in an archive.
+    let base = o.parallel(width,height,1.0)
+    let shift = spatial.geometry.v(o.pan_x,10.0+o.pan_y,focal).scale(1.0/base.right.norm())
+    o.pivot.sub(o.axes().transpose().apply(shift))
 }
 
-/// Logical screen position of a world point, for native labels.
+fn Orbit.view(o: Orbit, width: f64, height: f64, ratio: f64) -> View {
+    if !o.flying || width <= 0.0 || height <= 0.0 { return o.parallel(width,height,ratio) }
+    let focal = fly_focal(width,height)
+    let axes = o.axes()
+    View { right:axes.x.scale(focal*ratio), down:axes.y.scale(focal*ratio), forward:axes.z,
+           pivot:o.eye(width,height,focal), x:width*ratio/2.0, y:height*ratio/2.0, near_clip:o.span*1e-5 }
+}
+
+fn View.local(a: View, world: spatial.geometry.V3) -> Screen {
+    let p = world.sub(a.pivot)
+    Screen { x:a.right.dot(p), y:a.down.dot(p), depth:a.forward.dot(p) }
+}
+
+fn View.screen(a: View, p: Screen) -> Screen {
+    if a.near_clip == 0.0 { return Screen { x:a.x+p.x, y:a.y+p.y, depth:p.depth } }
+    if p.depth < a.near_clip { return Screen { x:0.0/0.0, y:0.0/0.0, depth:p.depth } }
+    Screen { x:a.x+p.x/p.depth, y:a.y+p.y/p.depth, depth:p.depth }
+}
+
+fn View.apply(a: View, world: spatial.geometry.V3) -> Screen { a.screen(a.local(world)) }
+
+/// Logical screen position for native labels. In flight, a point behind the
+/// near plane returns nonfinite screen coordinates and signed eye depth.
 pub fn Orbit.project(o: Orbit, p: spatial.geometry.V3, width: f64, height: f64) -> Screen {
     o.view(width,height,1.0).apply(p)
 }
@@ -246,10 +276,27 @@ pub fn pick_camera(o: Orbit, cams: [spatial.inspection.Camera], width: f64, heig
 /// pivot. The focal length and viewport dimensions are in logical pixels.
 /// Pan moves the eye parallel to that plane. Zoom changes the eye distance.
 pub fn Orbit.perspective(o: Orbit, width: f64, height: f64, focal: f64) -> spatial.geometry.Pose {
-    let view = o.view(width,height,1.0)
+    let view = o.parallel(width,height,1.0)
     let axes = o.axes()
     let delta = spatial.geometry.v(view.x-width/2.0,view.y-height/2.0,focal).scale(1.0/view.right.norm())
     spatial.geometry.Pose { r:axes,t:delta.sub(axes.apply(view.pivot)) }
+}
+
+/// Enter perspective and move the eye in local right, down and forward
+/// directions. Use walk_step for time-scaled movement. Mouse deltas in logical
+/// pixels turn about the eye, preserving its position even after a pan.
+pub fn Orbit.fly(o: Orbit, delta: spatial.geometry.V3, dx: f64, dy: f64, width: f64, height: f64) -> Orbit {
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() &&
+         delta.finite() && dx.is_finite() && dy.is_finite()) { return o }
+    let focal = fly_focal(width,height)
+    let eye = o.eye(width,height,focal)
+    let aimed = Orbit { yaw:o.yaw-0.005*dx, pitch:std.num.clamp(o.pitch+0.005*dy,-HALF_PI,HALF_PI), ..o }
+    let scale = aimed.parallel(width,height,1.0).right.norm()
+    // Bake the pan into the pivot so a later orbit turns about the new view.
+    let offset = spatial.geometry.v(0.0,10.0,focal).add(delta.scale(0.55*focal)).scale(1.0/scale)
+    let pivot = eye.add(aimed.axes().transpose().apply(offset))
+    if !pivot.finite() { return o }
+    Orbit { pivot, pan_x:0.0, pan_y:0.0, flying:true, ..aimed }
 }
 
 /// Perspective inspection at a recorded lens. Rotations are relative to the
@@ -288,4 +335,27 @@ pub fn Look.move_by(view: Look,pose: spatial.geometry.Pose,orbit: Orbit,cams: [s
     let shift = view.shift.add(pose.r.transpose().apply(delta).scale(stride))
     if !shift.finite() { return view }
     Look {shift,..view}
+}
+
+/// Reframe only when the tracked path approaches the edge, or when a
+/// drifting point makes the rest of the path unreadable. A manual move
+/// disables this policy in Studio. Fit always includes the entire path.
+pub fn follow_path(o: Orbit,cams:[spatial.inspection.Camera],width:f64,height:f64) -> Orbit {
+    if width<=160.0 || height<=160.0 {return refit_path(o,cams)}
+    let view=o.view(width,height,1.0)
+    let xs=Range.none()
+    let ys=Range.none()
+    for c in cams {
+        if !c.registered {continue}
+        let p=view.apply(c.pose.center())
+        xs=xs.include(p.x)
+        ys=ys.include(p.y)
+    }
+    if xs.lo>xs.hi || ys.lo>ys.hi {return o}
+    let size=std.num.max(xs.size()/width,ys.size()/(height-100.0))
+    if xs.lo>=18.0 && xs.hi<=width-18.0 && ys.lo>=51.0 && ys.hi<=height-44.0 && size>=0.46 {
+        return o
+    }
+    let next=refit_path(o,cams)
+    Orbit {zoom:0.90,..next}
 }

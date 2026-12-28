@@ -7,6 +7,7 @@ pub struct CaptureResult {
 }
 
 priv struct CaptureOutput {
+    recent:Vec<str>=[]
     counter: Option<Counter> = .None, section: str = ""
     line: std.bytes.Bytes, clipped: bool = false, message: str = "", report: str = ""
 }
@@ -24,7 +25,8 @@ priv struct CaptureRecord {
     report: str = ""
     source: str, original: std.sys.Stat, binary: str, solver: std.sys.Stat
     root: str, parent: std.sys.FileId, folder: Option<std.sys.FileId> = .None
-    limit: Option<u64>, lens_size: u64
+    limit: Option<u64>, lens_size: u64, step: u64 = 19, people: Option<bool> = .None
+    slam: bool = true
 }
 
 /// An exited process is not yet a verified project. Call check_capture before opening it.
@@ -87,7 +89,8 @@ priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
 
 /// Start bsfm beside Studio, or use an explicitly supplied trusted executable.
 /// Path, validation and spawn errors occur before a handle is returned.
-pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, lens_size: u64 = 1024) -> Capture
+pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, lens_size: u64 = 1024,
+                     step: u64 = 19, people: Option<bool> = .None, slam:bool=true) -> Capture
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let video = spatial.storage.absolute(source)?
@@ -95,6 +98,7 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     need(std.text.ascii_lower_str(video).ends_with(".insv") && original.kind == .File && original.len > 0,
          "Choose a nonempty X5 .insv recording")?
     need((limit ?? 2) >= 2,"Choose at least two source frames")?
+    need(step>=1 && step<=255,"Choose a valid image spacing.")?
     need(spatial.x5.valid_prepared_size(lens_size),"Choose a prepared lens size from 256 through 3840")?
     let dest = spatial.storage.absolute(root)?
     let dir = spatial.storage.project_parent(dest)
@@ -106,14 +110,21 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     need(solver.file_id() != original.file_id(),"Choose a solver separate from the recording")?
     let cmd = std.sys.command(exe)
     cmd.cwd = spatial.storage.project_parent(std.sys.Process.self_path()?)
-    cmd.args = ["walk",video.clone(),dest.clone(),"--slam","--keyframes","--live","--loops","--backend","auto"]
+    cmd.args = ["walk",video.clone(),dest.clone()]
+    // The normal walk also uses IMU motion to add frames. A fixed interval
+    // needs both adaptive selection and preview tracking switched off.
+    if slam {cmd.args.append_move(["--slam","--keyframes"])}
+    else {cmd.args.append_move(["--imu","off"])}
+    cmd.args.append_move(["--live","--loops","--backend","auto"])
     if limit is .Some(n) { cmd.args.append_move(["--limit","$n"]) }
+    if step != 19 { cmd.args.append_move(["--step","$step"]) }
+    if people is .Some(enabled) { cmd.args.append_move(["--mask",if enabled { "x5" } else { "none" }]) }
     if lens_size != 1024 { cmd.args.append_move(["--size","$lens_size"]) }
     cmd.env = .Some(capture_env(video,dest,cmd.cwd)?)
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
                                                             own_group:true,reset_sigpipe:true })?
     Capture { child:.Some(move child),output:CaptureOutput { line:std.bytes.Bytes.new() },
-              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit,lens_size } }
+              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people,slam } }
 }
 
 /// Consume only the newest complete progress line. Diagnostics and the
@@ -139,6 +150,10 @@ priv fn capture_counter(mut out: CaptureOutput, line: str) {
 priv fn capture_line(mut out: CaptureOutput) {
     let text = std.text.from_utf8_lossy(out.line)
     let line = text.trim()
+    if !line.is_empty() && !line.starts_with("{") {
+        if out.recent.len()>=100 {let _=out.recent.try_remove(0)}
+        out.recent.push(line[..line.floor_char_boundary(std.num.min(line.len(),1024u64))].clone())
+    }
     if !out.clipped {
         if line.starts_with("Solving ") && line.len() <= 128 { out.section = line.clone() }
         if line.starts_with("Round ") || line.starts_with("Adding ") { out.section = "" }
@@ -152,6 +167,9 @@ priv fn capture_line(mut out: CaptureOutput) {
     out.line.clear()
     out.clipped = false
 }
+
+/// Bounded plain-text solver output for local inspection, excluding the JSON receipt.
+pub fn capture_log(c:Capture) -> Vec<str> {c.output.recent.clone()}
 
 priv fn capture_bytes(mut out: CaptureOutput, data: [u8]) {
     for byte in data {
@@ -190,12 +208,13 @@ priv struct CaptureAttempt {
 }
 
 @derive(std.Json)
-priv struct CaptureOptions { loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str }
+priv struct CaptureOptions { loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str, step: u64 = 19, imu:str="auto" }
 
 @derive(std.Json)
 priv struct CaptureMeasurements {
-    status: str, error: str = "", slam: bool, keyframes: bool, track_only: bool, preview_only: bool = false
-    binary_sha256: str, source_frames: u64, options: CaptureOptions, tracking: str
+    status: str, error: str = "", slam: bool=false, keyframes: bool=false, track_only: bool=false, preview_only: bool = false
+    binary_sha256: str, source_frames: u64, options: CaptureOptions, tracking: str=""
+    interval:Option<spatial.storage.IntervalGrid>=.None
     attempts: Vec<CaptureAttempt>, initial: u64, selected: Vec<u64>, measured: u64
     omitted: Vec<spatial.storage.Omission>, masks: u64, distinct_lens_images: u64
 }
@@ -212,7 +231,7 @@ priv struct CaptureRevision {
 }
 
 priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: CaptureReport, rec: spatial.storage.Recording,
-                        plan: CapturePlan, initial: [u8], stop: std.tasks.CancelSource) -> (u64,str)
+                        plan: CaptureSelection, initial: [u8], stop: std.tasks.CancelSource) -> (u64,str)
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let root = "${c.root}/project"
     let photos = spatial.storage.photographs(root,.None)?
@@ -256,8 +275,8 @@ priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: Captur
 }
 
 // The solver tracks on 384-pixel lenses regardless of the prepared PNG size.
-priv fn capture_calibration(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
-    let sensors = spatial.x5.calibration(source,384) catch {
+priv fn capture_calibration(source: str,edge:u64=384) -> str needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let sensors = spatial.x5.calibration(source,edge) catch {
         spatial.x5.Invalid { message } => fail spatial.storage.Invalid { message },
         _ => ?,
     }
@@ -268,28 +287,42 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let root = c.root
     spatial.storage.check_dir(root)?
-    let files = ["$root/measurements.json","$root/keyframes.json","$root/project/project.json"]
+    let files:Vec<str> = ["$root/measurements.json","$root/project/project.json"]
+    if c.slam {files.push("$root/keyframes.json")}
     let stamps = [std.sys.Fs.lstat(path)? for path in files]
     let data = spatial.storage.read_file(files[0],spatial.storage.META_LIMIT)?
     let m = std.json.decode_bytes<CaptureMeasurements>(data)?
     let report = std.json.decode<CaptureReport>(c.report)?
-    need(m.status == "accepted" && m.error.is_empty() && m.slam && m.keyframes && !m.track_only && !m.preview_only &&
-         m.options.loops && m.options.limit == c.limit && !m.attempts.is_empty() &&
+    need(m.status == "accepted" && m.error.is_empty() && m.slam==c.slam && m.keyframes==c.slam && !m.track_only && !m.preview_only &&
+         m.options.loops && m.options.limit == c.limit && m.options.step == c.step && !m.attempts.is_empty() &&
          report == std.json.decode_bytes<CaptureReport>(data)? && report.points > 0 &&
          report.registered == m.selected.len() && m.selected.len() >= 2,"Missing or inconsistent accepted walk report")?
     let rec = spatial.storage.open_recording(c.source)?
     let length = c.limit ?? rec.count
-    let plan = read_capture_plan(files[1],rec,length,262144,stop)?
-    need(plan.version == 2 && plan.status == "accepted" && !plan.tracking.is_empty() && plan.tracking == m.tracking &&
-         plan.binary_sha256 == m.binary_sha256 && plan.source == rec.source && rec.count == m.source_frames &&
-         plan.side == 384 && plan.calibration_sha256 == capture_calibration(c.source)? && plan.decoder == m.options.decoder &&
-         plan.attempts.len() == m.attempts.len() && plan.attempts.len() <= 11 &&
+    let plan=if c.slam {
+        let track=read_capture_plan(files[2],rec,length,262144,stop)?
+        need(m.interval.is_none() && track.version==2 && track.status=="accepted" && !track.tracking.is_empty() &&
+             track.tracking==m.tracking && track.binary_sha256==m.binary_sha256 && track.source==rec.source &&
+             track.side==384 && track.calibration_sha256==capture_calibration(c.source)? &&
+             track.decoder==m.options.decoder && track.attempts.len()==m.attempts.len(),
+             "The tracking report does not match the recording")?
+        CaptureSelection {selected:move track.selected,attempts:move track.attempts}
+    } else {
+        let .Some(grid)=m.interval else {fail spatial.storage.Invalid {message:"Missing fixed-interval selection"}}
+        need(m.options.imu=="off" && m.tracking.is_empty() && grid.source==rec.source && grid.length==length &&
+             grid.step==c.step && grid.calibration_sha256==capture_calibration(c.source,c.lens_size)?,
+             "The fixed-interval selection does not match this recording")?
+        CaptureSelection {selected:spatial.storage.interval_frames(grid,m.initial)?,attempts:[]}
+    }
+    let decoder=m.options.decoder
+    need(rec.count==m.source_frames && length<=rec.count && m.attempts.len()<=11 &&
          m.initial == plan.selected.len() && m.initial >= 2 && plan.selected[m.initial-1] < length &&
          m.measured == m.selected.len()+m.omitted.len() && m.measured <= length &&
          m.distinct_lens_images == 2*m.measured && m.options.backend == "auto" &&
-         ((m.options.mask == "none" && plan.decoder == "cpu" && m.masks == 0) ||
-          (m.options.mask == "x5" && plan.decoder == "videotoolbox" && m.masks == 2*m.measured)),
-         "The accepted keyframes or mask counts do not match this walk")?
+         (c.people.is_none() || c.people == .Some(m.options.mask == "x5")) &&
+         ((m.options.mask == "none" && (decoder == "cpu" || (c.people == .Some(false) && decoder == "videotoolbox")) && m.masks == 0) ||
+          (m.options.mask == "x5" && decoder == "videotoolbox" && m.masks == 2*m.measured)),
+         "The accepted photos or mask counts do not match this walk")?
     let initial = std.json.Cursor.new(data).field("preparation")?.raw()?
     need(spatial.storage.file_hash(c.binary)? == m.binary_sha256,"The solver changed during the walk")?
     let identity = capture_project(c,m,report,rec,plan,initial,stop)?

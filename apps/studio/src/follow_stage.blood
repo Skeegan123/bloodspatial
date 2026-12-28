@@ -1,0 +1,198 @@
+namespace studio
+
+// Elapsed time here is observed wall time in Studio. The Timing tab uses
+// measured solver durations when those are present in the accepted receipt.
+priv struct StageTimer {
+    step:u64=0, since:u64=0, took:[u64;5]=[0u64;5]
+}
+
+priv fn time_stage(mut w:Follow,step:u64) {
+    if w.started==0 {return}
+    let now=stamp()
+    if w.timer.since==0 {w.timer.since=w.started}
+    if w.timer.step==step {return}
+    w.timer.took[w.timer.step]+=now-w.timer.since
+    w.timer.step=step
+    w.timer.since=now
+}
+
+priv fn stage_seconds(w:Follow,step:u64) -> f64 {
+    if step>4 {return 0.0}
+    let t=w.timer
+    let current=if t.step==step && t.since>0 {stamp()-t.since} else {0u64}
+    (t.took[step]+current).to_f64()*1e-9
+}
+
+priv fn walk_page(w:Follow) -> u64 {
+    if w.reviewing is .Some(i) {return i}
+    if w.plan.is_empty() {return 0}
+    if w.checking || w.plan[0].status=="accepted" || !w.solving.is_empty() {return 3}
+    if w.plan[0].status=="tracking" || w.plan[0].status=="preview only" {return 1}
+    if w.plan[0].attempts>0 || walk_activity(w).step>=3 {return 3}
+    2
+}
+
+priv fn mapping_visible(w:Follow) -> bool {walk_page(w)==3 && !w.solving.is_empty()}
+
+priv fn walk_3d(w:Follow) -> bool {
+    let page=walk_page(w)
+    !w.plan.is_empty() && (page==1 || page==3) && !w.screen.wide && (!w.fixed || mapping_visible(w))
+}
+
+priv fn walk_orbit(w:Follow) -> spatial.viewport.Orbit {
+    if mapping_visible(w) {w.solve_orbit ?? w.orbit} else {w.orbit}
+}
+
+priv fn walk_move(mut w:Follow,o:spatial.viewport.Orbit,auto:bool=false) {
+    if mapping_visible(w) {w.solve_orbit=.Some(o);w.auto_solve=auto}
+    else {w.orbit=o;w.framed=auto}
+    w.home=false
+    w.path_dirty=true
+    w.dirty=true
+}
+
+priv fn selected_exposure(w:Follow) -> u64 {
+    if (walk_page(w)==0 || w.plan.is_empty()) && !w.movie.info.is_empty() {return w.movie.frame}
+    if !w.plan.is_empty() {return w.plan[0].frames[w.selected].frame}
+    w.pair.frame
+}
+
+priv fn nearest_id(ids:[u64],frame:u64) -> u64 {
+    let lo=0u64
+    let hi=ids.len
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if ids[mid]<frame {lo=mid+1} else {hi=mid}
+    }
+    if lo==0 {return 0}
+    if lo==ids.len || frame-ids[lo-1]<=ids[lo]-frame {return lo-1}
+    lo
+}
+
+priv fn follow_exposure(mut w:Follow,frame:u64) {
+    if w.plan.is_empty() {return}
+    let i=walk_slot(w.plan[0].frames,frame)
+    if w.plan[0].frames[i].frame==frame {follow_select(mut w,i)}
+}
+
+// Selecting another stage never changes the active child, planned frames or
+// job counter. Return to live reattaches to the last known source exposure.
+priv fn review_stage(mut w:Follow,id:Option<u64>) {
+    let frame=selected_exposure(w)
+    w.live=id.is_none()
+    w.movie.playing=false
+    w.screen.wide=false
+    w.screen.pop=""
+    w.reviewing=id
+    w.path_dirty=true
+    w.dirty=true
+    if id==.Some(0) {
+        movie_seek(mut w.movie,frame)
+        return
+    }
+    if w.plan.is_empty() {return}
+    let p=w.plan[0]
+    let page=walk_page(w)
+    if mapping_visible(w) {
+        let s=w.solving[0]
+        let choice=if w.live {s.selected ?? s.anchor} else {s.frames[nearest_id(s.frames,frame)]}
+        follow_exposure(mut w,choice)
+    } else if (page==2 || page==3) && !p.selected.is_empty() {
+        let i=if w.live {p.selected.len()-1} else {nearest_id(p.selected,frame)}
+        follow_exposure(mut w,p.selected[i])
+    } else {
+        let slot=if w.live {p.frames.len()-1} else {walk_slot(p.frames,frame)}
+        follow_select(mut w,slot)
+    }
+    if !w.live && !w.movie.info.is_empty() {movie_seek(mut w.movie,selected_exposure(w))}
+}
+
+priv fn pin_source(mut w:Follow,frame:u64) {
+    let page=walk_page(w)
+    w.live=false
+    w.reviewing=.Some(page)
+    w.screen.wide=false
+    w.dirty=true
+    let target=frame
+    if !w.plan.is_empty() && page!=0 {
+        let p=w.plan[0]
+        let tail=p.frames[p.frames.len()-1].frame
+        if (page==2 || w.fixed) && !p.selected.is_empty() {target=p.selected[nearest_id(p.selected,frame)]}
+        else if frame>tail && !w.movie.info.is_empty() {w.reviewing=.Some(0)}
+        else {target=p.frames[walk_slot(p.frames,frame)].frame}
+        if target<=tail {follow_exposure(mut w,target)}
+    }
+    movie_seek(mut w.movie,target)
+}
+
+priv fn preview_matches(p:spatial.inspection.WalkPreview,s:spatial.inspection.SolvingPreview) -> bool {
+    if p.status=="tracking" || p.status=="rejected" || p.status=="retry" || p.status=="preview only" ||
+       s.source!=p.source || s.binary_sha256!=p.binary_sha256 || s.calibration_sha256!=p.calibration_sha256 ||
+       s.attempt+1!=std.num.max(p.attempts,1u64) {return false}
+    let selection=if p.attempts>1 {p.last_frames} else {p.selected}
+    if selection.is_empty() || s.frames.is_empty() {return false}
+    let i=0u64
+    for frame in s.frames {
+        while i<selection.len() && selection[i]<frame {i+=1}
+        if i==selection.len() || selection[i]!=frame {return false}
+        i+=1
+    }
+    true
+}
+
+priv fn accept_section(mut w:Follow,move s:spatial.inspection.SolvingPreview) {
+    let reset=w.solving.is_empty() || w.solving[0].section!=s.section ||
+        w.solving[0].attempt!=s.attempt || w.solving[0].anchor!=s.anchor
+    // Compare growth to the last fit, not the last publication. A section
+    // often adds only a single camera per update. Preserve any manual view.
+    if reset || w.solve_orbit.is_none() || (w.auto_solve &&
+       (s.registered>=2*std.num.max(1u64,w.fitted) || (w.solving[0].points.is_empty() && !s.points.is_empty()))) {
+        w.solve_orbit=.Some(spatial.viewport.frame(s.points,s.cameras,.None,false))
+        w.auto_solve=true
+        w.fitted=s.registered
+    }
+    if w.live && s.selected is .Some(frame) {follow_exposure(mut w,frame)}
+    w.solving=[move s]
+    w.generation+=1
+    w.section_seen=stamp()
+    w.path_dirty=true
+    w.dirty=true
+}
+
+// The preview is one bounded atomic file. A stale section never supplies
+// cameras to another attempt, and never counts as a successful solve.
+priv fn poll_section(mut w:Follow,root:str) needs {std.sys.Fs} {
+    if w.plan.is_empty() || w.plan[0].status=="tracking" || (w.last_solve!=0 && elapsed(w.last_solve)<106.0) {return}
+    w.last_solve=stamp()
+    let path="$root/solving-preview.json"
+    let state:Option<std.sys.Stat>=try std.sys.Fs.lstat(path)
+    if w.solved_stamp==state {return}
+    w.solved_stamp=state
+    let preview:Option<spatial.inspection.SolvingPreview>=try {
+        let bytes=spatial.storage.read_file(path,spatial.inspection.SOLVING_PREVIEW_BYTES)?
+        spatial.inspection.solving_preview(bytes)?
+    }
+    if move preview is .Some(s) && preview_matches(w.plan[0],s) {
+        accept_section(mut w,move s)
+    } else {
+        w.solving.clear()
+        w.solve_orbit=.None
+        w.path_dirty=true
+        w.dirty=true
+    }
+}
+
+priv fn follow_counter(mut w:Follow,move c:spatial.session.Counter) {
+    w.counter=move c
+    w.dirty=true
+    if w.plan.is_empty() || !w.live {return}
+    let p=w.plan[0]
+    if p.selected.is_empty() || p.status=="tracking" {return}
+    let counter=w.counter
+    if counter.name=="features" || counter.name=="images" || counter.name=="masks" {
+        // A section-local counter does not identify a whole-walk frame.
+        if counter.total==p.selected.len() && counter.done>0 && counter.done<=counter.total {
+            follow_exposure(mut w,p.selected[counter.done-1])
+        }
+    }
+}

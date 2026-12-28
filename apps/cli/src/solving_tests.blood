@@ -1,0 +1,155 @@
+namespace bsfm
+
+priv fn solving_run(ids: [u64]) -> WalkRun needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/source","recording")?
+    std.sys.Fs.create_dir("/walk")?
+    let report = Measurements { start:0,keyframes:true,slam:true,selected:[id for id in ids],
+                                options:WalkOptions {},binary_sha256:spatial.storage.digest("binary") }
+    WalkRun { source:"/source",dest:"/walk",project:"/walk/project",binary:"/solver",history:History {},
+        opts:X5Options { source:"/source" },original:std.sys.Fs.stat("/source")?,report:move report,
+        selection:Selection { source:spatial.storage.digest("clip"),calibration_sha256:spatial.storage.digest("rig") } }
+}
+
+test "only live walks publish, and child requests identify the actual section exposures and retry" {
+    provide { std.sys.MemFs } {
+        let ids = [9u64,23,47]
+        let run = solving_run(ids)?
+        assert walk_solving(run,0).is_empty()
+        run.live = true
+        run.report.preview_only = true
+        assert walk_solving(run,0).is_empty()
+        run.report.preview_only = false
+        let text = walk_solving(run,2)
+        let images = x5_frames(ids,false)
+        let .Some(req) = solving_request(text,"/walk/project/scratch/hash/retry",images) else { assert false; return }
+        assert req.attempt == 2 && req.frames == ids && req.section == "section-0-retry"
+        assert req.source == run.selection.source && req.binary_sha256 == run.report.binary_sha256
+        assert req.calibration_sha256 == run.selection.calibration_sha256
+        assert solving_request(text,"/walk-other/project/scratch/hash/result",images).is_none()
+        assert solving_request(text,"/walk/project/scratch/hash/loop-1",images).is_none()
+        images[1].name = spatial.storage.video_name(24)
+        assert solving_request(text,"/walk/project/scratch/hash/result",images).is_none()
+        assert solving_request("broken","/walk/project/scratch/hash/result",images).is_none()
+        run.report.selected = [k for k in 0..10000u64]
+        assert walk_solving(run,0).len() < 2048
+    }
+}
+
+test "a bounded section preserves gaps, exposure numbers and its last valid publication on a changed recording" {
+    provide { std.sys.MemFs } {
+        let ids = [40u64,50,63]
+        let run = solving_run(ids)?
+        run.live = true
+        let req = std.json.decode<SolvingRequest>(walk_solving(run,0))?
+        req.section = "section-4-wide"
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+        let frames = Vec.filled(3,spatial.sfm.Frame { registered:true,pose })
+        frames[1].registered = false
+        frames[2].pose.t.x = -2.0
+        let n = spatial.inspection.SOLVING_POINTS
+        let ties = Vec.new<Option<spatial.geometry.V3>>()
+        for i in 0..2*n {
+            ties.push(.None)
+            ties.push(.Some(spatial.geometry.v(i.to_f64(),1.0,2.0)))
+        }
+        let state = solving_state(.Mapping { anchor:0,selected:2 },frames,[],ties)
+        assert state.points.len() == n && state.landmarks == 2*n
+        assert solving_write(req,state)
+        let path = "/walk/solving-preview.json"
+        let data = std.sys.Fs.read_text(path)?
+        let p = spatial.inspection.solving_preview(data)?
+        assert p.section == "section-4-wide" && p.stage == "mapping" && p.frames == ids && p.anchor == 40
+        assert p.registered == 2 && p.total == 3 && p.selected == .Some(63) && !p.cameras[1].registered
+        assert p.cameras[2].pose.center().x == 2.0 && p.landmarks == state.landmarks && p.points.len() == n
+        let seen = Set.new<u64>()
+        for x in p.points { assert seen.insert(x.x.to_u64()) && x.y == 1.0 && x.z == 2.0 }
+        ties[0] = .Some(spatial.geometry.v((2*n).to_f64(),1.0,2.0))
+        let fresh = solving_state(.Mapping { anchor:0,selected:2 },frames,[],ties)
+        let same = 0u64
+        for x in fresh.points { if seen.contains(x.x.to_u64()) { same += 1 } }
+        assert same+1 == n
+        std.sys.write_text("/source","changed recording")?
+        state.stage = "adjustment"
+        assert !solving_write(req,state) && std.sys.Fs.read_text(path)? == data
+    }
+}
+
+test "the asynchronous writer returns the identical measured cameras and points even if the preview destination fails" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let ids = [52u64,65,87]
+        let run = solving_run(ids)?
+        run.live = true
+        let req = std.json.decode<SolvingRequest>(walk_solving(run,0))?
+        let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+        let edges = Vec.new<spatial.sfm.Edge>()
+        let origin = spatial.geometry.v(0.0,0.0,0.0)
+        for i in 0..3u64 {
+            let view = Vec.new<spatial.geometry.Ray>()
+            for k in 0..56u64 {
+                let p = spatial.geometry.v((k%9).to_f64()*0.3-1.0-i.to_f64()*0.3,(k%11).to_f64()*0.21-1.0,2.0+(k%7).to_f64()*0.23)
+                view.push(spatial.geometry.Ray { origin,direction:p.scale(1.0/p.norm()) })
+            }
+            rays.push(move view)
+            if i > 0 {
+                let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-0.3,0.0,0.0) }
+                let links = [spatial.vision.Link { a:k,b:k } for k in 0..56u64]
+                edges.push(spatial.sfm.Edge { a:i-1,b:i,pose,parallax:0.08,links:move links })
+            }
+        }
+        let log = spatial.sfm.RouteInitialization {}
+        let reference = map_for_studio(rays,edges.clone(),0.004,[],[],mut log,false,.None)
+        assert reference.frames[2].registered && reference.tracks.len() == 56
+        let path = "/walk/solving-preview.json"
+        assert !std.sys.Fs.exists(path)?
+        for dir in ["/walk","/missing"] {
+            req.dir = dir.clone()
+            let fit = map_for_studio(rays,edges.clone(),0.004,[],[],mut log,false,.Some(req.clone()))
+            assert fit.tracks.len() == reference.tracks.len()
+            for i in 0..3u64 {
+                assert fit.frames[i].registered
+                assert rows(fit.frames[i].pose.r) == rows(reference.frames[i].pose.r)
+                assert coords(fit.frames[i].pose.t) == coords(reference.frames[i].pose.t)
+            }
+            for i in 0..fit.tracks.len() { assert coords(fit.tracks[i].xyz) == coords(reference.tracks[i].xyz) }
+        }
+        let p = spatial.inspection.solving_preview(std.sys.Fs.read(path)?)?
+        assert p.stage == "refine" && p.registered == 3 && p.points.len() == 56 && p.frames == ids
+        assert (p.cameras[2].pose.center().x-0.6).abs() < 1e-6
+        assert p.points[0].x == -1.0 && p.points[0].y == -1.0 && p.points[0].z == 2.0
+    }
+}
+
+test "final preview uses only measured poses and retained colored points, failed previews cannot reject a valid export" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let ids = [503u64,538]
+        let run = solving_run(ids)?
+        run.live = true
+        let req = std.json.decode<SolvingRequest>(walk_solving(run,0))?
+        let report = RigReport { layout:"separate",width:256,height:256,sensors:[],threshold_deg:0.5,high_detail:false,
+            adaptive:false,pair_window:5,registered:2,threads:1 }
+        for i in 0..2u64 {
+            let t: Vec<f64> = if i == 0 { [0.1,0.2,0.3] } else { [0.0,0.0,0.0] }
+            report.views.push(RigView { name:spatial.storage.video_name(ids[i]),images:[],masks:[],features:2,
+                features_per_sensor:[],observations_per_sensor:[],registered:true,r:rows(spatial.geometry.identity()),t:move t })
+        }
+        report.points.push(RigPoint { xyz:[1.0,2.0,3.0],rgb:[20,40,60],obs:[] })
+        std.sys.Fs.create_dir("/saved")?
+        assert publish_measured("/saved",mut report,"",true,.Some(req.clone()),.Some(1))?
+        let p = spatial.inspection.solving_preview(std.sys.Fs.read("/walk/solving-preview.json")?)?
+        assert p.stage == "refine" && p.frames == ids && p.anchor == 538 && p.registered == 2
+        assert p.cameras[0].registered && p.cameras[1].registered && coords(p.cameras[0].pose.t) == report.views[0].t
+        assert p.landmarks == 1 && p.points[0].rgba == 0xff3c2814 && p.points[0].z == 3.0
+        let saved = std.sys.Fs.read_text("/saved/run.json")?
+        req.dir = "/missing"
+        assert !publish_measured("/saved",mut report,"",true,.Some(req.clone()),.Some(1))?
+        assert std.sys.Fs.read_text("/saved/run.json")? == saved
+        report.views[1].registered = false
+        assert measured_section(req,.Some(1),report).is_none()
+        report.views[1].registered = true
+        report.suspect_scale = true
+        assert measured_section(req,.Some(1),report).is_none()
+        clear_solving("/walk")
+        clear_solving("/walk")
+        assert !std.sys.Fs.exists("/walk/solving-preview.json")? && std.sys.Fs.read_text("/saved/run.json")? == saved
+    }
+}
