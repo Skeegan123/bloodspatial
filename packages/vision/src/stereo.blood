@@ -1,0 +1,91 @@
+namespace spatial.vision
+
+// Fit the peak of the normalized correlation surface. A ridge, a clipped
+// maximum or a second plausible peak cannot establish a stereo constraint.
+priv fn stereo_peak(scores: [f64], k: u64) -> Option<spatial.geometry.Pixel> {
+    let x = k%19
+    let y = k/19
+    if x == 0 || y == 0 || x == 18 || y == 18 || scores[k] < 0.81 { return .None }
+    let a = scores[k-1]+scores[k+1]-2.0*scores[k]
+    let b = scores[k-19]+scores[k+19]-2.0*scores[k]
+    let c = 0.25*(scores[k-20]+scores[k+20]-scores[k-18]-scores[k+18])
+    let det = a*b-c*c
+    if !(a < 0.0 && det > 0.0008) { return .None }
+    let u = 0.5*(scores[k+1]-scores[k-1])
+    let v = 0.5*(scores[k+19]-scores[k-19])
+    let dx = (c*v-b*u)/det
+    let dy = (c*u-a*v)/det
+    let top = scores[k]+0.5*(u*dx+v*dy)
+    if !(top >= 0.865 && dx.abs() <= 0.75 && dy.abs() <= 0.75) { return .None }
+    for i in 0..scores.len() {
+        let far = i%19+3 < x || i%19 > x+3 || i/19+3 < y || i/19 > y+3
+        if far && scores[i] > top-0.075 { return .None }
+    }
+    .Some(spatial.geometry.Pixel { x:x.to_f64()+dx-9.0, y:y.to_f64()+dy-9.0 })
+}
+
+// The search reads a 31 x 31 target window. The caller also protects the
+// resampled reference footprint against the image boundary and masks.
+priv fn stereo_search(a: [u8], b: [u8], w: u64, h: u64, p: spatial.geometry.Pixel,
+                      q: spatial.geometry.Pixel, m: PatchMap) -> Option<spatial.geometry.Pixel> {
+    if !(q.x >= 15.0 && q.y >= 15.0 && q.x < w.to_f64()-15.0 && q.y < h.to_f64()-15.0) { return .None }
+    let ref: [f64; 169] = [0.0; 169]
+    let sum = 0.0
+    let square = 0.0
+    for j in 0..13u64 {
+        for i in 0..13u64 {
+            let x = i.to_f64()-6.0
+            let y = j.to_f64()-6.0
+            let .Some(v) = interpolate(a,w,h,p.x-0.5+m.xx*x+m.xy*y,p.y-0.5+m.yx*x+m.yy*y) else { return .None }
+            ref[j*13+i] = v
+            sum += v
+            square += v*v
+        }
+    }
+    let mean = sum/169.0
+    let aa = square-mean*sum
+    if aa < 49.0*169.0 { return .None }
+    for v in mut ref { v -= mean }
+    let scores: [f64; 361] = [0.0; 361]
+    let best = 0u64
+    let start = (q.y.to_u64()-15)*w+q.x.to_u64()-15
+    for j in 0..19u64 {
+        for i in 0..19u64 {
+            let sb = 0.0
+            let bb = 0.0
+            let ab = 0.0
+            for y in 0..13u64 {
+                let at = start+(j+y)*w+i
+                let row = b[at..at+13]
+                for x in 0..13u64 {
+                    let v = row[x].to_f64()
+                    sb += v
+                    bb += v*v
+                    ab += ref[y*13+x]*v
+                }
+            }
+            let k = 19*j+i
+            scores[k] = ab/(aa*std.num.max(1.0f64,bb-sb*sb/169.0)).sqrt()
+            if scores[k] > scores[best] { best = k }
+        }
+    }
+    let .Some(d) = stereo_peak(scores,best) else { return .None }
+    .Some(spatial.geometry.Pixel { x:q.x.floor()+0.5+d.x,y:q.y.floor()+0.5+d.y })
+}
+
+/// Match a rectified 13 x 13 neighborhood in two raw grayscale images.
+/// Pixel centers are half-integers. Map target offsets back into the source.
+/// Reject ambiguous texture and nonreciprocal matches at the occluding edge.
+pub fn stereo_match(a: [u8], b: [u8], width: u64, height: u64, p: spatial.geometry.Pixel,
+                    q: spatial.geometry.Pixel, map: PatchMap) -> Option<spatial.geometry.Pixel> {
+    if width < 31 || height < 31 || a.len() != b.len() || a.len()/width != height || a.len()%width != 0 { return .None }
+    let det = map.xx*map.yy-map.xy*map.yx
+    if !(det.abs() > 0.5 && det.abs() < 2.0) { return .None }
+    let inv = PatchMap { xx:map.yy/det,xy:-map.xy/det,yx:-map.yx/det,yy:map.xx/det }
+    let .Some(target) = stereo_search(a,b,width,height,p,q,map) else { return .None }
+    let .Some(check) = stereo_search(b,a,width,height,target,p,inv) else { return .None }
+    let x = p.x-check.x
+    let y = p.y-check.y
+    if x*x+y*y > 0.16 { return .None }
+    .Some(target)
+}

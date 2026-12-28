@@ -1,0 +1,92 @@
+namespace bsfm
+
+priv struct StereoQuality {
+    points: u64, tracks3: u64, observations: u64, support: Vec<i64>, hits: Vec<[u64; 2]>
+    strict: u64 = 0, strict_observations: u64 = 0
+    median: f64, p95: f64
+}
+
+// Match the benchmark's 0.15-degree subset: at least three positions,
+// no observation over the limit, and 2–178 degrees between the first
+// and last lines of sight. Use the individual pupils, not the rig origin.
+priv fn strict_stereo_track(p: RigPoint, centers: [Vec<spatial.geometry.V3>], sine2: f64) -> bool {
+    if p.obs.len() < 3 { return false }
+    for o in p.obs { if o.error_deg > 0.15 { return false } }
+    let first = p.obs[0]
+    let last = p.obs[p.obs.len()-1]
+    let x = triple(p.xyz,0)
+    let a = x.sub(centers[first.i][first.sensor])
+    let b = x.sub(centers[last.i][last.sensor])
+    let c = a.cross(b)
+    c.dot(c) >= sine2*a.dot(a)*b.dot(b)
+}
+
+// Count support in exactly the same way as a fused walk. A track seen
+// again after a long gap cannot vouch for the intervening trajectory.
+priv fn stereo_quality(report: RigReport, sensors: [spatial.camera.Sensor]) -> Option<StereoQuality> {
+    let n = report.views.len()
+    if report.suspect_scale || report.registered != n || report.points.is_empty() { return .None }
+    let centers: Vec<Vec<spatial.geometry.V3>> = []
+    for v in report.views {
+        let .Some(pose) = fusion_pose(v.r,v.t) else { return .None }
+        centers.push([pose.r.transpose().apply(s.sensor_from_rig.center().sub(pose.t)) for s in sensors])
+    }
+    let sine = (std.f64.PI/90.0).sin()
+    let strict = 0u64
+    let strict_observations = 0u64
+    let count = 0u64
+    let delta = Vec.filled(n,0i64)
+    let hits = Vec.filled(n,[0u64; 2])
+    let errors = Vec.with_capacity<f64>(3*report.points.len())
+    for p in report.points {
+        if p.obs.len() >= 3 { count += 1 }
+        if strict_stereo_track(p,centers,sine*sine) {
+            strict += 1
+            strict_observations += p.obs.len()
+        }
+        let previous = n
+        for o in p.obs {
+            if !o.error_deg.is_finite() { return .None }
+            errors.push(o.error_deg)
+            hits[o.i][o.sensor] += 1
+            if previous != n && p.obs.len() >= 3 {
+                if previous > o.i { return .None }
+                count_local_step(mut delta,previous,o.i)
+            }
+            previous = o.i
+        }
+    }
+    if errors.is_empty() || count == 0 { return .None }
+    for i in 1..n { delta[i] += delta[i-1] }
+    std.perf.stats.sort_f64(mut errors)
+    .Some(StereoQuality { points:report.points.len(),tracks3:count,observations:errors.len(),
+        strict,strict_observations,support:move delta,hits:move hits,median:std.perf.stats.median_sorted(errors),
+        p95:std.perf.stats.quantile_sorted(errors,0.95) })
+}
+
+priv fn stereo_rejection(a: StereoQuality, b: StereoQuality) -> str {
+    if a.support.len() != b.support.len() { return "changed frame count" }
+    if b.points*200 < a.points*199 { return "lost landmarks" }
+    if b.tracks3*200 < a.tracks3*199 { return "lost three-view tracks" }
+    if b.observations*200 < a.observations*199 { return "lost measurements" }
+    if b.strict*200 < a.strict*199 || b.strict_observations*200 < a.strict_observations*199 {
+        return "lost support at 0.15 degrees"
+    }
+    if b.p95 > a.p95+0.002 || b.median > a.median+0.002 { return "angular error" }
+    for i in 0..a.support.len() {
+        if b.support[i] < std.num.min(60i64,a.support[i]) {
+            return "local support at cut ${i+1} fell from ${a.support[i]} to ${b.support[i]}"
+        }
+        for lens in 0..2u64 {
+            if a.hits[i][lens] > 0 && b.hits[i][lens] == 0 {
+                return "lost all measurements at frame $i on lens $lens"
+            }
+        }
+        let old = a.hits[i][0]+a.hits[i][1]
+        let next = b.hits[i][0]+b.hits[i][1]
+        if next < 8 || next*10 < old*9 {
+            return "measurements at frame $i fell from $old to $next"
+        }
+    }
+    ""
+}
