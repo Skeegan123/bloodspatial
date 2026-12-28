@@ -6,7 +6,7 @@ priv struct Launch {
     viewer:str="", model:str="", sky:str="", model_bytes:u64=2147483648, trainer:str="", training_root:str=""
 }
 
-priv const HELP:str = "Usage: studio --follow-walk DIR [--size 1440x900]\n       studio PROJECT [--revision N] [--model PLY_OR_CHECKPOINT [--frame N] [--sky SKY_DIR]]\n       studio RIG FRAMES NEW_PROJECT [--name TITLE --run DIR --left DIR --right DIR --cache DIR]\n--frame N starts Walk at a registered frame. Frame numbers start at 1.\nOptions: --viewer auto|cpu --model-mib 2048 --trainer BSPLAT --training-root DIR --binary BSFM --backend auto|cpu|metal|vulkan --window 1..63 --size 1440x900 --smoke NEW_DIR [--script FILE]"
+priv const HELP:str = "Usage: studio    (open a solved project or start an X5 walk)\n       studio --follow-walk DIR [--size 1440x900]\n       studio PROJECT [--revision N] [--model PLY_OR_CHECKPOINT [--frame N] [--sky SKY_DIR]]\n       studio RIG FRAMES NEW_PROJECT [--name TITLE --run DIR --left DIR --right DIR --cache DIR]\n--frame N starts Walk at a registered frame. Frame numbers start at 1.\nOptions: --viewer auto|cpu --model-mib 2048 --trainer BSPLAT --training-root DIR --binary BSFM --backend auto|cpu|metal|vulkan --window 1..63 --size 1440x900 --smoke NEW_DIR [--script FILE]"
 
 priv fn parse(args:[str]) -> Launch fails {spatial.storage.Invalid} {
     let modes:Vec<str> = if std.os.macos() { ["accurate","balanced","fast","x5","sam"] } else { ["sam"] }
@@ -83,12 +83,17 @@ priv fn parse(args:[str]) -> Launch fails {spatial.storage.Invalid} {
     move p
 }
 
-priv fn picked_project(bytes:[u8],n:u64) -> Option<Launch> fails {spatial.storage.Invalid} {
+priv fn picked_path(bytes:[u8],n:u64) -> Option<str> fails {spatial.storage.Invalid} {
     if n==0 {return .None}
-    need(n!=std.u64.MAX,"Could not choose a project folder. Open Studio in a desktop session and try again.")?
-    need(n<=bytes.len(),"The project path is too long")?
+    need(n!=std.u64.MAX,"Could not open the file chooser. Try again in a desktop session.")?
+    need(n<=bytes.len(),"The selected path is too long")?
     let path=std.text.from_utf8_slice(bytes[..n]) ?? ""
-    need(!path.contains("\0") && std.path.OsPath.from_str(path).is_absolute(),"Choose a local folder with a valid UTF-8 path")?
+    need(!path.contains("\0") && std.path.OsPath.from_str(path).is_absolute(),"Choose a local file or folder with a valid UTF-8 path")?
+    .Some(move path)
+}
+
+priv fn picked_project(bytes:[u8],n:u64) -> Option<Launch> fails {spatial.storage.Invalid} {
+    let .Some(path)=picked_path(bytes,n)? else {return .None}
     let p=parse([move path])?
     // Opening a legacy project can rewrite its index, even before a solution is available.
     p.project.versioned_only=true
@@ -110,29 +115,25 @@ priv fn launch_index(cameras:[spatial.inspection.Camera],n:u64) -> u64 fails {sp
     n-1
 }
 
-priv fn run(args:[str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    if !args.is_empty() && args[0]=="--follow-walk" {return follow_walk(args[1..args.len])?}
-    let p=if args.is_empty() {
-        // A Windows path can occupy 32,767 UTF-16 code units.
-        let bytes=Vec.filled(32768*3,0u8)
-        let n=Desktop.choose_project(mut bytes)
-        let .Some(project)=picked_project(bytes,n)? else {return 0}
-        move project
-    } else {parse(args)?}
+priv fn launch(p:Launch,opened:bool) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let live=p.smoke.is_empty()
     let start=stamp()
     let (s,c)=spatial.session.open(p.project)?
     let a=App {session:move s,settings:spatial.session.Settings {},screen:Screen {w:p.w.to_f64(),h:p.h.to_f64()},
         raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
     let message=try {
-        need(!args.is_empty() || a.session.solution.is_some(),"This project has no saved solution for the selected frames.")?
-        need(Desktop.open(a.screen.w,a.screen.h,if live {1u32} else {0u32})!=0,"Cannot open Studio")?
-        defer Desktop.close()
+        need(!opened || a.session.solution.is_some(),"This project has no saved solution for the selected frames.")?
+        need(opened || Desktop.open(a.screen.w,a.screen.h,if live {1u32} else {0u32})!=0,"Cannot open Studio")?
+        defer {if !opened {Desktop.close()}}
         defer Desktop.viewer_exit()
         // Keep ordinary smoke captures reproducible even if a GPU is present.
         a.viewer.enabled=p.viewer=="auto" || (p.viewer.is_empty() && live)
         layout(mut a)
         open_data(mut a)?
+        if !p.project.expected_record.is_empty() {
+            need(!a.scene.is_empty() && a.scene[0].revision==p.project.revision && a.scene[0].record_hash==p.project.expected_record,
+                 "The saved walk changed before it could open. Check the project folder.")?
+        }
         if p.frame is .Some(n) {
             need(!a.scene.is_empty(),"Choose a solved project revision for --frame")?
             let i=launch_index(a.scene[0].cameras,n)?
@@ -156,8 +157,19 @@ priv fn run(args:[str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Proce
         std.json.Bad {field,at,expected,..} => "Invalid JSON at $at, ${field ?? "value"} expected $expected",
     }
     spatial.session.close(mut a.session,move c)
-    if !message.is_empty() { return launch_error(args.is_empty(),message,1) }
+    if opened {need(message.is_empty(),message)?}
+    if !message.is_empty() { return launch_error(false,message,1) }
     0u8
+}
+
+priv fn run(args:[str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if args.is_empty() {
+        need(Desktop.open(1280.0,800.0,1)!=0,"Cannot open Studio")?
+        defer Desktop.close()
+        return welcome()?
+    }
+    if args[0]=="--follow-walk" {return follow_walk(args[1..args.len])?}
+    launch(parse(args)?,false)?
 }
 
 pub fn main() -> u8 {

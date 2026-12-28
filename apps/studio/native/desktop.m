@@ -350,17 +350,17 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
     }
 }
 
-uint64_t bst_choose_project(uint8_t *out, size_t n) {
+uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
     @autoreleasepool {
-        if (!out || !n) return UINT64_MAX;
-        start_app(NO);
-        [NSApp activateIgnoringOtherApps:YES];
+        if (!out || !n || !window || purpose > 2) return UINT64_MAX;
+        bst_discard_movement();
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         if (!panel) return UINT64_MAX;
-        panel.message = @"Open solved BloodSpatial project";
-        panel.canChooseFiles = NO;
-        panel.canChooseDirectories = YES;
-        panel.canCreateDirectories = NO;
+        panel.message = purpose == 1 ? @"Choose X5 recording (.insv)" :
+            purpose == 2 ? @"Choose a location for the new walk" : @"Open solved BloodSpatial project";
+        panel.canChooseFiles = purpose == 1;
+        panel.canChooseDirectories = purpose != 1;
+        panel.canCreateDirectories = purpose == 2;
         panel.allowsMultipleSelection = NO;
         NSModalResponse result = [panel runModal];
         if (result == NSModalResponseCancel) return 0;
