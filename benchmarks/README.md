@@ -238,6 +238,25 @@ With a separate reference export, `compare_walks.py --reference-pixels` also
 [predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
 Report the number of eligible landmarks, failed fits and test positions alongside the angles.
 
+### Check the dual-lens calibration
+
+Run this manual check with a release build and a new directory under a
+[reserved study](#experiment-storage). It uses the room generator and
+the same Python scoring dependencies as the geometry checks.
+
+~~~sh
+python3 benchmarks/check_lenses.py bin/bsfm "$study/lenses"
+~~~
+
+The generated room has 81 known positions and a 35 mm separation between
+the lenses. The test biases both principal points and the common focal
+scale, then compares the fixed and refined cameras on identical frames.
+It checks the recovered principal points, physical separation, scale,
+pose and landmark support. A second pair of solves hides the entire
+overlap and requires unchanged cameras, views and points. No reference
+pose is passed to the solver. This fixture cannot verify the physical
+dimensions of a real camera.
+
 ### Check equivalent tracking work
 
 For a speed change, run [the same walk command](../docs/slam-handoff.md#repeat-the-measurement)

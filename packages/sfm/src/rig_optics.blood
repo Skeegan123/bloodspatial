@@ -1,0 +1,118 @@
+namespace spatial.sfm
+
+/// One original measurement in a single-lens multiview track. The pose
+/// maps world coordinates into the rig. Pixel centers start at (0.5,0.5).
+@derive(Copy)
+pub struct LensObservation {
+    pub pose: spatial.geometry.Pose, pub lens: u64, pub pixel: spatial.geometry.Pixel
+}
+
+/// The same small change of axes for every exposure. The corrected focal
+/// multiplier replaces the overlap-only estimate. The two radial values are
+/// added to each Mei model's first radial coefficient.
+@derive(Copy)
+pub struct LensUpdate {
+    pub rotation: spatial.geometry.V3, pub focal: f64, pub radial: [f64; 2]
+}
+
+/// Reduced normal equations for the interior of the lenses. Only four
+/// parameters are shared between landmarks, irrespective of path length.
+pub struct LensField {
+    pub count: u64 = 0
+    priv normal: [f64; 25] = [0.0; 25]
+}
+
+pub fn LensField.new() -> LensField { LensField {} }
+
+// At 90 degrees, the squared undistorted radius of a Mei lens is 1/xi².
+// Vary zoom and the first radial coefficient together so the radius at
+// that angle stays fixed. This frees central magnification without letting
+// it substitute for the stereo parallax measured at the rim.
+priv fn radial_slope(m: spatial.camera.Mei) -> f64 {
+    let u = 1.0/(m.xi*m.xi)
+    let d = m.d
+    m.xi*m.xi+d[0]+u*(d[1]+u*(d[2]+u*(d[3]+u*d[4])))
+}
+
+priv fn field_row(mut h: [f64], w: f64, world: spatial.geometry.V3, focal: f64,
+                  attitude: spatial.geometry.V3, error: f64) {
+    let row = [world.x,world.y,world.z,focal*0.001,attitude.x*0.001,attitude.y*0.001,attitude.z*0.001,error]
+    for i in 0..8u64 {
+        for j in i..8u64 { h[8*i+j] += w*row[i]*row[j] }
+    }
+}
+
+/// Eliminate a separate 3D point for each track. This uses no reference
+/// poses and introduces no per-frame degrees of freedom.
+pub fn LensField.add(mut field: LensField, sensors: [spatial.camera.Sensor], fit: StereoFit,
+                     xyz: spatial.geometry.V3, obs: [LensObservation]) {
+    if sensors.len() != 2 || obs.len() < 3 { return }
+    let h: [f64; 64] = [0.0; 64]
+    let unit = sensors[0].width.to_f64()/1024.0
+    for o in obs {
+        if o.lens >= 2 { return }
+        let s = sensors[o.lens]
+        let .Mei { calibration:m } = s.lens else { return }
+        if !(m.xi > 1.0) { return }
+        let rig = o.pose.apply(xyz)
+        let k = s.sensor_from_rig
+        let p = k.apply(rig)
+        let .Some(g) = s.differential(p) else { return }
+        let dx = o.pixel.x-g.pixel.x
+        let dy = o.pixel.y-g.pixel.y
+        let w = 1.0/(unit*std.num.max(unit,(dx*dx+dy*dy).sqrt()/0.45))
+        let fx = g.pixel.x-m.cx
+        let fy = g.pixel.y-m.cy
+        let x = k.r.transpose().apply(g.du)
+        let y = k.r.transpose().apply(g.dv)
+        let c = if o.lens == 0 { fit.a } else { fit.b }
+        let z = 1.0/(p.z+m.xi*p.norm())
+        let q = (p.x*p.x+p.y*p.y)*z*z*z*radial_slope(m)
+        let ds = 1.0/fit.scale-1.0
+        field_row(mut h,w,o.pose.r.transpose().apply(x),fx-m.fx*p.x*q,rig.cross(x),
+                  dx-c.x-fx*(fit.focal-1.0)-ds*g.du.dot(k.t))
+        field_row(mut h,w,o.pose.r.transpose().apply(y),fy-m.fy*p.y*q,rig.cross(y),
+                  dy-c.y-fy*(fit.focal-1.0)-ds*g.dv.dot(k.t))
+    }
+    let block = spatial.geometry.M3 { x:spatial.geometry.v(h[0],h[1],h[2]),
+        y:spatial.geometry.v(h[1],h[9],h[10]),z:spatial.geometry.v(h[2],h[10],h[18]) }
+    let .Some(inv) = point_inverse(mut block,0.0) else { return }
+    for i in 3..8u64 {
+        let v = inv.apply(spatial.geometry.v(h[i],h[8+i],h[16+i]))
+        for j in i..8u64 {
+            let a = h[i*8+j]-v.dot(spatial.geometry.v(h[j],h[8+j],h[16+j]))
+            field.normal[(i-3)*5+(j-3)] += a
+        }
+    }
+    field.count += 1
+}
+
+pub fn LensField.solve(field: LensField, sensors: [spatial.camera.Sensor], fit: StereoFit) -> Option<LensUpdate> {
+    if field.count < 128 || sensors.len() != 2 { return .None }
+    let h: [f64; 16] = [0.0; 16]
+    let p: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        p[i] = field.normal[i*5+4]
+        for j in i..4u64 {
+            h[4*i+j] = field.normal[i*5+j]
+            h[4*j+i] = h[4*i+j]
+        }
+    }
+    for i in 0..4u64 {
+        let row: [f64; 4] = [0.0; 4]
+        row[i] = 1.0
+        let copy = h
+        if !solve_linear(mut copy,mut row,4) || !(row[i] > 0.0 && row[i] < 1.0) { return .None }
+    }
+    if !solve_linear(mut h,mut p,4) { return .None }
+    let rotation = spatial.geometry.v(p[1],p[2],p[3]).scale(0.001)
+    let focal = fit.focal+0.001*p[0]
+    if !(rotation.norm() < 0.005 && focal > 0.996 && focal < 1.004) { return .None }
+    let radial: [f64; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        let .Mei { calibration:m } = sensors[i].lens else { return .None }
+        radial[i] = -p[0]*0.001*radial_slope(m)/focal
+        if !(radial[i].abs() < 0.022) { return .None }
+    }
+    .Some(LensUpdate { rotation,focal,radial })
+}

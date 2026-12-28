@@ -1,0 +1,207 @@
+namespace spatial.sfm
+
+/// One simultaneous patch correspondence. Pixels are local to each lens
+/// with half-integer centers. The independently triangulated point is in
+/// the rig frame, in the initial reconstruction's units.
+@derive(Copy)
+pub struct StereoPair {
+    pub slot: u64
+    pub point: spatial.geometry.V3
+    pub a: spatial.geometry.Pixel, pub b: spatial.geometry.Pixel
+}
+
+/// Scale world points and world-to-rig translations together. Keep the
+/// physical rig fixed. Principal point corrections are in sensor pixels.
+pub struct StereoFit {
+    pub scale: f64, pub focal: f64
+    pub a: spatial.geometry.Pixel, pub b: spatial.geometry.Pixel
+    pub before: f64, pub after: f64
+    pub p90_before: f64, pub p90_after: f64
+}
+
+/// Transfer the first measured pixel to the other sensor at fixed nominal
+/// range. Both bearings are in the rig frame. No scene point is optimized
+/// using the held second pixel.
+priv fn transfer_error(sensors: [spatial.camera.Sensor], p: StereoPair, scale: f64) -> Option<f64> {
+    let .Some(ray) = sensors[0].ray(p.a) else { return .None }
+    let range = p.point.scale(scale).sub(ray.origin).norm()
+    let .Some(v) = sensors[1].project(ray.origin.add(ray.direction.scale(range))) else { return .None }
+    let dx = v.x-p.b.x
+    let dy = v.y-p.b.y
+    .Some((dx*dx+dy*dy).sqrt())
+}
+
+/// Rescore the complete, nonlinear lens models on the original validation
+/// pairs. A match that leaves the field of view counts as a full-width
+/// miss. No candidate gets to drop hard measurements from its score.
+pub fn validate_stereo(original: [spatial.camera.Sensor], updated: [spatial.camera.Sensor],
+                     held: [StereoPair], fit: StereoFit, frames: u64) -> Option<StereoFit> {
+    if original.len() != 2 || updated.len() != 2 || held.len() < 40 || frames == 0 { return .None }
+    let w = original[0].width.to_f64()
+    let unit = w/1024.0
+    let before: Vec<f64> = []
+    let after: Vec<f64> = []
+    let change: Vec<Vec<f64>> = [[] for _ in 0..3u64]
+    let lost = 0u64
+    for p in held {
+        if p.slot >= frames { return .None }
+        let a = transfer_error(original,p,1.0) ?? w
+        let b = transfer_error(updated,p,fit.scale) ?? w
+        if !a.is_finite() || !b.is_finite() { return .None }
+        if b == w && a < w { lost += 1 }
+        before.push(a)
+        after.push(b)
+        change[3*p.slot/frames].push(a-b)
+    }
+    if lost*50 > held.len() { return .None }
+    let supported = 0u64
+    for part in mut change {
+        if part.len() < 10 { continue }
+        std.perf.stats.sort_f64(mut part)
+        if std.perf.stats.median_sorted(part) <= 0.0 { return .None }
+        supported += 1
+    }
+    if supported < 2 { return .None }
+    std.perf.stats.sort_f64(mut before)
+    std.perf.stats.sort_f64(mut after)
+    let result = fit.clone()
+    result.before = std.perf.stats.median_sorted(before)
+    result.after = std.perf.stats.median_sorted(after)
+    result.p90_before = std.perf.stats.quantile_sorted(before,0.9)
+    result.p90_after = std.perf.stats.quantile_sorted(after,0.9)
+    if !(result.after < 0.5*unit && result.after+0.15*unit < result.before && result.after < 0.65*result.before &&
+         result.p90_after < 1.2*unit && result.p90_after < 0.8*result.p90_before) { return .None }
+    .Some(result)
+}
+
+priv struct StereoRow { x: [f64; 6], y: [f64; 6], u: f64, v: f64 }
+
+// Eliminate the uncertain bearing to the point. G is the first lens
+// derivative in rig coordinates. The transfer to the second image is
+// M = H G^T (G G^T)^-1, holding range fixed to first order. The residual
+// is (observed B - predicted B) - M (observed A - predicted A).
+priv fn stereo_row(a: spatial.camera.Sensor, b: spatial.camera.Sensor, pair: StereoPair,
+                   unit: f64) -> Option<StereoRow> {
+    let .Mei { calibration:l } = a.lens else { return .None }
+    let .Mei { calibration:r } = b.lens else { return .None }
+    let p = a.sensor_from_rig
+    let q = b.sensor_from_rig
+    let .Some(g) = a.differential(p.apply(pair.point)) else { return .None }
+    let .Some(h) = b.differential(q.apply(pair.point)) else { return .None }
+    let x = p.r.transpose().apply(g.du)
+    let y = p.r.transpose().apply(g.dv)
+    let xx = x.dot(x)
+    let xy = x.dot(y)
+    let yy = y.dot(y)
+    let det = xx*yy-xy*xy
+    if !(det > 1e-6*xx*yy) { return .None }
+    let u = q.r.apply(x.scale(yy).sub(y.scale(xy)).scale(1.0/det))
+    let v = q.r.apply(y.scale(xx).sub(x.scale(xy)).scale(1.0/det))
+    let m = spatial.vision.PatchMap { xx:h.du.dot(u),xy:h.du.dot(v),yx:h.dv.dot(u),yy:h.dv.dot(v) }
+    let dx = pair.a.x-g.pixel.x
+    let dy = pair.a.y-g.pixel.y
+    let fx = g.pixel.x-l.cx
+    let fy = g.pixel.y-l.cy
+    let tx = g.du.dot(p.t)
+    let ty = g.dv.dot(p.t)
+    // Columns are fractional change in inverse scene scale, focal change
+    // in thousandths and principal point shifts on a 1024-wide raster.
+    .Some(StereoRow {
+        x:[(h.du.dot(q.t)-m.xx*tx-m.xy*ty)/unit,
+           (h.pixel.x-r.cx-m.xx*fx-m.xy*fy)*0.001/unit,-m.xx,-m.xy,1.0,0.0],
+        y:[(h.dv.dot(q.t)-m.yx*tx-m.yy*ty)/unit,
+           (h.pixel.y-r.cy-m.yx*fx-m.yy*fy)*0.001/unit,-m.yx,-m.yy,0.0,1.0],
+        u:(pair.b.x-h.pixel.x-m.xx*dx-m.xy*dy)/unit,
+        v:(pair.b.y-h.pixel.y-m.yx*dx-m.yy*dy)/unit
+    })
+}
+
+priv fn stereo_residual(row: StereoRow, p: [f64]) -> f64 {
+    let x = row.u
+    let y = row.v
+    for k in 0..6u64 {
+        x -= row.x[k]*p[k]
+        y -= row.y[k]*p[k]
+    }
+    (x*x+y*y).sqrt()
+}
+
+priv fn stereo_solve(rows: [StereoRow]) -> Option<[f64; 6]> {
+    let p: [f64; 6] = [0.0; 6]
+    for pass in 0..6u64 {
+        let h: [f64; 36] = [0.0; 36]
+        let rhs: [f64; 6] = [0.0; 6]
+        for row in rows {
+            let e = stereo_residual(row,p)
+            let w = if pass == 0 || e < 0.65 { 1.0 } else { 0.65/e }
+            for i in 0..6u64 {
+                let a = w*row.x[i]
+                let b = w*row.y[i]
+                rhs[i] += a*row.u+b*row.v
+                for j in 0..6u64 { h[i*6+j] += a*row.x[j]+b*row.y[j] }
+            }
+        }
+        if pass == 5 {
+            // Test conditional information without priors. In particular,
+            // distant scenery and a single depth can trade scale for zoom.
+            for i in 0..6u64 {
+                let v: [f64; 6] = [0.0; 6]
+                v[i] = 1.0
+                let copy = h
+                if !solve_linear(mut copy,mut v,6) { return .None }
+                let bound = if i == 0 { 0.04 } else { 0.25 }
+                if !(v[i] > 0.0 && v[i] < bound) { return .None }
+            }
+        }
+        if !solve_linear(mut h,mut rhs,6) { return .None }
+        p = rhs
+    }
+    if !(p[0] > -0.65 && p[0] < 0.65 && p[1].abs() < 3.0) { return .None }
+    for i in 2..6u64 { if p[i].abs() >= 2.0 { return .None } }
+    .Some(p)
+}
+
+/// Estimate one correction across the capture. Both sets must have
+/// independent temporal support. Return no change for ambiguous scale,
+/// inadequate evidence or a negligible gain on disjoint timestamps.
+pub fn fit_overlap(sensors: [spatial.camera.Sensor], train: [StereoPair], held: [StereoPair]) -> Option<StereoFit> {
+    if sensors.len() != 2 || train.len() < 96 || held.len() < 40 { return .None }
+    let a = sensors[0]
+    let b = sensors[1]
+    if !a.valid() || !b.valid() || a.width != b.width || a.height != b.height { return .None }
+    let unit = a.width.to_f64()/1024.0
+    let seen = Set.new<u64>()
+    let rows = Vec.with_capacity<StereoRow>(train.len())
+    for pair in train {
+        let .Some(row) = stereo_row(a,b,pair,unit) else { return .None }
+        rows.push(row)
+        let _ = seen.insert(pair.slot)
+    }
+    if seen.len() < 8 { return .None }
+    let .Some(p) = stereo_solve(rows) else { return .None }
+    let checks = Set.new<u64>()
+    let start: Vec<f64> = []
+    let end: Vec<f64> = []
+    for pair in held {
+        if seen.contains(pair.slot) { return .None }
+        let _ = checks.insert(pair.slot)
+        let .Some(row) = stereo_row(a,b,pair,unit) else { return .None }
+        let e = (row.u*row.u+row.v*row.v).sqrt()
+        let f = stereo_residual(row,p)
+        if !(e.is_finite() && f.is_finite()) { return .None }
+        start.push(e)
+        end.push(f)
+    }
+    if checks.len() < 4 { return .None }
+    std.perf.stats.sort_f64(mut start)
+    std.perf.stats.sort_f64(mut end)
+    let before = std.perf.stats.median_sorted(start)
+    let after = std.perf.stats.median_sorted(end)
+    let p90_before = std.perf.stats.quantile_sorted(start,0.9)
+    let p90_after = std.perf.stats.quantile_sorted(end,0.9)
+    if !(after < 0.5 && after+0.15 < before && after < 0.65*before &&
+         p90_after < 1.2 && p90_after < 0.8*p90_before) { return .None }
+    .Some(StereoFit { scale:1.0/(1.0+p[0]),focal:1.0+0.001*p[1],
+        a:spatial.geometry.Pixel { x:p[2]*unit,y:p[3]*unit },b:spatial.geometry.Pixel { x:p[4]*unit,y:p[5]*unit },
+        before:before*unit,after:after*unit,p90_before:p90_before*unit,p90_after:p90_after*unit })
+}
