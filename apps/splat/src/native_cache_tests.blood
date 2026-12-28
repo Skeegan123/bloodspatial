@@ -17,6 +17,7 @@ test "splat native cache keeps every rank and channel through mask and word boun
         let bytes = 4*target.words.len()
         let .Some(c) = encode_native(target,w*h,count,bytes) else { assert false; return }
         let n = resident_size(c)
+        assert n == 4*c.planes.len()+2*c.chroma.len()
         assert n < bytes && encode_native(target,w*h,count,n-1).is_none()
         let t = decode_native(c)
         assert t.words == target.words && t.bits == target.bits && t.denominator == target.denominator
@@ -26,4 +27,184 @@ test "splat native cache keeps every rank and channel through mask and word boun
     for i in 0..w*h { im.pixels[4*i] = (i%255).to_u8() }
     let (noisy,count) = compact(im,[],field,w,h)
     assert encode_native(noisy,w*h,count,4*noisy.words.len()).is_none()
+}
+
+test "splat native deltas preserve masks, ranks, all tails and exact allocation limits" {
+    let w = 131u64
+    let h = 79u64
+    let im = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:Vec.filled(w*h*4,255u8) }
+    let field = Vec.filled(w*h,255u8)
+    let mask = Vec.filled(w*h,255u8)
+    for i in 0..w*h {
+        // Cross byte boundaries, repeat colors, and force the (-8,-8)
+        // reserved code as well as large green and chroma changes.
+        let g = (251+i+(i/53)*101)%256
+        let u = (248+3*(i/7)+248*(i/31))%256
+        let v = (248+255*(i/7)+248*(i/31))%256
+        im.pixels[4*i] = ((g+u)%256).to_u8()
+        im.pixels[4*i+1] = g.to_u8()
+        im.pixels[4*i+2] = ((g+v)%256).to_u8()
+        if (i%29 == 0 && i%128 < 64) || i%128 >= 96 { mask[i] = 0 }
+    }
+    for tail in 0..4u64 {
+        mask[64+tail] = 0
+        let (target,n) = compact(im,mask,field,w,h)
+        let full = 4*target.words.len()
+        let .Some(c) = encode_native(target,w*h,n,full) else { assert false; return }
+        let .Some(d) = c.deltas else { assert false; return }
+        assert d.extra.len() > 1 && c.chroma.len() > 1
+        let size = resident_size(c)
+        assert size == 4*c.planes.len()+2*c.chroma.len()+2*d.green.len()+d.extra.len()+d.changes.len()
+        assert size < full/2 && encode_native(target,w*h,n,size-1).is_none()
+        let .Some(fit) = encode_native(target,w*h,n,size) else { assert false; return }
+        let out = decode_native(fit)
+        assert resident_size(fit) == size && out.words == target.words
+        assert out.bits == 8 && out.denominator == 255 && out.fractional.is_empty()
+    }
+}
+
+test "splat native deltas handle uniform planes and fall back on unprofitable noise" {
+    let w = 128u64
+    let h = 64u64
+    let im = image.Image { w:w.to_u32(),h:h.to_u32(),pixels:Vec.filled(w*h*4,255u8) }
+    let field = Vec.filled(w*h,255u8)
+    // Constant, chroma ramp, green jumps, noise, and intermittent chroma jumps.
+    for mode in 0..5u64 {
+        // A mixed mask leaves a partial group. The first and only
+        // chroma pair in mode zero also needs the wide escape.
+        field[17] = if mode == 0 { 0u8 } else { 255u8 }
+        for i in 0..w*h {
+            let g = if mode < 2 { 0u64 } else { 117*i%256 }
+            let u = if mode == 0 { 248u64 } else if mode == 1 { i%256 } else if mode == 3 { 91*i%256 }
+                    else if mode == 4 { 91*(i/2)%256 } else { 0u64 }
+            im.pixels[4*i] = ((g+u)%256).to_u8()
+            im.pixels[4*i+1] = g.to_u8()
+            im.pixels[4*i+2] = if mode == 0 { 248u8 } else { g.to_u8() }
+        }
+        let (target,n) = compact(im,[],field,w,h)
+        let raw = 4*target.words.len()
+        let result = encode_native(target,w*h,n,raw)
+        if mode == 3 { assert result.is_none(); continue }
+        let .Some(c) = result else { assert false; return }
+        assert c.deltas.is_some() == (mode < 3)
+        if c.deltas is .Some(d) {
+            assert d.green.is_empty() == (mode == 2)
+            let fast = encode_native(target,w*h,n,raw,false)
+            let plain = if fast is .Some(a) { resident_size(a) } else { raw }
+            assert resident_size(c) < plain
+            assert encode_native(target,w*h,n,resident_size(c)-1).is_none()
+        }
+        assert decode_native(c).words == target.words
+    }
+}
+
+test "splat native deltas yield to a raw spill if an earlier view fills the cache" {
+    provide { std.sys.MemFs } {
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+        let im = image.Image { w:128,h:64,pixels:Vec.filled(128*64*4,255u8) }
+        let (t,n) = compact(im,[],Vec.filled(128*64,255u8),128,64)
+        let bytes = 4*t.words.len()
+        let .Some(c) = encode_native(t,128*64,n,bytes) else { assert false; return }
+        let limit = resident_size(c)
+        let data = Dataset { cameras:[],width:128,height:64,train:[0,1],eval:[],schedule:[],
+            photos:[Photo { slot:i,lens:0,pose,target:Target { words:t.words.clone(),bits:8,denominator:255 },valid:n }
+                    for i in 0..2u64],estimate:0,export_bytes:0,batch:2,preview_batch:1,
+            capacity:1,references:1,cache_limit:limit,scratch_limit:bytes,may_spill:true }
+        let cache = open_cache("/",true)?
+        defer close_cache(move cache)
+        for p in mut data.photos { prepare_view(mut p,128,64,limit,true) }
+        for i in 0..2u64 { store_target(cache,mut data,i)? }
+        assert data.compressed_targets == 1 && data.cache_bytes == limit && data.spill_bytes == bytes
+        let .Some(.Disk { block }) = data.photos[1].stored else { assert false; return }
+        assert block.at == 0 && block.bytes == bytes
+        for p in data.photos {
+            assert p.target.words.is_empty()
+            let .Ok(next) = ahead(cache,p,128,64,false) else { assert false; return }
+            let .Some(target) = next.block else { assert false; return }
+            assert target.words == t.words
+        }
+    }
+}
+
+// The last two photos are held out. Every pixel is in the calibrated field.
+priv fn native_cache_fixture(views: u64, batch: u64, limit: u64, scratch_limit: u64) -> Dataset {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let cameras: Vec<spatial.camera.Sensor> = [spatial.camera.Sensor { width:128,height:64,sensor_from_rig:pose,
+        lens:.Mei { calibration:spatial.camera.Mei {
+            fx:128.0,fy:64.0,cx:64.0,cy:32.0,xi:0.0,max_angle:1.2,d:[0.0;13] } } }]
+    let raw = spatial.splat.target_grid(128,64,128,64).bytes
+    Dataset { cameras,photos:[Photo { slot:i,lens:0,pose } for i in 0..views],width:128,height:64,
+        train:[i for i in 0..(views-2)],eval:[views-2,views-1],schedule:[],estimate:0,export_bytes:0,batch,preview_batch:1,
+        capacity:1,references:1,cache_limit:limit,scratch_limit,may_spill:limit < views*raw }
+}
+
+test "splat native cache keeps early flat views small enough for a later chroma ramp" {
+    let o = cli.parse<Options>(["train","study","out","--steps","2","--offset","2","--holdout-width","2","--compact-cache"])?
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let samples = Vec.new<spatial.storage.Photograph>()
+        let im = image.Image { w:128,h:64,pixels:Vec.filled(128*64*4,255u8) }
+        for i in 0..4u64 {
+            if i == 2 { for j in 0..8192u64 { im.pixels[4*j] = (j%256).to_u8() } }
+            let png = image.png_encode(im)?
+            let hash = spatial.storage.digest(png)
+            std.sys.Fs.write("/$i.png",png)?
+            samples.push(spatial.storage.Photograph { slot:i,lens:0,id:"$i",name:"$i.png",hash,mask:.None })
+        }
+        let raw = 4u64*(512+6144+1)
+        let simple = 4u64*(256+256+2048+1)+2
+        // Four simple flat images fit. Two simple flats plus two delta
+        // ramps would overflow. All four fit when compared from the start.
+        for limit in [4*simple,4*raw] {
+            for batch in 1..5u64 {
+                let data = native_cache_fixture(4,batch,limit,0)
+                let poses: Vec<Option<spatial.geometry.Pose>> = [.Some(p.pose) for p in data.photos]
+                let cache = open_cache("/",data.may_spill)?
+                defer close_cache(move cache)
+                prepare(mut data,cache,samples,"/","/",poses,o)?
+                assert data.cache_bytes <= limit && data.spill_bytes == 0
+                if data.may_spill { assert data.compressed_targets == 4 }
+                else { assert data.cache_bytes == 2*simple+2*raw && data.compressed_targets == 2 }
+            }
+        }
+    }
+}
+
+test "splat native cache admits a noisy view in order across batch boundaries" {
+    let o = cli.parse<Options>(["train","study","out","--steps","4","--offset","4","--holdout-width","2","--compact-cache"])?
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let samples = Vec.new<spatial.storage.Photograph>()
+        for i in 0..6u64 {
+            let im = image.Image { w:128,h:64,pixels:Vec.filled(128*64*4,255u8) }
+            if i >= 3 {
+                for j in 0..8192u64 {
+                    let g = 117*j%256
+                    let u = if i == 3 { 91*j%256 } else { 0u64 }
+                    im.pixels[4*j] = ((g+u)%256).to_u8()
+                    im.pixels[4*j+1] = g.to_u8()
+                    im.pixels[4*j+2] = g.to_u8()
+                }
+            }
+            let png = image.png_encode(im)?
+            let hash = spatial.storage.digest(png)
+            std.sys.Fs.write("/$i.png",png)?
+            samples.push(spatial.storage.Photograph { slot:i,lens:0,id:"$i",name:"$i.png",hash,mask:.None })
+        }
+        // A single chroma pair needs only mask tags, lookahead, one
+        // step and four spare bytes. The flat views use half a byte
+        // per green, the last two use one byte per green.
+        let raw = 4u64*(512+6144+1)
+        let common = 4u64*(16+1)+5
+        let limit = 3*(common+4096)+raw+(common+8192)
+        for batch in 1..7u64 {
+            let data = native_cache_fixture(6,batch,limit,raw)
+            let poses: Vec<Option<spatial.geometry.Pose>> = [.Some(p.pose) for p in data.photos]
+            let cache = open_cache("/",data.may_spill)?
+            defer close_cache(move cache)
+            prepare(mut data,cache,samples,"/","/",poses,o)?
+            assert data.cache_bytes == limit && data.spill_bytes == raw && data.compressed_targets == 4
+            assert data.photos[3].stored.is_none() && 4*data.photos[3].target.words.len() == raw
+            let .Some(.Disk { block }) = data.photos[5].stored else { assert false; return }
+            assert block.at == 0 && cached_target(cache,data.photos[5])?.words == cached_target(cache,data.photos[4])?.words
+        }
+    }
 }
