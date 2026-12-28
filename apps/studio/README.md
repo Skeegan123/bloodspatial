@@ -4,10 +4,10 @@ Start a 360° walk, follow the camera path, inspect a saved reconstruction and t
 
 ## Open Studio on a Mac
 
-Drag **BloodSpatial Studio.app** into Applications. Launch it from Finder or Spotlight.
-The app includes the solver and splat trainer. X5 playback and decoding also
-need FFmpeg in a system or Homebrew executable directory. See the
-[macOS install steps](../../docs/INSTALL.md) for the release signature and update procedure.
+You can build **BloodSpatial Studio.app** locally with the solver and splat
+trainer included. X5 playback and decoding also need FFmpeg in a system or
+Homebrew executable directory. The [macOS archive](../../docs/INSTALL.md)
+ships the standalone executables.
 
 From a source checkout on Apple silicon, install the pinned toolchain and run
 the following from the repository root. Use a fresh destination for each build.
@@ -17,6 +17,10 @@ blood pkg fetch
 sh tools/macos/build.sh
 open "bin/BloodSpatial Studio.app"
 ~~~
+
+To install the local build, quit Studio and drag the app from `bin` into
+Applications. Open it from Finder or Spotlight. Updates are manual. Keep
+projects and training checkpoints outside the application bundle.
 
 Set `BLOOD_DISTRIBUTION` to the unpacked compiler directory if its license
 notices aren't beside `blood`. Local builds use ad hoc signing unless

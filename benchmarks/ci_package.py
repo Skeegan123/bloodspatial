@@ -1,7 +1,6 @@
 """Use the five extracted executables together without a development PATH."""
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,22 +36,6 @@ def exercise(binaries, root):
     run("bmap", project, "-o", root / "map.json", "--html", root / "map.html")
     run("bpack", root)
     run("studio", project, "--smoke", root / "ui")
-    # The Finder app must discover both helpers from inside its own bundle.
-    # Running the standalone tools cannot catch a missing bundled trainer.
-    app = binaries.parent / "BloodSpatial Studio.app" / "Contents" / "MacOS"
-    script = root / "train.json"
-    script.write_text(json.dumps([
-        {"op": "settings", "value": "train", "preset": "detail", "backend": "cpu",
-         "pixels": 96, "steps": 4, "interval": 2, "capacity": 24000, "threads": int(threads)},
-        {"op": "start"}, {"op": "wait"}, {"op": "expect", "value": "done"},
-    ]))
-    run(app / "studio", project, "--smoke", root / "desktop", "--script", script, "--training-root", root)
-    model = root / "project-splat" / "fit"
-    training = json.loads((model / "run.json").read_text())
-    if (training["steps"], training["sh_degree"], training["backend"]) != (4, 3, "cpu"):
-        raise RuntimeError("Studio training settings did not reach the bundled trainer")
-    if not (model / "checkpoint.bspc").stat().st_size or not (model / "model.ply").stat().st_size:
-        raise RuntimeError("The bundled trainer did not publish both outputs")
     # This checks the model handoff and replay, not training quality.
     run("bsplat", "train", project, fit, "--backend", "cpu", "--steps", "4", "--size", "128", "--limit", "4096")
     run("bsplat", "render", project, root / "replay", "--backend", "cpu", "--size", "128",
@@ -62,7 +45,7 @@ def exercise(binaries, root):
             raise RuntimeError(f"Empty package output: {path}")
     if snapshot(project) != initial:
         raise RuntimeError("Reading the saved reconstruction changed its files")
-    print("The Mac app and all five tools passed the 24-position room replay")
+    print("All five tools passed the 24-position room replay")
 
 
 if __name__ == "__main__":

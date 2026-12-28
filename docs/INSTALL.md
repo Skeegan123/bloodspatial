@@ -1,8 +1,8 @@
 # BloodSpatial for Apple silicon
 
-This experimental archive contains **BloodSpatial Studio.app** and five
-standalone command-line tools. The app bundles both the reconstruction
-solver and the splat trainer.
+This experimental archive contains five command-line executables for macOS.
+Studio opens a native window when given a project. There is no system installer.
+Keep the executables together. Studio looks for the solver beside it.
 
 The binaries have ad hoc signatures. They lack a Developer ID signature and
 Apple notarization. macOS may block downloaded executables. The
@@ -33,24 +33,7 @@ version you selected. Extract into a fresh directory.
 )
 ```
 
-## Install Studio
-
-Drag **BloodSpatial Studio.app** from the extracted folder into Applications.
-Open it from Finder or Spotlight. **New walk…** opens an Insta360 X5 recording.
-**Open project…** accepts a saved project or its enclosing walk folder.
-Studio suggests a new folder in `~/BloodSpatial/Projects` and lets you edit the
-name before starting. Existing projects can be renamed from the Projects view.
-
-Opening X5 videos requires FFmpeg. Studio checks the system search path,
-`/opt/homebrew/bin` and `/usr/local/bin`. Review the recording, choose
-**SLAM** for automatic keyframes or **Fixed interval** to skip tracking,
-then start reconstruction. Choose **Train splats** on a completed project.
-
-Updates are manual. Use **BloodSpatial Studio → Releases on GitHub…**,
-verify the new download and quit Studio before replacing the application.
-Projects, captures and training checkpoints are stored separately from the app.
-
-## Choose a command-line tool
+## Choose a tool
 
 Run the commands below from the extracted folder containing `bin/`.
 
