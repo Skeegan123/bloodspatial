@@ -184,18 +184,85 @@ test "prefetched gray batches retire in display order with both lens clocks and 
                 std.sys.Fs.write_atomic("$dir/$lens.gray",Vec.filled(size,lens.to_u8()))?
             }
         }
-        let early: Option<()> = try temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,b,3)
+        let early: Option<()> = try temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut b,3)
         assert early.is_none() && plan.views.is_empty() && std.sys.Fs.exists("/b")?
-        temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,a,3)?
+        temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut a,3)?
         assert !std.sys.Fs.exists("/a")? && std.sys.Fs.exists("/b")? && plan.peak_raw_bytes == 6*size
         std.sys.Fs.write_atomic("/b/1.gray",Vec.filled(size-1,0u8))?
-        let cut: Option<()> = try temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,b,3)
+        let cut: Option<()> = try temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut b,3)
         assert cut.is_none() && plan.views.len() == 1 && std.sys.Fs.exists("/b")?
         std.sys.Fs.write_atomic("/b/1.gray",Vec.filled(size,1u8))?
-        temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,b,3)?
+        temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut b,3)?
         assert !std.sys.Fs.exists("/b")? && std.sys.Fs.exists("/c")? && plan.peak_raw_bytes == 6*size
         assert plan.views.len() == 2 && time.grid == 1 && plan.views[0].candidate && !plan.views[1].candidate
         let samples = spatial.storage.exposure_data(rec,all[0..2])?
         assert std.json.encode([v.lenses.clone() for v in plan.views]) == samples.lenses
+    }
+}
+
+test "a growing pair needs complete matching clocks and keeps its final window for validation" {
+    provide { std.sys.MemFs } {
+        let n = 2*LIVE_WINDOW
+        let ids = walk_slots(0,n,1)
+        let rec = spatial.storage.Recording {source:spatial.storage.digest("live"),count:n,streams:[
+            spatial.x5.Stream {index:0,width:768,height:384,num:1,den:24,ticks:[i.to_i64() for i in ids]}
+        ]}
+        let slot = TemporalSlot {first:0,end:n,dir:"/live"}
+        std.sys.Fs.create_dir(slot.dir)?
+        let prefix = ""
+        for i in 0..LIVE_WINDOW { prefix.push("$i $i 1/24\n") }
+        std.sys.write_text("/live/0.txt","${prefix}4 4 1/")?
+        assert live_ready(rec,ids,slot,n) == 0
+        std.sys.write_text("/live/1.txt",prefix[..prefix.len()-1])?
+        assert live_ready(rec,ids,slot,n) == 0
+        std.sys.write_text("/live/1.txt",prefix.replace("1 1 ","1 2 "))?
+        assert live_ready(rec,ids,slot,n) == 0
+        std.sys.write_text("/live/1.txt",prefix)?
+        assert live_ready(rec,ids,slot,LIVE_WINDOW-1) == 0
+        assert live_ready(rec,ids,slot,n) == LIVE_WINDOW
+        assert x5_origins(rec,ids[..LIVE_WINDOW],slot.dir,false).is_none()
+    }
+}
+
+test "a decoder retry must reproduce both tracked lenses and track only the remaining exposures" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, NativeMatcher } {
+        let n = 2*LIVE_WINDOW+1
+        let ids = walk_slots(0,n,1)
+        let grid = [0u64,LIVE_WINDOW,n-1]
+        let size = PREVIEW_SIDE*PREVIEW_SIDE
+        let rec = spatial.storage.Recording {source:spatial.storage.digest("live"),count:n,streams:[
+            spatial.x5.Stream {index:0,width:768,height:384,num:1,den:24,ticks:[i.to_i64() for i in ids]}
+        ]}
+        let slot = TemporalSlot {first:0,end:n,dir:"/live"}
+        std.sys.Fs.create_dir(slot.dir)?
+        let sensors = [spatial.camera.Sensor {
+            width:PREVIEW_SIDE,height:PREVIEW_SIDE,lens:.Equidistant { f:100.0,cx:192.0,cy:192.0,max_angle:1.5 },
+            sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,i.to_f64()) }
+        } for i in 0..2u64]
+        let tracking = PreviewMap { live:new_preview(0),sensors:move sensors,backend:0,temporal:true }
+        let plan = Selection {side:PREVIEW_SIDE,track_step:4}
+        let time = Timeline {map:Selection {side:PREVIEW_SIDE}}
+        let rear = Vec.filled(size*n,1u8)
+        std.sys.Fs.write_atomic("/live/0.gray",Vec.filled(size*n,0u8))?
+        std.sys.Fs.write_atomic("/live/1.gray",rear)?
+        temporal_track(mut tracking,mut time,mut plan,rec,grid,ids,mut slot,LIVE_WINDOW)?
+        temporal_track(mut tracking,mut time,mut plan,rec,grid,ids,mut slot,2*LIVE_WINDOW)?
+        assert plan.views.len() == n-1 && time.grid == 2
+        rear[size*LIVE_WINDOW] = 2
+        std.sys.Fs.write_atomic("/live/1.gray",rear)?
+        let rejected = try {
+            temporal_retire(mut tracking,mut time,mut plan,rec,grid,ids,mut slot,n)?
+            false
+        } catch {
+            spatial.storage.Invalid { message } => message.contains("pixels changed"),
+            _ => ?,
+        }
+        assert rejected
+        assert plan.views.len() == n-1 && time.grid == 2
+        rear[size*LIVE_WINDOW] = 1
+        std.sys.Fs.write_atomic("/live/1.gray",rear)?
+        temporal_retire(mut tracking,mut time,mut plan,rec,grid,ids,mut slot,n)?
+        assert plan.views.len() == n && time.grid == grid.len()
+        assert std.json.encode([v.lenses.clone() for v in plan.views]) == spatial.storage.exposure_data(rec,ids)?.lenses
     }
 }

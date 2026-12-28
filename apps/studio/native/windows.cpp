@@ -256,6 +256,17 @@ static unsigned input(const MSG &m, double *v) {
     return kind;
 }
 
+void bst_dimensions(double *out, size_t n) {
+    if (!window || !out || n < 12) return;
+    RECT r;
+    GetClientRect(window, &r);
+    double scale = GetDpiForWindow(window)/96.0;
+    // Blood truncates logical size * scale to allocate the physical surface.
+    out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
+    if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
+    if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
+}
+
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n < 12) return 9;
     memset(out, 0, 12*sizeof(double));
@@ -269,17 +280,11 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    RECT r;
-    GetClientRect(window, &r);
-    double scale = GetDpiForWindow(window)/96.0;
-    // Blood truncates logical size * scale to allocate the physical surface.
-    out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
-    if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
-    if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
+    bst_dimensions(out,n);
     if (closing) { held = pressed = 0; closing = false; return 9; }
     if (lost) {
         lost = false;
-        out[0] = last.x/scale; out[1] = last.y/scale;
+        out[0] = last.x/out[11]; out[1] = last.y/out[11];
         return 2;
     }
     return kind;

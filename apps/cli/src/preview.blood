@@ -275,6 +275,37 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
     true
 }
 
+priv fn decode_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording, run: WalkRun,
+                       recipe: X5Recipe, flag: str, stage: str, motion: Option<spatial.adjust.Motion>)
+    needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad, spatial.x5.Invalid } {
+    let opts = run.opts
+    if tracking.temporal || plan.spool || plan.start > 0 {
+        temporal_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)?
+    } else {
+        plan.single_decode = !run.report.preview_only && opts.reuse.is_empty()
+        if !opts.reuse.is_empty() { plan.decode_fallback = "reuse preparation" }
+        let full = std.json.decode<Vec<SensorSpec>>(spatial.x5.calibration(run.source,opts.size)?)?
+        if !opts.mode.is_empty() && plan.single_decode { std.sys.Fs.create_dir_mode("$stage/masks",0o700)? }
+        let candidates = run.report.selected
+        let first = 0u64
+        while first < candidates.len() {
+            let end = std.num.min(first+PREVIEW_BATCH,candidates.len())
+            let ids = candidates[first..end]
+            let seek = first > 0 && x5_seekable(rec,ids)
+            if !read_preview(mut tracking,mut plan,rec,opts,flag,ids,run.dest,seek,stage,full)? {
+                x5_require(plan.views.len() == first && (seek || plan.single_decode),"Invalid preview display times")?
+                plan.single_decode = false
+                plan.decode_fallback = "decoder retry by display index"
+                x5_require(read_preview(mut tracking,mut plan,rec,opts,flag,ids,run.dest,false,stage,full)?,
+                           "Preview decoder returned incorrect X5 exposures")?
+            }
+            std.sys.Stdio.eprintln("Preview $end/${candidates.len()} paired exposures")
+            first = end
+        }
+    }
+}
+
 priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: str,
                          motion: Option<spatial.adjust.Motion>) -> (Selection,Option<ReturnWork>)
     needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, BackendSetup, std.tasks.Tasks }
@@ -302,43 +333,29 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
     plan.spool = !run.spool.is_empty()
     tracking.temporal = run.track_step != 1 || o.step != 1 || o.imu != "off"
     if run.live {
-        if !plan.spool && plan.start == 0 {
-            std.sys.Stdio.eprintln("Progress lenses 0/1")
-            walk_poster(run,rec,plan,flag,o.limit ?? rec.count) catch {
-                std.sys.IoError {..} | spatial.storage.Invalid {..} =>
-                    std.sys.Stdio.eprintln("First lens preview unavailable. Continuing with tracking.")
-            }
-        }
         tracking.preview = TrackingPreview { path:"${run.dest}/tracking-preview.json",total:o.limit ?? (rec.count-plan.start),
                                              source:run.source.clone(),original:.Some(run.original) }
     }
     if run.report.revisits { tracking.revisits = revisit_begin(run,rec,stage)? }
     let scratch = tracking.revisits.dir.clone()
     errdefer { if !scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(scratch) } }
-    if tracking.temporal || plan.spool || plan.start > 0 {
-        temporal_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)?
-    } else {
-        plan.single_decode = !run.report.preview_only && opts.reuse.is_empty()
-        if !opts.reuse.is_empty() { plan.decode_fallback = "reuse preparation" }
-        let full = std.json.decode<Vec<SensorSpec>>(spatial.x5.calibration(run.source,opts.size)?)?
-        if !opts.mode.is_empty() && plan.single_decode { std.sys.Fs.create_dir_mode("$stage/masks",0o700)? }
-        let candidates = run.report.selected
-        let first = 0u64
-        while first < candidates.len() {
-            let end = std.num.min(first+PREVIEW_BATCH,candidates.len())
-            let ids = candidates[first..end]
-            let seek = first > 0 && x5_seekable(rec,ids)
-            if !read_preview(mut tracking,mut plan,rec,opts,flag,ids,run.dest,seek,stage,full)? {
-                x5_require(plan.views.len() == first && (seek || plan.single_decode),"Invalid preview display times")?
-                plan.single_decode = false
-                plan.decode_fallback = "decoder retry by display index"
-                x5_require(read_preview(mut tracking,mut plan,rec,opts,flag,ids,run.dest,false,stage,full)?,
-                           "Preview decoder returned incorrect X5 exposures")?
+    if run.live && !plan.spool && plan.start == 0 {
+        std.sys.Stdio.eprintln("Progress lenses 0/1")
+        let supervised = std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") == .Some("1")
+        let calibration = plan.calibration_sha256.clone()
+        scope {
+            let poster = fork {
+                walk_poster(run,rec,calibration,flag,supervised) catch {
+                    std.sys.IoError {..} | spatial.storage.Invalid {..} =>
+                        std.sys.Stdio.eprintln("First lens preview unavailable. Continuing with tracking.")
+                }
             }
-            std.sys.Stdio.eprintln("Preview $end/${candidates.len()} paired exposures")
-            first = end
+            // Tracking snapshots supersede the optional still. Never let a
+            // stalled thumbnail decoder hold up tracking or an error return.
+            defer std.tasks.Task.cancel(move poster)
+            decode_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)?
         }
-    }
+    } else { decode_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)? }
     if run.live { update_tracking_preview(mut tracking.preview,plan,true,[],[]) }
     if !tracking.temporal {
         plan.calibration_units_per_unit = .None

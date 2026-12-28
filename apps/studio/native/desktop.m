@@ -183,19 +183,24 @@ static uint32_t translate(NSEvent *e, double *out, NSSize size) {
     return 0;
 }
 
+void bst_dimensions(double *out, size_t n) {
+    if (!window || !out || n < 12) return;
+    NSSize size = window.contentView.bounds.size;
+    out[9] = size.width; out[10] = size.height; out[11] = window.backingScaleFactor;
+}
+
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     @autoreleasepool {
         if (!window || n < 12) return 9;
         if (closed) { closed=false; return 9; }
         NSDate *until = [NSDate dateWithTimeIntervalSinceNow:wait/1000.0];
         for (;;) {
-            NSSize size = window.contentView.bounds.size;
-            out[9] = size.width; out[10] = size.height; out[11] = window.backingScaleFactor;
+            bst_dimensions(out,n);
             NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
                                                inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!e) return closed ? 9 : 0;
             if (e.window == window) {
-                uint32_t kind = translate(e,out,size);
+                uint32_t kind = translate(e,out,NSMakeSize(out[9],out[10]));
                 if (kind) return kind;
             }
             [NSApp sendEvent:e];

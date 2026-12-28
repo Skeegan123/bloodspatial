@@ -55,9 +55,14 @@ or pass. For example, decoded frames are still waiting for timestamp checks.
 The SLAM count advances after tracking and covers the whole requested clip,
 even when only the latest 2,048 frames are on the timeline.
 
-For a walk starting at frame zero, Studio requests a separate color preview
-of the first exposure while the path is still empty. During SLAM the two
-gray images show what the tracker sees. Click either lens to enlarge it.
+For a walk starting at frame zero, Studio requests a color preview of both
+lenses while decoding the walk. Tracking can start as soon as four complete
+exposures and both sets of timestamps are available. A decoder that buffers
+timestamps can take a full batch. The path is provisional. At the end of
+each batch the solver checks the complete clocks and lengths and verifies
+that every pair used early still has the same pixels, even after a retry.
+
+During SLAM the two gray images show what the tracker sees. Click either lens to enlarge it.
 Drag the red **Lens pair** row to inspect up to 24 recent samples. Choose
 **Follow** to return to the latest exposure. The path keeps its orientation
 as it grows. Orbit or zoom to take control and choose **Fit path** to resume
@@ -212,7 +217,22 @@ assumption is needed.
 - **Solve or repair.** In **Run settings**, choose the operation, threads, detector, backend and match window. **Repair gap** requires a legacy rig with refined tracks. Use one-based inclusive endpoints or Shift-click the last thumbnail. Leave 3–31 positions on each side. The range plus both overlaps must fit in 64 positions. **Reuse matching sections** checks prior inputs. A changed section is rebuilt. Disable reuse to compute both sides. **Progress** shows live counters where the solver supplies them. You can inspect the earlier result during a job. Use **Log** to load settings, inspect failures or open a completed or partial result. A failed join cannot replace your last solution. Closing the window during a job asks before cancelling it.
 - **Export.** Choose **Export** and a new filename ending in `.ply`. The binary PLY contains the current filtered points and their saved colors. World coordinates are the default. A saved or estimated floor enables a separate aligned export. Neither operation changes the project or establishes metric scale.
 
-The viewer loads a preview from up to 24 real blocks. Navigation works while the remaining data loads. Point IDs, filters, overlays and export require a verified full solution. If later data fails validation, the preview remains distinct and can be retried. Studio uses a bounded point sample during motion and restores detail when motion stops.
+Studio opens the selected photo alongside a preview of up to 24 point-cloud
+blocks. Run settings checks available compute devices in the background.
+You can navigate immediately. An explicit Metal or Vulkan solve waits for
+the device check.
+
+Studio reads up to four blocks at once and verifies them in order. Point IDs,
+filters, overlays and export require a verified full solution. If later data
+fails validation, the preview remains distinct and can be retried. Studio
+uses a bounded point sample during motion and restores detail when motion stops.
+
+To time a project open, run `bin/studio PROJECT --smoke NEW_DIR`. In
+`report.json`, `interactive_ms` measures session open through the first scene
+drawn with the selected photo. `full_ms` includes full verification and
+excludes preview PNG encoding and the final redraw. These times exclude
+desktop window creation. A script waits for device discovery before its
+first command.
 
 See the [phase report](../../docs/phase-6n5.md) for a headless replay, measurements, platform scope and failure checks.
 

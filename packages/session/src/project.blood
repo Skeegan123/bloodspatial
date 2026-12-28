@@ -6,9 +6,18 @@ pub fn probe_devices(binary: str) -> Option<Devices> needs { std.sys.Process } {
     cmd.args = ["--devices"]
     std.sys.timeout(mut cmd,10000000000)
     try {
-        let result = std.sys.run_bytes(cmd,65536)?
-        if result.status != .Code(0) || result.truncated { return .None }
-        let d = std.json.decode_bytes<Devices>(result.stdout)?
+        // The window can close before a driver responds. Keep the child
+        // cancellable inside its task scope, including while reading stdout.
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        let data = std.bytes.Bytes.new()
+        {
+            errdefer child.abort()
+            while child.read_stdout_some(mut data)? != 0 {
+                if data.len() > 65536 { child.abort(); return .None }
+            }
+        }
+        if child.wait()? != .Code(0) { return .None }
+        let d = std.json.decode_bytes<Devices>(data)?
         let ready = d.preferred == "cpu" || (d.preferred == "metal" && d.metal) || (d.preferred == "vulkan" && d.vulkan)
         if d.cpu && ready { .Some(move d) } else { .None }
     } catch { std.sys.IoError { .. } | std.json.Bad { .. } => .None }
@@ -36,7 +45,9 @@ priv fn solver_path(path: str) -> str
 
 /// Open or create a project. Versioned projects are locked only while a mask
 /// or solve is being written. A legacy project stays locked until close.
-pub fn open(o: Options) -> (Session,Control)
+/// Interactive callers can defer discovery and call probe_devices on the
+/// resolved executable while preparing the first frame.
+pub fn open(o: Options, discover: bool = true) -> (Session,Control)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let root = spatial.storage.absolute(o.root)?
@@ -46,7 +57,7 @@ pub fn open(o: Options) -> (Session,Control)
     need(!versioned || (o.rig.is_empty() && o.frames.is_empty() && o.run.is_empty() && o.left.is_empty() &&
          o.right.is_empty() && o.cache.is_empty()),"A versioned project already contains its rig, runs and cache")?
     let threads = std.num.min(64u64,std.os.cpu_count())
-    let devices = probe_devices(binary)
+    let devices: Option<Devices> = if discover { probe_devices(binary) } else { .None }
     let name = if o.name.is_empty() { last_name(root) } else { o.name.clone() }
     let s = Session { format:if versioned { .Versioned } else { .Legacy }, root:move root, name:move name, binary:move binary,
         width:0, height:0, lenses:0, frames:[], devices:move devices, max_threads:threads,

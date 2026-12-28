@@ -265,6 +265,13 @@ static gboolean expire(gpointer active) {
     return G_SOURCE_REMOVE;
 }
 
+void bst_dimensions(double *out, size_t n) {
+    if (!canvas || !out || n<12) return;
+    out[9]=gtk_widget_get_allocated_width(canvas);
+    out[10]=gtk_widget_get_allocated_height(canvas);
+    out[11]=gtk_widget_get_scale_factor(canvas);
+}
+
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n<12) return 9;
     // Pointer events can wake each timed wait. Poll once before blocking
@@ -292,9 +299,7 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
             break;
         }
     }
-    out[9]=gtk_widget_get_allocated_width(canvas);
-    out[10]=gtk_widget_get_allocated_height(canvas);
-    out[11]=gtk_widget_get_scale_factor(canvas);
+    bst_dimensions(out,n);
     Input *next=g_queue_pop_head(&events);
     if (!next) return 0;
     // GTK can dispatch a field click and a key in the same batch. Only

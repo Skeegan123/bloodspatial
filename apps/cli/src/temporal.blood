@@ -199,25 +199,47 @@ priv fn temporal_collect(rec: spatial.storage.Recording, ids: [u64], grid: [u64]
     grid.is_empty() || x5_collect(rec,grid,seek,"$dir/grid",stage,side,.Some(gray))?
 }
 
+// Early tracking only consumes whole preparation windows. At decoder exit
+// (including a retry) verify their pixels again and consume the tail once.
 priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
-                       grid: [u64], ids: [u64], dir: str, total: u64)
+                       grid: [u64], all: [u64], mut slot: TemporalSlot, end: u64)
     needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid } {
+    let seen = slot.prefix.len()*LIVE_WINDOW
+    let early = end < slot.end
+    x5_require(slot.first+seen == plan.views.len() && plan.views.len() < end && end <= slot.end && slot.end <= all.len &&
+               (!early || (end-slot.first)%LIVE_WINDOW == 0),"Out-of-order preview window")?
+    let ids = all[slot.first..end]
+    let total = all.len
+    let dir = slot.dir
     let length = plan.side*plan.side
-    let lenses = spatial.storage.exposure_rows(rec,ids)?
+    let lenses = spatial.storage.exposure_rows(rec,ids[seen..ids.len])?
     let a = std.sys.Fs.open("$dir/0.gray",.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move a)
     let b = std.sys.Fs.open("$dir/1.gray",.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move b)
     let start = std.perf.now_ns()
-    let begin = 0u64
+    let begin = if early { seen } else { 0u64 }
     while begin < ids.len {
-        let n = std.num.min(TEMPORAL_WINDOW,ids.len-begin)
+        let window = if early || begin < seen { LIVE_WINDOW } else { TEMPORAL_WINDOW }
+        let n = std.num.min(window,ids.len-begin)
         let offset = if plan.spool { ids[begin]*length } else { begin*length }
         let left = std.bytes.Bytes.with_capacity(n*length)
         let right = std.bytes.Bytes.with_capacity(n*length)
         x5_require(std.sys.Fs.read_at(a,offset,n*length,mut left)? == n*length &&
                    std.sys.Fs.read_at(b,offset,n*length,mut right)? == n*length,"Truncated preview pair")?
+        if early || begin < seen {
+            let h = std.crypto.Sha256.new()
+            h.update(left.view_of())
+            h.update(right.view_of())
+            let digest = std.enc.hex_32(h.finish())
+            if begin < seen {
+                x5_require(digest == slot.prefix[begin/LIVE_WINDOW],"Preview pixels changed during decoding")?
+                begin += n
+                continue
+            }
+            slot.prefix.push(move digest)
+        }
         let detect = Vec.new<bool>()
         let next = time.grid
         for j in 0..n {
@@ -236,7 +258,7 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
             // A unit-stride spool or segment follows the fused RGB selector.
             if !tracking.temporal {
                 let pair = temporal_pair(tracking,plan.views.len(),mut prepared[2*j..2*j+2],x,y)
-                preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k]),move pair,.None)?
+                preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k-seen]),move pair,.None)?
                 let count = plan.views.len()
                 if count%PREVIEW_BATCH == 0 || count == grid.len() {
                     choose_frames(mut plan,((count-1)/PREVIEW_BATCH)*PREVIEW_BATCH)
@@ -244,7 +266,7 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
                 time.grid += 1
             } else {
                 let candidate = time.grid < grid.len() && grid[time.grid] == frame
-                temporal_image(mut tracking,mut time,mut plan,frame,candidate,std.mem.take(mut lenses[k]),x,y,
+                temporal_image(mut tracking,mut time,mut plan,frame,candidate,std.mem.take(mut lenses[k-seen]),x,y,
                                mut prepared[2*j..2*j+2])?
                 if !time.profiles.is_empty() { apply_motion_scale(mut tracking,mut plan,mut time.profiles[0]) }
             }
@@ -253,14 +275,14 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         begin += n
     }
     plan.tracking_s += seconds(start)
-    let end = plan.views.len()
+    if early { return }
     if tracking.temporal {
         std.sys.Stdio.eprintln("Tracking $end/$total · ${plan.poses} poses · ${time.lost} missing · ${time.map.submaps.len()} maps")
     } else { std.sys.Stdio.eprintln("Preview $end/$total paired exposures") }
 }
 
-// Only a clock- and length-verified batch can advance the map. Overlap it
-// with one decoder, and always reap that child before reusing its directory.
+// Overlap the previous batch with one decoder, and always reap that
+// child before reusing its directory.
 // As in RGB preview, decode_s includes work performed while the child runs.
 priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                        run: WalkRun, recipe: X5Recipe, flag: str, all: [u64], stage: str)
@@ -287,8 +309,7 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         return
     }
     let next = 0u64
-    let pending = ""
-    let ready = 0u64
+    let pending: Option<TemporalSlot> = .None
     let first = 0u64
     while first < all.len {
         let end = std.num.min(first+TEMPORAL_BATCH,all.len)
@@ -301,15 +322,15 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
             while next < grid.len() && grid[next] <= ids[ids.len-1] { next += 1 }
         }
         let frames = grid[start..next]
+        let slot = TemporalSlot { first,end,start,next,seek,dir:dir.clone() }
         let child = temporal_decode(rec,run.opts,flag,ids,dir,seek,frames)?
         {
             errdefer child.abort()
-            if ready < first {
-                temporal_track(mut tracking,mut time,mut plan,rec,run.report.selected,all[ready..first],pending,all.len)?
-                std.sys.Fs.remove_tree(pending)?
+            if pending.take() is .Some(ready) {
+                temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut ready,end)?
             }
         }
-        let result = wait_live_batch(mut plan,move child,dir,ids.len,run.live)?
+        let result = wait_live_batch(mut tracking,mut time,mut plan,rec,run,all,mut slot,move child)?
         let valid = result == .Code(0) && temporal_collect(rec,ids,frames,dir,seek,stage,run.opts.size)?
         if !valid && seek {
             std.sys.Fs.remove_tree(dir)?
@@ -329,14 +350,12 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         }
         x5_require(valid,"Invalid preview display times")?
         plan.decode_s += seconds(decode)
-        plan.peak_raw_bytes = std.num.max(plan.peak_raw_bytes,2*(end-ready)*plan.side*plan.side)
-        pending = move dir
-        ready = first
+        pending = .Some(move slot)
         first = end
     }
     x5_require(!plan.single_decode || next == grid.len(),"Incomplete candidate images")?
-    if ready < first {
-        temporal_track(mut tracking,mut time,mut plan,rec,run.report.selected,all[ready..first],pending,all.len)?
+    if pending.take() is .Some(ready) {
+        temporal_retire(mut tracking,mut time,mut plan,rec,grid,all,mut ready,all.len)?
     }
 }
 
@@ -360,7 +379,8 @@ priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spa
         let first = 0u64
         while first < all.len() {
             let end = std.num.min(first+TEMPORAL_BATCH,all.len())
-            temporal_track(mut tracking,mut time,mut plan,rec,grid,all[first..end],run.spool,all.len())?
+            let slot = TemporalSlot { first,end,dir:run.spool.clone() }
+            temporal_track(mut tracking,mut time,mut plan,rec,grid,all,mut slot,end)?
             first = end
         }
     } else {
