@@ -1,5 +1,8 @@
 # BloodSpatial [![Checks](https://github.com/Skeegan123/bloodspatial/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Skeegan123/bloodspatial/actions/workflows/checks.yml)
 
+> [!WARNING]
+> **BloodSpatial is still in very early development.** I’m actively working on issues that can cause distorted or inaccurate reconstructions. Please double-check results before relying on them.
+
 Reconstruct a 3D scene from photos or an unstitched 360° video. Inspect camera paths, repair gaps and train Gaussian splats locally. The [Blood](https://github.com/anomalyco/blood) reconstruction CLI is about 7 MiB on Apple silicon.
 
 <a href="docs/media/studio.mp4">
