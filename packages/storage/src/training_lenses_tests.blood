@@ -1,0 +1,171 @@
+namespace spatial.storage
+
+// Only the v3 factory metadata is needed here. The two synthetic MOV streams
+// have equal presentation times but distinct ticks, stream IDs and time bases.
+priv fn training_fixture() -> (SavedCapture,Vec<Photograph>,Recording)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let video = "/test.insv"
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\x12\x0bInsta360 X5\x80\x05\x01")
+    data.push_bytes(b"\xda\x01\x0c\x08\x80\x2a\x10\x80\x2a\x18\xc0\x29\x20\xc0\x29")
+    let tail = "_0.25_0_0_0_0_0_0_0_0_0_0_0_0_10752_5376_113"
+    let profile = "2_2_2656_2656_2688_2688_0_0_90_0_0_0${tail}_2_3984_3984_8064_2688_0_0_90_0_0_-0.032${tail}_394240"
+    data.push_bytes(b"\xfa\x06")
+    data.push_byte((profile.len()%128+128).to_u8())
+    data.push_byte((profile.len()/128).to_u8())
+    data.push_str(profile)
+    let size = data.len().to_u32()
+    data.push_bytes(b"\x01\x01")
+    data.push_u32_le(size)
+    data.resize(data.len()+32,0)
+    data.push_u32_le(size+78)
+    data.push_u32_le(3)
+    data.push_str("8db42d694ccc418790edff439fe026bf")
+    std.sys.Fs.write_atomic(video,data)?
+    let rec = Recording { source:digest("clip"),count:3,streams:[
+        spatial.x5.Stream { index:1,width:512,height:512,num:1,den:30,ticks:[0,1,2] },
+        spatial.x5.Stream { index:2,width:512,height:512,num:1,den:60,ticks:[0,2,4] }] }
+    let ids: Vec<u64> = [0,2]
+    let frames = [exposure_frame(rec,ids,i)? for i in 0..2u64]
+    let spec = PreparedRig { width:256,height:256,sensors:training_calibration(video,256)?,frames:move frames }
+    let cap = SavedCapture { spec:move spec,images:"/old/frames",hashes:Map.new(),video:.Some(video.clone()),
+                             lenses:exposure_rows(rec,ids)? }
+    let samples = Vec.new<Photograph>()
+    for i in 0..2u64 {
+        for lens in cap.lenses[i] {
+            let hash = digest(lens.image)
+            cap.hashes.insert(lens.image.clone(),hash.clone())
+            samples.push(Photograph { slot:i,lens:lens.sensor,id:lens.id.clone(),name:lens.image.clone(),
+                                      hash:move hash,mask:.Some(digest(lens.id)) })
+        }
+    }
+    for side in [256u64,512] {
+        let old = side == 256
+        let dir = if old { "/old" } else { "/new" }
+        std.sys.Fs.make_dir_all("$dir/frames")?
+        let pins = Map.new<str,str>()
+        let count = if old { 3u64 } else { 2 }
+        let mode = if old { r#""x5""# } else { "null" }
+        let masks = if old { r#"{"mode":"x5"}"# } else { "null" }
+        for row in exposure_rows(rec,[0,1,2])? {
+            for lens in row {
+                if !old && lens.frame == .Some(1) { continue }
+                let name = lens.image
+                pins.insert(name.clone(),if old { digest(name) } else { digest("new/$name") })
+                if old { pins.insert("masks/$name",digest("unedited mask")) }
+            }
+        }
+        let table = """
+            {"version":2,"legacy_frames":[],"sha256":${std.json.encode(pins)},"recipe":{"media":"${digest("media")}",
+             "masks":$masks,"decode":{"decoder":"cpu","side":$side,"orientation":"encoded","scale":"lanczos",
+             "pixels":"rgb24","build_sha256":"${digest("build")}"}}}
+            """
+        std.sys.write_text("$dir/png-manifest.json",table)?
+        std.sys.write_text("$dir/preparation.json","""
+            {"preparation_version":2,"decoder":"cpu","mask_mode":$mode,"lens_size":$side,
+             "start":0,"frames":$count,"png_manifest_sha256":"${digest(table)}"}
+            """)?
+    }
+    let rig = PreparedRig { width:512,height:512,sensors:training_calibration(video,512)?,frames:cap.spec.frames.clone() }
+    std.sys.write_text("/new/rig.json",std.json.encode(rig))?
+    std.sys.write_text("/new/source-frames.json",exposure_data(rec,ids)?.sidecar)?
+    (move cap,move samples,move rec)
+}
+
+priv fn training_test(cap: SavedCapture, photos: [Photograph], rec: Recording) -> Option<TrainingLenses>
+    needs { std.sys.Fs } {
+    try training_selection(cap,photos,"/test.insv",rec,digest("media"),"/new")
+}
+
+priv fn training_rewrite(dir: str, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let before = std.sys.Fs.read_text("$dir/png-manifest.json")?
+    let after = before.replace(from,to)
+    let report = std.sys.Fs.read_text("$dir/preparation.json")?
+    std.sys.write_text("$dir/png-manifest.json",after)?
+    std.sys.write_text("$dir/preparation.json",report.replace(digest(before),digest(after)))?
+}
+
+test "training lenses keep edited masks and solved slots after omission and pin every replacement hash" {
+    provide { std.sys.MemFs } {
+        let (cap,photos,rec) = training_fixture()?
+        let result = training_selection(cap,photos,"/test.insv",rec,digest("media"),"/new")?
+        assert result.side == 512 && result.images == "/new/frames" && valid_key(result.sha256)
+        assert result.samples.len() == photos.len()
+        for i in 0..photos.len() {
+            let s = result.samples[i]
+            let p = photos[i]
+            assert s.name == p.name && s.id == p.id && s.slot == p.slot && s.lens == p.lens && s.mask == p.mask
+            assert s.hash == digest("new/${p.name}") && p.hash == digest(p.name)
+        }
+        training_rewrite("/new",digest("build"),digest("other build"))?
+        assert training_selection(cap,photos,"/test.insv",rec,digest("media"),"/new")?.sha256 == result.sha256
+        training_rewrite("/new",result.samples[3].hash,digest("changed"))?
+        assert training_selection(cap,photos,"/test.insv",rec,digest("media"),"/new")?.sha256 != result.sha256
+        photos[3].slot = 0
+        assert training_test(cap,photos,rec).is_none()
+    }
+}
+
+test "training lenses reject stale stamps, legacy frames and changed originals even with a fresh manifest digest" {
+    provide { std.sys.MemFs } {
+        let (cap,photos,rec) = training_fixture()?
+        for dir in ["/old","/new"] {
+            training_rewrite(dir,digest("media"),digest("another INSV"))?
+            assert training_test(cap,photos,rec).is_none()
+            training_rewrite(dir,digest("another INSV"),digest("media"))?
+            training_rewrite(dir,r#""media""#,r#""missing""#)?
+            assert training_test(cap,photos,rec).is_none()
+            training_rewrite(dir,r#""missing""#,r#""media""#)?
+        }
+        assert training_test(cap,photos,rec).is_some()
+        training_rewrite("/new","[]","[2]")?
+        assert training_test(cap,photos,rec).is_none()
+        training_rewrite("/new","[2]","[]")?
+        training_rewrite("/old",photos[3].hash,digest("other pixels"))?
+        assert training_test(cap,photos,rec).is_none()
+    }
+}
+
+test "training lenses verify both factory profiles and both encoded clocks independently" {
+    provide { std.sys.MemFs } {
+        let (cap,photos,rec) = training_fixture()?
+        let changed = rec.clone()
+        changed.streams[1].den = 30
+        changed.streams[1].ticks = [0,1,2]
+        std.sys.write_text("/new/source-frames.json",exposure_data(changed,[0,2])?.sidecar)?
+        assert training_test(cap,photos,rec).is_none()
+        assert training_test(cap,photos,changed).is_none()
+        std.sys.write_text("/new/source-frames.json",exposure_data(rec,[0,2])?.sidecar)?
+        let rig = std.sys.Fs.read_text("/new/rig.json")?
+        std.sys.write_text("/new/rig.json",rig.replace("384","385"))?
+        assert training_test(cap,photos,rec).is_none()
+        std.sys.write_text("/new/rig.json",rig)?
+        assert training_test(cap,photos,rec).is_some()
+        cap.spec.sensors[0].insert("fx",std.json.decode<std.json.Value>("193")?)
+        assert training_test(cap,photos,rec).is_none()
+    }
+}
+
+test "training lenses require a published manifest and an unmasked rig in the original encoded order" {
+    provide { std.sys.MemFs } {
+        let (cap,photos,rec) = training_fixture()?
+        let path = "/new/png-manifest.json"
+        let table = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,table.replace(digest("build"),digest("changed")))?
+        assert training_test(cap,photos,rec).is_none()
+        std.sys.write_text(path,table)?
+        let spec = std.sys.Fs.read_text("/new/rig.json")?
+        let rig = std.json.decode<PreparedRig>(spec)?
+        rig.frames[0].masks = rig.frames[0].images.clone()
+        std.sys.write_text("/new/rig.json",std.json.encode(rig))?
+        assert training_test(cap,photos,rec).is_none()
+        rig.frames[0].masks.clear()
+        rig.frames[1].images.reverse()
+        std.sys.write_text("/new/rig.json",std.json.encode(rig))?
+        assert training_test(cap,photos,rec).is_none()
+        std.sys.write_text("/new/rig.json",spec)?
+        assert training_test(cap,photos,rec).is_some()
+        std.sys.Fs.remove("/old/png-manifest.json")?
+        assert training_test(cap,photos,rec).is_none()
+    }
+}
