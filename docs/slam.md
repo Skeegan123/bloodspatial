@@ -2,7 +2,7 @@
 
 The visual tracker builds its own 3D map in exposure order. Use `--slam --keyframes` to track the original video and guide image selection. Use plain `--slam` to track the full prepared selection. Both modes are optional.
 
-Build [the native CLI](../README.md#build) with Blood 0.0.22. Video commands need FFmpeg on `PATH`. Choose a new output directory for each walk or replay. Keep the input files in place and unchanged.
+Build [the native CLI](../README.md#build) with Blood 0.0.26. Video commands need FFmpeg on `PATH`. Choose a new output directory for each walk or replay. Keep the input files in place and unchanged.
 
 ~~~sh
 bin/bsfm walk VIDEO.insv PREVIEW --slam --keyframes --preview-only --step 19 --track-step 4 --limit 2400

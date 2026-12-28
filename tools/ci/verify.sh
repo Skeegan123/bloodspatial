@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 version=$(blood --version)
 echo "$version"
 case "$version" in
-    "blood 0.0.22"|"blood 0.0.22 "*) ;;
-    *) echo 'Expected Blood 0.0.22 as pinned in workspace.blood.' >&2; exit 1 ;;
+    "blood 0.0.26"|"blood 0.0.26 "*) ;;
+    *) echo 'Expected Blood 0.0.26 as pinned in workspace.blood.' >&2; exit 1 ;;
 esac
 python3 --version
 if [ "${1:-}" != --focused ]; then
@@ -42,7 +42,7 @@ if [ "${1:-}" = --focused ]; then
     blood --db "$work/store" --frozen test --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
     cat "$work/tests"
     if [ "$status" -ne 0 ]; then
-        # Blood 0.0.22 also uses status 2 for compiler refusals. Never mask one.
+        # Blood 0.0.26 also uses status 2 for compiler refusals. Never mask one.
         if [ "$status" -ne 2 ] || ! grep -Fxq 'refused : no matching tests' "$work/tests"; then
             exit "$status"
         fi

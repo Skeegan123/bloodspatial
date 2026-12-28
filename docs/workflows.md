@@ -20,7 +20,7 @@ retain in a separate directory outside the checkout.
 
 ## Build
 
-Start with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later, LLD and the LP64 OpenBLAS development package. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
+Start with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later, LLD and the LP64 OpenBLAS development package. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
 
 ```sh
 sudo apt-get update
@@ -57,7 +57,7 @@ from the repository root. Check that `$env:VSCMD_ARG_TGT_ARCH` is `x64`.
 The developer shell supplies the SDK and runtime library paths in `LIB`.
 
 Run the [download helper](../tools/ci/install-windows.ps1) once with a new
-directory. It verifies the Windows archives for Blood 0.0.22 and LP64
+directory. It verifies the Windows archives for Blood 0.0.26 and LP64
 OpenBLAS 0.3.34 before unpacking them. Keep Blood beside its standard library.
 
 ```powershell
@@ -65,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools\ci\install-w
 ```
 
 In each build shell, prepend OpenBLAS to the existing library search path.
-Blood 0.0.22's CBLAS package supplies no Windows link setting. The walk
+Blood 0.0.26's CBLAS package supplies no Windows link setting. The walk
 package links `libopenblas.lib` to resolve `cblas_sgemm`, even for a photo-only build.
 
 ```powershell

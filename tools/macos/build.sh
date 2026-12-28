@@ -13,13 +13,13 @@ if [ -e "$target" ] || [ -L "$target" ]; then
     exit 1
 fi
 case "$(blood --version)" in
-    "blood 0.0.22"|"blood 0.0.22 "*) ;;
-    *) echo 'Use Blood 0.0.22 as pinned in workspace.blood.' >&2; exit 1 ;;
+    "blood 0.0.26"|"blood 0.0.26 "*) ;;
+    *) echo 'Use Blood 0.0.26 as pinned in workspace.blood.' >&2; exit 1 ;;
 esac
 # A toolchain manager may put a thin launcher on PATH, separate from
 # the compiler distribution and the license notices the app must carry.
 if [ -z "${BLOOD_DISTRIBUTION:-}" ] && [ ! -f "$(dirname "$(command -v blood)")/UNICODE-LICENSE.txt" ]; then
-    local_dist="$HOME/.blood/toolchains/v0.0.22"
+    local_dist="$HOME/.blood/toolchains/v0.0.26"
     if [ -x "$local_dist/blood" ] && [ "$("$local_dist/blood" --version)" = "$(blood --version)" ]; then
         export BLOOD_DISTRIBUTION="$local_dist"
     fi

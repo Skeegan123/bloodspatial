@@ -22,7 +22,7 @@ The photo time is the median of five runs. The walk is an earlier single run fro
 
 On Windows x86-64, follow the [PowerShell setup and five-photo example](docs/workflows.md#windows-x86-64).
 
-Use [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) with the Xcode Command Line Tools on Apple silicon or [Clang, LLD and OpenBLAS on x86-64 Linux](docs/workflows.md#build). Run from the repository root.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with the Xcode Command Line Tools on Apple silicon or [Clang, LLD and OpenBLAS on x86-64 Linux](docs/workflows.md#build). Run from the repository root.
 
 ```sh
 blood pkg fetch
