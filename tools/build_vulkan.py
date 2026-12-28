@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional Vulkan matcher or BloodSplat compute plugin."""
+"""Build the optional Vulkan matcher, BloodSplat trainer or Studio viewer plugin."""
 import argparse
 import os
 from pathlib import Path
@@ -19,12 +19,19 @@ def main():
     parser.add_argument("--include", type=Path, help="Directory containing vulkan/vulkan.h")
     parser.add_argument("--lib", type=Path, help="Directory containing the Vulkan loader")
     parser.add_argument("--glslc", type=Path)
-    parser.add_argument("--splat", action="store_true", help="Build the BloodSplat trainer instead of the matcher")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--splat", action="store_true", help="Build the BloodSplat trainer instead of the matcher")
+    mode.add_argument("--studio", action="store_true", help="Build the Studio viewer instead of the matcher")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    app, binary, cpp, kernels = (
-        ("splat", "bsplat", "trainer.cpp", ("project", "scan", "scatter", "order", "tiles", "optimize", "edit", "reduce"))
-        if args.splat else ("cli", "bsfm", "matcher.cpp", ("search", "finish")))
+    if args.studio:
+        app, binary, cpp = "studio", "studio", "viewer.cpp"
+        kernels = ("project", "histogram", "scan", "scatter", "verify", "quad.vert", "blend.frag", "pack")
+    elif args.splat:
+        app, binary, cpp = "splat", "bsplat", "trainer.cpp"
+        kernels = ("project", "scan", "scatter", "order", "tiles", "optimize", "edit", "reduce")
+    else:
+        app, binary, cpp, kernels = "cli", "bsfm", "matcher.cpp", ("search", "finish")
     source = ROOT / "apps" / app / "native" / "vulkan"
     windows = sys.platform == "win32"
     if args.sdk:
@@ -42,10 +49,10 @@ def main():
         with (tmp / "shaders.h").open("w", encoding="ascii") as header:
             for kernel in kernels:
                 code = tmp / (kernel + ".spv")
-                subprocess.run([glslc, "--target-env=vulkan1.1", "-O", source / (kernel + ".comp"),
-                                "-o", code], check=True)
+                shader = source / (kernel if "." in kernel else kernel + ".comp")
+                subprocess.run([glslc, "--target-env=vulkan1.1", "-O", shader, "-o", code], check=True)
                 words = struct.iter_unpack("<I", code.read_bytes())
-                print(f"static const uint32_t {kernel}Code[] = {{", file=header)
+                print(f"static const uint32_t {shader.stem}Code[] = {{", file=header)
                 for i, (word,) in enumerate(words):
                     print(f"0x{word:08x}u,", end="\n" if i % 8 == 7 else " ", file=header)
                 print("\n};", file=header)
@@ -67,7 +74,10 @@ def main():
             cmd += [source / cpp, "-lvulkan", "-o", target]
         subprocess.run(cmd, cwd=tmp, check=True)
         os.replace(target, out)
-    print(f"Set {binary.upper()}_VULKAN_LIBRARY to {out} and use --backend vulkan.")
+    if args.studio:
+        print(f"Set BSTUDIO_VULKAN_LIBRARY to {out} to accelerate the Studio viewer.")
+    else:
+        print(f"Set {binary.upper()}_VULKAN_LIBRARY to {out} and use --backend vulkan.")
 
 
 if __name__ == "__main__":
