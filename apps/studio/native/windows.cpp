@@ -460,26 +460,70 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
     free(s);
 }
 
-// spatial.splat.preview guarantees opaque RGBA, so the channel swap alone
-// produces premultiplied pixels. The bitmap and preview both start at the top.
-static bool copy_preview(const BYTE *p, uint32_t sw, uint32_t sh, double left, double top) {
+struct PreviewSample {
+    uint32_t lo, hi, weight;
+};
+
+// Map destination pixel centers to source pixel centers. TileFlipXY repeats
+// the outer texel at each edge of the bilinear footprint.
+static PreviewSample preview_sample(uint32_t i, uint32_t src, uint32_t dst) {
+    double u = min(src-1.0, max(0.0, (i+0.5)*src/dst-0.5));
+    uint32_t lo = (uint32_t)u;
+    return {lo, min(lo+1, src-1), (uint32_t)((u-lo)*4096+0.5)};
+}
+
+static uint32_t mix_preview(uint32_t a, uint32_t b, uint32_t f) {
+    return a*(4096-f) + b*f;
+}
+
+static bool copy_preview(const BYTE *p, uint32_t sw, uint32_t sh,
+                         double left, double top, double w, double h) {
     const BITMAPINFOHEADER &b = info.bmiHeader;
-    if (!(left>=0 && top>=0 && left+sw<=b.biWidth && top+sh<=-b.biHeight) ||
-        left!=floor(left) || top!=floor(top)) return false;
+    if (!(left>=0 && top>=0 && w>=sw && h>=sh && left+w<=b.biWidth && top+h<=-b.biHeight) ||
+        left!=floor(left) || top!=floor(top) || w!=floor(w) || h!=floor(h)) return false;
+    uint32_t dw = (uint32_t)w, dh = (uint32_t)h;
+    // Direct writes to the premultiplied bitmap require opaque pixels.
+    const uint32_t *rgba = (const uint32_t *)p;
+    uint32_t opaque = UINT32_MAX;
+    for (size_t i=0; i<(size_t)sw*sh; ++i) opaque &= rgba[i];
+    if (opaque < 0xff000000u) return false;
     pen->Flush(FlushIntentionSync);
     if (pen->GetLastStatus()!=Ok) return false;
     size_t stride = (size_t)b.biWidth*4, rowBytes = (size_t)sw*4;
     BYTE *dst = bits+(size_t)top*stride+(size_t)left*4;
-    for (size_t row=0; row<sh; ++row)
-        swap_rb(dst+row*stride, p+row*rowBytes, rowBytes);
+    if (dw==sw && dh==sh) {
+        for (size_t row=0; row<sh; ++row)
+            swap_rb(dst+row*stride, p+row*rowBytes, rowBytes);
+        return true;
+    }
+    // Since sw <= dw, one unrounded row and the horizontal weights fit
+    // in at most sizeof(PreviewSample) + 4*sizeof(uint32_t) bytes per column.
+    if (SIZE_MAX/dw < sizeof(PreviewSample)+4*sizeof(uint32_t)) return false;
+    auto *xs = (PreviewSample *)malloc(dw*sizeof(PreviewSample)+rowBytes*sizeof(uint32_t));
+    if (!xs) return false;
+    auto *row = (uint32_t *)(xs+dw);
+    for (uint32_t x=0; x<dw; ++x) xs[x] = preview_sample(x, sw, dw);
+    for (uint32_t y=0; y<dh; ++y) {
+        PreviewSample v = preview_sample(y, sh, dh);
+        const BYTE *above = p+v.lo*rowBytes, *below = p+v.hi*rowBytes;
+        for (size_t k=0; k<rowBytes; ++k) row[k] = mix_preview(above[k], below[k], v.weight);
+        BYTE *out = dst+y*stride;
+        for (uint32_t x=0; x<dw; ++x, out+=4) {
+            PreviewSample u = xs[x];
+            // Two 12-bit weights leave eight bits for color. Round once.
+            for (unsigned c=0; c<3; ++c)
+                out[2-c] = (BYTE)((mix_preview(row[4*u.lo+c], row[4*u.hi+c], u.weight)+(1u<<23))>>24);
+            out[3] = 255;
+        }
+    }
+    free(xs);
     return true;
 }
 
 static void draw_pixels(const uint8_t *p, size_t n, uint32_t sw, uint32_t sh, double x, double y, double w, double h, bool preview) {
     if (!pen || !p || !sw || !sh || sw>INT_MAX/4 || sh>INT_MAX || sw>SIZE_MAX/4/sh ||
         n!=(size_t)sw*sh*4 || w<=0 || h<=0) return;
-    if (preview && !depth && w*textScale==sw && h*textScale==sh &&
-        copy_preview(p, sw, sh, x*textScale, y*textScale)) return;
+    if (preview && !depth && copy_preview(p, sw, sh, x*textScale, y*textScale, w*textScale, h*textScale)) return;
     BYTE *data = (BYTE *)malloc(n);
     if (!data) return;
     swap_rb(data, p, n);
