@@ -1,0 +1,89 @@
+namespace bsfm
+
+test "pass patches respect the complete mask and reject a changed input" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("images")?
+        std.sys.Fs.create_dir("masks")?
+        let media = RigMedia { images:"images",masks:"masks" }
+        let spec = SensorSpec { model:"equidistant",f:24.0,cx:32.0,cy:32.0,max_angle_deg:90.0 }
+        let frame = Capture { name:"test",images:["a","b"],masks:["a","b"] }
+        let input = RigInput { width:64,height:64,sensors:[spec.clone(),spec.clone()],frames:[frame] }
+        let white = image.png_encode(image.Image { w:64,h:64,pixels:Vec.filled(64*64*4,255u8) })?
+        for name in ["a","b"] {
+            std.sys.Fs.write("images/$name",white)?
+            std.sys.Fs.write("masks/$name",white)?
+        }
+        let .Ok(lenses) = load_frame(input,media,"",0,0) else { assert false; return }
+        let expected = frame_checksum(lenses)
+        let sites = [PatchSite { i:0,sensor:1,pixel:spatial.geometry.Pixel { x:32.5,y:32.5 } }]
+        let .Ok(group) = pass_patches(input,media,0,expected,sites) else { assert false; return }
+        assert group.offsets[0] == 0 && group.pixels.len() == 2601
+        let mask = Vec.filled(64*64,255u8)
+        mask[57*64+7] = 0
+        std.sys.Fs.write_atomic("masks/b",spatial.storage.mask_png(64,64,mask))?
+        assert pass_patches(input,media,0,expected,sites) is .Err(_)
+        let .Ok(next) = load_frame(input,media,"",0,0) else { assert false; return }
+        let .Ok(blocked) = pass_patches(input,media,0,frame_checksum(next),sites) else { assert false; return }
+        assert blocked.offsets[0] == std.u64.MAX && blocked.pixels.is_empty()
+    }
+}
+
+test "held pass landmarks cannot reenter the training sample through their other lens" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let spec = SensorSpec { model:"mei",fx:800.0,fy:800.0,xi:2.0,d:Vec.filled(13,0.0f64),cx:512.0,cy:512.0,max_angle_deg:95.0 }
+    let .Some(sensor) = rig_camera(spec,1024,1024) else { assert false; return }
+    let obs = [RigSample { i,sensor:0,x:512.5,y:512.5,u:512.5,v:512.5,error_deg:0.0 } for i in 0..3u64]
+    let p = RigPoint { xyz:[0.0,0.0,2.0],obs:move obs,rgb:[0,0,0] }
+    let target = PatchSite { i:3,sensor:1,pixel:spatial.geometry.Pixel { x:512.5,y:512.5 } }
+    let a = PassMatch { point:0,source:2,target,cross_lens:true }
+    let b = a
+    b.target.sensor = 0
+    b.cross_lens = false
+    let c = a
+    c.point = 1
+    let log = PassReport {}
+    let set = pass_data([p.clone(),p.clone()],[pose; 4],[sensor.clone(),sensor.clone()],[a,b,c],mut log)
+    assert log.held == 2 && log.train == 1 && log.cross_lens == 1 && log.positions == 2
+    assert set.held[0].point == 0 && set.held[1].point == 0 && set.train.len() == 1
+    let track = set.train[0]
+    assert track.observations.len() == 4
+    assert !track.observations[0].endpoint && track.observations[2].endpoint && track.observations[3].endpoint
+}
+
+test "pass validation declines unchanged predictions and errors hidden by easy same-lens matches" {
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let spec = SensorSpec { model:"equidistant",f:300.0,cx:512.0,cy:512.0,max_angle_deg:95.0 }
+    let .Some(sensor) = rig_camera(spec,1024,1024) else { assert false; return }
+    let sensors = [sensor.clone(),sensor.clone()]
+    let old = [pose; 5]
+    let better = old
+    let worse = old
+    let x = spatial.geometry.v(0.0,0.0,3.0)
+    let obs: Vec<RigSample> = []
+    for i in 0..3u64 {
+        old[i].t.x = 0.1*i.to_f64()
+        better[i] = old[i]
+        worse[i] = old[i]
+        let .Some(p) = sensor.project(old[i].apply(x)) else { assert false; return }
+        obs.push(RigSample { i,sensor:0,x:p.x,y:p.y,u:p.x,v:p.y,error_deg:0.0 })
+    }
+    let points = [RigPoint { xyz:coords(x),rgb:[1,2,3],obs:move obs }]
+    let matches: Vec<PassMatch> = []
+    for i in 0..48u64 {
+        let cross = i < 16
+        let target = PatchSite { i:if cross { 3 } else { 4 },sensor:if cross { 1 } else { 0 },
+            pixel:spatial.geometry.Pixel { x:513.0,y:512.0 } }
+        matches.push(PassMatch { point:0,source:0,target,cross_lens:cross })
+    }
+    better[3].t.x = 0.01
+    better[4].t.x = 0.01
+    worse[3].t.x = -0.01
+    worse[4].t.x = 0.01
+    let log = PassReport {}
+    assert !pass_validation(matches,points,old,old,sensors,mut log)
+    log = PassReport {}
+    assert pass_validation(matches,points,old,better,sensors,mut log)
+    log = PassReport {}
+    assert !pass_validation(matches,points,old,worse,sensors,mut log)
+    assert log.after < log.before && log.cross_after > log.cross_before
+}

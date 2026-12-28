@@ -1,0 +1,88 @@
+namespace spatial.sfm
+
+priv fn pass_test_sensor(offset: f64) -> spatial.camera.Sensor {
+    spatial.camera.Sensor {
+        width:1024,height:1024,lens:.Equidistant { f:300.0,cx:512.0,cy:512.0,max_angle:1.7 },
+        sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(offset,0.0,0.0) }
+    }
+}
+
+test "reciprocal patch offsets invert with nonzero lens spacing and roll" {
+    let a = pass_test_sensor(0.016)
+    let b = pass_test_sensor(-0.016)
+    let u = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let v = spatial.geometry.Pose { r:spatial.geometry.exp_rotation(spatial.geometry.v(0.1,-0.06,0.28)),
+        t:spatial.geometry.v(0.3,-0.1,0.1) }
+    let x = spatial.geometry.v(1.0,0.6,2.7)
+    let .Some(f) = reciprocal_patch(a,u,b,v,x) else { assert false; return }
+    let .Some(g) = reciprocal_patch(b,v,a,u,x) else { assert false; return }
+    assert (f.xx*g.xx+f.xy*g.yx-1.0).abs() < 1e-12
+    assert (f.xx*g.xy+f.xy*g.yy).abs() < 1e-12
+    assert (f.yx*g.xx+f.yy*g.yx).abs() < 1e-12
+    assert (f.yx*g.xy+f.yy*g.yy-1.0).abs() < 1e-12
+    assert reciprocal_patch(a,u,b,v,spatial.geometry.v(0.0,0.0,-1.0)).is_none()
+}
+
+test "pass priors preserve common rigid motion and constrain a weak position" {
+    let poses = [spatial.geometry.Pose { r:spatial.geometry.exp_rotation(spatial.geometry.v(0.2*i.to_f64(),0.0,0.1)),
+        t:spatial.geometry.v(0.4*i.to_f64(),-0.1,0.0) } for i in 0..3u64]
+    let s = pass_test_sensor(0.016)
+    let .Some(x) = s.ray(spatial.geometry.Pixel { x:440.0,y:492.0 }) else { assert false; return }
+    let .Some(y) = s.ray(spatial.geometry.Pixel { x:571.0,y:423.0 }) else { assert false; return }
+    let pair = PassPair { a:0,b:2,first:x,second:y }
+    let .Some(h) = pass_prior(poses,[100,100,100],[pair.clone()],1.0) else { assert false; return }
+    let .Some(weak) = pass_prior(poses,[100,10,100],[pair.clone()],1.0) else { assert false; return }
+    let offset: Vec<f64> = []
+    let w = spatial.geometry.v(0.001,0.006,-0.003)
+    let anchor = 0.0
+    for p in poses {
+        let v = w.cross(p.center())
+        let q = p.r.apply(w).scale(-1.0)
+        offset.push(v.x); offset.push(v.y); offset.push(v.z)
+        offset.push(q.x); offset.push(q.y); offset.push(q.z)
+        anchor += 0.5*(25.0*v.dot(v)+156.25*q.dot(q))
+    }
+    let unused: Vec<f64> = []
+    assert (pass_penalty(h,offset,mut unused)-anchor).abs() < 1e-9
+    offset[6] += 0.01
+    assert pass_penalty(weak,offset,mut unused) > 8.0*pass_penalty(h,offset,mut unused)
+    assert pass_prior(poses,[100,0,100],[move pair],1.0).is_none()
+}
+
+test "calibrated pass adjustment improves measured pixels and declines rotation without travel" {
+    let sensors = [pass_test_sensor(0.016),pass_test_sensor(-0.016)]
+    let positions = [spatial.geometry.Pose { r:spatial.geometry.identity(),
+        t:spatial.geometry.v(0.14*i.to_f64(),0.0,0.0) } for i in 0..6u64]
+    let input = positions.clone()
+    input[3].r = spatial.geometry.exp_rotation(spatial.geometry.v(0.002,0.0,0.0))
+    let tracks: Vec<PassTrack> = []
+    for j in 0..96u64 {
+        let point = spatial.geometry.v(0.13*(j%12).to_f64()-1.0,0.2*(j/12).to_f64()-0.8,2.1+0.2*(j%5).to_f64())
+        let obs: Vec<PassObservation> = []
+        for i in 0..positions.len() {
+            let lens = i/3
+            let .Some(pixel) = sensors[lens].project(positions[i].apply(point)) else { assert false; return }
+            obs.push(PassObservation { slot:i,lens,pixel,endpoint:i == 0 || i == 3 })
+        }
+        tracks.push(PassTrack { point,observations:move obs })
+    }
+    let hits = [96u64; 6]
+    let .Some(fit) = refine_passes(sensors,input,hits,[],tracks,1.0) else { assert false; return }
+    assert fit.steps > 0 && fit.steps <= 8 && fit.after < 0.8*fit.before
+    assert spatial.geometry.log_rotation(fit.poses[3].r).norm() < 0.002
+    for p in mut input { p.t = spatial.geometry.v(0.0,0.0,0.0) }
+    assert refine_passes(sensors,input,hits,[],tracks,1.0).is_none()
+}
+
+test "balanced two-view transfer retains unequal-depth rays without inventing parallel depth" {
+    let a = spatial.geometry.Ray { origin:spatial.geometry.v(0.0,0.0,0.0),direction:spatial.geometry.v(0.0,0.0,1.0) }
+    // The midpoint misses the near view by 0.172 degrees. Balancing the
+    // two directions gives 0.085 degrees at each endpoint.
+    let b = spatial.geometry.Ray { origin:spatial.geometry.v(0.5,0.0,-2.0),
+        direction:spatial.geometry.v(-0.5,0.006,3.0).scale(1.0/(9.25f64+0.006*0.006).sqrt()) }
+    let .Some(raw) = spatial.geometry.triangulate(a,b) else { assert false; return }
+    assert !within_limit([a,b],raw,(std.f64.PI/1800.0).tan())
+    let .Some(p) = transfer_landmark(raw,[a,b],[],std.f64.PI/720.0) else { assert false; return }
+    assert within_limit([a,b],p,(std.f64.PI/1800.0).tan())
+    assert transfer_landmark(raw,[a,a],[],std.f64.PI/720.0).is_none()
+}

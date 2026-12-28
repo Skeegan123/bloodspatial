@@ -397,6 +397,37 @@ This option does not run for sectioned walks, repair, swapped visits or
 raw tracks. A single good seam cannot establish the quality of a whole
 walk. Keep the fixed calibration for fixed-camera benchmark protocols.
 
+### Match repeated views after lens refinement
+
+Use both flags when a walk sees the same surfaces again from a different
+part of the path. The second step tests whether moving the rig poses can
+improve agreement across those visits. Both lenses move together. Their
+calibration and physical separation stay fixed at the first step's result.
+
+~~~sh
+bin/bsfm rig runs/walkthrough/rig.json runs/walkthrough/frames runs/visits --window 5 --refine-lenses --refine-passes
+bin/bsfm spatial solve "$scene" --refine-lenses --refine-passes
+~~~
+
+The additional step runs only if the lens correction succeeds. It searches
+up to 24,576 patches at least eight positions apart. Each match must work in
+both directions. It sets aside whole landmarks for a separate test, limits
+the pose adjustment to eight iterations and constrains local motion more
+tightly where few observations support the path. Two-view tracks constrain
+changes in the angle between the measured rays and their common plane.
+
+Check `passes.accepted` and `passes.reason` in the run report. The
+`before` and `after` values are mean prediction errors on held matches,
+normalized to a 1024-pixel lens width and capped at four pixels per
+measurement. The validation points use only their original observations.
+The new matches must improve the mean. The median and mean across lenses
+may each increase by at most 0.01 pixels. A successful trial refits every
+saved landmark and checks the quality limits above against both the
+initial map and the lens-corrected map. It never publishes the additional
+patches as measured features. If the trial fails, the lens-corrected map
+is retained. The test measures agreement on the available images. Check
+metric accuracy separately with known distances.
+
 ### Exclude sky from one reconstruction
 
 For a rig of 2–256 positions, keep person masks in the rig or project and supply a separate directory of sky masks. Use one opaque PNG per lens at the working lens dimensions (1- or 8-bit grayscale or 8-bit RGB). Name each file `<frame name>-<lens>.png` using the exact `frames[].name` from the rig and a zero-based lens number, for example `frame-00000016-0.png`. Frame names must be simple filenames. Paint sky black and everything else white. A feature center must have luminance at least 128 in every supplied mask.
