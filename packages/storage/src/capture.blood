@@ -99,6 +99,58 @@ fails { std.json.Bad } {
     true
 }
 
+@derive(std.Json)
+priv struct StereoSolution {
+    accepted: bool
+    scale: f64, focal: f64
+    ax: f64, ay: f64, bx: f64, by: f64
+    radial_a: f64, radial_b: f64, rotation: Vec<f64>, interior_tracks: u64
+    attempted: u64, train: u64, held: u64
+    before: f64, after: f64, p90_before: f64, p90_after: f64
+}
+
+// The capture and its feature keys always use the original calibration.
+// Reconstruct the bounded optical update exactly from the saved solve.
+// No change to the mount, higher-order distortion, aperture or lens order is
+// permitted here, even if the reported stereo residual is small.
+priv fn solved_sensors(report: std.json.Cursor, sensors: Vec<Map<str,std.json.Value>>, rig: PreparedRig)
+    -> bool fails { std.json.Bad } {
+    let .Some(field) = report.opt_field("stereo")? else { return same_sensors(sensors,rig.sensors,true)? }
+    let s = field.decode<StereoSolution>()?
+    if !s.accepted { return same_sensors(sensors,rig.sensors,true)? }
+    let unit = rig.width.to_f64()/1024.0
+    if rig.sensors.len() != 2 || rig.width < 640 || rig.width != rig.height || rig.layout != "separate" ||
+       rig.frames.len() < 32 || rig.frames.len() > 256 || s.attempted > std.num.min(48u64,rig.frames.len()/2)*256 ||
+       s.interior_tracks < 128 || s.interior_tracks > 16384 || s.rotation.len() != 3 ||
+       s.train < 96 || s.held < 40 || s.train > s.attempted || s.held > s.attempted-s.train ||
+       !(s.scale > 1.0/1.65 && s.scale < 1.0/0.35 && s.focal > 0.996 && s.focal < 1.004 &&
+         spatial.geometry.v(s.rotation[0],s.rotation[1],s.rotation[2]).norm() < 0.005 &&
+         s.after >= 0.0 && s.after < 0.5*unit && s.after+0.15*unit < s.before && s.after < 0.65*s.before &&
+         s.p90_after >= s.after && s.p90_after < 1.2*unit && s.p90_after < 0.8*s.p90_before) { return false }
+    let expected = rig.sensors.clone()
+    for i in 0..2u64 {
+        let .Some(model) = expected[i].get_view("model") else { return false }
+        if model.as_str() != .Some("mei") { return false }
+        let x = if i == 0 { s.ax } else { s.bx }
+        let y = if i == 0 { s.ay } else { s.by }
+        let k = if i == 0 { s.radial_a } else { s.radial_b }
+        if !(x.abs() < 2.0*unit && y.abs() < 2.0*unit && k.abs() < 0.022) { return false }
+        let .Some(coefficients) = expected[i].get_view("d") else { return false }
+        let d = std.json.decode<Vec<f64>>(std.json.encode(coefficients))?
+        if d.len() != 13 || !(d[0]+k).is_finite() { return false }
+        d[0] += k
+        expected[i].insert("d",std.json.decode<std.json.Value>(std.json.encode(d))?)
+        for name in ["fx","fy","cx","cy"] {
+            let .Some(value) = expected[i].get_view(name) else { return false }
+            let .Some(v) = value.as_f64() else { return false }
+            let result = if name == "cx" { v+x } else if name == "cy" { v+y } else { v*s.focal }
+            if !result.is_finite() { return false }
+            expected[i].insert(name.clone(),std.json.decode<std.json.Value>(std.json.encode(result))?)
+        }
+    }
+    same_sensors(sensors,expected,true)?
+}
+
 pub fn compatible_report(header: str, spec: str) fails { std.json.Bad, Invalid } {
     let rig = std.json.decode<PreparedRig>(spec)?
     validate_rig(rig)?
@@ -107,7 +159,7 @@ pub fn compatible_report(header: str, spec: str) fails { std.json.Bad, Invalid }
     let sensors = report.field("sensors")?.decode<Vec<Map<str,std.json.Value>>>()?
     require(report.field("layout")?.as_str()? == rig.layout && report.field("height")?.as_u64()? == rig.height &&
             report.field("width")?.as_u64()? == rig.width*rig.sensors.len() && views == rig.frames &&
-            same_sensors(sensors,rig.sensors,true)?, "Saved run differs from rig calibration, order or mask names")?
+            solved_sensors(report,sensors,rig)?, "Saved run differs from rig calibration, order or mask names")?
 }
 
 priv fn disjoint_images(root: str, images: str) fails { Invalid } {

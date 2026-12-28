@@ -1,0 +1,118 @@
+namespace spatial.sfm
+
+priv fn test_stereo_lens(second: bool, focal: f64, dx: f64, dy: f64) -> spatial.camera.Sensor {
+    let r = spatial.geometry.identity()
+    if second { r.x.x = -1.0; r.z.z = -1.0 }
+    spatial.camera.Sensor { width:1024,height:1024,
+        sensor_from_rig:spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,-0.016) },
+        lens:.Mei { calibration:spatial.camera.Mei { fx:905.0*focal,fy:905.0*focal,
+            cx:512.0+dx,cy:512.0+dy,xi:2.0,max_angle:1.68,d:[0.0; 13] } } }
+}
+
+test "recover one stereo scale and optical correction without changing the mount" {
+    let sensors = [test_stereo_lens(false,1.0,0.0,0.0),test_stereo_lens(true,1.0,0.0,0.0)]
+    let a = test_stereo_lens(false,0.999,0.5,0.25)
+    let b = test_stereo_lens(true,0.999,0.45,-0.15)
+    for mode in 0..4u64 {
+        let pairs: Vec<StereoPair> = []
+        for i in 0..400u64 {
+            let radius = if mode == 1 { 3.0 } else { 1.2+(i%11).to_f64()*0.37 }
+            let az = (i%20).to_f64()*std.f64.PI/10.0
+            let point = spatial.geometry.v(radius*az.cos(),radius*az.sin(),0.0)
+            let target = point.scale(if mode == 3 && i >= 300 { 0.7 } else { 1.6 })
+            let .Some(x) = a.project(target) else { assert false; return }
+            let .Some(y) = b.project(target) else { assert false; return }
+            if i%41 == 0 && mode == 0 { y.x += 5.0 }
+            pairs.push(StereoPair { point,slot:if mode == 2 { (i/20)%15 } else { i/20 },a:x,b:y })
+        }
+        let fit = fit_overlap(sensors,pairs[..300],pairs[300..])
+        if mode == 0 {
+            let .Some(f) = fit else { assert false; return }
+            assert (f.scale-1.6).abs() < 0.02 && (f.focal-0.999).abs() < 0.0001
+            assert (f.a.x-0.5).abs() < 0.04 && (f.b.y+0.15).abs() < 0.04 && f.after < 0.05
+            let check = [a.clone(),b.clone()]
+            assert validate_stereo(sensors,check,pairs,f,20).is_some()
+            assert validate_stereo(sensors,sensors,pairs,f,20).is_none()
+            assert validate_stereo(sensors,check,pairs[300..],f,20).is_none()
+        } else {
+            // Constant depth, overlapping validation slots, conflicting validation depths.
+            assert fit.is_none()
+        }
+    }
+}
+
+test "stereo interior separates magnification from radial distortion and a single rig attitude" {
+    let original = [test_stereo_lens(false,1.0,0.0,0.0),test_stereo_lens(true,1.0,0.0,0.0)]
+    let fit = StereoFit { scale:1.4,focal:0.999,
+        a:spatial.geometry.Pixel { x:0.5,y:0.25 }, b:spatial.geometry.Pixel { x:0.45,y:-0.15 },
+        before:1.5,after:0.2,p90_before:2.5,p90_after:0.4 }
+    let angle = spatial.geometry.v(0.0003,-0.0014,0.0001)
+    let q = spatial.geometry.exp_rotation(angle)
+    let field = LensField.new()
+    let degenerate = LensField.new()
+    for l in 0..2u64 {
+        let offset = if l == 0 { fit.a } else { fit.b }
+        let camera = test_stereo_lens(l == 1,1.001,offset.x,offset.y)
+        let .Mei { calibration:m } = camera.lens else { assert false; return }
+        let lens = m.clone()
+        lens.d[0] = -0.008/1.001
+        camera.lens = .Mei { calibration:move lens }
+        for i in 0..640u64 {
+            let a = i.to_f64()*0.67
+            let r = 0.3+0.25*(i%9).to_f64()
+            let point = spatial.geometry.v(r*a.cos(),r*a.sin(),if l == 0 { 1.4 } else { -1.4 })
+            let obs: Vec<LensObservation> = []
+            for j in 0..6u64 {
+                let x = j.to_f64()-2.5
+                let pose = spatial.geometry.Pose {
+                    r:spatial.geometry.exp_rotation(spatial.geometry.v(0.19*x,0.25*x.sin(),0.27*x)),
+                    t:spatial.geometry.v(0.14*x,0.17*x.sin(),0.07*x) }
+                let .Some(pixel) = camera.project(q.apply(pose.apply(point)).scale(fit.scale)) else { continue }
+                obs.push(LensObservation { pose,lens:l,pixel })
+            }
+            if obs.len() < 3 { continue }
+            field.add(original,fit,point,obs)
+            degenerate.add(original,fit,point,[obs[0],obs[0],obs[0]])
+        }
+    }
+    assert degenerate.solve(original,fit).is_none()
+    assert field.count > 400
+    let .Some(change) = field.solve(original,fit) else { assert false; return }
+    assert change.rotation.sub(angle).norm() < 0.0001
+    assert (change.focal-1.001).abs() < 0.0001
+    assert (change.radial[0]+0.008/1.001).abs() < 0.0005
+}
+
+test "stereo rescaling preserves path shape and physical pupil offsets when refitting pairs and triples" {
+    let rotation = spatial.geometry.v(0.002,-0.001,0.0004)
+    let q = spatial.geometry.exp_rotation(rotation)
+    let scale = 1.6
+    let target = spatial.geometry.v(0.1,0.2,3.4)
+    let start = spatial.geometry.v(0.06,0.1,2.15)
+    let model = RigSolution { frames:[],tracks:[] }
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    let precision: Vec<Vec<u8>> = []
+    let obs: Vec<spatial.vision.Link> = []
+    let pupil = spatial.geometry.v(0.0,0.0,0.016)
+    for i in 0..3u64 {
+        let x = i.to_f64()
+        let pose = spatial.geometry.Pose { r:spatial.geometry.exp_rotation(spatial.geometry.v(0.1*x,0.0,0.0)),
+            t:spatial.geometry.v(0.18*x,0.07*x*x,0.02) }
+        model.frames.push(Frame { pose,registered:true })
+        let d = q.apply(pose.r.apply(target).add(pose.t.scale(scale))).sub(pupil)
+        rays.push([spatial.geometry.Ray { origin:pupil,direction:d.scale(1.0/d.norm()) }])
+        precision.push([255u8])
+        obs.push(spatial.vision.Link { a:i,b:0 })
+        if i > 0 { model.tracks.push(RigTrack { xyz:start,obs:obs.clone() }) }
+    }
+    let original = model.frames.clone()
+    assert !rescale_landmarks(mut model,rotation,rays,[],scale,0.002)
+    assert !rescale_landmarks(mut model,rotation,rays,precision,-1.0,0.002)
+    assert rescale_landmarks(mut model,rotation,rays,precision,scale,0.002)
+    for i in 0..3u64 {
+        let next = model.frames[i].pose
+        assert next.center().sub(original[i].pose.center().scale(scale)).norm() < 1e-12
+        assert next.r.apply(target).sub(q.apply(original[i].pose.r.apply(target))).norm() < 1e-12
+    }
+    for p in model.tracks { assert p.xyz.sub(target).norm() < 1e-6 }
+}

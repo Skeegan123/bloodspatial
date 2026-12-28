@@ -1,0 +1,327 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct StereoReport {
+    accepted: bool = false
+    attempted: u64 = 0, train: u64 = 0, held: u64 = 0
+    scale: f64 = 1.0, focal: f64 = 1.0
+    ax: f64 = 0.0, ay: f64 = 0.0, bx: f64 = 0.0, by: f64 = 0.0
+    radial_a: f64 = 0.0, radial_b: f64 = 0.0, rotation: Vec<f64> = []
+    interior_tracks: u64 = 0
+    before: f64 = 0.0, after: f64 = 0.0, p90_before: f64 = 0.0, p90_after: f64 = 0.0
+    matches_ms: f64 = 0.0, fit_ms: f64 = 0.0, refit_ms: f64 = 0.0
+    original_points: u64 = 0, original_tracks3: u64 = 0
+    candidate_points: u64 = 0, candidate_tracks3: u64 = 0
+    original_observations: u64 = 0, candidate_observations: u64 = 0
+    original_strict: u64 = 0, candidate_strict: u64 = 0
+    original_strict_observations: u64 = 0, candidate_strict_observations: u64 = 0
+    original_median: f64 = 0.0, candidate_median: f64 = 0.0
+    original_p95: f64 = 0.0, candidate_p95: f64 = 0.0
+    reason: str = "insufficient overlap"
+}
+
+priv fn stereo_warp(m: spatial.vision.PatchMap) -> bool {
+    let d = (m.xx*m.yy-m.xy*m.yx).abs()
+    m.xx.abs()+m.xy.abs() < 1.7 && m.yx.abs()+m.yy.abs() < 1.7 &&
+    m.yy.abs()+m.xy.abs() < 1.7*d && m.xx.abs()+m.yx.abs() < 1.7*d
+}
+
+@derive(Copy)
+priv struct StereoProbe {
+    source: u64, p: spatial.geometry.Pixel, q: spatial.geometry.Pixel
+    point: spatial.geometry.V3
+}
+
+// A landmark can contribute at only one time, including across the two
+// partitions. Cap both decoded pairs and searches independently of length.
+priv fn stereo_probes(fit: spatial.sfm.RigSolution, sensors: [spatial.camera.Sensor],
+                      samples: [Vec<Detection>], slots: [u64]) -> Vec<Vec<StereoProbe>> {
+    let n = fit.frames.len()
+    let selected = Vec.filled(n,false)
+    for i in slots { selected[i] = true }
+    let plans: Vec<Vec<StereoProbe>> = [[] for _ in 0..n]
+    let w = sensors[0].width.to_f64()
+    let unit = w/1024.0
+    for t in 0..fit.tracks.len() {
+        let track = fit.tracks[t]
+        if track.obs.len() < 3 { continue }
+        for l in track.obs {
+            let i = l.a
+            if !selected[i] || plans[i].len() >= 256 { continue }
+            let m = samples[i][l.b]
+            if m.precision == 0 || m.recovered { continue }
+            let x = m.pixel.x-w*0.5
+            let y = m.pixel.y-w*0.5
+            if x*x+y*y < 0.16*w*w { continue }
+            let point = fit.frames[i].pose.apply(track.xyz)
+            let .Some(q) = sensors[1-m.sensor].project(point) else { continue }
+            let .Some(p) = sensors[m.sensor].project(point) else { continue }
+            let dx = m.pixel.x-p.x
+            let dy = m.pixel.y-p.y
+            if dx*dx+dy*dy > unit*unit { continue }
+            let origins: Vec<spatial.geometry.V3> = []
+            for r in track.obs {
+                let d = samples[r.a][r.b]
+                if d.precision == 0 || d.recovered { continue }
+                let pose = fit.frames[r.a].pose
+                origins.push(pose.r.transpose().apply(sensors[d.sensor].sensor_from_rig.center().sub(pose.t)))
+            }
+            if origins.len() < 3 || !spatial.sfm.supported_landmark(track.xyz,origins,0.0) { break }
+            plans[i].push(StereoProbe { source:m.sensor,p:m.pixel,q,point })
+            break
+        }
+    }
+    move plans
+}
+
+priv fn stereo_clear(mask: [u8], w: u64, p: spatial.geometry.Pixel) -> bool {
+    if !(p.x >= 20.0 && p.y >= 20.0 && p.x < w.to_f64()-20.0 && p.y < w.to_f64()-20.0) { return false }
+    if mask.is_empty() { return true }
+    let x = p.x.to_u64()
+    let y = p.y.to_u64()
+    for j in y-20..=y+20 {
+        for i in x-20..=x+20 { if mask[j*w+i] < 128 { return false } }
+    }
+    true
+}
+
+priv fn stereo_frame(input: RigInput, media: RigMedia, expected: u64, sensors: [spatial.camera.Sensor],
+                     i: u64, probes: [StereoProbe]) -> Result<Vec<spatial.sfm.StereoPair>,FrameError> needs { std.sys.Fs } {
+    if probes.is_empty() { return .Ok([]) }
+    let lenses = load_frame(input,media,"",i,0)?
+    if frame_checksum(lenses) != expected {
+        return .Err(FrameError { code:2,message:"Image or mask changed during stereo refinement at frame $i." })
+    }
+    let gray = [luminance(l.image) for l in lenses]
+    let w = input.width
+    let eye = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let pairs: Vec<spatial.sfm.StereoPair> = []
+    for site in probes {
+        let a = site.source
+        let b = 1-a
+        if !stereo_clear(lenses[a].allowed,w,site.p) || !stereo_clear(lenses[b].allowed,w,site.q) { continue }
+        let .Some(ref) = spatial.sfm.patch_reference(sensors[a],eye,site.point) else { continue }
+        let .Some(m) = ref.differential(sensors[b],eye) else { continue }
+        if !stereo_warp(m) { continue }
+        let .Some(found) = spatial.vision.stereo_match(gray[a],gray[b],w,w,site.p,site.q,m) else { continue }
+        if sensors[b].ray(found).is_none() { continue }
+        let pair = spatial.sfm.StereoPair { slot:i,point:site.point,
+            a:if a == 0 { site.p } else { found }, b:if b == 0 { site.p } else { found } }
+        pairs.push(pair)
+    }
+    .Ok(move pairs)
+}
+
+priv fn stereo_measurements(input: RigInput, media: RigMedia, checksums: [u64], sensors: [spatial.camera.Sensor],
+                            fit: spatial.sfm.RigSolution, samples: [Vec<Detection>],
+                            mut held: Vec<spatial.sfm.StereoPair>, mut log: StereoReport)
+    -> Result<Option<spatial.sfm.StereoFit>,FrameError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let n = fit.frames.len()
+    let count = std.num.min(48u64,n/2)
+    let slots = [2*(j*(n/2)/count)+1 for j in 0..count]
+    let plans = stereo_probes(fit,sensors,samples,slots)
+    let train: Vec<spatial.sfm.StereoPair> = []
+    let batch = std.num.clamp(8388608u64/(input.width*input.height),1u64,8u64)
+    let first = 0u64
+    while first < count {
+        let end = std.num.min(count,first+batch)
+        let group = std.tasks.par_map(slots[first..end]) { i =>
+            stereo_frame(input,media,checksums[i],sensors,i,plans[i])
+        }
+        for result in move group {
+            let pairs = result?
+            log.attempted += plans[slots[first]].len()
+            for pair in pairs {
+                if first%4 == 2 { held.push(pair) } else { train.push(pair) }
+            }
+            first += 1
+        }
+    }
+    log.train = train.len()
+    log.held = held.len()
+    log.matches_ms = elapsed(start)
+    if train.len() >= 96 && held.len() >= 40 { log.reason = "no reliable improvement from overlap" }
+    let solve = std.perf.now_ns()
+    let estimate = spatial.sfm.fit_overlap(sensors,train,held)
+    log.fit_ms = elapsed(solve)
+    .Ok(estimate)
+}
+
+priv fn stereo_interior(sensors: [spatial.camera.Sensor], s: spatial.sfm.StereoFit, report: RigReport,
+                        frames: [spatial.sfm.Frame], held: [spatial.sfm.StereoPair], mut log: StereoReport)
+    -> Option<spatial.sfm.LensUpdate> {
+    let skip = Vec.filled(frames.len(),false)
+    for p in held { skip[p.slot] = true }
+    let field = spatial.sfm.LensField.new()
+    let obs: Vec<spatial.sfm.LensObservation> = []
+    let n = std.num.min(16384u64,report.points.len())
+    for j in 0..n {
+        let p = report.points[j*report.points.len()/n]
+        if p.obs.len() < 3 { continue }
+        obs.clear()
+        for o in p.obs {
+            if skip[o.i] || o.i%4 == 0 { continue }
+            let pixel = spatial.geometry.Pixel { x:o.x-(sensors[o.sensor].width*o.sensor).to_f64(),y:o.y }
+            obs.push(spatial.sfm.LensObservation { pose:frames[o.i].pose,lens:o.sensor,pixel })
+        }
+        field.add(sensors,s,triple(p.xyz,0),obs)
+    }
+    log.interior_tracks = field.count
+    field.solve(sensors,s)
+}
+
+priv fn stereo_rays(frame: [Detection], sensors: [spatial.camera.Sensor]) -> Vec<spatial.geometry.Ray> {
+    let out = Vec.with_capacity<spatial.geometry.Ray>(frame.len())
+    for m in frame {
+        let s = sensors[m.sensor]
+        // Preserve all compacted feature indices. A ray now outside the
+        // calibrated aperture fails the forward-depth check at publication.
+        out.push(s.ray(m.pixel) ?? spatial.geometry.Ray { origin:s.sensor_from_rig.center(),
+            direction:spatial.geometry.v(0.0,0.0,0.0) })
+    }
+    move out
+}
+
+// A single dropped observation can remove a three-view landmark or cost
+// a weak transition its local support. Give those tracks a second fit on
+// their original inliers. Longer, well-supported tracks keep their robust
+// weights. Publication still checks every projection on the full track.
+priv fn fragile_track(obs: [RigSample], size: u64, support: [i64]) -> bool {
+    if obs.len() == 3 && size == 3 { return true }
+    for k in 1..obs.len() {
+        let a = obs[k-1].i
+        let b = obs[k].i
+        if b-a > 12 { continue }
+        for i in a..b { if support[i] <= 60 { return true } }
+    }
+    false
+}
+
+priv fn stereo_refit_saved(mut fit: spatial.sfm.RigSolution, sensors: [spatial.camera.Sensor],
+                           rays: [Vec<spatial.geometry.Ray>], report: RigReport, published: [u64], support: [i64]) {
+    let limit = spatial.sfm.landmark_limit(report.threshold_deg)
+    let slope = (limit*std.f64.PI/180.0).tan()
+    let poses = [f.pose for f in fit.frames]
+    for j in 0..published.len() {
+        let p = report.points[j]
+        if p.obs.len() < 3 { continue }
+        let track = fit.tracks[published[j]]
+        if !fragile_track(p.obs,track.obs.len(),support) { continue }
+        let next = 0u64
+        for l in track.obs {
+            if next == p.obs.len() { break }
+            if p.obs[next].i != l.a { continue }
+            next += 1
+            let ray = rays[l.a][l.b]
+            let v = poses[l.a].apply(track.xyz).sub(ray.origin)
+            if ray.direction.dot(v) > 0.0 && ray.direction.cross(v).norm() <= slope*ray.direction.dot(v) { continue }
+            let alt = RigPoint { xyz:[],rgb:[],obs:[] }
+            if refit_saved(track.xyz,p.obs.clone(),poses,sensors,limit,mut alt,true) {
+                fit.tracks[published[j]].xyz = triple(alt.xyz,0)
+            }
+            break
+        }
+    }
+}
+
+priv fn stereo_trial(input: RigInput, media: RigMedia, checksums: [u64], sensors: [spatial.camera.Sensor],
+                     move fit: spatial.sfm.RigSolution, mut rays: Vec<Vec<spatial.geometry.Ray>>,
+                     samples: [Vec<Detection>], mut report: RigReport) -> Result<(),FrameError>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let trial = report.clone()
+    let published = measure_solution(fit,sensors,rays,samples,mut report,true)
+    let log = StereoReport {}
+    rays.clear()
+    if report.suspect_scale || report.registered != report.views.len() {
+        log.reason = "incomplete reconstruction or unreliable scale"
+        report.stereo = .Some(log)
+        return .Ok(())
+    }
+    let held: Vec<spatial.sfm.StereoPair> = []
+    let estimate = stereo_measurements(input,media,checksums,sensors,fit,samples,mut held,mut log)?
+    let .Some(s) = estimate else { report.stereo = .Some(log); return .Ok(()) }
+    let start = std.perf.now_ns()
+    let .Some(field) = stereo_interior(sensors,s,report,fit.frames,held,mut log) else {
+        log.reason = "insufficient interior evidence"
+        log.fit_ms += elapsed(start)
+        report.stereo = .Some(log)
+        return .Ok(())
+    }
+    log.radial_a = field.radial[0]
+    log.radial_b = field.radial[1]
+    log.rotation = coords(field.rotation)
+    log.scale = s.scale
+    log.focal = field.focal
+    log.ax = s.a.x
+    log.ay = s.a.y
+    log.bx = s.b.x
+    log.by = s.b.y
+    trial.sensors = input.sensors.clone()
+    let corrected: Vec<spatial.camera.Sensor> = []
+    for i in 0..2u64 {
+        let offset = if i == 0 { s.a } else { s.b }
+        trial.sensors[i].fx *= field.focal
+        trial.sensors[i].fy *= field.focal
+        trial.sensors[i].d[0] += field.radial[i]
+        trial.sensors[i].cx += offset.x
+        trial.sensors[i].cy += offset.y
+        let .Some(sensor) = rig_camera(trial.sensors[i],input.width,input.height) else {
+            log.reason = "invalid lens model"
+            report.stereo = .Some(log)
+            return .Ok(())
+        }
+        corrected.push(move sensor)
+    }
+    let .Some(check) = spatial.sfm.validate_stereo(sensors,corrected,held,s,fit.frames.len()) else {
+        log.reason = "held correspondence error"
+        log.fit_ms += elapsed(start)
+        report.stereo = .Some(log)
+        return .Ok(())
+    }
+    log.before = check.before
+    log.after = check.after
+    log.p90_before = check.p90_before
+    log.p90_after = check.p90_after
+    log.fit_ms += elapsed(start)
+    let refit = std.perf.now_ns()
+    let .Some(a) = stereo_quality(report,sensors) else {
+        log.reason = "unsupported original geometry"
+        report.stereo = .Some(log)
+        return .Ok(())
+    }
+    log.original_points = a.points
+    log.original_tracks3 = a.tracks3
+    log.original_observations = a.observations
+    log.original_strict = a.strict
+    log.original_strict_observations = a.strict_observations
+    log.original_median = a.median
+    log.original_p95 = a.p95
+    let ids = [i for i in 0..samples.len()]
+    let updated = std.tasks.par_map_dynamic(ids,1) { i => stereo_rays(samples[i],corrected) }
+    let precision = [[m.precision for m in frame] for frame in samples]
+    let width = spatial.sfm.landmark_limit(report.threshold_deg)*std.f64.PI/360.0
+    if !spatial.sfm.rescale_landmarks(mut fit,field.rotation,updated,precision,s.scale,width) {
+        log.reason = "invalid measurement table"
+        report.stereo = .Some(log)
+        return .Ok(())
+    }
+    stereo_refit_saved(mut fit,corrected,updated,report,published,a.support)
+    measure_rig(move fit,corrected,updated,samples,mut trial)
+    log.reason = "quality floor"
+    if stereo_quality(trial,corrected) is .Some(b) {
+        log.candidate_points = b.points
+        log.candidate_tracks3 = b.tracks3
+        log.candidate_observations = b.observations
+        log.candidate_strict = b.strict
+        log.candidate_strict_observations = b.strict_observations
+        log.candidate_median = b.median
+        log.candidate_p95 = b.p95
+        log.reason = stereo_rejection(a,b)
+        log.accepted = log.reason.is_empty()
+    }
+    log.refit_ms = elapsed(refit)
+    if log.accepted { report = move trial }
+    report.stereo = .Some(log)
+    .Ok(())
+}

@@ -345,6 +345,58 @@ bin/bpack runs/walk
 
 The [manifest](phase-4.md#rig-inputs) supports equirectangular, equidistant and unified omnidirectional (Mei) sensors. Studio shows angular residuals and each sensor’s observations in the selected photo. A scale warning means most measured ranges are shorter than the rig diameter. Check the frame interval and calibration before using that result.
 
+### Check alignment between the two lenses
+
+Use `--refine-lenses` to test one calibration for a whole capture. It is
+optional and requires 32–256 positions, two separate square Mei images at
+least 640 pixels wide per position, and normal patch refinement. Use a fresh
+run directory or solve a new project revision.
+
+~~~sh
+bin/bsfm rig runs/walkthrough/rig.json runs/walkthrough/frames runs/checked --window 5 --refine-lenses
+bin/bsfm spatial solve "$scene" --refine-lenses
+~~~
+
+The regular solve establishes the path and scene depths. The check then
+searches both ways for the same texture in the simultaneous raw images,
+respecting both masks. It samples at most 48 pairs of images and tests up
+to 256 patches per pair. One quarter of the sampled times are set aside
+for validation. The overlap constrains scene scale, two principal points
+and shared magnification. Tracks across the image interior constrain
+central magnification, first radial distortion and a common rotation of
+the rig axes. Every point is refitted with the updated rays.
+
+The two lenses keep their original relative rotation and physical spacing.
+The path keeps its shape. Its translations and the scene share one scale
+factor. Distances depend on the original spacing being accurate. A known
+distance is still needed to verify physical scale. The visible rim of a
+lens mask does not locate its optical principal point.
+
+Check `stereo.accepted` in the run report. `before` and `after` are the
+median held transfer errors in working lens pixels after the fit reaches
+validation. `train` and `held` count usable correspondences out of
+`attempted` probes. If the estimate lacks support, fails validation or
+weakens the reconstruction beyond the quality limits, the report gives a
+reason and retains the original solution. A successful correction belongs
+to that solution alone. Use its cameras, measurements and points together
+for viewing, export and training. The input calibration and existing
+project revisions remain unchanged.
+
+The check requires full registration, at least 96 fitting matches and 40
+held matches from disjoint times, and improvement in multiple parts of
+the recording. The corrected result must keep at least 99.5% of the
+original points, tracks seen at three or more positions, and observations.
+The same retention floor applies to tracks and observations in the
+benchmark's strict 0.15° subset. Neither median nor 95th-percentile
+angular error may rise by more than 0.002°. Each position must retain at
+least 90% of its observations and support on every previously observed
+lens. Local connections need at least 60
+three-view tracks or their original count if it was lower.
+
+This option does not run for sectioned walks, repair, swapped visits or
+raw tracks. A single good seam cannot establish the quality of a whole
+walk. Keep the fixed calibration for fixed-camera benchmark protocols.
+
 ### Exclude sky from one reconstruction
 
 For a rig of 2–256 positions, keep person masks in the rig or project and supply a separate directory of sky masks. Use one opaque PNG per lens at the working lens dimensions (1- or 8-bit grayscale or 8-bit RGB). Name each file `<frame name>-<lens>.png` using the exact `frames[].name` from the rig and a zero-based lens number, for example `frame-00000016-0.png`. Frame names must be simple filenames. Paint sky black and everything else white. A feature center must have luminance at least 128 in every supplied mask.
