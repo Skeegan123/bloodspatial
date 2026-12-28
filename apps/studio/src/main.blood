@@ -100,6 +100,17 @@ priv fn picked_project(bytes:[u8],n:u64) -> Option<Launch> fails {spatial.storag
     .Some(move p)
 }
 
+// Keep explicit application settings, never the old project's media, revision or solve receipt.
+priv fn apply_preferences(mut next:Launch,previous:Launch) {
+    next.project.binary=previous.project.binary.clone()
+    next.trainer=previous.trainer.clone()
+    next.training_root=previous.training_root.clone()
+    next.viewer=previous.viewer.clone()
+    next.model_bytes=previous.model_bytes
+    next.backend=previous.backend.clone()
+    next.window=previous.window
+}
+
 priv fn launch_error(picked:bool,message:str,status:u8) -> u8 needs {std.sys.Stdio, Desktop} {
     std.sys.Stdio.eprintln(message)
     if picked {
@@ -115,46 +126,70 @@ priv fn launch_index(cameras:[spatial.inspection.Camera],n:u64) -> u64 fails {sp
     n-1
 }
 
-priv fn launch(p:Launch,opened:bool) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+priv fn launch(p:Launch,opened:bool,mut next:Destination) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let live=p.smoke.is_empty()
     let start=stamp()
-    let (s,c)=spatial.session.open(p.project)?
+    let (s,c)=spatial.session.open(p.project,false)?
     let a=App {session:move s,settings:spatial.session.Settings {},screen:Screen {w:p.w.to_f64(),h:p.h.to_f64()},
         raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
-    let message=try {
-        need(!opened || a.session.solution.is_some(),"This project has no saved solution for the selected frames.")?
-        need(opened || Desktop.open(a.screen.w,a.screen.h,if live {1u32} else {0u32})!=0,"Cannot open Studio")?
-        defer {if !opened {Desktop.close()}}
-        defer Desktop.viewer_exit()
-        // Keep ordinary smoke captures reproducible even if a GPU is present.
-        a.viewer.enabled=p.viewer=="auto" || (p.viewer.is_empty() && live)
-        layout(mut a)
-        open_data(mut a)?
-        if !p.project.expected_record.is_empty() {
-            need(!a.scene.is_empty() && a.scene[0].revision==p.project.revision && a.scene[0].record_hash==p.project.expected_record,
-                 "The saved walk changed before it could open. Check the project folder.")?
+    // Only Run settings needs solver capabilities. Probe the resolved
+    // executable while preparing the first frame.
+    let binary=a.session.binary.clone()
+    let devices=std.sync.Channel.new<Option<spatial.session.Devices>>(1)
+    defer std.sync.Channel.release(move devices)
+    let message=scope {
+        let probe=fork {let _=devices.try_send(spatial.session.probe_devices(binary))}
+        defer std.tasks.Task.cancel(move probe)
+        try {
+            need(!opened || a.session.solution.is_some(),"This project has no saved solution for the selected frames.")?
+            need(opened || Desktop.open(a.screen.w,a.screen.h,if live {1u32} else {0u32})!=0,"Cannot open Studio")?
+            defer {if !opened {Desktop.close()}}
+            defer Desktop.viewer_exit()
+            // Keep ordinary smoke captures reproducible even if a GPU is present.
+            a.viewer.enabled=p.viewer=="auto" || (p.viewer.is_empty() && live)
+            a.saved_project=spatial.session.current_project(a.session)
+            a.project_title=if p.project.name.is_empty() && a.saved_project is .Some(project) {project.title.clone()}
+                            else {a.session.name.clone()}
+            if live {
+                initial_size(mut a.screen)
+                Desktop.title(a.project_title)
+            }
+            layout(mut a)
+            open_data(mut a)?
+            if !p.project.expected_record.is_empty() {
+                need(!a.scene.is_empty() && a.scene[0].revision==p.project.revision && a.scene[0].record_hash==p.project.expected_record,
+                     "The saved walk changed before it could open. Check the project folder.")?
+            }
+            if p.frame is .Some(n) {
+                need(!a.scene.is_empty(),"Choose a solved project revision for --frame")?
+                let i=launch_index(a.scene[0].cameras,n)?
+                select_frame(mut a,i)?
+            }
+            a.model_bytes=p.model_bytes
+            a.trainer=p.trainer.clone()
+            a.has_trainer=spatial.session.trainer_ready(a.session,a.trainer)
+            a.training_root=p.training_root.clone()
+            if !p.sky.is_empty() {open_sky(mut a,p.sky,p.model)?}
+            else if !p.model.is_empty() {open_splats(mut a,p.model)?}
+            if !p.backend.is_empty() {
+                a.settings.backend=p.backend.clone()
+                a.fit_backend=p.backend.clone()
+            }
+            if p.window is .Some(n) { a.settings.window=n }
+            if live {
+                if opened {
+                    let saved:Option<()> = try spatial.session.remember_project(a.session.root)
+                    if saved.is_none() {banner(mut a,"Could not add this project to Recent.",true)}
+                }
+                window(mut a,mut c,devices)?
+                next=a.leave.clone()
+            } else { smoke(mut a,mut c,p,start,devices)? }
+            ""
+        } catch {
+            spatial.storage.Invalid {message} => move message,
+            std.sys.IoError {path,kind} => "Could not access $path ($kind)",
+            std.json.Bad {field,at,expected,..} => "Invalid JSON at $at, ${field ?? "value"} expected $expected",
         }
-        if p.frame is .Some(n) {
-            need(!a.scene.is_empty(),"Choose a solved project revision for --frame")?
-            let i=launch_index(a.scene[0].cameras,n)?
-            select_frame(mut a,i)?
-        }
-        a.model_bytes=p.model_bytes
-        a.trainer=p.trainer.clone()
-        a.training_root=p.training_root.clone()
-        if !p.sky.is_empty() {open_sky(mut a,p.sky,p.model)?}
-        else if !p.model.is_empty() {open_splats(mut a,p.model)?}
-        if !p.backend.is_empty() {
-            a.settings.backend=p.backend.clone()
-            a.fit_backend=p.backend.clone()
-        }
-        if p.window is .Some(n) { a.settings.window=n }
-        if live { window(mut a,mut c)? } else { smoke(mut a,mut c,p,start)? }
-        ""
-    } catch {
-        spatial.storage.Invalid {message} => move message,
-        std.sys.IoError {path,kind} => "Could not access $path ($kind)",
-        std.json.Bad {field,at,expected,..} => "Invalid JSON at $at, ${field ?? "value"} expected $expected",
     }
     spatial.session.close(mut a.session,move c)
     if opened {need(message.is_empty(),message)?}
@@ -166,10 +201,16 @@ priv fn run(args:[str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Proce
     if args.is_empty() {
         need(Desktop.open(1280.0,800.0,1)!=0,"Cannot open Studio")?
         defer Desktop.close()
-        return welcome()?
+        return welcome(Destination {})?
     }
     if args[0]=="--follow-walk" {return follow_walk(args[1..args.len])?}
-    launch(parse(args)?,false)?
+    let next=Destination {}
+    let first=parse(args)?
+    let code=launch(first,false,mut next)?
+    if code!=0 || next.op.is_empty() {return code}
+    need(Desktop.open(1280.0,800.0,1)!=0,"Cannot open Studio")?
+    defer Desktop.close()
+    welcome(next,.Some(move first))?
 }
 
 pub fn main() -> u8 {

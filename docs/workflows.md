@@ -136,7 +136,9 @@ blood build --release --opt 3 --lto full studio.main -o bin/studio  # macOS only
 blood build --release --opt 3 --lto full bmap.main -o bin/bmap
 ```
 
-Build only what you need. Keep `bsfm` beside `studio` when moving the executables. The [earlier Python and web tools](phase-6n6.md#replay-the-reference) remain available for comparison.
+Build only what you need. Keep `bsfm` and `bsplat` beside `studio` when moving the executables.
+On Apple silicon, [build the Mac app](../apps/studio/README.md#open-studio-on-a-mac) to bundle all three.
+The [earlier Python and web tools](phase-6n6.md#replay-the-reference) remain available for comparison.
 
 ## Train a Gaussian splat
 

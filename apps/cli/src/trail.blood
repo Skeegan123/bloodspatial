@@ -1,0 +1,69 @@
+namespace bsfm
+
+// The current 2,048 detailed views remain the v2 fallback. Only encode the
+// observations newly outside it. Older entries are immutable during tracking.
+priv fn extend_trail(mut out: TrackingPreview, prefix: [Preview]) fails { spatial.storage.Invalid } {
+    let step = spatial.inspection.trail_stride(prefix.len)
+    if step != out.stride {
+        out.trail = ""
+        out.stride = step
+    }
+    let encoded = std.enc.base64_encoded_len(spatial.inspection.TRAIL_BYTES,.Standard)
+    let first = out.trail.len()/encoded
+    let rows = (prefix.len+step-1)/step
+    if first >= rows { return }
+    let data = std.bytes.Bytes.with_capacity((rows-first)*spatial.inspection.TRAIL_BYTES)
+    for i in first..rows {
+        let v = prefix[i*step]
+        let frame = spatial.inspection.WalkFrame { frame:v.frame, submap:v.submap, span:v.span, state:v.state.clone(),
+            key:v.key, mapping:v.mapping, reliable:v.reliable, inliers:v.inliers, selected:false, decision:"" }
+        spatial.inspection.append_trail(mut data,frame,v.r,v.t)?
+    }
+    std.enc.push_base64(mut out.trail,data.view_of(),data.len(),.Standard)
+}
+
+// A deterministic permutation of map-local IDs keeps retained landmarks
+// stable across key replacement and avoids selecting only the oldest IDs.
+@overflow(wrap)
+priv fn trail_rank(id: u64) -> u64 { id*0x9e3779b97f4a7c15 }
+
+@derive(Copy)
+priv struct TrailPoint { rank: u64, xyz: spatial.geometry.V3 }
+
+priv fn trail_landmarks(samples: [(u64,spatial.geometry.V3)]) -> str {
+    let unique = Vec.with_capacity<TrailPoint>(samples.len)
+    let seen = Set.new<u64>()
+    // The newest key's estimate wins when the same landmark lives on several keys.
+    for (id,p) in samples {
+        if !seen.insert(id) || !p.x.to_f32().is_finite() || !p.y.to_f32().is_finite() || !p.z.to_f32().is_finite() { continue }
+        unique.push(TrailPoint { rank:trail_rank(id), xyz:p })
+    }
+    if unique.len() > spatial.inspection.TRAIL_POINTS {
+        unique.sort_by() { (a: TrailPoint,b: TrailPoint) -> Ordering => a.rank.cmp(b.rank) }
+        unique.truncate(spatial.inspection.TRAIL_POINTS)
+    }
+    let data = std.bytes.Bytes.with_capacity(12*unique.len())
+    for p in unique {
+        data.push_u32_le(p.xyz.x.to_f32().to_bits())
+        data.push_u32_le(p.xyz.y.to_f32().to_bits())
+        data.push_u32_le(p.xyz.z.to_f32().to_bits())
+    }
+    std.enc.base64_str(data.view_of(),.Standard)
+}
+
+priv fn tracking_geometry(mut writer: std.json.Writer, mut out: TrackingPreview,
+                          views: [Preview], recent: u64, live: PreviewTrack) {
+    if views.len > recent {
+        let valid = try extend_trail(mut out,views[0..views.len-recent])
+        if valid.is_ok() {
+            writer.field("trail_v1",out.trail)
+            writer.field("trail_stride",out.stride)
+        } else { out.trail = "" }
+    }
+    let .Some(anchor) = live.anchor else { return }
+    if live.map_id.is_none() || views.is_empty() || views[views.len-1].submap != .Some(anchor) { return }
+    let data = trail_landmarks(live.tracker.preview_landmarks())
+    if data.is_empty() { return }
+    writer.field("point_origin",anchor)
+    writer.field("landmarks_v1",data)
+}

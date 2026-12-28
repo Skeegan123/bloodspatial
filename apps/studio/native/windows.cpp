@@ -256,6 +256,17 @@ static unsigned input(const MSG &m, double *v) {
     return kind;
 }
 
+void bst_dimensions(double *out, size_t n) {
+    if (!window || !out || n < 12) return;
+    RECT r;
+    GetClientRect(window, &r);
+    double scale = GetDpiForWindow(window)/96.0;
+    // Blood truncates logical size * scale to allocate the physical surface.
+    out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
+    if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
+    if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
+}
+
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n < 12) return 9;
     memset(out, 0, 12*sizeof(double));
@@ -269,17 +280,11 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    RECT r;
-    GetClientRect(window, &r);
-    double scale = GetDpiForWindow(window)/96.0;
-    // Blood truncates logical size * scale to allocate the physical surface.
-    out[9] = r.right/scale; out[10] = r.bottom/scale; out[11] = scale;
-    if (out[9]*scale < r.right) out[9] = nextafter(out[9], INFINITY);
-    if (out[10]*scale < r.bottom) out[10] = nextafter(out[10], INFINITY);
+    bst_dimensions(out,n);
     if (closing) { held = pressed = 0; closing = false; return 9; }
     if (lost) {
         lost = false;
-        out[0] = last.x/scale; out[1] = last.y/scale;
+        out[0] = last.x/out[11]; out[1] = last.y/out[11];
         return 2;
     }
     return kind;
@@ -557,6 +562,56 @@ static uint64_t copy_path(const WCHAR *path, uint8_t *out, size_t n) {
     if (size && out && (size_t)size<=n)
         return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, len, (char *)out, size, nullptr, nullptr);
     return size;
+}
+
+uint32_t bst_system_icons() { return 0; }
+
+void bst_title(const uint8_t *text, size_t n) {
+    if (!window) return;
+    WCHAR title[1024] = {};
+    if (n && n < 1000 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)n, title, 1000))
+        wcscat_s(title, L" — ");
+    wcscat_s(title,L"BloodSpatial Studio");
+    SetWindowTextW(window,title);
+}
+
+static INT_PTR CALLBACK project_dialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(dlg,DWLP_USER,lp);
+        SetWindowTextW(dlg,L"Project name");
+        RECT rect = {0,0,210,54};
+        MapDialogRect(dlg,&rect);
+        int unit = rect.bottom / 9, edge = rect.right - unit;
+        HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",(WCHAR *)lp,
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,unit,unit,edge-unit,3*unit,dlg,(HMENU)100,NULL,NULL);
+        SendMessageW(edit,EM_SETLIMITTEXT,512,0);
+        SendMessageW(edit,EM_SETSEL,0,-1);
+        CreateWindowW(L"BUTTON",L"Save",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON,
+                      edge-17*unit,5*unit,8*unit,3*unit,dlg,(HMENU)IDOK,NULL,NULL);
+        CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP,
+                      edge-8*unit,5*unit,8*unit,3*unit,dlg,(HMENU)IDCANCEL,NULL,NULL);
+        const int ids[] = {100,IDOK,IDCANCEL};
+        for (int id : ids)
+            SendDlgItemMessageW(dlg,id,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
+        SetFocus(edit);
+        return FALSE;
+    }
+    if (msg != WM_COMMAND || (LOWORD(wp)!=IDOK && LOWORD(wp)!=IDCANCEL)) return FALSE;
+    if (LOWORD(wp)==IDOK) GetDlgItemTextW(dlg,100,(WCHAR *)GetWindowLongPtrW(dlg,DWLP_USER),513);
+    EndDialog(dlg,LOWORD(wp));
+    return TRUE;
+}
+
+uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
+    if (!window) return 0;
+    held = pressed = 0;
+    WCHAR text[513] = {};
+    if (len && len <= 512) MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)name,(int)len,text,512);
+    struct { DLGTEMPLATE d; WORD menu, windowClass, title; } dialog = {};
+    dialog.d.style = WS_CAPTION | WS_SYSMENU | WS_POPUP | DS_MODALFRAME | DS_CENTER;
+    dialog.d.cx = 210; dialog.d.cy = 54;
+    if (DialogBoxIndirectParamW(NULL,&dialog.d,window,project_dialog,(LPARAM)text) != IDOK) return 0;
+    return *text ? copy_path(text,out,n) : UINT64_MAX;
 }
 
 static uint64_t choose(uint8_t *out, size_t n, bool save) {

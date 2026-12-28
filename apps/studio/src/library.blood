@@ -1,0 +1,111 @@
+namespace studio
+
+priv struct ProjectCard {
+    project:spatial.session.LibraryProject
+    cover:Vec<u8>=[], checked:bool=false, positions:u64=0
+}
+
+priv fn choose_title(name:str) -> Option<str> needs {Desktop} fails {spatial.storage.Invalid} {
+    let bytes=Vec.filled(512,0u8)
+    let n=Desktop.rename(name,mut bytes)
+    if n==0 {return .None}
+    need(n<=bytes.len(),"Enter a short project name.")?
+    let title=(std.text.from_utf8_slice(bytes[..n]) ?? "").trim()
+    need(spatial.session.valid_title(title),"Use a short name without slashes or filename punctuation.")?
+    .Some(move title)
+}
+
+priv fn rename_current(mut a:App) needs {Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(in_versioned(a.session),"Rename is available in saved projects.")?
+    if choose_title(a.project_title)? is .Some(name) {
+        let .Some(project)=a.saved_project.clone() else {fail spatial.storage.Invalid {message:"Reopen this project before renaming."}}
+        spatial.session.save_title(project,name)?
+        project.title=name.clone()
+        a.saved_project=.Some(move project)
+        a.project_title=move name
+        Desktop.title(a.project_title)
+        a.dirty=true
+    }
+}
+
+priv fn file_command(key:u64) -> str {
+    match key {1=>"projects",2=>"recording",3=>"open",4=>"rename",5=>"drop-video",6=>"drop-folder",_=>""}
+}
+
+priv fn save_walk_log(root:str,record:str,lines:[str])
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(spatial.storage.valid_key(record),"Invalid walk log identity")?
+    spatial.storage.check_dir(root)?
+    let path="$root/.studio-$record.log"
+    if !std.sys.Fs.exists(path)? {
+        let text=std.bytes.Bytes.new()
+        for entry in lines {text.push_str(entry);text.push_byte(10)}
+        std.sys.Fs.write_atomic(path,text)?
+    }
+}
+
+priv fn load_walk_log(root:str,record:str) -> Vec<str> needs {std.sys.Fs} {
+    if !spatial.storage.valid_key(record) {return []}
+    let data:Option<std.bytes.Bytes>=try spatial.storage.read_file("$root/.studio-$record.log",131072)
+    let .Some(bytes)=data else {return []}
+    let logs:Vec<str>=[]
+    for entry in (bytes.to_str() ?? "").lines() {
+        if logs.len()==100 {break}
+        if !entry.is_empty() {logs.push(entry[..entry.floor_char_boundary(std.num.min(1024u64,entry.len()))].clone())}
+    }
+    move logs
+}
+
+@derive(std.Json)
+priv struct LibraryRevision { capture:str }
+
+@derive(std.Json)
+priv struct LibraryShot { images:Vec<str> }
+
+@derive(std.Json)
+priv struct LibraryRig { frames:Vec<LibraryShot> }
+
+@derive(std.Json)
+priv struct LibraryMedia { hashes:Map<str,str>, spec:LibraryRig, images:str }
+
+// Only read a digest-checked image inside this walk or its localized store.
+// A project record alone cannot authorize fetching arbitrary original paths.
+priv fn card_cover(mut card:ProjectCard) needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let dir="${card.project.root}/records"
+    let r=std.json.decode_bytes<LibraryRevision>(spatial.storage.get_object(dir,card.project.record,".json",4194304)?)?
+    let m=std.json.decode_bytes<LibraryMedia>(spatial.storage.get_object(dir,r.capture,".json",16777216)?)?
+    let frames=m.spec.frames
+    card.positions=frames.len()
+    if frames.is_empty() || frames[0].images.is_empty() {return}
+    let first=frames[0].images[0]
+    if !first.ends_with(".png") || first.contains("/") || first.contains("\\") || first.contains(":") || first.contains("\0") {return}
+    let root=spatial.storage.capture_images(card.project.root,r.capture,m.images)?
+    let parent=spatial.storage.project_parent(card.project.root)
+    if root==m.images && (std.path.file_name(card.project.root) ?? "")!="project" {return}
+    if root==m.images && root!="$parent/prepared/frames" {return}
+    let data=spatial.storage.read_file("$root/$first",16777216)?
+    need(m.hashes.lookup(first)==.Some(spatial.storage.digest(data)),"Photo changed")?
+    let .Ok(im)=try decode_photo(data,16777216) else {return}
+    let w=im.w.to_u64();let h=im.h.to_u64()
+    if w<2 || h<2 {return}
+    let thumb=Vec.with_capacity<u8>(132*84*4)
+    for y in 0..84u64 {
+        let row=((y+24)*h/132)*w
+        for x in 0..132u64 {
+            let k=(row+x*w/132)*4
+            for i in 0..4u64 {thumb.push(im.pixels[k+i])}
+        }
+    }
+    card.cover=move thumb
+}
+
+priv fn fill_projects(mut s:Welcome) needs {std.sys.Fs} {
+    for i in s.offset..std.num.min(s.cards.len(),s.offset+s.rows) {
+        if s.cards[i].checked {continue}
+        s.cards[i].checked=true
+        let filled:Option<()> = try card_cover(mut s.cards[i])
+        if filled.is_some() || s.cards[i].positions!=0 {s.dirty=true}
+        return
+    }
+}

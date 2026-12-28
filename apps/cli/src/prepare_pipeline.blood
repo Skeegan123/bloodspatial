@@ -1,6 +1,7 @@
 namespace bsfm
 
 priv struct X5Pipeline {
+    pair_stream: Option<PreparationStream> = .None
     stop: Option<std.tasks.CancelToken> = .None
     graph_flag: str, job: MaskJob, sensors: Vec<SensorSpec>, cache: X5Cache
     vision: MaskGeometry = MaskGeometry {}
@@ -82,6 +83,57 @@ priv fn x5_digest_batch(mut p: X5Pipeline, inputs: [PngInput])
     }
 }
 
+// The prefetch worker masks candidates before the retained set is known.
+// Sample only the four files already checked for a retained exposure, and
+// recheck their exact bytes so a replacement cannot enter the live view.
+priv fn staged_preview_png(p: X5Pipeline, leaf: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let .Some(hash) = p.hashes.get_view(leaf) else { return .None }
+    let limit = p.job.side*p.job.side*4+65536
+    let data: Option<std.bytes.Bytes> = try spatial.storage.read_file("${p.job.dir}/$leaf",limit)
+    let .Some(bytes) = move data else { return .None }
+    if spatial.storage.digest(bytes) != hash { return .None }
+    .Some(move bytes)
+}
+
+priv fn staged_mask_tile(p: X5Pipeline, id: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let side = p.job.side
+    let name = spatial.storage.video_name(id)
+    let edge = spatial.inspection.PAIR_PREVIEW_SIDE
+    let pair = Vec.with_capacity<u8>(8*edge*edge)
+    for lens in 0..2u64 {
+        let leaf = "$name-$lens.png"
+        let photo = staged_preview_png(p,leaf)?
+        let mask = staged_preview_png(p,"masks/$leaf")?
+        let .Ok(im) = try image.decode(photo,spatial.storage.photo_caps(photo,side*side)) else { return .None }
+        if im.w.to_u64() != side || im.h.to_u64() != side { return .None }
+        let .Ok(plane) = try spatial.storage.mask_pixels(mask,side,side) else { return .None }
+        mask_tile(im.pixels,plane,side,mut pair)
+    }
+    .Some(move pair)
+}
+
+priv fn digest_retained(mut p: X5Pipeline, plan: X5Plan, ids: [u64], inputs: [PngInput])
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if p.staged_masks && p.pair_stream is .Some(s) && s.source == plan.rec.source &&
+       s.total == plan.indices.len() && inputs.len == 4*ids.len {
+        let stream = s.clone()
+        let first = 0u64
+        let last = 0u64
+        while first < ids.len {
+            let end = if first == 0 { 1u64 } else { std.num.min(first+8,ids.len) }
+            x5_digest_batch(mut p,inputs[4*first..4*end])?
+            if first == 0 || end == ids.len || std.perf.now_ns()-last >= PREVIEW_INTERVAL_NS {
+                let frame = ids[end-1]
+                if staged_mask_tile(p,frame) is .Some(pixels) {
+                    publish_preparation(stream,p.ready+end,frame,pixels,.None)
+                }
+                last = std.perf.now_ns()
+            }
+            first = end
+        }
+    } else { x5_digest_batch(mut p,inputs)? }
+}
+
 // The only handoff to a section consumer. The ordered prefix up to ready
 // has synchronized lenses, masks and verified hashes, even on partial reuse.
 priv fn x5_finish(mut p: X5Pipeline, plan: X5Plan, end: u64)
@@ -110,8 +162,15 @@ priv fn x5_finish(mut p: X5Pipeline, plan: X5Plan, end: u64)
         for id in ids { if !p.cache.masks.contains(id) { todo.push(id) } }
         if !todo.is_empty() {
             let start = std.perf.now_ns()
+            if std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") == .Some("1") {
+                std.sys.Stdio.eprintln("Progress masks ${p.ready}/${plan.indices.len()}")
+            }
             let frames = x5_frames(todo,false)
-            mask_batch(p.job,p.sensors,frames,mut p.vision)?
+            let progress:Option<PreparationStream>=if p.pair_stream is .Some(stream) && todo.len()==ids.len &&
+                            stream.total==plan.indices.len() && stream.source==plan.rec.source {
+                .Some(PreparationStream {first:p.ready,..stream.clone()})
+            } else {.None}
+            mask_batch(p.job,p.sensors,frames,mut p.vision,progress)?
             p.mask_ms += elapsed(start)
             p.batches += 1
             p.masked += todo.len()
@@ -127,7 +186,7 @@ priv fn x5_finish(mut p: X5Pipeline, plan: X5Plan, end: u64)
             if !p.job.mode.is_empty() && !p.cache.masks.contains(id) { inputs.push(PngInput { leaf:"masks/$name-$lens.png",mask:true }) }
         }
     }
-    x5_digest_batch(mut p,inputs)?
+    digest_retained(mut p,plan,ids,inputs)?
     p.hash_ms += elapsed(start)
     if !p.early_dir.is_empty() && end < plan.indices.len() { early_publish(p,ids,end)? }
     p.ready = end
@@ -137,7 +196,10 @@ priv fn x5_finish(mut p: X5Pipeline, plan: X5Plan, end: u64)
 // Studio owns the outer walk group. Standalone CLI launches still need
 // their own group so abort also stops any helpers started by a decoder.
 priv fn x5_start(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let supervised = std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") == .Some("1")
+    x5_spawn(cmd,std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") == .Some("1"))?
+}
+
+priv fn x5_spawn(cmd: std.sys.Command, supervised: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null, stdout:.Null, stderr:.Inherit,
                                                own_group:!supervised, reset_sigpipe:true })?
 }
@@ -214,6 +276,7 @@ priv fn x5_window(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64], 
     }
     let work = spatial.storage.scratch_dir(p.job.dir)?
     let first = ids[0..split]
+    let display = DecodeProgress {offset:pending,split}
     let seek = seekable && (dual || ids[0] >= X5_SEEK_MIN)
     let left = x5_start(x5_decode_cmd(opts,rec,p.graph_flag,first,work,seek,dual)?)?
     {
@@ -227,14 +290,19 @@ priv fn x5_window(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64], 
                 let overlap = std.perf.now_ns()
                 x5_finish(mut p,plan,pending)?
                 p.overlap_ms += elapsed(overlap)
+                if partner.is_empty() {
+                    watch_photos(mut right,mut display,p,plan,ids,work,seek,right_dir)
+                }
             }
             let result = right.wait()?
             x5_verified(mut p,opts,rec,second,right_dir,true,result)?
+            display.right = ids.len()-split
         } else {
             let overlap = std.perf.now_ns()
             x5_finish(mut p,plan,pending)?
             p.overlap_ms += elapsed(overlap)
         }
+        if partner.is_empty() {watch_photos(mut left,mut display,p,plan,ids,work,seek,"")}
     }
     let result = left.wait()?
     x5_verified(mut p,opts,rec,first,work,seek,result)?

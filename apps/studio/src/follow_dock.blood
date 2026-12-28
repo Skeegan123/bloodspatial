@@ -1,0 +1,196 @@
+namespace studio
+
+// Preserve a small filmstrip even if the walk started before setup
+// finished seeking thumbnails. Never label an approximate tile as an
+// exact seek, or evict an already closer frame. At most 720 KiB of RGBA.
+priv fn cache_walk_tile(mut m:Movie,p:LensPair,total:u64) {
+    if p.pixels.len()!=2 || !p.color {return}
+    cache_tile(mut m.thumbs,total,p.frame,p.side.to_u64(),p.pixels[0],p.pixels[1])
+}
+
+priv fn cache_tile(mut tiles:Vec<VideoStill>,total:u64,frame:u64,n:u64,left:[u8],right:[u8]) {
+    if total<2 || frame>=total || n<96 || n>3840 || left.len!=n*n*4 || right.len!=n*n*4 {return}
+    if tiles.is_empty() {tiles=Vec.filled(10,VideoStill {})}
+    let intervals=tiles.len()-1
+    if intervals==0 {return}
+    let index=(frame*intervals+(total-1)/2)/(total-1)
+    let target=index*(total-1)/intervals
+    let old=tiles[index].frame
+    if tiles[index].side>0 && std.num.max(target,old)-std.num.min(target,old)<=
+        std.num.max(target,frame)-std.num.min(target,frame) {return}
+    let rgba=Vec.with_capacity<u8>(96*96*8)
+    for k in 0..2u64 {
+        let image=if k==0 {left} else {right}
+        for y in 0..96u64 {
+            let row=(y*n/96)*n
+            for x in 0..96u64 {
+                let j=4*(row+x*n/96)
+                for c in 0..4u64 {rgba.push(image[j+c])}
+            }
+        }
+    }
+    tiles[index]=VideoStill {side:96,frame:frame,rgba:move rgba}
+}
+
+priv fn sample_slots(w:Follow) -> Vec<u64> {
+    let slots=Vec.new<u64>()
+    if w.pair.side==0 || w.plan.is_empty() || w.plan[0].status!="tracking" {return move slots}
+    let frames=w.plan[0].frames
+    for pair in w.past {
+        let i=walk_slot(frames,pair.frame)
+        if frames[i].frame==pair.frame {slots.push(i)}
+    }
+    let i=walk_slot(frames,w.pair.frame)
+    if frames[i].frame==w.pair.frame {slots.push(i)}
+    move slots
+}
+
+// Source IDs, never the size or start of a rolling preview, define time.
+priv fn time_bounds(w:Follow) -> (u64,u64) {
+    if !w.movie.info.is_empty() {return (0,w.movie.info[0].count-1)}
+    if w.plan.is_empty() {return (0,std.num.max(2u64,w.pair.total)-1)}
+    let frames=w.plan[0].frames
+    let first=if w.plan[0].history==0 && w.plan[0].total==0 {frames[0].frame} else {0u64}
+    let end=std.num.max(frames[frames.len()-1].frame,std.num.max(1u64,w.total)-1)
+    (first,std.num.max(first+1,end))
+}
+
+priv fn timeline_label(w:Follow,frame:u64) -> str {
+    if w.movie.info.is_empty() {return "#${number(frame+1)}"}
+    display_clock(video_time(w.movie,std.num.min(frame,w.movie.info[0].count-1)))
+}
+
+priv fn draw_timeline_tiles(w:Follow,bar:Box) needs {Desktop} {
+    let (start,end)=time_bounds(w)
+    let m=w.movie
+    let picks=strip_tiles(m.thumbs,bar.w,start,end)
+    let count=picks.len()
+    let size=(bar.w+2.0)/count.to_f64()
+    for i in 0..count {
+        let x=bar.x+i.to_f64()*size
+        let side=std.num.max(size/2.0,bar.h)
+        let y=bar.y+(bar.h-side)/2.0
+        clip(x,bar.y,size-2.0,bar.h)
+        rect(x,bar.y,size,bar.h,if i%2==0 {0xff29292cu32} else {0xff232326u32})
+        let id=start+(end-start)*i/std.num.max(1u64,count-1)
+        let nearest=w.past.len()
+        let gap=if w.pair.side>0 {std.num.max(w.pair.frame,id)-std.num.min(w.pair.frame,id)} else {std.u64.MAX}
+        for j in 0..w.past.len() {
+            let frame=w.past[j].frame
+            let d=std.num.max(frame,id)-std.num.min(frame,id)
+            if d<gap {nearest=j;gap=d}
+        }
+        if picks[i]<m.thumbs.len() {
+            for k in 0..2u64 {
+                draw_still(m.thumbs[picks[i]],k,box(x+(size-2.0*side)/2.0+side*k.to_f64(),y,side,side))
+            }
+        } else if gap<=(end-start)/count/2 && w.pair.side>0 {
+            let pair=if nearest==w.past.len() {w.pair} else {w.past[nearest]}
+            if pair.pixels.len()==2 {
+                for k in 0..2u64 {
+                    Desktop.pixels(pair.pixels[k],pair.side,pair.side,x+(size-2.0*side)/2.0+side*k.to_f64(),y,side,side)
+                }
+            }
+        } else {label(timeline_label(w,id),x,y+side/2.0,size-2.0,11.0,MUTED,36)}
+        unclip()
+    }
+}
+
+priv fn timeline_track(w:Follow,b:Box) -> u64 needs {Desktop} {
+    let (start,end)=time_bounds(w)
+    let width=std.num.max(1u64,b.w.to_u64())
+    let bins=Vec.filled(width,0u8)
+    let lost=0u64
+    let offset=0u64
+    if !w.plan.is_empty() {
+        let p=w.plan[0]
+        for i in 0..p.frames.len() {
+            let v=p.frames[i]
+            if v.frame<start || v.frame>end {continue}
+            let x=(v.frame-start)*(width-1)/(end-start)
+            let state=if w.fixed {if i<w.masks_done || w.media {2u8} else {1u8}}
+                      else if v.state=="lost" {3u8} else if p.cameras[i].registered {2u8} else {1u8}
+            if state==3 {lost+=1}
+            if !w.fixed && x>offset && i>0 && v.span==p.frames[i-1].span && v.submap==p.frames[i-1].submap && state==2 {
+                for k in offset+1..x {bins[k]=2}
+            }
+            bins[x]=std.num.max(bins[x],state)
+            offset=x
+        }
+    }
+    rect(b.x,b.y,b.w,b.h,0xff39393eu32,4.0)
+    let i=0u64
+    while i<width {
+        let value=bins[i]
+        let j=i+1
+        while j<width && bins[j]==value {j+=1}
+        let color=if value==3 {GOLD} else if value==2 {GREEN} else {MUTED}
+        if value>0 {rect(b.x+i.to_f64(),b.y,(j-i).to_f64(),b.h,color,1.0)}
+        i=j
+    }
+    lost
+}
+
+priv fn walk_timeline(w:Follow,mut u:UI,b:Box) -> Box needs {Desktop} {
+    let right=b.x+b.w-20.0
+    let y=b.y
+    let left=b.x+101.0
+    let width=right-left
+    let frame=selected_exposure(w)
+    let (start,end)=time_bounds(w)
+    let hit_x=left+width*(std.num.clamp(frame,start,end)-start).to_f64()/(end-start).to_f64()
+    let compact=b.h<132.0
+    rect(b.x,y,b.w,b.h,0xff151517u32)
+    rect(b.x,y,b.w,1.0,BORDER)
+    let x=b.x+13.0
+    tool(mut u,box(x,y+5.0,29.0,29.0),"chevron.left","previous")
+    tool(mut u,box(x+29.0,y+5.0,29.0,29.0),"chevron.right","next")
+    if !w.movie.info.is_empty() {
+        tool(mut u,box(x+58.0,y+5.0,29.0,29.0),if w.movie.playing {"pause.fill"} else {"play.fill"},"play")
+    }
+    let value=if w.movie.info.is_empty() {"Frame ${number(frame+1)}"} else {"${timeline_label(w,frame)}   ·   Frame ${number(frame+1)}"}
+    label(value,left+2.0,y+20.0,179.0,13.0,INK,33)
+    if !w.live {
+        button(mut u,box(right-85.0,y+6.0,85.0,28.0),if walk_activity(w).complete {"Latest"} else {"Go live"},"live","",true)
+    }
+    else if !walk_activity(w).complete {
+        rect(right-62.0,y+8.0,62.0,24.0,0xff402127u32,5.0)
+        circle(right-49.0,y+20.0,3.0,RED)
+        label("Live",right-40.0,y+20.0,36.0,12.0,0xffff8c9bu32,1)
+    }
+    label(if w.fixed {"Pairs"} else {"Position"},b.x+20.0,y+46.0,76.0,12.0,DIM,1)
+    let lost=timeline_track(w,box(left,y+42.0,width,8.0))
+    if !w.live {
+        let page=walk_page(w)
+        let inspecting=if w.screen.wide || page==2 || (page==3 && !walk_3d(w)) {
+            if w.show_mask && !w.picture.overlay.is_empty() {"masks"} else {"photos"}
+        } else {match page {
+            0 => match w.movie.tab {"sensors"=>"motion","details"=>"details",_=>"video"},
+            1 => "SLAM",
+            _ => "3D",
+        }}
+        label("Reviewing $inspecting",left+184.0,y+20.0,width-282.0,12.0,INK,9)
+    } else if !w.plan.is_empty() && width>=497.0 {
+        let p=w.plan[0]
+        let status=if w.fixed {"${number(w.picks)} pairs at fixed intervals"} else if lost>0 {"Gold marks lost tracking"} else if p.history_stride>1 {"Earlier positions sampled every ${p.history_stride} frames"}
+                  else if w.poses>0 {"${number(std.num.max(w.poses,p.posed))} positions tracked"} else {"Looking for motion"}
+        label(status,left+184.0,y+20.0,width-285.0,12.0,if lost>0 {GOLD} else {DIM},9)
+    }
+    let tiles=box(left,y+58.0,width,if compact {b.h-70.0} else {b.h-88.0})
+    label("Video",b.x+20.0,tiles.y+tiles.h/2.0,74.0,12.0,DIM,1)
+    draw_timeline_tiles(w,tiles)
+    rect(hit_x-1.0,y+41.0,2.0,tiles.y+tiles.h-y-38.0,INK)
+    circle(hit_x,y+45.0,4.5,INK)
+    if !compact {
+        let num=if b.w<640.0 {3u64} else {5u64}
+        for j in 0..num {
+            let id=start+(end-start)*j/(num-1)
+            let pos=left+j.to_f64()*width/(num-1).to_f64()
+            let anchor=if j==0 {pos} else if j==num-1 {pos-74.0} else {pos-37.0}
+            label(timeline_label(w,id),anchor,y+b.h-16.0,74.0,11.5,DIM,if j==0 {32} else if j==num-1 {40} else {36})
+        }
+    }
+    let target=box(left,y+36.0,width,b.h-36.0)
+    zone(mut u,target,"timeline")
+    target
+}

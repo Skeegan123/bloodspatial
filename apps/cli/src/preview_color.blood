@@ -1,0 +1,173 @@
+namespace bsfm
+
+priv const COLOR_SIDE: u64 = PREVIEW_SIDE/2
+priv const COLOR_STEP: u64 = 8
+
+// Dense tracking keeps its own gray images. The first preparation window,
+// then at most seven exposures of lag, and always the exact batch tail.
+priv fn color_slots(count: u64) -> Vec<u64> {
+    let slots = Vec.new<u64>()
+    for i in 0..count {
+        if i < LIVE_WINDOW || (i+1)%COLOR_STEP == 0 || i+1 == count { slots.push(i) }
+    }
+    move slots
+}
+
+priv fn color_bytes(count: u64) -> u64 {
+    2*color_slots(count).len()*COLOR_SIDE*COLOR_SIDE*3
+}
+
+// Split before any gray conversion or training-image resampling. Filter
+// indices are local to the already selected batch. FFmpeg's {ni} remains
+// the decoder's display number, which is checked against the gray output.
+priv fn color_branch(mut graph: str, lens: u64, count: u64) -> str {
+    let expr = x5_predicate("n",color_slots(count))
+    graph.push("[lens$lens]split=2[main$lens][sample$lens];[sample$lens]select='$expr',scale=$COLOR_SIDE:$COLOR_SIDE:flags=bilinear,format=rgb24[color$lens];")
+    "[main$lens]"
+}
+
+priv fn color_outputs(mut cmd: std.sys.Command, count: u64) {
+    let n = color_slots(count).len()
+    for i in 0..2u64 {
+        for arg in ["-map","[color$i]","-fps_mode","passthrough","-frames:v","$n","-threads:v","1",
+                    "-stats_enc_pre","$i.color.txt","-stats_enc_pre_fmt","{ni} {ptsi} {tbi}",
+                    "-c:v","rawvideo","-flush_packets","1","-f","rawvideo","$i.color"] {
+            cmd.args.push(arg.clone())
+        }
+    }
+}
+
+priv fn launch_tracking_decode(tracking: PreviewMap, run: WalkRun, rec: spatial.storage.Recording, flag: str,
+                               all: [u64], mut slot: TemporalSlot)
+    -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    slot.sampled = run.live && !tracking.preview.path.is_empty() && !tracking.color_rejected
+    let grid = run.report.selected[slot.start..slot.next]
+    temporal_decode(rec,run.opts,flag,all[slot.first..slot.end],slot.dir,slot.seek,grid,slot.sampled)?
+}
+
+// Some FFmpeg versions report exit 0 after refusing to open an output
+// under -n. Verify both raw streams before treating that as success. The
+// normal collector still validates every display number and timestamp.
+priv fn color_decode_complete(dir: str, count: u64, status: std.sys.Exit) -> bool needs { std.sys.Fs } {
+    if status != .Code(0) { return false }
+    for lens in 0..2u64 {
+        let .Ok(info) = try std.sys.Fs.lstat("$dir/$lens.gray") else { return false }
+        if info.kind != .File || info.len != count*PREVIEW_SIDE*PREVIEW_SIDE { return false }
+    }
+    true
+}
+
+// An optional output must not turn a usable walk into a decode failure.
+// Retry the same display range and grid without that output. Any already
+// consumed gray prefix is still rechecked at retirement.
+priv fn finish_tracking_decode(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection,
+                               rec: spatial.storage.Recording, run: WalkRun, flag: str, all: [u64],
+                               mut slot: TemporalSlot, move child: std.sys.IoChild)
+    -> std.sys.Exit needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let status = wait_live_batch(mut tracking,mut time,mut plan,rec,run,all,mut slot,move child)?
+    if !slot.sampled || color_decode_complete(slot.dir,slot.end-slot.first,status) { return status }
+    if !tracking.color_rejected { std.sys.Stdio.eprintln("Retrying video without live color previews.") }
+    tracking.color_rejected = true
+    std.sys.Fs.remove_tree(slot.dir)?
+    let retry = launch_tracking_decode(tracking,run,rec,flag,all,mut slot)?
+    temporal_wait(mut plan,move retry)?
+}
+
+priv struct PreviewColor {
+    frame: u64, rgb: Vec<Vec<u8>> = [], gray: Vec<Vec<u8>> = []
+}
+
+// A growing log must include a complete line for the requested exposure.
+// Compare origins across outputs of the same decoder, never across the
+// separate streams of a two-track movie.
+priv fn color_origin(path: str, stream: spatial.x5.Stream, ids: [u64], seek: bool) -> Option<u64>
+    needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path,65536) else { return .None }
+    x5_log_origin(data.to_str() ?? "",stream,ids,seek,true)
+}
+
+// Full RGB is already available on the unit-stride path. Sample the center
+// of each output pixel there instead of copying two full-resolution frames.
+priv fn color_pixels(path: str, index: u64, count: u64, side: u64, channels: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } {
+    if index >= count || side == 0 || side > 8192 || count > TEMPORAL_BATCH ||
+       (channels != 1 && channels != 3) { return .None }
+    let length = side*side*channels
+    let .Ok(file) = try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.close_quiet(move file)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(file) else { return .None }
+    if stat.kind != .File || stat.len < (index+1)*length || stat.len > count*length { return .None }
+    let data = std.bytes.Bytes.new()
+    if side == COLOR_SIDE || channels == 1 {
+        if (try std.sys.Fs.read_at(file,index*length,length,mut data)) != .Ok(length) { return .None }
+        return .Some(data.into_vec())
+    }
+    let pixels = Vec.with_capacity<u8>(3*COLOR_SIDE*COLOR_SIDE)
+    for y in 0..COLOR_SIDE {
+        let v = (2*y+1)*side/(2*COLOR_SIDE)
+        data.clear()
+        let offset = index*length+v*side*3
+        if (try std.sys.Fs.read_at(file,offset,side*3,mut data)) != .Ok(side*3) { return .None }
+        for x in 0..COLOR_SIDE {
+            let start = 3*((2*x+1)*side/(2*COLOR_SIDE))
+            pixels.push_bytes(data.view_range(start,start+3))
+        }
+    }
+    .Some(move pixels)
+}
+
+priv fn preview_color(rec: spatial.storage.Recording, dir: str, ids: [u64], seek: bool, index: u64, full: u64)
+    -> Option<PreviewColor> needs { std.sys.Fs } {
+    if index >= ids.len || ids.len > TEMPORAL_BATCH || rec.streams.is_empty() || rec.streams.len() > 2 { return .None }
+    let slots = if full > 0 { [i for i in 0..ids.len] } else { color_slots(ids.len) }
+    let k = 0u64
+    while k+1 < slots.len() && slots[k+1] <= index { k += 1 }
+    let pos = slots[k]
+    if ids[pos] > ids[index] || ids[index]-ids[pos] >= COLOR_STEP { return .None }
+    let samples = [ids[slots[j]] for j in 0..=k]
+    let suffix = if full > 0 { "rgb" } else { "color" }
+    let side = if full > 0 { full } else { COLOR_SIDE }
+    let pair = PreviewColor { frame:ids[pos] }
+    let first = 0u64
+    for lens in 0..2u64 {
+        let stream = rec.streams[lens%rec.streams.len()]
+        let origin = color_origin("$dir/$lens.txt",stream,ids[..index+1],seek)?
+        if lens == 0 { first = origin }
+        if rec.streams.len() == 1 && first != origin { return .None }
+        let path = "$dir/$lens.$suffix"
+        if color_origin("$path.txt",stream,samples,seek)? != origin { return .None }
+        pair.rgb.push(color_pixels(path,k,slots.len(),side,3)?)
+        if pos != index { pair.gray.push(color_pixels("$dir/$lens.gray",pos,ids.len,PREVIEW_SIDE,1)?) }
+    }
+    .Some(move pair)
+}
+
+// Tracking cadence and the final flush do not depend on the optional RGB
+// branch. Never invent a color pair or attach one to a newer exposure.
+priv fn publish_color(mut out: TrackingPreview, plan: Selection, live: PreviewTrack, rec: spatial.storage.Recording,
+                      dir: str, ids: [u64], seek: bool, index: u64, left: [u8], right: [u8],
+                      full: u64 = 0, verified: bool = true)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if out.path.is_empty() { return }
+    let n = plan.views.len()
+    let flush = n == out.total
+    if tracking_write(out,n,plan.poses,std.perf.now_ns(),flush) is .Skip { return }
+    if plan.spool {
+        update_tracking_preview(mut out,plan,flush,left,right,live,[])
+        return
+    }
+    if n > 0 && index < ids.len && ids[index] == plan.views[n-1].frame {
+        if preview_color(rec,dir,ids,seek,index,full) is .Some(pair) {
+            if pair.gray.is_empty() { update_tracking_preview(mut out,plan,flush,left,right,live,pair.rgb) }
+            else { update_tracking_preview(mut out,plan,flush,pair.gray[0],pair.gray[1],live,pair.rgb,.Some(pair.frame)) }
+            return
+        }
+        // A failed color branch does not invalidate a checked gray pair.
+        // A speculative prefix must still wait for its own clock records.
+        if verified { update_tracking_preview(mut out,plan,flush,left,right,live,[]) }
+        return
+    }
+    // A mismatched buffer index can update geometry but never the lenses.
+    if verified { update_tracking_preview(mut out,plan,flush,[],[],live,[]) }
+}

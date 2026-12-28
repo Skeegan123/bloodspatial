@@ -1,5 +1,47 @@
 namespace studio
 
+test "interval sampling skips tracking, supports pinned photos and rejects a different grid" (_seed:u64,mut t:std.Tape) {
+    let length=t.uint_span(61u64,90u64)
+    let g=spatial.storage.IntervalGrid {source:spatial.storage.digest("walk"),calibration_sha256:spatial.storage.digest("rig"),
+                                         length,step:sample_step(59.94,2)}
+    let m=WalkReport {interval:.Some(g.clone()),binary_sha256:spatial.storage.digest("cli"),status:"incomplete",
+                      source_frames:length,initial:3,selected:[0,30,60]}
+    let p=interval_plan(m)?
+    assert p.fixed && p.frames.len()==3 && p.frames[2].frame==60 && !p.cameras[1].registered
+    let w=Follow {fixed:true,owned:true,screen:Screen {},orbit:spatial.viewport.frame([],[],.None,false),
+                  raster:spatial.viewport.Raster.new()}
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Preparing images"})
+    assert walk_page(w)==2 && !walk_3d(w) && w.poses==0 && w.picks==3
+    follow_counter(mut w,spatial.session.Counter {name:"photos",done:2,total:3})
+    w.latest_photo=.Some(0)
+    assert walk_activity(w).title=="Decoding photo pairs" && walk_activity(w).done==2 && w.masks_done==0
+    pin_source(mut w,56)
+    assert selected_exposure(w)==60 && !w.live
+    walk_action(mut w,"live")
+    assert w.live && selected_exposure(w)==0 && !w.media
+    pin_source(mut w,27)
+    assert selected_exposure(w)==30 && !w.live
+    follow_counter(mut w,spatial.session.Counter {name:"features",done:3,total:3})
+    assert walk_activity(w).step==3 && walk_page(w)==2 && selected_exposure(w)==30
+    walk_action(mut w,"live")
+    assert walk_page(w)==3 && w.live && !walk_3d(w)
+    m.selected[1]=29
+    assert (try interval_plan(m)) is .Err(_)
+    m.selected[1]=30
+    m.slam=true
+    assert (try interval_plan(m)) is .Err(_)
+    m.slam=false
+    m.selected=[0,15,30,60]
+    m.attempts=[WalkAttempt {positions:3,error:"retry"},WalkAttempt {positions:4,error:""}]
+    let retry=interval_plan(m)?
+    assert retry.selected==[0,30,60] && retry.frames.len()==4 && !retry.frames[1].selected
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move retry],stage:"Mapping retry"})
+    pin_source(mut w,15)
+    assert selected_exposure(w)==15 && !w.media
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},message:"Waiting for a valid walk snapshot"})
+    assert w.plan.is_empty() && w.cameras.is_empty() && w.solving.is_empty() && w.pw==0
+}
+
 test "only a ready matching walk attempt exposes the initial photographs" (seed:u64,mut t:std.Tape) {
     let n=t.uint_span(2u64,131072u64)
     let m=WalkReport {keyframes:true,binary_sha256:"",measured:n,selected:[1,n],status:"incomplete"}
@@ -71,4 +113,66 @@ test "an accepted retry binds the initial count even when more frames were added
     m.initial=2
     m.attempts[0].positions=1
     assert !walk_aligned(p,m)
+}
+
+test "live samples follow absolute frames, stay inspectable and retire on a changed walk" (_seed:u64,mut t:std.Tape) {
+    let pinned=t.uint_span(4u64,21u64)
+    let w=Follow {screen:Screen {w:960.0,h:600.0},raster:spatial.viewport.Raster.new(),
+                  orbit:spatial.viewport.frame([],[],.None,false)}
+    let p=spatial.inspection.WalkPreview {frames:[],cameras:[],selected:[],source:"recording",total:100,
+        calibration_sha256:"rig",binary_sha256:"solver",tracking:"Tracking",status:"tracking"}
+    for i in 0..28u64 {
+        let pose=spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(i.to_f64(),0.0,0.0)}
+        p.cameras.push(spatial.inspection.Camera {pose,registered:true})
+        p.frames.push(spatial.inspection.WalkFrame {frame:20+i,submap:.Some(20),span:.Some(20),key:true,
+            selected:false,state:"tracked",reliable:true,inliers:50,decision:"tracking"})
+        p.processed=i+1
+        p.posed=i+1
+        let pair=LensPair {side:192,frame:20+i,source:"recording",binary:"solver",calibration:"rig"}
+        apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Tracking",pair:move pair})
+        if i==22 {walk_action(mut w,"select",pinned)}
+    }
+    assert w.past.len()==23 && w.selected==pinned && walk_sample(w).frame==20+pinned
+    assert sample_slots(w)[0]==4 && walk_activity(w).done==28 && walk_activity(w).total==100
+    walk_action(mut w,"follow")
+    assert w.selected==27 && walk_sample(w).frame==47 && !w.media
+    w.movie.still=VideoStill {side:1,frame:47,rgba:Vec.filled(8,0u8)}
+    review_stage(mut w,.Some(1))
+    p.source="replacement"
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Tracking"})
+    assert w.pair.side==0 && w.past.is_empty() && walk_activity(w).failed
+    assert w.changed && w.plan.is_empty() && w.cameras.is_empty() && w.movie.still.side==0 && w.reviewing.is_none()
+}
+
+test "a walk begun before thumbnails finish keeps real pairs at both ends of the recording" (_seed:u64,mut t:std.Tape) {
+    let m=Movie {}
+    let first=t.uint_span(1u64,66u64).to_u8()
+    let p=LensPair {side:96,color:true,pixels:[Vec.filled(96*96*4,first),Vec.filled(96*96*4,67u8)]}
+    for i in [0u64,9,10,13,90] {p.frame=i;cache_walk_tile(mut m,p,91)}
+    assert m.thumbs.len()==10 && m.thumbs[0].side==96 && m.thumbs[9].frame==90
+    assert m.thumbs[1].frame==10 && m.thumbs[2].side==0
+    assert m.thumbs[1].rgba[0]==first && m.thumbs[1].rgba[4*96*96]==67
+    assert nearest_still(m,65).frame==90
+    let compact=strip_tiles(m.thumbs,410.0,0,90)
+    assert compact==[0u64,10,10,10,9]
+    m.thumbs[0]=VideoStill {}
+    assert strip_tiles(m.thumbs,410.0,0,90)[0]==1
+    assert strip_tiles(m.thumbs,900.0,0,90)[1]==1
+}
+
+test "a decoder count is not tracking progress and solver output cannot accept a project" (_seed:u64,mut t:std.Tape) {
+    let decoded=t.uint_span(1u64,383u64)
+    let w=Follow {owned:true,stage:"Opening recording",screen:Screen {},raster:spatial.viewport.Raster.new(),
+        orbit:spatial.viewport.frame([],[],.None,false)}
+    w.counter=spatial.session.Counter {name:"decode",done:decoded,total:384}
+    let a=walk_activity(w)
+    assert a.step==0 && a.done==decoded && a.total==384 && !a.complete
+    w.counter=spatial.session.Counter {name:"match",done:12,total:18}
+    let b=walk_activity(w)
+    assert b.step==3 && b.detail=="pairs" && b.done==12
+    w.counter=spatial.session.Counter {name:"export",done:1,total:1}
+    assert !walk_activity(w).complete
+    w.checking=true
+    w.stage="Checking saved project"
+    assert walk_activity(w).step==4 && !walk_activity(w).complete
 }

@@ -1,0 +1,94 @@
+namespace bsfm
+
+// The dense decoder can take several seconds to close its first batch.
+// Check a single color exposure independently. Never feed it back into
+// selection, preparation or a solver cache.
+priv fn walk_poster(run: WalkRun, rec: spatial.storage.Recording, calibration: str, flag: str, supervised: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let dir = spatial.storage.scratch_dir(run.dest)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let ids = [0u64]
+    let _ = spatial.storage.exposure_rows(rec,ids)?
+    let opts = run.opts.clone()
+    opts.size = PREVIEW_SIDE
+    let child = x5_spawn(x5_decode_cmd(opts,rec,flag,ids,dir,false,false)?,supervised)?
+    if child.wait()? != .Code(0) || x5_origins(rec,ids,dir,false).is_none() { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("source",rec.source)
+    w.field("binary_sha256",run.report.binary_sha256)
+    w.field("calibration_sha256",calibration)
+    w.field("total",run.report.options.limit ?? rec.count)
+    w.key("lenses")
+    w.begin_array()
+    for i in 0..2u64 {
+        let data = spatial.storage.read_file("$dir/$i-00000000.png",PREVIEW_SIDE*PREVIEW_SIDE*4+65536)?
+        spatial.storage.check_prepared_png(data,PREVIEW_SIDE,false)?
+        w.value(std.enc.base64_str(data,.Standard))
+    }
+    w.end_array()
+    w.end_object()
+    if std.sys.Fs.stat(run.source)? == run.original {
+        std.sys.Fs.write_atomic("${run.dest}/walk-start.json",w.view_of())?
+    }
+}
+
+// Four exposures fill eight independent lens jobs. On a slow decoder
+// a full 16-frame preparation window can hold the first pose for 400 ms.
+priv const LIVE_WINDOW: u64 = 4
+
+// A raw file may run ahead of its encoder log or the other lens. Keep
+// the last window for the normal process, length and full-clock checks.
+// Decoders that buffer their logs simply use the original batch path.
+priv fn live_ready(rec: spatial.storage.Recording, ids: [u64], slot: TemporalSlot, pairs: u64) -> u64
+    needs { std.sys.Fs } {
+    if ids.is_empty() { return 0 }
+    let seen = slot.prefix.len()*LIVE_WINDOW
+    let n = std.num.min(pairs,ids.len()-1)/LIVE_WINDOW*LIVE_WINDOW
+    if n <= seen || x5_origins(rec,ids[..n],slot.dir,slot.seek,true).is_none() { return seen }
+    n
+}
+
+priv fn wait_live_batch(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
+                        run: WalkRun, all: [u64], mut slot: TemporalSlot, move child: std.sys.IoChild)
+    -> std.sys.Exit needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    if !run.live { return temporal_wait(mut plan,move child)? }
+    let start = std.perf.now_ns()
+    let tracked = plan.tracking_s
+    let ids = all[slot.first..slot.end]
+    let count = ids.len()
+    let prior = 0u64
+    let first = slot.first == 0
+    let name = if first { "decode" } else { "batch" }
+    if first { std.sys.Stdio.eprintln("Progress decode 0/$count") }
+    {
+        errdefer child.abort()
+        while child.try_wait()?.is_none() {
+            let pairs = count
+            for i in 0..2u64 {
+                let info = std.sys.Fs.lstat("${slot.dir}/$i.gray") catch {
+                    std.sys.IoError {..} => { pairs = 0; break },
+                }
+                if info.kind != .File { pairs = 0; break }
+                pairs = std.num.min(pairs,info.len/(PREVIEW_SIDE*PREVIEW_SIDE))
+            }
+            let ready = live_ready(rec,ids,slot,pairs)
+            if ready > slot.prefix.len()*LIVE_WINDOW {
+                if !first && prior > 0 { std.sys.Stdio.eprintln("Progress tracking 0/1"); prior = 0 }
+                let end = slot.first+ready
+                temporal_track(mut tracking,mut time,mut plan,rec,run.report.selected,all,mut slot,end)?
+                continue
+            }
+            if (slot.prefix.is_empty() || (first && tracking.preview.published == 0)) && pairs > prior && (first || seconds(start) >= 0.2) {
+                std.sys.Stdio.eprintln("Progress $name $pairs/$count")
+                prior = pairs
+            }
+            std.sys.Clock.sleep(std.time.millis(16))
+        }
+    }
+    let status = child.wait()?
+    if !first && prior > 0 { std.sys.Stdio.eprintln("Progress tracking 0/1") }
+    plan.decoder_wait_s += std.num.max(0.0,seconds(start)-(plan.tracking_s-tracked))
+    status
+}

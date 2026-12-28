@@ -1,0 +1,202 @@
+namespace studio
+
+// A square of frame pairs. Row and column ranges can be far apart when
+// examining a return visit. Zoom keeps both axes at the same scale.
+@derive(Copy)
+priv struct MatchRange { row:u64, col:u64, span:u64 }
+
+@derive(Copy,std.Eq)
+priv enum MatchMetric { Shared, Verified, Candidates }
+
+@derive(Copy)
+priv struct MatchCell { count:u64=0, best:Option<u64> = .None }
+
+priv struct MatchMap {
+    ranges:Vec<MatchRange> = [], metric:MatchMetric = .Shared, peak:u64=0
+    cells:Vec<MatchCell> = [], pixels:Vec<u32> = [], pair:Option<u64> = .None
+    row_first:bool=false, returns:bool=false, revisits:u64=0
+    scroll:f64=0.0, last_event:u64=0, last_step:u64=0
+}
+
+priv struct Diagnostics {
+    map:MatchMap = MatchMap {}
+    queried:bool=false, timing:Option<WalkTiming> = .None
+}
+
+priv fn matching(a:App) -> bool {a.screen.panel=="pairs" && !a.scene.is_empty()}
+
+priv fn diagnostic_panel(mut a:App) needs {std.sys.Fs} {
+    if a.scene.is_empty() {return}
+    if matching(a) && !a.stats.pairs.is_empty() {
+        if a.diagnostics.map.cells.is_empty() {
+            fill_matches(mut a.diagnostics.map,a.stats.pairs,a.session.frames.len(),a.selection)
+        } else {sync_match(mut a)}
+    }
+    if (a.screen.panel=="timing" || a.screen.panel=="log") && !a.diagnostics.queried && in_versioned(a.session) {
+        let info:Option<WalkTiming> = try walk_times(a.session,a.scene[0])
+        a.diagnostics.timing=move info
+        a.diagnostics.queried=true
+    }
+}
+
+// The source stores one sorted pair, while the display is symmetric.
+// Never allocate an N x N table for a long walk.
+priv fn bins(n:u64) -> u64 {std.num.min(n,112u64)}
+
+priv fn match_slot(r:MatchRange,row:u64,col:u64) -> Option<u64> {
+    if row<r.row || col<r.col || row-r.row>=r.span || col-r.col>=r.span {return .None}
+    let side=bins(r.span)
+    let i=(row-r.row)*side/r.span
+    let j=(col-r.col)*side/r.span
+    .Some(i*side+j)
+}
+
+priv fn match_point(r:MatchRange,id:u64) -> (u64,u64) {
+    let side=bins(r.span)
+    let row=(id/side)*r.span
+    let col=(id%side)*r.span
+    (r.row+(row+side-1)/side,r.col+(col+side-1)/side)
+}
+
+priv fn match_zoom(r:MatchRange,row:u64,col:u64) -> MatchRange {
+    let span=std.num.min(r.span,std.num.max(8u64,(r.span+3)/4))
+    let y=std.num.clamp(row-r.row,span/2,r.span-span+span/2)
+    let x=std.num.clamp(col-r.col,span/2,r.span-span+span/2)
+    MatchRange {row:r.row+y-span/2,col:r.col+x-span/2,span}
+}
+
+priv fn pair_score(p:Pair,m:MatchMetric) -> Option<u64> {
+    match m {
+        .Shared=>.Some(p.shared_tracks),
+        .Verified=>p.verified_inliers,
+        .Candidates=>.Some(p.candidates),
+    }
+}
+
+priv fn better_pair(pairs:[Pair],m:MatchMetric,index:u64,old:Option<u64>) -> bool {
+    let .Some(i)=old else {return true}
+    let .Some(value)=pair_score(pairs[index],m) else {return false}
+    let .Some(previous)=pair_score(pairs[i],m) else {return true}
+    value>previous
+}
+
+priv fn add_pair(mut cell:MatchCell,pairs:[Pair],m:MatchMetric,index:u64) {
+    cell.count+=1
+    if better_pair(pairs,m,index,cell.best) {cell.best=.Some(index)}
+}
+
+priv fn fill_matches(mut map:MatchMap,pairs:[Pair],n:u64,selection:u64) {
+    if map.ranges.is_empty() {map.ranges.push(MatchRange {row:0,col:0,span:n})}
+    let r=map.ranges[map.ranges.len()-1]
+    let cells=Vec.filled(bins(r.span)*bins(r.span),MatchCell {})
+    let best:Option<u64> = .None
+    let nearby:Option<u64> = .None
+    let pinned:Option<u64> = .None
+    map.revisits=0
+    for i in 0..pairs.len {
+        let p=pairs[i]
+        if p.revisit_links>0 {map.revisits+=1} else if map.returns {continue}
+        let a=match_slot(r,p.a,p.b)
+        let b=match_slot(r,p.b,p.a)
+        if a.is_none() && b.is_none() {continue}
+        if a is .Some(k) {add_pair(mut cells[k],pairs,map.metric,i)}
+        if b is .Some(k) && a!=b {add_pair(mut cells[k],pairs,map.metric,i)}
+        if better_pair(pairs,map.metric,i,best) {best=.Some(i)}
+        if map.pair==.Some(i) {pinned=.Some(i)}
+        if (p.a==selection || p.b==selection) && better_pair(pairs,map.metric,i,nearby) {nearby=.Some(i)}
+    }
+    map.cells=move cells
+    map.peak=if best is .Some(i) {pair_score(pairs[i],map.metric) ?? 0} else {0u64}
+    map.pair=if pinned.is_some() {pinned} else if nearby.is_some() {nearby} else {best}
+    map.pixels=match_pixels(map,pairs)
+}
+
+priv fn match_frames_selected(a:App) -> Option<(u64,u64)> {
+    let .Some(i)=a.diagnostics.map.pair else {return .None}
+    if i>=a.stats.pairs.len() {return .None}
+    let p=a.stats.pairs[i]
+    if p.a>=a.session.frames.len() || p.b>=a.session.frames.len() {return .None}
+    .Some((p.a,p.b))
+}
+
+priv fn sync_match(mut a:App) {
+    let map=a.diagnostics.map
+    if map.cells.is_empty() {return}
+    let row=a.selection
+    if match_frames_selected(a) is .Some((i,j)) && (row==i || row==j) {return}
+    let r=map.ranges[map.ranges.len()-1]
+    let nearby:Option<u64> = .None
+    for i in 0..a.stats.pairs.len() {
+        let p=a.stats.pairs[i]
+        if p.a!=row && p.b!=row {continue}
+        if map.returns && p.revisit_links==0 {continue}
+        if better_pair(a.stats.pairs,map.metric,i,nearby) {nearby=.Some(i)}
+    }
+    a.diagnostics.map.pair=nearby
+    if nearby is .Some(i) {
+        let p=a.stats.pairs[i]
+        if match_slot(r,p.a,p.b).is_none() && match_slot(r,p.b,p.a).is_none() {
+            a.diagnostics.map.ranges.clear()
+            fill_matches(mut a.diagnostics.map,a.stats.pairs,a.session.frames.len(),row)
+        }
+    }
+}
+
+priv fn match_action(mut a:App,e:Command) fails {spatial.storage.Invalid} {
+    need(complete(a) && matching(a),"Open the match map first")?
+    let m=a.diagnostics.map
+    if e.op=="match-cell" || e.op=="match-zoom" {
+        need(e.id<m.cells.len(),"Choose a cell inside the map")?
+        let r=m.ranges[m.ranges.len()-1]
+        let best=m.cells[e.id].best
+        let (row,col)=if best is .Some(i) {
+            let p=a.stats.pairs[i]
+            if match_slot(r,p.b,p.a)==.Some(e.id) {(p.b,p.a)} else {(p.a,p.b)}
+        } else {match_point(r,e.id)}
+        if e.op=="match-cell" {
+            if best.is_none() {return}
+            if a.selection!=col {clean(a)?}
+            a.diagnostics.map.pair=best
+            a.diagnostics.map.row_first=row<col
+            select_frame(mut a,col)?
+            return
+        }
+        if r.span<=8 {return}
+        a.diagnostics.map.ranges.push(match_zoom(r,row,col))
+    } else if e.op=="match-back" {
+        if m.ranges.len()<=1 {return}
+        a.diagnostics.map.ranges.truncate(m.ranges.len()-1)
+    } else if e.op=="match-by" {
+        if e.value=="returns" {
+            need(m.revisits>0,"No return visits were recorded")?
+            a.diagnostics.map.returns=!m.returns
+            a.diagnostics.map.ranges.clear()
+        } else {
+            a.diagnostics.map.metric=match e.value {
+                "shared"=>.Shared, "verified"=>.Verified, "candidates"=>.Candidates,
+                _=>fail spatial.storage.Invalid {message:"Unknown match metric"},
+            }
+        }
+    } else {a.diagnostics.map.ranges.clear()}
+    fill_matches(mut a.diagnostics.map,a.stats.pairs,a.session.frames.len(),a.selection)
+    a.dirty=true
+}
+
+// Discrete wheel ticks and trackpad magnifications share a bounded rate.
+// Ignore momentum immediately following a change of scale.
+priv fn match_tick(mut m:MatchMap,now:u64,dy:f64,pinch:bool) -> bool {
+    if !dy.is_finite() || dy==0.0 || (m.last_step>0 && now-m.last_step<120000000) {return false}
+    let delta=if pinch {dy*220.0} else {dy}
+    if now-m.last_event>480000000 || delta*m.scroll<0.0 {m.scroll=0.0}
+    m.last_event=now
+    m.scroll+=delta
+    if m.scroll.abs()<24.0 {return false}
+    m.scroll=0.0
+    m.last_step=now
+    true
+}
+
+priv fn match_scroll(mut a:App,id:u64,dy:f64,pinch:bool) fails {spatial.storage.Invalid} {
+    if !complete(a) || !match_tick(mut a.diagnostics.map,stamp(),dy,pinch) {return}
+    match_action(mut a,Command {op:if dy>0.0 {"match-zoom"} else {"match-back"},id})?
+}

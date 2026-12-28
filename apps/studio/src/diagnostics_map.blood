@@ -1,0 +1,299 @@
+namespace studio
+
+priv fn match_label(m:MatchMetric) -> str {
+    match m { .Shared=>"Shared points", .Verified=>"Verified matches", .Candidates=>"Candidates" }
+}
+
+// Keep hit testing independent of walk length and leave only one zone in
+// the window loop, even when the visible grid contains thousands of cells.
+priv fn match_hit(z:Area,x:f64,y:f64) -> Area {
+    let b=z.rect
+    if z.id==0 || z.id>112 || !inside(b,x,y) {return Area {op:"",rect:b}}
+    let side=z.id.to_f64()
+    let col=std.num.min(z.id-1,((x-b.x)*side/b.w).to_u64())
+    let row=std.num.min(z.id-1,((y-b.y)*side/b.h).to_u64())
+    Area {rect:b,op:"match-cell",id:row*z.id+col}
+}
+
+priv fn match_color(value:Option<u64>,peak:u64) -> u32 {
+    let .Some(n)=value else {return 0xff4b4a50u32}
+    if n==0 {return 0xff3a2228u32}
+    let tones=[0xff612935u32,0xff932d40u32,0xffcc3550u32,0xfffa6276u32,0xffffd0d6u32]
+    let t=4.0*n.to_f64()/std.num.max(1u64,peak).to_f64()
+    let i=std.num.min(3u64,t.to_u64())
+    let f=t-i.to_f64()
+    let color=0xff000000u32
+    for shift in [0u32,8u32,16u32] {
+        let low=((tones[i]>>shift)&255).to_f64()
+        let high=((tones[i+1]>>shift)&255).to_f64()
+        color|=((1.0-f)*low+f*high).round().to_u32()<<shift
+    }
+    color
+}
+
+// A block shows its strongest pair, preserving distant links in sparse
+// areas. Raster pixels are RGBA bytes, unlike the ARGB drawing colors.
+priv fn match_pixels(m:MatchMap,pairs:[Pair]) -> Vec<u32> {
+    let pixels=Vec.with_capacity<u32>(m.cells.len())
+    for c in m.cells {
+        let argb=if c.best is .Some(k) {match_color(pair_score(pairs[k],m.metric),m.peak)} else {0xff1d1d20u32}
+        pixels.push((argb&0xff00ff00)|((argb>>16)&255)|((argb&255)<<16))
+    }
+    move pixels
+}
+
+priv fn match_pts(frame:spatial.session.Frame) -> Option<f64> {
+    if frame.clocks.is_empty() {return .None}
+    let t=frame.clocks[0]
+    let .Some(pts)=t.pts else {return .None}
+    if t.den==0 || t.num==0 {return .None}
+    .Some(pts.to_f64()*t.num.to_f64()/t.den.to_f64())
+}
+
+priv fn match_time(a:App,id:u64,precise:bool=true) -> str {
+    let frames=a.session.frames
+    if id>=frames.len() {return "—"}
+    let fallback="#${id+1}"
+    let .Some(base)=match_pts(frames[0]) else {return move fallback}
+    let .Some(time)=match_pts(frames[id]) else {return move fallback}
+    if time<base || time-base>359999.0 {return move fallback}
+    let ticks=((time-base)*100.0).round().to_u64()
+    let sec=ticks/100
+    let minutes=if sec<600 {"0${sec/60}"} else {"${sec/60}"}
+    let seconds=if sec%60<10 {"0${sec%60}"} else {"${sec%60}"}
+    if !precise {return "$minutes:$seconds"}
+    let part=if ticks%100<10 {"0${ticks%100}"} else {"${ticks%100}"}
+    "$minutes:$seconds.$part"
+}
+
+priv fn match_axes(a:App,r:MatchRange,plot:Box,labels:f64,cursor:Option<u64>) needs {Desktop} {
+    let steps=std.num.max(1u64,std.num.min(r.span-1,std.num.min(6u64,(plot.w/73.0).to_u64())))
+    let frames=r.span<=112
+    for k in 0..=steps {
+        let f=k.to_f64()/steps.to_f64()
+        let i=(f*(r.span-1).to_f64()).round().to_u64()
+        let fraction=(i.to_f64()+0.5)/r.span.to_f64()
+        let x=plot.x+fraction*plot.w
+        let y=plot.y+fraction*plot.h
+        let col=if frames {"#${r.col+i+1}"} else {match_time(a,r.col+i,false)}
+        let row=if frames {"#${r.row+i+1}"} else {match_time(a,r.row+i,false)}
+        let inset=std.num.min(plot.w/2.0,col.len().to_f64()*3.6)
+        label(col,clamp(x,plot.x+inset,plot.x+plot.w-inset)-30.0,plot.y+plot.h+15.0,60.0,10.5,DIM,36)
+        if cursor is .Some(id) {
+            let center=plot.y+((id/bins(r.span)).to_f64()+0.5)*plot.h/bins(r.span).to_f64()
+            if (center-y).abs()<21.0 {continue}
+        }
+        label(row,plot.x-labels,clamp(y,plot.y+6.0,plot.y+plot.h-6.0),labels-9.0,10.5,DIM,40)
+    }
+}
+
+priv fn match_border(x:f64,y:f64,w:f64,h:f64,c:u32) needs {Desktop} {
+    rect(x,y,w,1.5,c); rect(x,y+h-1.5,w,1.5,c)
+    rect(x,y,1.5,h,c); rect(x+w-1.5,y,1.5,h,c)
+}
+
+priv fn match_cursor(a:App,r:MatchRange,id:u64,plot:Box,hover:bool,labels:f64) needs {Desktop} {
+    let m=a.diagnostics.map
+    let side=bins(r.span)
+    let step=plot.w/side.to_f64()
+    let x=plot.x+((id%side).to_f64()+0.5)*step
+    let y=plot.y+((id/side).to_f64()+0.5)*step
+    let which=if hover {m.cells[id].best} else {m.pair}
+    let (row,col)=if which is .Some(index) {
+        let p=a.stats.pairs[index]
+        if match_slot(r,p.b,p.a)==.Some(id) {(p.b,p.a)} else {(p.a,p.b)}
+    } else {match_point(r,id)}
+    let span=std.num.max(12.0,step)
+    let color=if which.is_some() {INK} else {DIM}
+    for i in 0..(plot.w/6.0).to_u64() {
+        let offset=6.0*i.to_f64()
+        if plot.x+offset+2.0<x-span/2.0 {rect(plot.x+offset,y,2.0,1.0,0x91ffffffu32)}
+        if plot.y+offset+2.0<y-span/2.0 {rect(x,plot.y+offset,1.0,2.0,0x91ffffffu32)}
+    }
+    let cx=clamp(x-span/2.0,plot.x,plot.x+plot.w-span)
+    let cy=clamp(y-span/2.0,plot.y,plot.y+plot.h-span)
+    match_border(cx-1.0,cy-1.0,span+2.0,span+2.0,BASE)
+    match_border(cx,cy,span,span,color)
+    let label_x=clamp(x-labels/2.0,plot.x,plot.x+plot.w-labels)
+    let label_y=clamp(y-9.0,plot.y,plot.y+plot.h-18.0)
+    rect(label_x,plot.y-23.0,labels,18.0,color,4.0)
+    label("#${col+1}",label_x,plot.y-14.0,labels,10.5,BASE,38)
+    rect(plot.x-labels-3.0,label_y,labels,18.0,color,4.0)
+    label("#${row+1}",plot.x-labels-3.0,label_y+9.0,labels,10.5,BASE,38)
+}
+
+priv fn match_selected_slot(m:MatchMap,pairs:[Pair],r:MatchRange) -> Option<u64> {
+    let .Some(i)=m.pair else {return .None}
+    let p=pairs[i]
+    let first=match_slot(r,p.a,p.b)
+    let second=match_slot(r,p.b,p.a)
+    if first.is_some() && (m.row_first || second.is_none()) {first} else {second}
+}
+
+priv fn draw_match_map(a:App,mut u:UI,b:Box) needs {Desktop} {
+    let m=a.diagnostics.map
+    if b.w<140.0 || b.h<140.0 {return}
+    if m.cells.is_empty() || !complete(a) {
+        let note=if !complete(a) {"Loading matches…"} else {"No frame comparisons saved"}
+        label(note,b.x,b.y+b.h/2.0,b.w,14.0,DIM,5)
+        return
+    }
+    let r=m.ranges[m.ranges.len()-1]
+    let labels=if r.row+r.span>=100000 || r.col+r.span>=100000 {64.0} else {48.0}
+    let size=(b.w-labels-18.0).min(b.h-82.0).floor()
+    let plot=box((b.x+(b.w-size+labels)/2.0).floor(),(b.y+(b.h-size-26.0)/2.0).floor(),size,size)
+    let side=bins(r.span)
+    Desktop.raster(m.pixels,side.to_u32(),side.to_u32(),plot.x,plot.y,size,size)
+    zone(mut u,plot,"match-grid",side)
+    let hovered=match_hit(Area {rect:plot,op:"match-grid",id:side},u.mx,u.my)
+    let hover=hovered.op=="match-cell"
+    let selected=match_selected_slot(m,a.stats.pairs,r)
+    let cursor=if hover {Option<u64>.Some(hovered.id)} else {selected}
+    match_axes(a,r,plot,labels,cursor)
+    let pitch=size/side.to_f64()
+    if pitch>=11.0 {
+        for i in 1..side {
+            let offset=i.to_f64()*pitch
+            rect(plot.x+offset-0.5,plot.y,1.0,size,0x70101011u32)
+            rect(plot.x,plot.y+offset-0.5,size,1.0,0x70101011u32)
+        }
+    }
+    if pitch>=39.0 {
+        for i in 0..m.cells.len() {
+            let .Some(j)=m.cells[i].best else {continue}
+            let .Some(n)=pair_score(a.stats.pairs[j],m.metric) else {continue}
+            let value=number(n)
+            if value.len().to_f64()*7.0+4.0>pitch {continue}
+            let x=plot.x+(i%side).to_f64()*pitch
+            let y=plot.y+((i/side).to_f64()+0.5)*pitch
+            let dark=n.to_f64()>m.peak.to_f64()*0.65
+            label(value,x,y,pitch,11.0,if dark {BASE} else {INK},6)
+        }
+    }
+    if hover && selected is .Some(id) && id!=hovered.id {
+        let x=plot.x+((id%side).to_f64()+0.5)*pitch
+        let y=plot.y+((id/side).to_f64()+0.5)*pitch
+        let mark=std.num.max(8.0,pitch)
+        match_border(x-mark/2.0,y-mark/2.0,mark,mark,GOLD)
+    }
+    if cursor is .Some(id) {match_cursor(a,r,id,plot,hover,labels)}
+    match_legend(a,mut u,b,plot.y+size+39.0,hovered,selected)
+}
+
+priv fn match_legend(a:App,mut u:UI,b:Box,y:f64,hover:Area,selected:Option<u64>) needs {Desktop} {
+    let m=a.diagnostics.map
+    let r=m.ranges[m.ranges.len()-1]
+    let controls=if m.ranges.len()>1 {98.0} else {32.0}
+    let x=b.x+9.0
+    let w=b.w-18.0-controls
+    if hover.op=="match-cell" {
+        let c=m.cells[hover.id]
+        let text=if c.best is .Some(i) {
+            let amount=if pair_score(a.stats.pairs[i],m.metric) is .Some(k) {number(k)} else {"—"}
+            let suffix=if c.count>1 && w>260.0 {"   ·   Best of ${number(c.count)} pairs"} else {""}
+            "${match_label(m.metric)}   $amount$suffix"
+        } else {"No saved comparison"}
+        label(text,x,y,w,12.0,INK,1)
+    } else {
+        let name=match_label(m.metric)
+        if w>=239.0 {label(name,x,y,108.0,12.0,DIM)}
+        let left=if w>=239.0 {x+110.0} else {x}
+        label("0",left,y,12.0,10.5,DIM,32)
+        let gap=if w>=150.0 {11.0} else {6.0}
+        for i in 0..=5u64 {
+            rect(left+13.0+i.to_f64()*gap,y-4.0,gap,8.0,match_color(.Some(i),5))
+        }
+        let right=left+19.0+6.0*gap
+        label(number(m.peak),right,y,std.num.max(0.0,x+w-right),10.5,DIM,32)
+        if w>=398.0 {
+            let detail=if r.span>112 {"Best pair in each block"} else {"One pair per cell"}
+            label(detail,x+246.0,y,w-248.0,11.5,DIM)
+        }
+    }
+    let right=b.x+b.w-7.0
+    if m.ranges.len()>1 {
+        button(mut u,box(right-101.0,y-12.0,36.0,24.0),"All","match-reset")
+        tool(mut u,box(right-60.0,y-12.0,26.0,24.0),"minus","match-back")
+    }
+    if r.span>8 {
+        let id=selected ?? (bins(r.span)/2*(bins(r.span)+1))
+        let plus=box(right-28.0,y-12.0,26.0,24.0)
+        if inside(plus,u.mx,u.my) {rect(plus.x,plus.y,plus.w,plus.h,BORDER,5.0)}
+        icon("plus",plus.x+13.0,y,16.0,INK)
+        zone(mut u,plus,"match-zoom",id)
+    }
+}
+
+priv fn weak_links(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
+    let y=start
+    let r=a.scene[0]
+    heading("Least overlap",y,w)
+    label("Check here if the path bends or breaks.",22.0,y+31.0,w-44.0,12.0,DIM)
+    y+=60.0
+    let peak=1u64
+    for n in r.crossing3 {peak=std.num.max(peak,n)}
+    for k in lowest(r.crossing3,a.settings.overlap) {
+        let b=box(16.0,y-15.0,w-32.0,30.0)
+        if inside(b,u.mx,u.my) || a.cut==k {rect(b.x,b.y,b.w,b.h,RAISED,5.0)}
+        label(match_time(a,k),22.0,y,68.0,12.0,INK,33)
+        rect(94.0,y-2.0,w-222.0,4.0,BORDER,2.0)
+        let count=r.crossing3[k]
+        rect(94.0,y-2.0,(w-222.0)*count.to_f64()/peak.to_f64(),4.0,GOLD,2.0)
+        label(number(count),w-123.0,y,77.0,12.0,DIM,40)
+        icon("chevron.right",w-28.0,y,12.0,DIM)
+        zone(mut u,b,"cut",k)
+        y+=35.0
+    }
+    y
+}
+
+priv fn match_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
+    let m=a.diagnostics.map
+    let s=a.stats
+    let total=a.scene[0].total
+    let y=start-5.0
+    label("${number(s.registered)} of ${number(a.session.frames.len())} placed",22.0,y,w-44.0,17.0,INK,2)
+    y+=28.0
+    if m.cells.is_empty() {return wrapped("This result has no saved frame comparisons.",y,w,DIM)}
+    label("${number(s.pairs.len())} frame pairs",22.0,y,w-44.0,12.0,DIM)
+    y+=21.0
+    let dx=(w-44.0)/3.0
+    button(mut u,box(22.0,y,dx-4.0,27.0),"Shared","match-by","shared",m.metric==.Shared)
+    button(mut u,box(22.0+dx,y,dx-4.0,27.0),"Verified","match-by","verified",m.metric==.Verified)
+    button(mut u,box(22.0+dx*2.0,y,dx,27.0),"Candidates","match-by","candidates",m.metric==.Candidates)
+    y+=39.0
+    if m.revisits>0 {
+        button(mut u,box(22.0,y,w-44.0,28.0),"Return visits only  ·  ${number(m.revisits)}","match-by","returns",m.returns)
+        y+=42.0
+    }
+    let about=match m.metric {
+        .Shared=>"Both axes follow the walk. Brighter cells mean more shared 3D points.",
+        .Verified=>"Brighter cells mean more matches that passed geometry checks. Gray means no count was saved.",
+        .Candidates=>"Brighter cells mean more possible matches before geometry checks.",
+    }
+    y=wrapped(about,y,w,DIM)
+    y+=22.0
+    if m.pair is .Some(i) {
+        let p=s.pairs[i]
+        heading("Frames ${number(p.a+1)} and ${number(p.b+1)}",y,w)
+        metric("Shared points",number(p.shared_tracks),y+37.0,w)
+        metric("Verified matches",if p.verified_inliers is .Some(k) {number(k)} else {"Unreported"},y+64.0,w)
+        metric("Candidates",number(p.candidates),y+91.0,w)
+        y+=140.0
+    } else {y=wrapped("Choose a colored cell to compare two photos.",y,w,DIM)+23.0}
+    y=weak_links(a,mut u,w,y)
+    if s.median_deg is .Some(value) {
+        metric("Typical error","${dec(value,3)}°",y+10.0,w)
+        y=wrapped("Half of the observed points are closer than this to their predicted position.",y+36.0,w,DIM)
+    }
+    if s.p95_deg is .Some(value) {metric("95% within","${dec(value,3)}°",y+2.0,w);y+=28.0}
+    if total>0 {metric("Points in 3+ photos","${dec(s.tracks3.to_f64()*100.0/total.to_f64(),1)}%",y+2.0,w);y+=28.0}
+    y+=8.0
+    if !busy(a) && in_versioned(a.session) && a.session.solution.is_some() {
+        let continuing=fit_action(a.checkpoint)!="train"
+        let title=if !continuing {"Train splats…"} else if a.checkpoint.completed<a.checkpoint.horizon {"Resume training…"} else {"Refine splats…"}
+        button(mut u,box(22.0,y,w-44.0,32.0),title,"settings",if continuing {"resume"} else {"train"})
+        y+=40.0
+    }
+    y+15.0
+}

@@ -1,0 +1,139 @@
+namespace bsfm
+
+test "live RGB starts immediately, never gets eight exposures behind and has bounded scratch" {
+    for n in 1..=TEMPORAL_BATCH {
+        let slots = color_slots(n)
+        assert slots.len() <= 52 && slots[0] == 0 && slots[slots.len()-1] == n-1
+        for i in 0..std.num.min(n,LIVE_WINDOW) { assert slots[i] == i }
+        for j in 1..slots.len() { assert slots[j] > slots[j-1] && slots[j]-slots[j-1] <= 8 }
+    }
+    assert color_bytes(TEMPORAL_BATCH) == 52*2*192*192*3
+}
+
+test "only a live gray decode adds private RGB outputs and the source remains file only" {
+    provide { std.sys.MemFs } {
+        let ids = walk_slots(0,16,1)
+        let rec = spatial.storage.Recording { source:"fixture",count:16,streams:[
+            spatial.x5.Stream { index:0,width:768,height:384,num:1,den:30,ticks:[i.to_i64() for i in ids] }
+        ] }
+        let opts = X5Options { source:"/clips/movie.insv",size:1024 }
+        std.sys.Fs.create_dir("/batch")?
+        for sampled in [false,true] {
+            let cmd = x5_decode_grid(opts,rec,"-/filter_complex",ids,"/batch",false,false,PREVIEW_SIDE,false,[],sampled)?
+            let graph = std.sys.Fs.read_text("/batch/graph")?
+            let inputs = 0u64
+            let restrictions = 0u64
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-protocol_whitelist" { restrictions += 1; assert cmd.args[i+1] == "file" }
+                if cmd.args[i] == "-i" { inputs += 1; assert restrictions == 1 && cmd.args[i+1] == opts.source }
+            }
+            assert inputs == 1 && restrictions == 1
+            assert cmd.args.contains("0.gray") && cmd.args.contains("1.gray")
+            assert cmd.args.contains("0.color") == sampled && cmd.args.contains("1.color.txt") == sampled
+            assert graph.contains("scale=192:192:flags=bilinear,format=rgb24") == sampled
+            assert graph.contains("scale=384:384:flags=bilinear,format=gray")
+        }
+    }
+}
+
+test "a color pair uses both original timestamps and the matching gray exposure even when tracking is newer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let ids = walk_slots(2,8,1)
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("rgb"),count:8,streams:[
+            spatial.x5.Stream { index:0,width:768,height:384,num:1,den:30,ticks:[i.to_i64() for i in 0..8u64] }
+        ] }
+        let stride = COLOR_SIDE*COLOR_SIDE*3
+        let gray = PREVIEW_SIDE*PREVIEW_SIDE
+        let prefix = "1 2 1/30\n2 3 1/30\n3 4 1/30\n4 5 1/30\n"
+        std.sys.Fs.create_dir("/batch")?
+        for lens in 0..2u64 {
+            let color = Vec.filled(4*stride,0u8)
+            color[3*stride+lens] = 243
+            std.sys.Fs.write_atomic("/batch/$lens.color",color)?
+            let mono = Vec.filled(5*gray,0u8)
+            mono[3*gray] = 240
+            std.sys.Fs.write_atomic("/batch/$lens.gray",mono)?
+            std.sys.write_text("/batch/$lens.txt","${prefix}5 6 1/30\n")?
+            std.sys.write_text("/batch/$lens.color.txt",prefix)?
+        }
+        let .Some(pair) = preview_color(rec,"/batch",ids,true,4,0) else { assert false; return }
+        assert pair.frame == 5 && pair.rgb[0][0] == 243 && pair.rgb[1][1] == 243 && pair.gray[1][0] == 240
+        let plan = Selection { source:rec.source.clone(),binary_sha256:spatial.storage.digest("binary"),
+            calibration_sha256:spatial.storage.digest("rig"),views:[Preview { frame:i } for i in 2..7u64] }
+        std.sys.write_text("/source","movie")?
+        let out = TrackingPreview { path:"/preview.json",total:5,source:"/source",original:.Some(std.sys.Fs.stat("/source")?) }
+        publish_color(mut out,plan,new_preview(0),rec,"/batch",ids,true,4,[],[])
+        let report = spatial.inspection.walk_preview(std.sys.Fs.read_text(out.path)?)?
+        assert report.sample == .Some(5) && report.frames[4].frame == 6
+        assert report.gray[1][0] == 60 && report.rgb[1][1] == 243
+        // A complete color log is not enough if another lens, the clock
+        // origin, a PTS, a complete line, or one frame of bytes is missing.
+        assert preview_color(rec,"/batch",ids,false,4,0).is_none()
+        for bad in [prefix.replace("4 5 ","4 6 "),prefix.replace("1/30","1/29"),
+                    "0 2 1/30\n1 3 1/30\n2 4 1/30\n3 5 1/30\n",prefix[..prefix.len()-1].clone()] {
+            std.sys.write_text("/batch/1.color.txt",bad)?
+            assert preview_color(rec,"/batch",ids,true,4,0).is_none()
+        }
+        std.sys.write_text("/batch/1.color.txt",prefix)?
+        std.sys.Fs.write_atomic("/batch/1.color",Vec.filled(4*stride-1,0u8))?
+        assert preview_color(rec,"/batch",ids,true,4,0).is_none()
+        std.sys.Fs.rename("/batch/1.color","/outside")?
+        std.sys.Fs.symlink("/batch/0.color","/batch/1.color")?
+        assert preview_color(rec,"/batch",ids,true,4,0).is_none()
+        out.published = 0
+        publish_color(mut out,plan,new_preview(0),rec,"/batch",ids,true,4,[],[])
+        let missing = spatial.inspection.walk_preview(std.sys.Fs.read_text(out.path)?)?
+        assert missing.sample.is_none() && missing.frames.len() == 5 && missing.rgb.is_empty()
+    }
+}
+
+test "an encoder can exit zero on a refused output and still need a gray retry" {
+    provide { std.sys.MemFs } {
+        let size = PREVIEW_SIDE*PREVIEW_SIDE
+        std.sys.Fs.create_dir("/batch")?
+        std.sys.Fs.write_atomic("/batch/0.gray",Vec.filled(size,0u8))?
+        assert !color_decode_complete("/batch",1,.Code(0))
+        std.sys.Fs.write_atomic("/batch/1.gray",Vec.filled(size-1,0u8))?
+        assert !color_decode_complete("/batch",1,.Code(0))
+        std.sys.Fs.write_atomic("/batch/1.gray",Vec.filled(size,0u8))?
+        assert color_decode_complete("/batch",1,.Code(0))
+        assert !color_decode_complete("/batch",1,.Code(1))
+    }
+}
+
+test "a verified grayscale retry advances both lenses without an optional color stream" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let ids = [0u64,1]
+        let rec = spatial.storage.Recording { source:spatial.storage.digest("movie"),count:2,streams:[
+            spatial.x5.Stream { index:0,width:768,height:384,num:1,den:30,ticks:[0,1] }
+        ] }
+        let plan = Selection { source:rec.source.clone(),binary_sha256:spatial.storage.digest("binary"),
+            calibration_sha256:spatial.storage.digest("rig"),views:[Preview { frame:i } for i in ids] }
+        std.sys.write_text("/source","recording")?
+        let out = TrackingPreview { path:"/preview.json",total:2,source:"/source",original:.Some(std.sys.Fs.stat("/source")?) }
+        let size = PREVIEW_SIDE*PREVIEW_SIDE
+        let a = Vec.filled(size,41u8)
+        let b = Vec.filled(size,97u8)
+        publish_color(mut out,plan,new_preview(0),rec,"/retry",ids,false,1,a,b,0,false)
+        assert !std.sys.Fs.exists(out.path)?
+        publish_color(mut out,plan,new_preview(0),rec,"/retry",ids,false,1,a,b)
+        let report = spatial.inspection.walk_preview(std.sys.Fs.read_text(out.path)?)?
+        assert report.sample == .Some(1) && report.gray.len() == 2 && report.rgb.is_empty()
+        assert report.gray[0][0] == 41 && report.gray[1][0] == 97
+        out.published = 0
+        publish_color(mut out,plan,new_preview(0),rec,"/retry",ids,false,0,a,b)
+        let mismatch = spatial.inspection.walk_preview(std.sys.Fs.read_text(out.path)?)?
+        assert mismatch.sample.is_none() && mismatch.gray.is_empty()
+    }
+}
+
+test "full-size RGB uses the requested frame, original channel order and pixel centers" {
+    provide { std.sys.MemFs } {
+        let pixels: Vec<u8> = [0,0,0,0,0,0,0,0,0,0,0,0,255,0,0,0,255,0,0,0,255,1,2,3]
+        std.sys.Fs.write_atomic("/lens.rgb",pixels)?
+        let .Some(pair) = color_pixels("/lens.rgb",1,2,2,3) else { assert false; return }
+        assert pair.len() == 192*192*3 && pair[0] == 255 && pair[3*96+1] == 255
+        assert pair[3*192*96+2] == 255 && pair[pair.len()-1] == 3
+        assert color_pixels("/lens.rgb",2,2,2,3).is_none()
+    }
+}

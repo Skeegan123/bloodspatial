@@ -1,11 +1,24 @@
 namespace studio
 
 priv struct Follow {
+    next:Destination=Destination {}
+    name:str="New walk", movie:Movie=Movie {}, log:Vec<str>=[], log_top:u64=0, output:bool=false
+    reviewing:Option<u64>=.None, show_points:bool=true, show_grid:bool=true, show_cameras:bool=true
+    auto_mask:bool=true, fixed:bool=false, other:Photos=Photos {}, total:u64=0, generation:u64=1
+    timer:StageTimer=StageTimer {}, track:Box=Box{x:0.0,y:0.0,w:0.0,h:0.0}
+    solving:Vec<spatial.inspection.SolvingPreview>=[], solved_stamp:Option<std.sys.Stat>=.None
+    solve_orbit:Option<spatial.viewport.Orbit>=.None, auto_solve:bool=true, movement:u64=0
+    last_solve:u64=0, section_seen:u64=0, masks_done:u64=0, fitted:u64=0
+    prep_stamp:Option<std.sys.Stat>=.None, multiple_maps:bool=false
+    latest_photo:Option<u64>=.None, decoded:u64=0, decoding:bool=false
     // Only the in-app recorder owns a process. A --follow-walk observer cannot stop it.
-    owned:bool = false, checking:bool = false, confirm_stop:bool = false, last_read:u64 = 0
+    owned:bool = false, checking:bool = false, confirm_stop:bool = false, last_read:u64 = 0, changed:bool=false
     screen:Screen, orbit:spatial.viewport.Orbit, dirty:bool = true, framed:bool = true
     raster:spatial.viewport.Raster
     plan:Vec<spatial.inspection.WalkPreview> = [], files:WalkStamp = WalkStamp {}
+    pair:LensPair = LensPair {}, past:Vec<LensPair> = [], path_dirty:bool = true
+    counter:spatial.session.Counter = spatial.session.Counter {name:"",done:0,total:0}
+    section:str = "", started:u64 = 0, seconds:u64 = 0
     breaks:Vec<bool> = []
     cameras:Vec<spatial.inspection.Camera> = [], origin:Option<u64> = .None
     live:bool = true, selected:u64 = 0, lens:u64 = 0
@@ -14,19 +27,65 @@ priv struct Follow {
     poses:u64 = 0, keys:u64 = 0, picks:u64 = 0, home:bool = false
 }
 
+// Keep only recent paired samples in memory. The current sample is
+// independent of the inspected pose when the latter has no image.
+priv fn walk_sample(w:Follow) -> view LensPair {
+    if !w.plan.is_empty() {
+        let frame=w.plan[0].frames[w.selected].frame
+        for pair in w.past {if pair.frame==frame {return pair}}
+    }
+    w.pair
+}
+
+priv fn forget_samples(mut w:Follow) {
+    w.pair=LensPair {}
+    w.past.clear()
+}
+
+// A replacement recording or different executable invalidates every
+// derived image and pose together. In particular a pinned review must
+// never keep an old original or a partially published model on screen.
+priv fn clear_walk_snapshot(mut w:Follow) {
+    forget_samples(mut w)
+    clear_lens(mut w)
+    w.plan.clear()
+    w.solving.clear()
+    w.solved_stamp=.None;w.prep_stamp=.None;w.latest_photo=.None
+    w.masks_done=0;w.decoded=0;w.decoding=false
+    w.origin=.None
+    w.solve_orbit=.None
+    w.cameras.clear()
+    w.breaks.clear()
+    w.selected=0
+    w.poses=0;w.picks=0;w.keys=0
+    w.media=false
+    w.reviewing=.None
+    w.screen.wide=false
+    w.path_dirty=true
+}
+
+priv fn retire_walk(mut w:Follow) {
+    clear_walk_snapshot(mut w)
+    w.movie=Movie {}
+    w.total=0
+    w.changed=true
+    w.stage="Walk changed · reopen to follow"
+}
+
 priv fn follow_home(mut w:Follow) {
     w.orbit=spatial.viewport.frame([],w.cameras,.None,true)
     if w.home {w.orbit=spatial.viewport.top(w.orbit,[],w.cameras)}
+    w.path_dirty=true
     w.framed=true
     w.dirty=true
 }
 
 priv fn clear_lens(mut w:Follow) {
     w.picture=Photos {}
+    w.other=Photos {}
     w.lens_note=""
     w.pw=0
     w.ph=0
-    w.screen.wide=false
     w.dirty=true
 }
 
@@ -35,7 +94,7 @@ priv fn follow_select(mut w:Follow,row:u64,refresh:bool=false) {
     let id=std.num.min(row,plan.frames.len()-1)
     if !refresh && id==w.selected {return}
     let origin=plan.frames[id].submap
-    if origin.is_none() {
+    if origin.is_none() && !w.fixed {
         // An unlocalized exposure has no center. Leave it off the path,
         // showing the last occupied submap or the next available one.
         let i=id
@@ -58,7 +117,10 @@ priv fn follow_select(mut w:Follow,row:u64,refresh:bool=false) {
         }
     }
     w.selected=id
-    if reset || (refresh && w.framed) {follow_home(mut w)}
+    if reset {follow_home(mut w)}
+    else if refresh && w.framed {w.orbit=spatial.viewport.follow_path(w.orbit,w.cameras,w.screen.view.w,w.screen.view.h)}
+    w.path_dirty=true
+    w.last_read=0
     clear_lens(mut w)
 }
 
@@ -75,20 +137,39 @@ priv fn walk_slot(frames:[spatial.inspection.WalkFrame],source:u64) -> u64 {
 }
 
 priv fn apply_walk(mut w:Follow,move u:WalkUpdate) {
+    if w.changed {return}
     if u.frame is .Some(id) {
         if u.files==w.files && !w.plan.is_empty() && w.plan[0].frames[w.selected].frame==id && u.lens==w.lens {
+            w.other=move u.other
             w.picture=move u.photo
             w.pw=u.width
             w.ph=u.height
             w.lens_note=u.message.clone()
+            if w.pw>0 {
+                let total=if w.movie.info.is_empty() {w.total} else {w.movie.info[0].count}
+                if w.lens==0 {cache_tile(mut w.movie.thumbs,total,id,w.pw,w.picture.pixels,w.other.pixels)}
+                else {cache_tile(mut w.movie.thumbs,total,id,w.pw,w.other.pixels,w.picture.pixels)}
+            }
             w.dirty=true
         }
         return
     }
+    w.generation+=1
+    w.masks_done=0;w.prep_stamp=.None;w.decoded=0;w.decoding=false;w.latest_photo=.None
     w.files=u.files.clone()
     w.media=false
     w.dirty=true
     if u.plan.is_empty() {
+        if u.pair.side>0 && (!w.plan.is_empty() || (!w.movie.info.is_empty() &&
+           (w.movie.info[0].source!=u.pair.source || w.movie.info[0].count<u.pair.total))) {
+            retire_walk(mut w)
+            return
+        }
+        clear_walk_snapshot(mut w)
+        if u.pair.total>0 {w.total=u.pair.total}
+        cache_walk_tile(mut w.movie,u.pair,w.total)
+        w.past.clear()
+        w.pair=move u.pair
         clear_lens(mut w)
         w.stage=u.message.clone()
         return
@@ -96,49 +177,97 @@ priv fn apply_walk(mut w:Follow,move u:WalkUpdate) {
     let p=u.plan[0]
     let chosen=0u64
     let first=w.plan.is_empty()
+    if p.fixed!=w.fixed && (w.owned || !first) {retire_walk(mut w);return}
+    w.fixed=p.fixed
+    if !w.owned && u.people is .Some(enabled) {w.auto_mask=enabled}
+    if (!w.movie.info.is_empty() && (w.movie.info[0].source!=p.source ||
+        p.frames[p.frames.len()-1].frame>=w.movie.info[0].count)) || (w.pair.side>0 && (p.source!=w.pair.source || p.binary_sha256!=w.pair.binary ||
+                         p.calibration_sha256!=w.pair.calibration)) {
+        retire_walk(mut w)
+        return
+    }
     if !first {
         let old=w.plan[0]
         if p.source!=old.source || p.binary_sha256!=old.binary_sha256 ||
            p.calibration_sha256!=old.calibration_sha256 || (old.status!="tracking" && p.status=="tracking") {
-            w.stage="Walk changed · reopen to follow"
-            clear_lens(mut w)
+            retire_walk(mut w)
             return
         }
         chosen=walk_slot(p.frames,old.frames[w.selected].frame)
     }
+    if p.total>0 {w.total=p.total}
+    else if w.total==0 {w.total=p.frames[p.frames.len()-1].frame+1}
+    w.solving.clear()
+    w.solved_stamp=.None
+    w.last_solve=0
     if p.status=="tracking" && w.live {
         chosen=p.frames.len()-1
+    } else if !first && w.live && !p.selected.is_empty() && u.media && !p.frames[chosen].selected {
+        // The final tracked exposure is often outside the extraction grid.
+        chosen=walk_slot(p.frames,p.selected[p.selected.len()-1])
     } else if first && !p.selected.is_empty() {
         chosen=walk_slot(p.frames,p.selected[0])
         for i in 0..p.frames.len() {
             if p.frames[i].selected && p.cameras[i].registered {chosen=i;break}
         }
     }
+    if u.media || p.status=="rejected" || p.status=="retry" || p.attempts>1 ||
+       u.stage.starts_with("Waiting") || u.stage.contains("rejected") {
+        forget_samples(mut w)
+    } else if u.pair.side>0 {
+        cache_walk_tile(mut w.movie,u.pair,p.total)
+        if w.pair.side>0 && w.pair.frame<u.pair.frame {
+            if w.past.len()>=23 {let _=w.past.try_remove(0)}
+            w.past.push(std.mem.replace(mut w.pair,move u.pair))
+        } else {
+            if w.pair.side>0 && w.pair.frame>u.pair.frame {w.past.clear()}
+            w.pair=move u.pair
+        }
+    }
+    w.multiple_maps=false
+    let first_map:Option<u64>=.None
     w.poses=0
     w.keys=0
     for i in 0..p.frames.len() {
         if p.frames[i].key {w.keys+=1}
-        if p.cameras[i].registered {w.poses+=1}
+        if p.cameras[i].registered {
+            w.poses+=1
+            if first_map.is_none() {first_map=p.frames[i].submap}
+            if p.frames[i].submap!=first_map {w.multiple_maps=true}
+        }
     }
     w.picks=p.selected.len()
     // Only check_capture can confirm the revision of our own solve.
     w.stage=if w.owned && p.status=="accepted" {"Finalizing"} else {u.stage.clone()}
     w.media=u.media
+    // Stabilization can change the camera coordinate system without changing
+    // the submap ID. Only draw points published alongside these poses.
     w.plan=move u.plan
     follow_select(mut w,chosen,true)
 }
 
 priv fn walk_request(w:Follow,files:WalkStamp) -> Option<WalkRequest> {
+    if w.changed {return .None}
     if files!=w.files {
-        if files.selection.is_some() || files.progress.is_some() || files.report.is_some() {
+        if files!=(WalkStamp {}) {
             return .Some(WalkRequest {files:files.clone()})
         }
         return .None
     }
-    if !w.media || w.plan.is_empty() || w.pw!=0 || !w.lens_note.is_empty() {return .None}
+    if !w.media || w.plan.is_empty() || w.pw!=0 || !w.lens_note.is_empty() || w.reviewing==.Some(0) {return .None}
     let p=w.plan[0]
     let frame=p.frames[w.selected]
     if !frame.selected {return .None}
-    .Some(WalkRequest {files:files.clone(),frame:.Some(frame.frame),lens:w.lens,
-        ids:p.selected.clone(),lenses:frame.lenses.clone(),source:p.source.clone(),binary:p.binary_sha256.clone()})
+    let clocks_sha256=""
+    let lenses=if w.fixed && w.movie.info.is_empty() {
+        if w.owned || !spatial.storage.valid_key(p.clocks_sha256) {return .None}
+        clocks_sha256=p.clocks_sha256.clone()
+        []
+    } else if w.fixed {
+        if w.movie.info[0].source!=p.source {return .None}
+        let .Ok(rows)=try spatial.storage.exposure_rows(w.movie.info[0],[frame.frame]) else {return .None}
+        rows[0].clone()
+    } else {frame.lenses.clone()}
+    .Some(WalkRequest {files:files.clone(),frame:.Some(frame.frame),lens:w.lens,clocks_sha256:move clocks_sha256,
+        ids:p.selected.clone(),lenses:move lenses,source:p.source.clone(),binary:p.binary_sha256.clone()})
 }

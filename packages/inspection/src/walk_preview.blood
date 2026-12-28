@@ -13,7 +13,17 @@ pub struct WalkFrame {
 /// maps world to rig (R X + t), with center -Rᵀt in that submap's own units.
 /// Only registered cameras in the same submap share a coordinate system.
 pub struct WalkPreview {
+    pub fixed: bool = false
+    pub clocks_sha256: str = ""
     pub frames: Vec<WalkFrame>, pub cameras: Vec<Camera>, pub selected: Vec<u64>
+    /// Whole-clip counts are independent of the rolling path window.
+    pub processed: u64 = 0, pub total: u64 = 0, pub posed: u64 = 0
+    /// Number of compact rows before the recent detailed frames.
+    pub history: u64 = 0, pub history_stride: u64 = 1
+    /// Provisional XYZ belongs only to this map. Its units match camera centers.
+    pub points: Vec<Point> = [], pub point_origin: Option<u64> = .None
+    /// Optional 192 px pair from the latest sampled exposure, in RGB24 when available.
+    pub sample: Option<u64> = .None, pub gray: Vec<Vec<u8>> = [], pub rgb: Vec<Vec<u8>> = []
     pub attempts: u64 = 0, pub last_frames: Vec<u64> = [], pub outcome: str = ""
     pub calibration_sha256: str, pub binary_sha256: str
     /// The recording's insv/v1 fingerprint.
@@ -108,6 +118,8 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
     let preview = WalkPreview { frames:[],cameras:[],selected:[],calibration_sha256:"",
                                 binary_sha256:"",source:"",tracking:"" }
     let initial = Vec.new<u64>()
+    let trail = Vec.new<u8>()
+    let landmarks = Vec.new<u8>()
     let seen = Set.new<str>()
     let p = std.json.Pull.new(data)
     p.enter_object()?
@@ -121,6 +133,28 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
         else if name == "calibration_sha256" { preview.calibration_sha256 = walk_label(mut p)? }
         else if name == "tracking" { preview.tracking = walk_label(mut p)? }
         else if name == "status" { preview.status = walk_label(mut p)? }
+        else if name == "processed" { preview.processed = p.read_u64()? }
+        else if name == "total" { preview.total = p.read_u64()? }
+        else if name == "posed" { preview.posed = p.read_u64()? }
+        else if name == "trail_v1" { trail = trail_data(p.read_raw()?,TRAIL_BYTES,TRAIL_ROWS)? }
+        else if name == "trail_stride" { preview.history_stride = p.read_u64()? }
+        else if name == "landmarks_v1" { landmarks = trail_data(p.read_raw()?,12,TRAIL_POINTS)? }
+        else if name == "point_origin" { preview.point_origin = .Some(p.read_u64()?) }
+        else if name == "sample" { preview.sample = .Some(p.read_u64()?) }
+        else if name == "gray" || name == "rgb" {
+            let size = if name == "gray" { 192*192u64 } else { 192*192*3u64 }
+            let pair = Vec.new<Vec<u8>>()
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                let raw = p.read_raw()?
+                spatial.storage.require(pair.len() < 2 && raw.len == 2+std.enc.base64_encoded_len(size,.Standard),"Invalid tracking image size")?
+                let pixels = std.enc.base64_decode_vec(std.json.decode_bytes<str>(raw)?,.Standard) ?? []
+                spatial.storage.require(pixels.len() == size,"Invalid tracking image")?
+                pair.push(move pixels)
+            }
+            spatial.storage.require(pair.len() == 2,"Expected a tracking image pair")?
+            if name == "gray" { preview.gray = move pair } else { preview.rgb = move pair }
+        }
         else if name == "views" { walk_views(mut p,mut preview)? }
         else if name == "attempts" { initial = walk_attempts(mut p,mut preview)? }
         else if name == "selected" {
@@ -143,6 +177,24 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
     spatial.storage.require(preview.selected.is_empty() == (preview.status == "tracking"),"Invalid walk selection")?
     spatial.storage.require(spatial.storage.valid_key(preview.source) && spatial.storage.valid_key(preview.binary_sha256) &&
                             spatial.storage.valid_key(preview.calibration_sha256),"Invalid walk identity")?
+    if seen.contains("processed") || seen.contains("total") || seen.contains("posed") {
+        spatial.storage.require(status == "tracking" && preview.processed >= preview.frames.len() &&
+                                preview.processed <= preview.total && preview.total <= 100000000 &&
+                                preview.posed <= preview.processed,"Invalid live tracking counts")?
+    }
+    if seen.contains("sample") || seen.contains("gray") || seen.contains("rgb") {
+        let last = preview.frames[preview.frames.len()-1].frame
+        let id = preview.sample ?? std.u64.MAX
+        // One color sample per eight decoded exposures. Never relabel an
+        // earlier pair with the newer trajectory's display number.
+        let recent = id <= last && last-id <= 7 && preview.rgb.len() == 2 &&
+                     preview.frames.view_of().any({ f => f.frame == id })
+        spatial.storage.require(status == "tracking" && preview.gray.len() == 2 && (id == last || recent),
+                                "Tracking image does not match the current frame")?
+    }
+    spatial.storage.require(seen.contains("trail_stride") == seen.contains("trail_v1") &&
+                            seen.contains("point_origin") == seen.contains("landmarks_v1"),
+                            "Incomplete live tracking geometry")?
     // A single forward scan proves that picks form a strictly ordered subset.
     let k = 0u64
     for row in mut preview.frames {
@@ -152,5 +204,13 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
         } else { row.lenses = [] }
     }
     spatial.storage.require(k == preview.selected.len(),"Unknown or unordered selected walk exposure")?
+    if !trail.is_empty() { prepend_trail(mut preview,trail)? }
+    if !landmarks.is_empty() { read_landmarks(mut preview,landmarks)? }
+    if !trail.is_empty() || !landmarks.is_empty() {
+        let known = 0u64
+        for c in preview.cameras { if c.registered { known += 1 } }
+        spatial.storage.require(known <= preview.posed && preview.posed-known <= preview.processed-preview.cameras.len(),
+                                "Live geometry disagrees with the pose counts")?
+    }
     move preview
 }

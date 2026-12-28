@@ -1,21 +1,36 @@
 namespace studio
 
 priv struct Welcome {
+    badge:Vec<u8>=[]
     screen:Screen, dirty:bool=true, focus:str="", source:str="", folder:str="", root:str=""
-    sample:bool=false, lens_size:u64=1024, message:str="", page:u64=0, pages:u64=0
+    lens_size:u64=1024, message:str="", page:u64=0, pages:u64=0
+    movie:Movie=Movie {}, cards:Vec<ProjectCard>=[], library:str="", offset:u64=0, rows:u64=0
+    rate:u64=0, last_rate:u64=2, mask:bool=std.os.macos(), expanded:bool=false, next:Destination=Destination {}
+    track:Box=Box{x:0.0,y:0.0,w:0.0,h:0.0}
 }
 
-// Suggest a new directory. The child still has to create it exclusively.
-priv fn new_walk_root(folder:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
-    spatial.storage.check_dir(folder)?
-    let i=1u64
-    while i<std.u64.MAX {
-        let leaf=if i<10 {"Walk 00$i"} else if i<100 {"Walk 0$i"} else {"Walk $i"}
-        let path=std.path.join_in(std.path.host_flavor(),folder,leaf)
-        if !std.sys.Fs.exists(path)? {return spatial.storage.absolute(path)?}
-        i+=1
-    }
-    fail spatial.storage.Invalid {message:"No free walk folder found"}
+priv fn show_projects(mut s:Welcome) needs {std.sys.Fs,std.sys.Env,Desktop} {
+    s=Welcome {screen:Screen {w:s.screen.w,h:s.screen.h,ratio:s.screen.ratio}}
+    initial_size(mut s.screen)
+    Desktop.title("")
+    s.library=spatial.session.project_folder(false) ?? ""
+    for project in spatial.session.library_projects(s.library) {s.cards.push(ProjectCard {project:project.clone()})}
+    s.badge=studio_drop()
+}
+
+priv fn load_recording(mut s:Welcome,path:str) needs {std.sys.Fs,std.sys.Env,Desktop}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let movie=movie_info(path)?
+    let file=std.path.file_name(path) ?? ""
+    let stem=if file.len()>5 {file[..file.len()-5].trim()} else {""}
+    let name=if spatial.session.valid_title(stem) {stem.clone()} else {"Walk"}
+    let dir=if s.folder.is_empty() {spatial.session.project_folder(true) ?? ""} else {s.folder.clone()}
+    s.root=if dir.is_empty() {""} else {spatial.session.named_walk(dir,name)?}
+    s.folder=move dir
+    s.source=path.clone()
+    s.movie=move movie
+    s.expanded=false
+    Desktop.title(spatial.session.walk_title(s.root))
 }
 
 priv fn choose_input(purpose:u32) -> Option<str> needs {std.sys.Fs,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
@@ -60,26 +75,56 @@ priv fn check_project(mut w:Follow,check:spatial.session.CaptureCheck) -> spatia
     }
 }
 
-priv fn solve_recording(mut s:Welcome) -> Option<Launch>
+priv fn solve_recording(mut s:Welcome,binary:str) -> Option<Launch>
     needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
     fails {std.sys.IoError,spatial.storage.Invalid} {
     let root=s.root.clone()
-    need(!s.source.is_empty() && !root.is_empty(),"Choose a recording and a destination folder.")?
+    need(!s.source.is_empty() && !root.is_empty(),"Choose a recording and a project name.")?
     let w=Follow {screen:Screen {w:s.screen.w,h:s.screen.h,ratio:s.screen.ratio},owned:true,
         raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
-    let limit:Option<u64> = if s.sample {
-        let rec=spatial.storage.open_recording(s.source)?
-        .Some(std.num.min(600u64,rec.count))
-    } else {.None}
-    let job=spatial.session.begin_capture(s.source,root,"",limit,s.lens_size)?
+    w.name=spatial.session.walk_title(root)
+    w.movie=s.movie.clone()
+    w.total=w.movie.info[0].count
+    w.movie.tab="video"
+    w.movie.playing=false
+    w.movie.frame=0
+    w.auto_mask=s.mask
+    w.fixed=s.rate!=0
+    w.started=stamp()
+    w.stage="Opening recording"
+    follow_draw(mut w)?
+    unchanged_video(s.movie)?
+    let stride=sample_step(s.movie.rate,s.rate)
+    need(w.total>stride,"This recording is too short. Choose more pairs per second or a longer video.")?
+    let job=spatial.session.begin_capture(s.source,root,binary,.None,photo_edge(s),stride,.Some(s.mask),!w.fixed)?
     defer spatial.session.close_capture(move job)
     let result=spatial.session.CaptureResult {ok:false,message:"Walk stopped. Your recording and any saved files are intact."}
+    let preview=Player {child:.None,pixels:std.bytes.Bytes.new()}
+    defer release_movie(move preview)
+    let last_log=0u64
     while !walk_tick(mut w,root,{ => spatial.session.stop_capture(mut job) })? {
+        if w.movie.tab=="sensors" {read_sensors(mut w.movie)}
+        // A pinned source view can decode independently. Never compete
+        // with the job for video decoding while following the tracker.
+        if !w.live && (walk_page(w)!=2 || !w.media) {
+            if service_movie(mut w.movie,mut preview,false) {w.dirty=true}
+        } else if preview.count>0 {stop_movie(mut preview)}
+        if last_log==0 || elapsed(last_log)>=275.0 {
+            last_log=stamp()
+            w.log=spatial.session.capture_log(job)
+            if w.output {w.dirty=true}
+        }
         if spatial.session.poll_capture(mut job) is .Some(check) {
             result=check_project(mut w,check)
             break
         }
+        if spatial.session.take_capture_counter(mut job) is .Some(counter) {
+            follow_counter(mut w,move counter)
+            w.section=spatial.session.capture_section(job)
+            w.dirty=true
+        }
     }
+    s.next=w.next.clone()
     s.screen.w=w.screen.w
     s.screen.h=w.screen.h
     s.screen.ratio=w.screen.ratio
@@ -87,38 +132,72 @@ priv fn solve_recording(mut s:Welcome) -> Option<Launch>
     let project="$root/project"
     let .Some(request)=picked_project(project,project.len())? else {return .None}
     need(!result.record_hash.is_empty(),"Missing saved walk identity")?
+    let saved:Option<()> = try save_walk_log(project,result.record_hash,spatial.session.capture_log(job))
+    if saved.is_none() {s.message="Could not save the walk log."}
     request.project.revision=.Some(result.revision)
     request.project.expected_record=result.record_hash.clone()
     .Some(move request)
 }
 
-priv fn welcome_action(mut s:Welcome,op:str) -> Option<Launch>
+priv fn welcome_action(mut s:Welcome,action:Destination,binary:str) -> Option<Launch>
     needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
     fails {std.sys.IoError,spatial.storage.Invalid} {
     s.message=""
     s.focus=""
     s.page=0
-    if op=="open" {
-        if choose_input(0)? is .Some(path) {return picked_project(path,path.len())?}
-    } else if op=="recording" {
-        if choose_input(1)? is .Some(path) {s.source=move path}
+    let op=action.op
+    if op=="open" || op=="recording" || op=="drop-video" || op=="drop-folder" {
+        let pick:Option<str>=if action.path.is_empty() {choose_input(if op.starts_with("drop-") {3u32} else if op=="open" {0u32} else {1u32})?}
+                 else {.Some(action.path.clone())}
+        if pick is .Some(path) {
+            if op=="open" || op=="drop-folder" {
+                let root=spatial.session.project_in(path)
+                need(!root.is_empty(),"Choose a saved project or a walk containing one.")?
+                return picked_project(root,root.len())?
+            }
+            load_recording(mut s,path)?
+        }
     } else if op=="destination" {
         if choose_input(2)? is .Some(folder) {
-            s.root=new_walk_root(folder)?
+            let name=if s.root.is_empty() {"Walk"} else {spatial.session.walk_title(s.root)}
+            s.root=spatial.session.named_walk(folder,name)?
             s.folder=move folder
+            Desktop.title(spatial.session.walk_title(s.root))
         }
-    } else if op=="back" {
-        s.source=""
-        s.folder=""
-        s.root=""
-        s.sample=false
-        s.lens_size=1024
-    } else if op=="sample" || op=="full" {
-        s.sample=op=="sample"
+    } else if op=="back" || op=="projects" {
+        show_projects(mut s)
+    } else if op.starts_with("recent-") || op.starts_with("title-") {
+        let i=std.num.parse_u64(op[if op.starts_with("title-") {6u64} else {7u64}..]) ?? std.u64.MAX
+        need(i<s.cards.len(),"Refresh the project list.")?
+        let card=s.cards[i].project
+        if op.starts_with("recent-") {return picked_project(card.root,card.root.len())?}
+        if choose_title(card.title)? is .Some(name) {
+            spatial.session.save_title(card,name)?
+            s.cards[i].project.title=move name
+        }
+    } else if op=="rename" && !s.root.is_empty() {
+        if choose_title(spatial.session.walk_title(s.root))? is .Some(name) {
+            s.root=spatial.session.named_walk(s.folder,name)?
+            Desktop.title(spatial.session.walk_title(s.root))
+        }
+    } else if op=="all-projects" {s.offset=0}
+    else if op=="later-projects" && s.offset+s.rows<s.cards.len() {s.offset+=s.rows}
+    else if op=="earlier-projects" {s.offset=s.offset.saturating_sub(s.rows)}
+    else if op=="video" || op=="sensors" || op=="details" {
+        s.movie.tab=op.clone()
+        if op=="sensors" {read_sensors(mut s.movie)}
+    } else if op=="play" {movie_toggle(mut s.movie)}
+    else if op=="paths" {s.expanded=!s.expanded}
+    else if op=="people" {s.mask=!s.mask}
+    else if op=="auto" {s.rate=0}
+    else if op=="fixed" {s.rate=s.last_rate}
+    else if op=="fps1" || op=="fps2" || op=="fps4" {
+        s.rate=match op {"fps1"=>1,"fps2"=>2,_=>4}
+        s.last_rate=s.rate
     } else if op=="standard" || op=="fine" || op=="maximum" {
         s.lens_size=if op=="fine" {1536} else if op=="maximum" {3840} else {1024}
     } else if op=="solve" {
-        return solve_recording(mut s)?
+        return solve_recording(mut s,binary)?
     }
     .None
 }
@@ -130,7 +209,18 @@ priv fn path_turn(mut s:Welcome,next:bool) {
 }
 
 priv fn welcome_key(mut s:Welcome,code:u64,key:u64,mods:u64) -> str {
-    if code==53 {return if s.source.is_empty() {"quit"} else {"back"}}
+    if code==53 {return if s.expanded {"paths"} else if s.source.is_empty() {"quit"} else {"back"}}
+    if mods%8>=2 && key==110 {return "recording"}
+    if mods%8>=2 && key==119 {return "quit"}
+    if !s.source.is_empty() && !s.expanded {
+        if key==32 {return "play"}
+        if (code==123 || code==124) && !s.movie.info.is_empty() {
+            let i=step(s.movie.frame,s.movie.info[0].count,code==124)
+            movie_seek(mut s.movie,i)
+            s.dirty=true
+            return ""
+        }
+    }
     if mods%8>=2 && key==113 {return "quit"}
     if mods%8>=2 && key==111 {return "open"}
     if code>=123 && code<=126 {path_turn(mut s,code==124 || code==125)}
@@ -156,14 +246,32 @@ priv fn welcome_key(mut s:Welcome,code:u64,key:u64,mods:u64) -> str {
 priv fn welcome_event(mut s:Welcome) -> str needs {Desktop} fails {spatial.storage.Invalid} {
     if s.dirty {welcome_draw(mut s)?}
     let data=[0.0f64;12]
-    let k=Desktop.next(mut data,64)
+    let k=Desktop.next(mut data,if s.source.is_empty() {64u32} else if s.movie.playing {4u32} else {16u32})
     if resize_preview(mut s.screen,data) {
         s.dirty=true
-        if k==1 || k==4 {return ""}
+        if resized_input(k)==0 {return ""}
     }
     if k==9 {return "quit"}
+    if k==10 {return file_command(data[7].to_u64())}
     if k==7 {return welcome_key(mut s,data[7].to_u64(),data[8].to_u64(),data[4].to_u64())}
-    if k==5 && data[3]!=0.0 {path_turn(mut s,data[3]<0.0)}
+    if k==5 && data[3]!=0.0 {
+        if s.source.is_empty() && s.rows>0 && s.cards.len()>s.rows {
+            s.offset=step(s.offset,s.cards.len()-s.rows+1,data[3]<0.0)
+            s.dirty=true
+        } else {path_turn(mut s,data[3]<0.0)}
+    }
+    if k==1 {
+        s.screen.drag=""
+        if hit(s.screen,data[0],data[1]).op=="scrub" {s.screen.drag="scrub"}
+    }
+    if (k==1 || k==2 || k==3) && s.screen.drag=="scrub" && !s.movie.info.is_empty() {
+        let t=clamp((data[0]-s.track.x)/s.track.w,0.0,1.0)
+        let frame=(t*(s.movie.info[0].count-1).to_f64()).round().to_u64()
+        movie_seek(mut s.movie,frame)
+        if k==2 {s.screen.drag=""}
+        s.dirty=true
+        return ""
+    }
     if k==4 || k==1 {
         let item=hit(s.screen,data[0],data[1])
         if item.op!=hit(s.screen,s.screen.cursor_x,s.screen.cursor_y).op {s.page=0;s.dirty=true}
@@ -173,21 +281,42 @@ priv fn welcome_event(mut s:Welcome) -> str needs {Desktop} fails {spatial.stora
     ""
 }
 
-priv fn welcome() -> u8
+priv fn welcome(dest:Destination,defaults:Option<Launch>=.None) -> u8
     needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.os.Libc,Desktop}
     fails {spatial.storage.Invalid} {
     let s=Welcome {screen:Screen {w:1280.0,h:800.0}}
+    let binary=if defaults is .Some(first) {first.project.binary.clone()} else {""}
+    show_projects(mut s)
+    s.next=dest.clone()
+    let player=Player {child:.None,pixels:std.bytes.Bytes.new()}
+    defer release_movie(move player)
     while true {
-        let op=welcome_event(mut s)?
+        let item=std.mem.replace(mut s.next,Destination {})
+        if item.op.is_empty() {
+            if s.source.is_empty() && !s.dirty {fill_projects(mut s)}
+            if !s.source.is_empty() && service_movie(mut s.movie,mut player,true) {s.dirty=true}
+            item.op=welcome_event(mut s)?
+        }
+        let op=item.op.clone()
         if op=="quit" {return 0}
         if op.is_empty() {continue}
+        if op=="recording" || op=="open" || op=="solve" || op=="projects" || op=="back" || op.starts_with("drop-") {
+            stop_movie(mut player)
+            s.movie.playing=false
+        }
         s.dirty=true
         let outcome=try {
-            if welcome_action(mut s,op)? is .Some(p) {
+            if welcome_action(mut s,item,binary)? is .Some(p) {
+                if defaults is .Some(previous) {apply_preferences(mut p,previous)}
                 p.w=s.screen.w.to_u64()
                 p.h=s.screen.h.to_u64()
                 Desktop.discard_movement()
-                return launch(p,true)?
+                let next=Destination {}
+                let code=launch(p,true,mut next)?
+                if next.op.is_empty() {return code}
+                show_projects(mut s)
+                s.next=move next
+                continue
             }
             ""
         } catch {
@@ -196,12 +325,9 @@ priv fn welcome() -> u8
             std.json.Bad {..} => "The project could not be read. Choose a solved project folder.",
         }
         if !outcome.is_empty() {s.message=move outcome}
-        if op=="solve" {
-            // Never re-use a stopped or rejected run, even on a retry.
-            s.root=""
-            let next:Option<str> = try new_walk_root(s.folder)
-            if next is .Some(path) {s.root=move path}
-            else {s.message.push(" Choose a new destination.")}
+        if op=="solve" && !s.root.is_empty() {
+            let next:Option<str>=try spatial.session.named_walk(s.folder,spatial.session.walk_title(s.root))
+            s.root=next ?? ""
         }
     }
     0u8

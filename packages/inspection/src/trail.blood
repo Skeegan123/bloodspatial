@@ -1,0 +1,142 @@
+namespace spatial.inspection
+
+// trail_v1 uses one 48-byte, little-endian record per earlier exposure.
+// Five u32 fields (frame, submap, span, flags, inliers) precede the world-to-rig
+// unit quaternion (w,x,y,z) and world camera center, all seven as f32. A row
+// occupies exactly 64 base64 bytes, so new records append without re-encoding.
+pub const TRAIL_ROWS: u64 = 49152
+pub const TRAIL_BYTES: u64 = 48
+pub const TRAIL_POINTS: u64 = 4096
+priv const ABSENT: u32 = 0xffffffff
+
+/// Keep the first source ID and every earlier exposure up to the history bound.
+/// Halving on overflow preserves a subset of the previous samples.
+pub fn trail_stride(count: u64) -> u64 {
+    let step = 1u64
+    while count > 0 && (count-1)/step >= TRAIL_ROWS { step *= 2 }
+    step
+}
+
+priv fn trail_id(v: Option<u64>) -> u32 {
+    if v is .Some(id) { id.to_u32() } else { ABSENT }
+}
+
+/// Append one provisional exposure to an in-memory snapshot. No accepted
+/// solution or stored camera is resampled by this display-only format.
+pub fn append_trail(mut out: std.bytes.Bytes, f: WalkFrame, r: [f64], t: [f64]) fails { spatial.storage.Invalid } {
+    let state: u32 = match f.state {
+        "waiting" => 0, "lost" => 1, "bootstrap" => 2, "tracked" => 3, "recovered" => 4,
+        _ => fail spatial.storage.Invalid { message:"Unknown live tracking state" },
+    }
+    spatial.storage.require(f.frame < 100000000 && f.inliers <= 3200,"Invalid live tracking exposure")?
+    let flags = state | (if f.key { 8u32 } else { 0u32 }) | (if f.mapping { 16u32 } else { 0u32 })
+        | (if f.reliable { 32u32 } else { 0u32 })
+    let values: [f32;7] = [0.0;7]
+    if state < 2 {
+        spatial.storage.require(f.submap.is_none() && f.span.is_none() && !f.reliable && r.is_empty() && t.is_empty(),
+                                "Unexpected pose on an unlocalized exposure")?
+    } else {
+        spatial.storage.require(f.submap.is_some() && f.span.is_some() &&
+                                (f.submap ?? 0) <= (f.span ?? 0) && (f.span ?? 0) <= f.frame,"Invalid live tracking span")?
+        let pose = spatial.storage.archive_pose(r,t)?
+        let (w,v) = spatial.geometry.rotation_quaternion(pose.r)
+        let c = pose.center()
+        values = [w.to_f32(),v.x.to_f32(),v.y.to_f32(),v.z.to_f32(),c.x.to_f32(),c.y.to_f32(),c.z.to_f32()]
+        for x in values { spatial.storage.require(x.is_finite(),"Nonfinite live tracking pose")? }
+    }
+    out.push_u32_le(f.frame.to_u32())
+    out.push_u32_le(trail_id(f.submap))
+    out.push_u32_le(trail_id(f.span))
+    out.push_u32_le(flags)
+    out.push_u32_le(f.inliers.to_u32())
+    for x in values { out.push_u32_le(x.to_bits()) }
+}
+
+priv fn trail_number(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes,at)).to_f64()
+}
+
+priv fn trail_vector(bytes: [u8], at: u64) -> spatial.geometry.V3 {
+    spatial.geometry.v(trail_number(bytes,at),trail_number(bytes,at+4),trail_number(bytes,at+8))
+}
+
+priv fn trail_row(row: [u8], mut preview: WalkPreview) fails { spatial.storage.Invalid } {
+    let frame = std.bytes.load_u32_le(row,0).to_u64()
+    let origin = std.bytes.load_u32_le(row,4)
+    let span = std.bytes.load_u32_le(row,8)
+    let flags = std.bytes.load_u32_le(row,12)
+    let inliers = std.bytes.load_u32_le(row,16).to_u64()
+    let n = preview.frames.len()
+    spatial.storage.require(frame < 100000000 && (n == 0 || frame > preview.frames[n-1].frame) &&
+                            flags < 64 && inliers <= 3200,"Invalid live history row")?
+    let state = match flags & 7 {
+        0 => "waiting", 1 => "lost", 2 => "bootstrap", 3 => "tracked", 4 => "recovered",
+        _ => fail spatial.storage.Invalid { message:"Unknown live history state" },
+    }
+    let f = WalkFrame { frame, submap:.None, key:(flags & 8) != 0, mapping:(flags & 16) != 0,
+                        reliable:(flags & 32) != 0, inliers, state:move state, decision:"", selected:false }
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(0.0,0.0,0.0) }
+    if (flags & 7) < 2 {
+        spatial.storage.require(origin == ABSENT && span == ABSENT && !f.reliable,"Invalid unlocalized history row")?
+        for byte in row[20..] { spatial.storage.require(byte == 0,"Unexpected history pose")? }
+    } else {
+        spatial.storage.require(origin <= span && span.to_u64() <= frame,"Invalid live history span")?
+        f.submap = .Some(origin.to_u64())
+        f.span = .Some(span.to_u64())
+        let w = trail_number(row,20)
+        let v = trail_vector(row,24)
+        let center = trail_vector(row,36)
+        let norm = w*w+v.dot(v)
+        spatial.storage.require(center.finite() && (norm-1.0).abs() < 1e-6,"Invalid live history pose")?
+        let skew = spatial.geometry.skew(v)
+        let r = spatial.geometry.identity().add(skew.scale(2.0*w/norm)).add(skew.mul(skew).scale(2.0/norm))
+        pose = spatial.geometry.Pose { r, t:r.apply(center).scale(-1.0) }
+    }
+    preview.cameras.push(Camera { pose, registered:f.submap.is_some() })
+    preview.frames.push(move f)
+}
+
+// Parse canonical, unescaped base64 straight from the pull cursor. Bound the
+// encoded length before allocating and validate the complete record count.
+priv fn trail_data(raw: [u8], size: u64, limit: u64) -> Vec<u8> fails { spatial.storage.Invalid } {
+    spatial.storage.require(raw.len > 2 && raw.len <= 2+std.enc.base64_encoded_len(limit*size,.Standard) &&
+                            raw[0] == 34 && raw[raw.len-1] == 34,"Invalid tracking payload length")?
+    let data = std.enc.base64_decode_vec(raw[1..raw.len-1],.Standard) ?? []
+    spatial.storage.require(!data.is_empty() && data.len()%size == 0 && data.len() <= limit*size &&
+                            std.enc.base64_encoded_len(data.len(),.Standard) == raw.len-2,
+                            "Malformed tracking payload")?
+    move data
+}
+
+priv fn prepend_trail(mut preview: WalkPreview, data: [u8]) fails { spatial.storage.Invalid } {
+    let n = data.len/TRAIL_BYTES
+    let recent = preview.frames.len()
+    spatial.storage.require(preview.status == "tracking" && preview.processed > recent &&
+                            n+recent <= WALK_PREVIEW_ROWS,"Invalid live history counts")?
+    let prefix = preview.processed-recent
+    let step = trail_stride(prefix)
+    spatial.storage.require(preview.history_stride == step && n == (prefix-1)/step+1,"Invalid live history stride")?
+    let frames = std.mem.replace(mut preview.frames,Vec.with_capacity<WalkFrame>(n+recent))
+    let cameras = std.mem.replace(mut preview.cameras,Vec.with_capacity<Camera>(n+recent))
+    for i in 0..n { trail_row(data[i*TRAIL_BYTES..(i+1)*TRAIL_BYTES],mut preview)? }
+    spatial.storage.require(preview.frames[n-1].frame < frames[0].frame,"Overlapping live history")?
+    preview.history = n
+    preview.frames.append_move(move frames)
+    preview.cameras.append_move(move cameras)
+}
+
+priv fn read_landmarks(mut preview: WalkPreview, data: [u8]) fails { spatial.storage.Invalid } {
+    let last = preview.frames[preview.frames.len()-1]
+    spatial.storage.require(preview.status == "tracking" && preview.point_origin.is_some() &&
+                            last.submap == preview.point_origin && preview.posed > 0,
+                            "Live landmarks do not match the current map")?
+    preview.points.reserve(data.len/12)
+    for i in 0..data.len/12 {
+        let p = trail_vector(data,i*12)
+        spatial.storage.require(p.finite(),"Nonfinite live landmark")?
+        // A mapped landmark has an independent second observation. No
+        // solution track IDs, colors or quality metrics exist at this stage.
+        preview.points.push(Point { x:p.x.to_f32(), y:p.y.to_f32(), z:p.z.to_f32(), rgba:0xfff5d8bf,
+                                    count:2, first:0, last:0, strict:false, rms:0.0 })
+    }
+}

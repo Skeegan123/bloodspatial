@@ -20,6 +20,11 @@ pub struct RigSolution {
     priv anchor: u64 = 0, second: u64 = 0
 }
 
+/// Index of the gauge-fixed camera, present only on a registered component.
+pub fn RigSolution.preview_anchor(model: RigSolution) -> Option<u64> {
+    if model.anchor < model.frames.len() && model.frames[model.anchor].registered { .Some(model.anchor) } else { .None }
+}
+
 /// World to rig poses, one per input frame. The first registered camera
 /// fixes the world gauge. Bearings are unit vectors and threshold is radians.
 pub fn solve_rig(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64) -> RigSolution {
@@ -105,6 +110,16 @@ pub fn map_rig_from_route(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edg
                           priors: [RoutePrior], gyro: [spatial.geometry.M3],
                           mut log: RouteInitialization, observe: RigEvent -> ())
     -> RigSolution needs { std.tasks.Tasks } {
+    map_rig_preview(rays,move edges,threshold,priors,gyro,mut log,observe,skip_preview)
+}
+
+/// Read-only snapshots on the coordinator. The arrays are borrowed only for
+/// the callback. A rejected initialization can be followed by a new anchor.
+pub fn map_rig_preview(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>, threshold: f64,
+                       priors: [RoutePrior], gyro: [spatial.geometry.M3], mut log: RouteInitialization,
+                       observe: RigEvent -> (),
+                       preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
+    -> RigSolution needs { std.tasks.Tasks } {
     log = RouteInitialization {}
     let origin = spatial.geometry.Pose { r: spatial.geometry.identity(), t: spatial.geometry.v(0.0,0.0,0.0) }
     let frames = Vec.filled(rays.len(), Frame { pose: origin, registered: false })
@@ -126,7 +141,8 @@ pub fn map_rig_from_route(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edg
     let keep = consistent_edges(edges, rays.len())
     let groups = rig_groups(rays,edges,keep)
     if !priors.is_empty() {
-        if route_map(rays,groups,edges,keep,threshold,priors,gyro,mut log,observe) is .Some(model) {
+        if route_map(rays,groups,edges,keep,threshold,priors,gyro,mut log,observe,preview) is .Some(model) {
+            preview(.Mapped { anchor:model.anchor },model.frames,model.tracks,[])
             return move model
         }
     }
@@ -154,7 +170,7 @@ pub fn map_rig_from_route(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edg
         if strongest == edges.len() { break }
         let seed = edges[strongest]
         let trial = Vec.filled(rays.len(),Frame { pose:origin, registered:false })
-        grow_rig(mut trial,rays,groups,edges,keep,seed,threshold,observe)
+        grow_rig(mut trial,rays,groups,edges,keep,seed,threshold,observe,preview)
         let count: u64 = 0
         for i in 0..trial.len() {
             if trial[i].registered {
@@ -174,26 +190,29 @@ pub fn map_rig_from_route(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edg
     if placed > 0 {
         tracks = collect_tracks(groups,rays,frames,threshold)
         groups.clear()
-        refine_rig(mut frames,rays,mut tracks,anchor,second,threshold,1e-6,observe)
+        refine_rig(mut frames,rays,mut tracks,anchor,second,threshold,1e-6,observe,preview)
+        preview(.Mapped { anchor },frames,tracks,[])
     }
     RigSolution { frames: move frames, tracks: move tracks, anchor, second }
 }
 
 priv fn grow_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
                  groups: [Vec<spatial.vision.Link>], edges: [Edge], keep: [bool],
-                 seed: Edge, threshold: f64, observe: RigEvent -> ()) needs { std.tasks.Tasks } {
+                 seed: Edge, threshold: f64, observe: RigEvent -> (),
+                 preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ()) needs { std.tasks.Tasks } {
     let anchor = seed.a
     let second = seed.b
     observe(RigEvent.Seed { a:anchor, b:second, links:seed.links.len(), parallax:seed.parallax })
     frames[anchor].registered = true
     frames[second] = Frame { pose:seed.pose, registered:true }
-    complete_rig(mut frames,rays,groups,edges,keep,anchor,second,threshold,false,observe)
+    complete_rig(mut frames,rays,groups,edges,keep,anchor,second,threshold,false,observe,preview)
 }
 
 priv fn complete_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
                      groups: [Vec<spatial.vision.Link>], edges: [Edge], keep: [bool],
                      anchor: u64, second: u64, threshold: f64, batch: bool,
-                     observe: RigEvent -> ()) needs { std.tasks.Tasks } {
+                     observe: RigEvent -> (),
+                     preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ()) needs { std.tasks.Tasks } {
     let frontier = frontier_index(groups,frames.len())
     let cache: Vec<Option<spatial.geometry.V3>> = []
     for _ in groups { cache.push(.None) }
@@ -207,6 +226,7 @@ priv fn complete_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
     // several rounds. Keep their tie buffers only until placement.
     let candidates: Vec<Vec<RigTie>> = []
     for _ in frames { candidates.push([]) }
+    let selected = second
     while placed < rays.len() {
         let n = placed
         observe(RigEvent.Registered { count:n, total:rays.len() })
@@ -214,15 +234,17 @@ priv fn complete_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
         // next part of a long sequence. Only registered views contribute.
         if !batch && rays.len() > 64 && (n == 10 || (n >= 48 && (n-48)%64 == 0 && rays.len()-n >= 32)) {
             let active = collect_tracks(groups,rays,frames,threshold)
-            refine_rig(mut frames,rays,mut active,anchor,second,threshold,1e-5,observe)
+            refine_rig(mut frames,rays,mut active,anchor,second,threshold,1e-5,observe,preview)
             for i in 0..frontier.active.len() { frontier.dirty[i] = frontier.active[i] }
         }
         let placements = next_rig_frames(frames,groups,rays,edges,keep,threshold,mut frontier,mut cache,mut candidates,batch,observe)
+        preview(.Mapping { anchor,selected },frames,[],cache)
         if placements.is_empty() { break }
         for next in placements {
             observe(RigEvent.Placed { target:next.index, ties:candidates[next.index].len(), support:next.support })
             candidates[next.index] = []
             frames[next.index] = Frame { pose:next.pose,registered:true }
+            selected = next.index
             activate(mut frontier,groups,next.index)
             placed += 1
         }

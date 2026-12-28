@@ -1,0 +1,212 @@
+namespace studio
+
+priv struct WalkTiming {
+    total:f64, tracking:f64, prepare:f64, solves:f64, masks:f64, decoding:f64, waiting:f64
+    attempts:u64, frames:u64, selection:f64, fixed:bool=false
+}
+
+@derive(std.Json,Copy)
+priv struct TimingSolve { solve_s:f64, masking_s:f64=0.0, extraction_s:f64=0.0, insertion_s:f64=0.0 }
+
+@derive(std.Json,Copy)
+priv struct TimingPreparation { masking_s:f64, decode_window_s:f64=0.0 }
+
+@derive(std.Json,Copy)
+priv struct TimingOptions { limit:Option<u64> = .None }
+
+@derive(std.Json)
+priv struct TimingReport {
+    status:str, revision:u64, registered:u64, points:u64
+    slam:bool=false, keyframes:bool=false, binary_sha256:str, source_frames:u64, selected:Vec<u64>
+    interval:Option<spatial.storage.IntervalGrid>=.None, initial:u64=0
+    options:TimingOptions, attempts:Vec<TimingSolve>, preparation:TimingPreparation
+    seconds:f64, selection_s:f64, import_s:f64
+}
+
+@derive(std.Json)
+priv struct TimingRecord { id:u64, binary_sha256:str, capture:str }
+
+@derive(std.Json)
+priv struct TimingRoute { frames:Vec<u64>, status:str }
+
+@derive(std.Json)
+priv struct TimingPrefix {
+    version:u64, status:str, source:str, binary_sha256:str, tracking_s:f64
+    attempts:Vec<TimingRoute>, decoder_wait_s:f64=0.0
+}
+
+// The native report places selected after views. Retain the small selection
+// and solve attempts without scanning the per-exposure pose stream.
+priv fn timing_suffix(data:[u8]) -> Option<u64> {
+    for i in 0..data.len {
+        if data[i]!=']' {continue}
+        let comma=std.json.skip_ws(data,i+1)
+        if comma>=data.len || data[comma]!=',' {continue}
+        let key=std.json.skip_ws(data,comma+1)
+        if key+10<=data.len && data[key..key+10]==b"\"selected\"" {return .Some(i)}
+    }
+    .None
+}
+
+// Tracking overlaps decoding. Read its own timer instead of subtracting or
+// summing worker durations. The frame stream can run to hundreds of MB.
+priv fn timing_prefix(path:str) -> TimingPrefix
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let before=std.sys.Fs.stat_fd(fd)?
+    need(before.kind==.File && before.len>2,"Missing keyframe report")?
+    let header=spatial.session.capture_prefix(fd)?
+    need(header.len()<before.len,"Incomplete keyframe header")?
+    let end=std.bytes.Bytes.new()
+    let limit=std.num.min(before.len-header.len(),8388608u64)
+    let n=std.num.min(65536u64,limit)
+    while n>0 {
+        end.clear()
+        need(std.sys.Fs.read_at(fd,before.len-n,n,mut end)?==n && before==std.sys.Fs.stat_fd(fd)?,
+             "Changed keyframe report")?
+        if timing_suffix(end) is .Some(i) {
+            header.push_bytes(end.view_range(i,n))
+            return std.json.decode_bytes<TimingPrefix>(header)?
+        }
+        if n==limit {break}
+        n=std.num.min(n*2,limit)
+    }
+    fail spatial.storage.Invalid {message:"Incomplete keyframe report"}
+}
+
+priv fn walk_clocks(m:TimingReport,p:TimingPrefix,record:TimingRecord,source:str,count:u64,points:u64)
+    -> WalkTiming fails {spatial.storage.Invalid} {
+    need(m.slam && m.keyframes && m.interval.is_none() && p.version==2 && p.status=="accepted" && p.source==source &&
+         p.binary_sha256==record.binary_sha256 && !m.attempts.is_empty() && p.attempts.len()==m.attempts.len(),
+         "Unrelated walk report")?
+    let accepted=p.attempts[p.attempts.len()-1]
+    need(accepted.status=="accepted" && accepted.frames==m.selected,"Unrelated tracking report")?
+    measured_time(m,record,source,count,points,p.tracking_s,p.decoder_wait_s)?
+}
+
+priv fn measured_time(m:TimingReport,record:TimingRecord,source:str,count:u64,points:u64,tracking:f64,waiting:f64=0.0)
+    -> WalkTiming fails {spatial.storage.Invalid} {
+    let n=m.options.limit ?? m.source_frames
+    need(spatial.storage.valid_key(source) && spatial.storage.valid_key(record.binary_sha256) &&
+         m.status=="accepted" && m.revision==record.id && m.points==points && m.binary_sha256==record.binary_sha256 &&
+         m.selected.len()==count && m.registered==count && n>=count && n<=m.source_frames && !m.attempts.is_empty(),
+         "Unrelated walk report")?
+    if m.interval is .Some(grid) {
+        let ids=spatial.storage.interval_frames(grid,m.initial)?
+        need(!m.slam && !m.keyframes && tracking==0.0 && grid.source==source && grid.length==n &&
+             (m.attempts.len()>1 || ids==m.selected),"Unrelated fixed-interval report")?
+    }
+    let masks=m.preparation.masking_s
+    let decoding=m.preparation.decode_window_s
+    let prepare=m.import_s
+    need(masks>=0.0 && decoding>=0.0 && prepare>=0.0 && waiting>=0.0 && waiting<=m.seconds,
+         "Invalid preparation time")?
+    let solves=0.0
+    for row in m.attempts {
+        need(row.solve_s>=0.0 && row.masking_s>=0.0 && row.extraction_s>=0.0 && row.insertion_s>=0.0,"Invalid solve time")?
+        decoding+=row.extraction_s
+        prepare+=row.insertion_s
+        masks+=row.masking_s
+        solves+=row.solve_s
+    }
+    need(m.seconds>0.0 && m.seconds<1e10 && tracking>=0.0 && tracking<=m.seconds &&
+         m.selection_s>=0.0 && m.selection_s<=m.seconds && prepare<=m.seconds && decoding<=m.seconds &&
+         masks>=0.0 && masks<=m.seconds && solves<=m.seconds,"Invalid walk time")?
+    WalkTiming {total:m.seconds,tracking,prepare,decoding,waiting,selection:m.selection_s,fixed:m.interval.is_some(),
+                solves,masks,attempts:m.attempts.len(),frames:n}
+}
+
+// A detached project may have no adjacent walk folder. Only display sidecar
+// times when the saved solution record, source, solver and frame order agree.
+priv fn walk_times(s:spatial.session.Session,r:spatial.inspection.Reader) -> WalkTiming
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let root=spatial.storage.project_parent(s.root)
+    let data=spatial.storage.read_file("$root/measurements.json",8388608)?
+    let m=std.json.decode_bytes<TimingReport>(data)?
+    need(r.revision==.Some(m.revision) && m.selected.len()==s.frames.len(),"Other solution")?
+    for i in 0..s.frames.len() {
+        let clocks=s.frames[i].clocks
+        need(!clocks.is_empty() && clocks[0].frame==.Some(m.selected[i]),"Changed frame order")?
+    }
+    let records="${s.root}/records"
+    let row=spatial.storage.get_object(records,r.record_hash,".json",spatial.storage.META_LIMIT)?
+    let record=std.json.decode_bytes<TimingRecord>(row)?
+    let capture=spatial.storage.get_object(records,record.capture,".json",spatial.storage.META_LIMIT)?
+    let first=std.json.Cursor.new(capture).field("lenses")?
+    let .Some(frame)=first.next_elem()? else {fail spatial.storage.Invalid {message:"No source frames"}}
+    let .Some(lens)=frame.next_elem()? else {fail spatial.storage.Invalid {message:"No lens clock"}}
+    let source=lens.field("source")?.as_str()?
+    if m.interval.is_some() {return measured_time(m,record,source,s.frames.len(),r.total,0.0)?}
+    walk_clocks(m,timing_prefix("$root/keyframes.json")?,record,source,s.frames.len(),r.total)?
+}
+
+priv fn duration_label(s:f64) -> str {
+    if !s.is_finite() || s<=0.0 || s>1e10 {return "—"}
+    if s<0.001 {return "<1 ms"}
+    if s<1.0 {return "${dec(s*1000.0,0)} ms"}
+    if s<60.0 {return "${dec(s)} s"}
+    let rounded=(s+0.5).to_u64()
+    if rounded<3600 {return "${rounded/60}m ${rounded%60}s"}
+    "${rounded/3600}h ${rounded/60%60}m ${rounded%60}s"
+}
+
+priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
+    let s=a.stats
+    let y=start
+    label("Run time",22.0,y,w-44.0,16.0,INK,2)
+    y+=34.0
+    if a.diagnostics.timing is .Some(t) {
+        metric("Whole walk",duration_label(t.total),y,w)
+        if t.fixed {
+            metric("Frame selection","Fixed interval",y+28.0,w)
+            y=wrapped("SLAM was off. Reconstruction used evenly spaced photo pairs.",y+54.0,w,DIM)
+        } else {
+            metric("SLAM tracking",duration_label(t.tracking),y+28.0,w,GREEN)
+            let detail=if t.waiting>0.0 {"Frame selection includes tracking and ${duration_label(t.waiting)} waiting for video."} else {"Tracking time is included in frame selection."}
+            y=wrapped("${number(t.frames)} frames analyzed. $detail",y+54.0,w,DIM)
+        }
+        y+=4.0
+        metric(if t.fixed {"Sampling"} else {"Frame selection"},duration_label(t.selection),y,w)
+        y+=28.0
+        if t.decoding>0.0 {metric("Decode photos",duration_label(t.decoding),y,w);y+=28.0}
+        if t.masks>0.0 {metric("Masking",duration_label(t.masks),y,w);y+=28.0}
+        metric("Import photos",duration_label(t.prepare),y,w)
+        y+=28.0
+        metric(if t.attempts>1 {"Solve · ${t.attempts} attempts"} else {"Reconstruction"},duration_label(t.solves),y,w)
+        y+=28.0
+    } else {
+        metric("SLAM tracking","Unavailable",y,w)
+        y=wrapped("No matching SLAM timing was saved with this result.",y+26.0,w,DIM)
+    }
+    if s.walk is .Some(walk) && walk.fusion_seconds>0.0 {
+        metric("Merge sections",duration_label(walk.fusion_seconds),y,w)
+        y+=28.0
+    }
+    if a.diagnostics.timing.is_some() {y=wrapped("Stages overlap. Use Whole walk for total time, including retries.",y,w,DIM)}
+    y+=24.0
+    heading(if s.walk.is_some() {"All sections combined"} else {"Reconstruction stages"},y,w)
+    y+=38.0
+    let keys=["Read images","Find features","Match frames","Verify geometry","Place cameras","Refine points"]
+    let times=[s.decode_ms,s.features_ms,s.match_ms,s.verify_ms,s.map_ms,s.refine_ms]
+    let peak=0.0
+    for ms in times {peak=std.num.max(peak,ms)}
+    if peak>0.0 {
+        for i in 0..keys.len() {
+            metric(keys[i],duration_label(times[i]/1000.0),y,w)
+            rect(22.0,y+14.0,w-44.0,3.0,BORDER,1.5)
+            if times[i]>0.0 {rect(22.0,y+14.0,(w-44.0)*times[i]/peak,3.0,0xff62bfa4u32,1.5)}
+            y+=38.0
+        }
+        if s.walk.is_some() {y=wrapped("Worker times summed across sections may include reused work.",y,w,DIM)}
+    } else {y=wrapped("No stage times recorded.",y,w,DIM)}
+    y+=25.0
+    heading("Compute",y,w)
+    metric("Matcher",if s.backend.is_empty() {"—"} else {s.backend.clone()},y+35.0,w)
+    metric("CPU threads",if s.threads==0 {"—"} else {"${s.threads}"},y+63.0,w)
+    metric("GPU pairs",number(s.gpu_pairs),y+91.0,w)
+    metric("Peak memory",if s.peak_bytes>0 {"${dec(s.peak_bytes.to_f64()/1048576.0,1)} MiB"} else {"—"},y+119.0,w)
+    metric("Features reused",number(s.features_reused),y+147.0,w)
+    metric("Pairs reused",number(s.pairs_reused),y+175.0,w)
+    y+208.0
+}

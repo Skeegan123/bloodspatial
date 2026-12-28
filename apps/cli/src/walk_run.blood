@@ -17,6 +17,7 @@ priv fn walk_unchanged(run: WalkRun) needs { std.sys.Fs } fails { std.sys.IoErro
 priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
     needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, NativeMatcher, BackendSetup, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    if run.live { std.sys.Stdio.eprintln("Progress recording 0/1") }
     let rec = spatial.storage.open_recording(run.source)?
     let o = run.report.options
     let begin = run.start_source
@@ -27,6 +28,7 @@ priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
     let grid = walk_slots(begin,stop,o.step)
     run.report.source_frames = rec.count
     run.report.grid = grid.len()
+    if run.live { std.sys.Stdio.eprintln("Progress clocks 0/$length") }
     let preview_motion: Option<spatial.adjust.Motion> = .None
     if o.imu != "off" {
         let raw: Option<spatial.x5.Motion> = try { .Some(spatial.x5.read_motion(run.source,rec.count)?) } catch {
@@ -80,6 +82,15 @@ priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
     }
     let count = run.report.selected.len()
     x5_require(count >= 2,"Use a smaller step to select at least two exposures")?
+    // Share the same mask and mapping previews with Studio when the user
+    // skips tracking. These identities never enter the selection algorithm.
+    if run.live && !run.report.slam {
+        let calibration=spatial.storage.digest(spatial.x5.calibration(run.source,run.opts.size)?)
+        run.selection.source=rec.source.clone()
+        run.selection.calibration_sha256=calibration.clone()
+        run.report.interval=.Some(spatial.storage.IntervalGrid {
+            source:rec.source.clone(),calibration_sha256:move calibration,length,step:o.step})
+    }
     run.report.initial = count
     run.report.measured = if run.report.preview_only { 0 } else { count }
     run.report.selection_s = seconds(run.report.start)
@@ -126,8 +137,14 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
         std.sys.Fs.remove_tree(early)?
         std.sys.Fs.create_dir_mode(early,0o700)?
     }
+    if run.live { std.sys.Stdio.eprintln("Progress images 0/${run.report.initial}") }
     let opts = run.opts.clone()
     opts.expected_indices = run.report.selected.clone()
+    if run.live && (opts.mode=="x5" || !run.report.slam) && opts.reuse.is_empty() {
+        opts.pair_stream=.Some(PreparationStream {folder:run.dest.clone(),recording:run.source.clone(),
+            original:run.original,source:run.selection.source.clone(),binary:run.report.binary_sha256.clone(),fixed:!run.report.slam,
+            calibration:run.selection.calibration_sha256.clone(),total:opts.expected_indices.len()})
+    }
     std.sys.Fs.create_dir_mode(opts.output,0o700)?
     std.sys.Fs.create_dir_mode(run.history.folder,0o700)?
     if opts.reuse.is_empty() && run.report.initial > 256 && opts.decoder == "videotoolbox" && opts.mode == "x5" {
@@ -137,7 +154,7 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
             // candidate images. Retries use the unchanged run.opts.
             let dir = if route.is_empty() { early.clone() } else { spatial.storage.scratch_dir(early)? }
             opts.early = .Some(EarlyJob { dir:move dir,options:std.json.encode(run.report.options),
-                                          threads:run.report.options.threads,route:move route })
+                                          threads:run.report.options.threads,route:move route,preview:walk_solving(run,0) })
         }
     }
     let staged = if run.selection.single_decode {
@@ -208,8 +225,12 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
         run.report.preparation = prepare_staged(opts,opts.output,run.original,staged,mut proof)?
         walk_unchanged(run)?
     }
+    if run.report.interval is .Some(grid) {
+        run.report.interval=.Some(spatial.storage.IntervalGrid {clocks_sha256:proof.clocks_sha256.clone(),..grid.clone()})
+    }
     let _ = walk_measurements(run.dest,run.report)?
     let start = std.perf.now_ns()
+    if run.live { std.sys.Stdio.eprintln("Progress import 0/1") }
     let prepared = walk_source(run,move proof)
     let _ = spatial.storage.initialize(run.project,prepared,"",4096)?
     if !staged.receipt.is_empty() && prepared.expected_receipt is .Some(pin) {
@@ -236,6 +257,7 @@ priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { std.
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let o = run.report.options
     let spec = spatial.storage.SolveOptions { binary:run.binary.clone(),threads:o.threads,backend:o.backend.clone() }
+    spec.live_preview = walk_solving(run,i)
     if run.selection.candidates > 64 { spec.detector = "adaptive" }
     let lock = spatial.storage.walk_lock(run.project)?
     defer std.sys.close_quiet(move lock)
@@ -394,6 +416,7 @@ priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, s
 
 priv fn walk_video(mut run: WalkRun) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, PersonVision, NativeMatcher, BackendSetup }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    errdefer { if run.live { clear_solving(run.dest) } }
     defer {
         if !run.history.measurements.is_empty() { let _ = try std.sys.Fs.remove_tree(run.history.measurements) }
     }
@@ -447,6 +470,7 @@ priv fn walk_video(mut run: WalkRun) needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             run.report.status = if run.report.track_only { "tracked" } else { "accepted" }
             return
         }
+        if run.live { clear_solving(run.dest) }
         if run.report.keyframes { route_status(mut run,"retry")? }
         else if run.report.slam {
             slam_rejected(run.dest)?

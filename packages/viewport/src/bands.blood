@@ -1,0 +1,105 @@
+namespace spatial.viewport
+
+// Workers project disjoint point ranges, then rasterize disjoint bands.
+// At most two bands see a dot, including point footprints on a seam.
+const ROWS: u64 = 32
+const BATCH_POINTS: u64 = 1048576
+struct Bins { rows: Vec<Vec<Dot>> = [] }
+
+fn Bins.project(mut bins: Bins, pts: [spatial.inspection.Point], start: u64, end: u64,
+                s: Splat, filter: spatial.inspection.Filter) {
+    let count = (s.height+ROWS-1)/ROWS
+    bins.rows.truncate(std.num.min(count,bins.rows.len()))
+    bins.rows.reserve(count-bins.rows.len())
+    while bins.rows.len() < count { bins.rows.push([]) }
+    let typical = (end-start)/count
+    for row in mut bins.rows {
+        // Avoid retaining a full cloud in every band after repeated pans.
+        if row.cap() > 4*std.num.max(typical,row.len()) { row = [] }
+        else { row.clear() }
+    }
+    for i in start..end {
+        if !spatial.inspection.visible(pts[i],filter) { continue }
+        let .Some(d) = s.project(pts[i],i) else { continue }
+        let y = d.y.to_u64()
+        let first = (std.num.max(y,s.size)-s.size)/ROWS
+        let last = (std.num.min(y,s.height)-1)/ROWS
+        bins.rows[first].push(d)
+        if first != last { bins.rows[last].push(d) }
+    }
+}
+
+fn band(mut cells: [u64], bins: [Bins], index: u64, s: Splat) {
+    let origin = index*ROWS
+    let height = cells.len()/s.width
+    for group in bins {
+        for d in group.rows[index] {
+            let x = d.x.to_u64()
+            let y = d.y.to_u64()-origin
+            let top = std.num.max(y,s.size)-s.size
+            let bottom = std.num.min(y,height)
+            let left = std.num.max(x,s.size)-s.size
+            let right = std.num.min(x,s.width)
+            let inner_left = std.num.max(x+s.trim,s.size)-s.size
+            let inner_right = std.num.min(x-s.trim,s.width)
+            for j in top..bottom {
+                let edge = j+s.size == y || j+1 == y
+                let lo = if edge { inner_left } else { left }
+                let hi = if edge { inner_right } else { right }
+                let offset = j*s.width
+                for k in (offset+lo)..(offset+hi) { cells[k] = std.num.min(d.key,cells[k]) }
+            }
+        }
+    }
+}
+
+fn paint_bands(mut work: [Bins], mut cells: [u64], mut pixels: [u32], pts: [spatial.inspection.Point],
+               s: Splat, filter: spatial.inspection.Filter, batches: u64) needs { std.tasks.Tasks }
+    requires batches > 0 && !work.is_empty() {
+    let count = work.len()
+    // Bound scratch space on very large projects. Keep the same depth buffer
+    // and original point IDs across all batches, then shade each winner once.
+    for batch in 0..batches {
+        let start = batch*pts.len()/batches
+        let n = (batch+1)*pts.len()/batches-start
+        std.tasks.par_for_chunks_mut(mut work,1) { i, mut chunk =>
+            chunk[0].project(pts,start+i*n/count,start+(i+1)*n/count,s,filter)
+        }
+        std.tasks.par_for_chunks_mut(mut cells,ROWS*s.width) { i, mut dst =>
+            if batch == 0 { std.slice.fill(mut dst,EMPTY) }
+            band(mut dst,work,i,s)
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut pixels,ROWS*s.width) { i, mut dst =>
+        let offset = i*ROWS*s.width
+        for j in 0..dst.len() {
+            let key = cells[offset+j]
+            if key != EMPTY { dst[j] = shade(pts[key & 0xffffffff],s.mode,s.pixel_errors) }
+        }
+    }
+}
+
+/// Same pixels and pick IDs as draw_segments. Keep the full point set and
+/// screen resolution on interactive redraws without duplicating the raster.
+pub fn Raster.draw_parallel(mut r: Raster, orbit: Orbit, pts: [spatial.inspection.Point],
+                            cams: [spatial.inspection.Camera], rays: [u64], path: [Option<spatial.geometry.V3>],
+                            o: Options, breaks: [bool]) needs { std.tasks.Tasks }
+    requires (breaks.is_empty() || breaks.len == cams.len) && o.ratio > 0.0 && o.ratio <= 16.0 &&
+             o.width <= 32768 && o.height <= 32768 && pts.len() < 0xffffffff && cams.len() < 0xffffffff {
+    let jobs = std.num.min(std.tasks.Tasks.width()*2,(std.num.min(BATCH_POINTS,pts.len())+32767)/32768)
+    if jobs < 2 || o.limit.is_some() || o.width == 0 || o.height < ROWS {
+        r.bands.clear()
+        r.draw_segments(orbit,pts,cams,rays,path,o,breaks)
+        return
+    }
+    r.reset(o.width,o.height,o.ratio,false)
+    let view = orbit.view(o.view_width(),o.view_height(),o.ratio)
+    if o.grid { r.floor(orbit,view,o.ratio) }
+    let s = Splat.new(view,pts.len(),orbit.zoom,o)
+    r.bands.truncate(std.num.min(jobs,r.bands.len()))
+    r.bands.reserve(jobs-r.bands.len())
+    while r.bands.len() < jobs { r.bands.push(Bins {}) }
+    let batches = (pts.len()+BATCH_POINTS-1)/BATCH_POINTS
+    paint_bands(mut r.bands,mut r.cells,mut r.pixels,pts,s,o.filter,batches)
+    r.overlay(orbit,view,pts,cams,rays,path,o,breaks)
+}

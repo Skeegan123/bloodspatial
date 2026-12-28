@@ -3,7 +3,7 @@ namespace spatial.viewport
 @derive(Copy)
 pub enum Color { Original, Tracks, Error }
 
-/// Suggested point budget while the view is moving.
+/// Optional budget for the single-threaded embedded viewer.
 pub const MOTION_POINTS: u64 = 135000
 
 /// Packed 0xffBBGGRR, or RGBA bytes in little-endian memory.
@@ -22,6 +22,7 @@ pub struct Options {
     pub filter: spatial.inspection.Filter
     pub color: Color = .Original, pub pixel_errors: bool = false
     pub limit: Option<u64> = .None, pub revision: u64 = 0
+    pub compass_bottom: f64 = 48.0
     pub grid: bool = true, pub cameras: bool = true, pub axes: bool = true
     pub selected: Option<u64> = .None, pub picked: Option<u64> = .None
 }
@@ -41,17 +42,17 @@ pub struct Raster {
     // and settles ties, and the winner remains available for picking.
     cells: Vec<u64>
     ink: Ink
-    markers: Vec<u32>
+    bands: Vec<Bins>
     subset: Vec<u32>, key: Option<Subset>
     ratio: f64
 }
 
 pub fn Raster.new() -> Raster {
     Raster { width:0, height:0, pixels:[], cells:[], ink:Ink { width:0, height:0, mask:[], touched:[] },
-             markers:[], subset:[], key:.None, ratio:1.0 }
+             bands:[], subset:[], key:.None, ratio:1.0 }
 }
 
-fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64) {
+fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64, clear_depth: bool = true) {
     r.ratio = ratio
     if r.width != width || r.height != height {
         r.width = width
@@ -62,7 +63,7 @@ fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64) {
         return
     }
     std.buf.fill(mut r.pixels.items,BACKGROUND)
-    std.buf.fill(mut r.cells.items,EMPTY)
+    if clear_depth { std.buf.fill(mut r.cells.items,EMPTY) }
 }
 
 fn same_filter(a: spatial.inspection.Filter, b: spatial.inspection.Filter) -> bool {
@@ -95,6 +96,7 @@ fn Raster.choose(mut r: Raster, pts: [spatial.inspection.Point], limit: u64, o: 
 // Reorder IEEE bits so unsigned comparison agrees with numeric comparison.
 @inline
 fn depth_order(z: f32) -> u32 {
+    if z == 0.0 { return 0x80000000 } // Signed zero is a tie, settled by point ID.
     let bits = z.to_bits()
     if (bits >> 31) == 0 { bits | 0x80000000 } else { bits ^ 0xffffffff }
 }
@@ -116,25 +118,40 @@ fn shade(p: spatial.inspection.Point, mode: Color, pixel_errors: bool) -> u32 {
 struct Splat {
     right: spatial.geometry.V3, down: spatial.geometry.V3, forward: spatial.geometry.V3
     x: f64, y: f64, z: f64, limit_x: f64, limit_y: f64
+    principal: Spot, near_clip: f64
     width: u64, height: u64, size: u64, trim: u64, mode: Color, pixel_errors: bool
 }
 
+@derive(Copy)
+struct Dot { x: u32, y: u32, key: u64 }
+
 @inline
-fn paint(mut pixels: [u32], mut cells: [u64], s: Splat, p: spatial.inspection.Point, i: u64) {
+fn Splat.project(s: Splat, p: spatial.inspection.Point, i: u64) -> Option<Dot> {
     let a = p.x.to_f64()
     let b = p.y.to_f64()
     let c = p.z.to_f64()
     // The corner is offset by `size` so it stays positive. A nonfinite
     // coordinate makes both sums nonfinite and fails these tests.
     let px = s.x+s.right.x*a+s.right.y*b+s.right.z*c
-    if !(px >= 1.0 && px < s.limit_x) { return }
     let py = s.y+s.down.x*a+s.down.y*b+s.down.z*c
-    if !(py >= 1.0 && py < s.limit_y) { return }
     let z = s.z+s.forward.x*a+s.forward.y*b+s.forward.z*c
-    let key = (depth_order(z.to_f32()).to_u64() << 32) | i
+    if s.near_clip > 0.0 {
+        if !(z >= s.near_clip) { return .None }
+        px = s.principal.x+px/z
+        py = s.principal.y+py/z
+    }
+    if !(px >= 1.0 && px < s.limit_x) { return .None }
+    if !(py >= 1.0 && py < s.limit_y) { return .None }
+    .Some(Dot { x:px.to_u32(), y:py.to_u32(), key:(depth_order(z.to_f32()).to_u64() << 32) | i })
+}
+
+@inline
+fn paint(mut pixels: [u32], mut cells: [u64], s: Splat, p: spatial.inspection.Point, i: u64) {
+    let .Some(d) = s.project(p,i) else { return }
+    let key = d.key
     let color = shade(p,s.mode,s.pixel_errors)
-    let x = px.to_u64()
-    let y = py.to_u64()
+    let x = d.x.to_u64()
+    let y = d.y.to_u64()
     if x < s.size || y < s.size || x > s.width || y > s.height {
         paint_edge(mut pixels,mut cells,s,x,y,key,color)
         return
@@ -169,19 +186,26 @@ fn paint_edge(mut pixels: [u32], mut cells: [u64], s: Splat, x: u64, y: u64, key
     }
 }
 
-fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom: f64, o: Options) {
-    let base: f64 = if pts.len() > 40000 { 1.8 } else { 2.35 }
+fn Splat.new(view: View, count: u64, zoom: f64, o: Options) -> Splat {
+    let base: f64 = if count > 40000 { 1.8 } else { 2.35 }
     let size = std.num.clamp((o.ratio*base*zoom.sqrt()).round(),1.0,8.0)
     // A square of `size` pixels is centered on the projection to the nearest pixel.
     let shift = 0.5+size/2.0
-    let s = Splat {
+    let principal = Spot { x:view.x+shift, y:view.y+shift }
+    Splat {
         right:view.right, down:view.down, forward:view.forward
-        x:view.x-view.right.dot(view.pivot)+shift, y:view.y-view.down.dot(view.pivot)+shift
+        x:if view.near_clip > 0.0 { -view.right.dot(view.pivot) } else { view.x-view.right.dot(view.pivot)+shift }
+        y:if view.near_clip > 0.0 { -view.down.dot(view.pivot) } else { view.y-view.down.dot(view.pivot)+shift }
         z:0.0-view.forward.dot(view.pivot)
+        principal, near_clip:view.near_clip
         limit_x:o.width.to_f64()+size, limit_y:o.height.to_f64()+size
         width:o.width, height:o.height, size:size.to_u64(), trim:if size >= 3.0 { 1 } else { 0 }
         mode:o.color, pixel_errors:o.pixel_errors
     }
+}
+
+fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom: f64, o: Options) {
+    let s = Splat.new(view,pts.len(),zoom,o)
     if o.limit is .Some(limit) {
         if pts.len() > limit {
             r.choose(pts,limit,o)
@@ -200,126 +224,116 @@ fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom
 fn Raster.stroke(mut r: Raster, color: u32) { r.ink.flush(mut r.pixels.view_of_mut(),color) }
 
 fn Raster.floor(mut r: Raster, orbit: Orbit, view: View, ratio: f64) {
-    let origin = view.apply(orbit.grid)
     let u = orbit.basis.x.scale(orbit.span/10.0)
     let w = orbit.basis.z.scale(orbit.span/10.0)
-    let ux = view.right.dot(u)
-    let uy = view.down.dot(u)
-    let wx = view.right.dot(w)
-    let wy = view.down.dot(w)
     let reach: f64 = 18.0
     for n in 0..37u64 {
         let i = n.to_f64()-reach
-        r.ink.line(Spot { x:origin.x-reach*ux+i*wx, y:origin.y-reach*uy+i*wy },
-                   Spot { x:origin.x+reach*ux+i*wx, y:origin.y+reach*uy+i*wy },0.85*ratio,false)
-        r.ink.line(Spot { x:origin.x+i*ux-reach*wx, y:origin.y+i*uy-reach*wy },
-                   Spot { x:origin.x+i*ux+reach*wx, y:origin.y+i*uy+reach*wy },0.85*ratio,false)
+        let a = orbit.grid.add(w.scale(i))
+        let b = orbit.grid.add(u.scale(i))
+        r.ink.projected(view,view.local(a.sub(u.scale(reach))),view.local(a.add(u.scale(reach))),0.85*ratio,false)
+        r.ink.projected(view,view.local(b.sub(w.scale(reach))),view.local(b.add(w.scale(reach))),0.85*ratio,false)
     }
     r.stroke(if orbit.grounded { 0x26afa4a4 } else { 0x17afa4a4 })
 }
 
 fn Raster.reference(mut r: Raster, view: View, cams: [spatial.inspection.Camera],
                          path: [Option<spatial.geometry.V3>], o: Options) {
-    let last: Option<Spot> = .None
+    let last: Option<Screen> = .None
     let phase: f64 = 0.0
     for place in path {
         let .Some(p) = place else { last = .None; continue }
-        let at = view.apply(p).spot()
-        if last is .Some(from) { phase = r.ink.dashes(from,at,2.0*o.ratio,5.0*o.ratio,3.0*o.ratio,phase) }
+        let at = view.local(p)
+        if last is .Some(from) {
+            if view.segment(from,at) is .Some(s) {
+                phase = r.ink.dashes(s.a,s.b,2.0*o.ratio,5.0*o.ratio,3.0*o.ratio,phase)
+            }
+        }
         else { phase = 0.0 }
         last = .Some(at)
     }
     if o.selected is .Some(i) {
         if i < path.len() && i < cams.len() && cams[i].registered {
             if path[i] is .Some(p) {
-                let at = view.apply(p).spot()
-                r.ink.ring(at,5.0*o.ratio,2.0*o.ratio)
-                r.ink.line(at,view.apply(cams[i].pose.center()).spot(),2.0*o.ratio,false)
+                let at = view.local(p)
+                r.ink.ring(view.screen(at).spot(),5.0*o.ratio,2.0*o.ratio)
+                r.ink.projected(view,at,view.local(cams[i].pose.center()),2.0*o.ratio,false)
             }
         }
     }
     r.stroke(GRAY)
 }
 
-// The glyph marks the rig's reference direction. A 360 degree camera has no
-// rectangular field of view.
+// The camera center anchors a ring. Project the rig's forward axis with
+// foreshortening so its heading stays continuous when it points at the viewer.
 fn Raster.marker(mut r: Raster, view: View, scale: f64, pose: spatial.geometry.Pose, current: bool, ratio: f64) {
-    let center = pose.center()
-    let radius: f64 = ratio*(if current { 14.0 } else { 7.0 })/scale
-    let world = pose.r.transpose()
-    let p = view.apply(center.add(world.apply(spatial.geometry.v(-1.0,-0.68,0.55)).scale(radius))).spot()
-    let q = view.apply(center.add(world.apply(spatial.geometry.v(1.0,-0.68,0.55)).scale(radius))).spot()
-    let s = view.apply(center.add(world.apply(spatial.geometry.v(0.0,0.92,0.55)).scale(radius))).spot()
-    let tail = view.apply(center.add(world.apply(spatial.geometry.v(0.0,0.0,-1.0)).scale(radius))).spot()
-    r.ink.triangle(p,q,s)
-    r.stroke(if current { 0x994d35ff } else { 0x244d35ff })
-    let thick = ratio*(if current { 2.0 } else { 1.2 })
-    r.ink.line(p,q,thick,true)
-    r.ink.line(q,s,thick,true)
-    r.ink.line(s,p,thick,true)
-    r.ink.line(p,tail,thick,true)
-    r.ink.line(q,tail,thick,true)
-    r.ink.line(s,tail,thick,true)
-    r.stroke(if current { 0xffffffff } else { 0xce4d35ff })
+    let at = view.apply(pose.center()).spot()
+    let radius = ratio*(if current { 8.0 } else { 3.0 })
+    let margin = 2.5*radius+1.0
+    if !(at.x >= -margin && at.x < margin+r.width.to_f64() && at.y >= -margin && at.y < margin+r.height.to_f64()) { return }
+    let x = view.right.dot(pose.r.z)
+    let y = view.down.dot(pose.r.z)
+    if view.near_clip > 0.0 {
+        // Perspective also shifts off-axis headings as their depth changes.
+        let z = view.forward.dot(pose.r.z)
+        x -= (at.x-view.x)*z
+        y -= (at.y-view.y)*z
+    }
+    let length = 1.7*radius/std.num.max(scale,(x*x+y*y).sqrt())
+    let tip = Spot { x:at.x+x*length, y:at.y+y*length }
     if current {
-        r.ink.disc(view.apply(center).spot(),2.8*ratio)
+        r.ink.disc(at,radius+2.25*ratio)
+        r.ink.line(at,tip,5.0*ratio,true)
+        r.stroke(0xd8111010)
+    }
+    let weight = ratio*(if current { 2.0 } else { 1.2 })
+    r.ink.ring(at,radius,weight)
+    r.ink.line(at,tip,weight,true)
+    if current {
+        r.stroke(0xffffffff)
+        r.ink.disc(at,3.5*ratio)
         r.stroke(RED)
     }
 }
 
 fn Raster.path(mut r: Raster, view: View, cams: [spatial.inspection.Camera], o: Options,
-               breaks: [bool]) {
-    let last: Option<Spot> = .None
-    let registered: u64 = 0
+               breaks: [bool], span: f64) {
+    let last: Option<Screen> = .None
     for i in 0..cams.len {
         let c = cams[i]
         if !c.registered { last = .None; continue }
         if !breaks.is_empty() && breaks[i] { last = .None }
-        registered += 1
-        let at = view.apply(c.pose.center()).spot()
-        if last is .Some(from) { r.ink.line(from,at,1.65*o.ratio,true) }
+        let at = view.local(c.pose.center())
+        if last is .Some(from) { r.ink.projected(view,from,at,1.65*o.ratio,true) }
         last = .Some(at)
     }
     r.stroke(0xbc4d35ff)
 
-    // Thin crowded markers on screen. Every center remains selectable, and
-    // zooming in reveals the individual directions.
+    // Space rings in the reconstruction, independent of the current viewport,
+    // selection and zoom. Every pose still contributes to the line and picking.
     let scale = view.right.norm()
-    let spacing: f64 = o.ratio*(if registered > 500 { 46.0 } else { 24.0 })
-    let border = 24.0*o.ratio
-    let width = o.width.to_f64()
-    let height = o.height.to_f64()
-    let cols = ((width+2.0*border)/spacing).to_u64()+3
-    let rows = ((height+2.0*border)/spacing).to_u64()+3
-    if r.markers.len() == cols*rows { std.buf.fill(mut r.markers.items,0) }
-    else { r.markers = Vec.filled(cols*rows,0u32) }
+    let spacing = span/48.0
+    let anchor: Option<spatial.geometry.V3> = .None
     let chosen = o.selected ?? EMPTY
     for i in 0..cams.len() {
-        if !cams[i].registered || i == chosen { continue }
-        let p = view.apply(cams[i].pose.center())
-        if !(p.x >= 0.0-border && p.y >= 0.0-border && p.x <= width+border && p.y <= height+border) { continue }
-        let col = ((p.x+border)/spacing).to_u64()+1
-        let row = ((p.y+border)/spacing).to_u64()+1
-        let crowded = false
-        for y in (row-1)..(row+2) {
-            for x in (col-1)..(col+2) {
-                let id = r.markers[y*cols+x]
-                if id == 0 { continue }
-                let q = view.apply(cams[id.to_u64()-1].pose.center())
-                if (p.x-q.x)*(p.x-q.x)+(p.y-q.y)*(p.y-q.y) < spacing*spacing { crowded = true }
-            }
+        if !cams[i].registered { anchor = .None; continue }
+        if !breaks.is_empty() && breaks[i] { anchor = .None }
+        let center = cams[i].pose.center()
+        if anchor is .Some(p) {
+            let d = center.sub(p)
+            if d.dot(d) < spacing*spacing { continue }
         }
-        if crowded { continue }
-        r.markers[row*cols+col] = i.to_u32()+1
-        r.marker(view,scale,cams[i].pose,false,o.ratio)
+        anchor = .Some(center)
+        if i != chosen { r.marker(view,scale,cams[i].pose,false,o.ratio) }
     }
+    r.stroke(0xe64d35ff)
     if chosen < cams.len() && cams[chosen].registered { r.marker(view,scale,cams[chosen].pose,true,o.ratio) }
 }
 
 // Red is display right, green is forward and blue is up.
 fn Raster.compass(mut r: Raster, orbit: Orbit, o: Options) {
     let axes = orbit.axes()
-    let c = Spot { x:52.0*o.ratio, y:o.height.to_f64()-48.0*o.ratio }
+    let c = Spot { x:52.0*o.ratio, y:o.height.to_f64()-o.compass_bottom*o.ratio }
     let ends: [spatial.geometry.V3;3] = [orbit.basis.x,orbit.basis.z,orbit.basis.y.scale(-1.0)]
     let colors: [u32;3] = [0xff584dff,0xff89bc80,0xffff9f79]
     for k in 0..3u64 {
@@ -334,18 +348,20 @@ fn Raster.compass(mut r: Raster, orbit: Orbit, o: Options) {
 
 fn Raster.landmark(mut r: Raster, view: View, p: spatial.inspection.Point,
                         cams: [spatial.inspection.Camera], rays: [u64], o: Options) {
-    let at = view.apply(position(p)).spot()
+    let local = view.local(position(p))
+    let at = view.screen(local).spot()
+    if !at.x.is_finite() || !at.y.is_finite() { return }
     let chosen = o.selected ?? EMPTY
     let observed = false
     for i in rays {
         if i == chosen { observed = true }
         if i < cams.len() && i != chosen && cams[i].registered {
-            r.ink.line(at,view.apply(cams[i].pose.center()).spot(),o.ratio,false)
+            r.ink.projected(view,local,view.local(cams[i].pose.center()),o.ratio,false)
         }
     }
     r.stroke(0xb0b0d877)
     if chosen < cams.len() && cams[chosen].registered && observed {
-        r.ink.line(at,view.apply(cams[chosen].pose.center()).spot(),2.0*o.ratio,false)
+        r.ink.projected(view,local,view.local(cams[chosen].pose.center()),2.0*o.ratio,false)
         r.stroke(RED)
     }
     r.ink.ring(at,8.0*o.ratio,4.32*o.ratio)
@@ -378,8 +394,14 @@ pub fn Raster.draw_segments(mut r: Raster, orbit: Orbit, pts: [spatial.inspectio
     let view = orbit.view(o.view_width(),o.view_height(),o.ratio)
     if o.grid { r.floor(orbit,view,o.ratio) }
     r.splat(view,pts,orbit.zoom,o)
+    r.overlay(orbit,view,pts,cams,rays,path,o,breaks)
+}
+
+fn Raster.overlay(mut r: Raster, orbit: Orbit, view: View, pts: [spatial.inspection.Point],
+                  cams: [spatial.inspection.Camera], rays: [u64], path: [Option<spatial.geometry.V3>],
+                  o: Options, breaks: [bool]) {
     if !path.is_empty() { r.reference(view,cams,path,o) }
-    if o.cameras { r.path(view,cams,o,breaks) }
+    if o.cameras { r.path(view,cams,o,breaks,orbit.span) }
     if o.axes && o.view_width() > 550.0 { r.compass(orbit,o) }
     if o.picked is .Some(i) {
         if i < pts.len() && spatial.inspection.visible(pts[i],o.filter) { r.landmark(view,pts[i],cams,rays,o) }

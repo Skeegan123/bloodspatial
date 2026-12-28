@@ -6,9 +6,9 @@ test "live tracking coalesces snapshots throughout a long walk and reserves the 
     assert tracking_preview_due(out,TEMPORAL_WINDOW,0,0)
     assert tracking_preview_due(out,3,1,0)
     tracking_published(mut out,3,1,.Scheduled,0)
-    assert !tracking_preview_due(out,4,2,500000000)
-    assert !tracking_preview_due(out,200,198,499999999)
-    assert tracking_preview_due(out,200,198,500000000)
+    assert !tracking_preview_due(out,4,2,125000000)
+    assert !tracking_preview_due(out,200,198,124999999)
+    assert tracking_preview_due(out,200,198,125000000)
     let writes = 0u64
     for n in 4..out.total {
         let now = n*10000000
@@ -17,7 +17,7 @@ test "live tracking coalesces snapshots throughout a long walk and reserves the 
             writes += 1
         }
     }
-    assert writes <= 512 && out.published > 39900
+    assert writes <= 2048 && out.published > 39900
     assert !tracking_preview_due(out,out.total,out.total-2,out.last_ns+1000000000)
 }
 
@@ -28,18 +28,33 @@ test "live tracking preserves absolute frames, missing poses and the independent
             Preview { frame:31,state:"bootstrap",submap:.Some(30),span:.Some(31),key:true,
                       r:rows(spatial.geometry.identity()),t:[-1.0,0.5,0.0],inliers:80 }] }
         let out = TrackingPreview {}
-        update_tracking_preview(mut out,plan)
+        update_tracking_preview(mut out,plan,false,[],[],new_preview(0),[])
         assert std.sys.Fs.list("/")?.is_empty()
         std.sys.write_text("/recording","original")?
         out = TrackingPreview { path:"/tracking-preview.json",total:TRACKING_PREVIEW_ROWS+2,
                                 source:"/recording",original:.Some(std.sys.Fs.stat("/recording")?) }
-        update_tracking_preview(mut out,plan)
+        let left = Vec.filled(384*384,16u8)
+        left[0] = 32
+        let front_rgb = Vec.filled(192*192*3,61u8)
+        let back_rgba = Vec.filled(192*192*4,20u8)
+        back_rgba[1] = 97
+        back_rgba[3] = 255
+        update_tracking_preview(mut out,plan,false,left,Vec.filled(384*384,240u8),new_preview(0),[move front_rgb,move back_rgba])
         let first = std.sys.Fs.read_text(out.path)?
         let header = std.json.Cursor.new(first)
         assert header.field("version")?.as_u64()? == 2 && header.field("status")?.as_str()? == "tracking"
         assert header.field("tracking")?.as_str()? == "Tracking" && header.field("selected")?.decode<Vec<u64>>()?.is_empty()
         assert header.field("source")?.as_str()? == plan.source && header.field("binary_sha256")?.as_str()? == plan.binary_sha256
         assert header.field("calibration_sha256")?.as_str()? == plan.calibration_sha256
+        assert header.field("processed")?.as_u64()? == 2 && header.field("total")?.as_u64()? == out.total
+        assert header.field("sample")?.as_u64()? == 31 && header.field("posed")?.as_u64()? == 1
+        let gray = header.field("gray")?.decode<Vec<str>>()?
+        let front = std.enc.base64_decode_vec(gray[0],.Standard)?
+        let back = std.enc.base64_decode_vec(gray[1],.Standard)?
+        assert front.len() == 192*192 && front[0] == 20 && front[1] == 16 && back[0] == 240
+        let sample = spatial.inspection.walk_preview(first)?
+        assert sample.sample == .Some(31) && sample.rgb.len() == 2 && sample.rgb[0][0] == 61
+        assert sample.rgb[1].len() == 192*192*3 && sample.rgb[1][1] == 97 && sample.rgb[1][3] == 20
         let v = header.field("views")?.index(1)?
         assert v.field("key")?.as_bool()? && v.field("inliers")?.as_u64()? == 80 && v.field("frame")?.as_u64()? == 31
         assert v.field("submap")?.as_u64()? == 30 && v.field("span")?.as_u64()? == 31
@@ -48,11 +63,17 @@ test "live tracking preserves absolute frames, missing poses and the independent
         for i in 2..out.total {
             plan.views.push(Preview { frame:30+i,state:"lost",mapping:false,decision:"tracking only" })
         }
-        update_tracking_preview(mut out,plan)
+        update_tracking_preview(mut out,plan,false,[],[],new_preview(0),[])
         assert std.sys.Fs.read_text(out.path)? == first
-        update_tracking_preview(mut out,plan,true)
+        update_tracking_preview(mut out,plan,true,[],[],new_preview(0),[])
         let tail = std.json.decode<Selection>(std.sys.Fs.read_text(out.path)?)?
         assert tail.views.len() == TRACKING_PREVIEW_ROWS && tail.views[0].frame == 32
+        let route = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert route.history == 2 && route.history_stride == 1 && route.frames.len() == out.total
+        assert route.frames[0].frame == 30 && !route.cameras[0].registered && route.frames[1].frame == 31
+        assert route.frames[1].key && route.frames[1].submap == .Some(30) && route.frames[1].span == .Some(31)
+        assert route.cameras[1].pose.center().sub(spatial.geometry.v(1.0,-0.5,0.0)).norm() == 0.0
+        assert route.frames[2].state == "lost" && route.gray.is_empty() && route.rgb.is_empty()
         let last = tail.views[tail.views.len()-1]
         assert last.frame == 29+out.total && last.state == "lost" && !last.mapping && !last.reliable
         assert last.r.is_empty() && last.t.is_empty() && last.submap.is_none() && last.decision == "tracking only"
@@ -66,16 +87,16 @@ test "live tracking leaves the last snapshot intact when the recording changes b
         let out = TrackingPreview { path:"/preview",total:TEMPORAL_WINDOW+2,
                                     source:"/recording",original:.Some(std.sys.Fs.stat("/recording")?) }
         let plan = Selection { views:[Preview { frame:i } for i in 0..TEMPORAL_WINDOW] }
-        update_tracking_preview(mut out,plan)
+        update_tracking_preview(mut out,plan,false,[],[],new_preview(0),[])
         assert out.waiting
         plan.poses = 1
         plan.views.push(Preview { frame:TEMPORAL_WINDOW,state:"bootstrap",r:rows(spatial.geometry.identity()),t:[0.0,0.0,0.0] })
-        update_tracking_preview(mut out,plan)
+        update_tracking_preview(mut out,plan,false,[],[],new_preview(0),[])
         assert !out.waiting && out.published == TEMPORAL_WINDOW+1
         let first = std.sys.Fs.read_text("/preview")?
         std.sys.Fs.write_atomic("/recording","replacement")?
         plan.views.push(Preview { frame:TEMPORAL_WINDOW+1 })
-        update_tracking_preview(mut out,plan,true)
+        update_tracking_preview(mut out,plan,true,[],[],new_preview(0),[])
         assert out.path.is_empty() && out.published == TEMPORAL_WINDOW+1 && std.sys.Fs.read_text("/preview")? == first
     }
 }
@@ -85,25 +106,25 @@ test "live tracking disables a failed optional write without disturbing the dest
         std.sys.Fs.create_dir("/blocked")?
         std.sys.write_text("/blocked/old","preserve")?
         let out = TrackingPreview { path:"/blocked",total:2,source:"/blocked/old",original:.Some(std.sys.Fs.stat("/blocked/old")?) }
-        update_tracking_preview(mut out,Selection { views:[Preview { frame:20 }] },true)
+        update_tracking_preview(mut out,Selection { views:[Preview { frame:20 }] },true,[],[],new_preview(0),[])
         assert out.path.is_empty() && out.published == 0
         assert std.sys.Fs.read_text("/blocked/old")? == "preserve" && std.sys.Fs.list("/")?.len() == 1
     }
 }
 
 test "live tracking preserves a regular update just after the first pose" {
-    let out = TrackingPreview { total:4096,published:16,scheduled:16,waiting:true }
+    let out = TrackingPreview { total:16384,published:16,scheduled:16,waiting:true }
     // Stride is eight. Miss the stride, the timer, or both. The last two
     // writes cross the deadline during I/O.
-    for (row,now) in [(21u64,501000000u64),(24u64,499999999u64),(21u64,499999999u64)] {
+    for (row,now) in [(21u64,126000000u64),(24u64,124999999u64),(21u64,124999999u64)] {
         let probe = out.clone()
         assert tracking_write(probe,row,0,now,false) is .Skip
         let write = tracking_write(probe,row,1,now,false)
         assert write is .FirstPose
-        tracking_published(mut probe,row,1,write,501000000)
-        assert tracking_write(probe,row,1,501000000,true) is .Skip
-        assert tracking_write(probe,std.num.max(24u64,row+1),2,501000000,false) is .Scheduled
+        tracking_published(mut probe,row,1,write,126000000)
+        assert tracking_write(probe,row,1,126000000,true) is .Skip
+        assert tracking_write(probe,std.num.max(24u64,row+1),2,126000000,false) is .Scheduled
     }
-    assert tracking_write(out,out.total,1,501000000,false) is .Skip
-    assert tracking_write(out,24,1,500000000,false) is .Scheduled
+    assert tracking_write(out,out.total,1,126000000,false) is .Skip
+    assert tracking_write(out,24,1,125000000,false) is .Scheduled
 }

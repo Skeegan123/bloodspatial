@@ -1,0 +1,215 @@
+namespace bsfm
+
+// This small envelope is passed only to the nested rig solver. It travels
+// outside the hashed rig configuration, even during speculative preparation.
+@derive(std.Json)
+priv struct SolvingRequest {
+    dir: str, recording: str, original: str
+    source: str, binary_sha256: str, calibration_sha256: str
+    attempt: u64, section: str, frames: Vec<u64>
+}
+
+priv fn walk_solving(run: WalkRun, attempt: u64) -> str {
+    if !run.live || run.report.preview_only || !run.images.is_empty() { return "" }
+    let ids = if run.report.selected.len() <= 256 { run.report.selected.clone() } else { Vec.new<u64>() }
+    let s = SolvingRequest { dir:run.dest.clone(),recording:run.source.clone(),original:"${run.original}",
+        source:run.selection.source.clone(),binary_sha256:run.report.binary_sha256.clone(),
+        calibration_sha256:run.selection.calibration_sha256.clone(),attempt,section:"section-0",frames:move ids }
+    std.json.encode(s)
+}
+
+priv fn section_preview(r: Walk, slots: [u64], label: str) -> str {
+    if r.options.live_preview.is_empty() || !spatial.inspection.solving_section(label) { return "" }
+    let .Ok(s) = try std.json.decode<SolvingRequest>(r.options.live_preview) else { return "" }
+    if s.source != r.source || s.binary_sha256 != r.job.hash { return "" }
+    s.frames = [r.indices[k] for k in slots]
+    s.section = label.clone()
+    std.json.encode(s)
+}
+
+priv fn solving_request(text: str, out: str, frames: [Capture]) -> Option<SolvingRequest> {
+    if text.is_empty() || text.len() > 32768 { return .None }
+    let .Ok(s) = try std.json.decode<SolvingRequest>(text) else { return .None }
+    if s.dir.is_empty() || !out.starts_with("${s.dir}/") || s.recording.is_empty() || s.attempt > 10 ||
+       !spatial.storage.valid_key(s.source) || !spatial.storage.valid_key(s.binary_sha256) ||
+       !spatial.storage.valid_key(s.calibration_sha256) || frames.len < 2 || frames.len > 256 ||
+       s.frames.len() != frames.len { return .None }
+    if out.ends_with("/retry") { s.section = "section-0-retry" }
+    else if out.ends_with("/unguided") { s.section = "section-0-unguided" }
+    else if !out.ends_with("/result") && !out.ends_with("/${s.section}") { return .None }
+    for i in 0..frames.len {
+        if !route_name(frames[i].name,s.frames[i]) || (i > 0 && s.frames[i] <= s.frames[i-1]) { return .None }
+    }
+    .Some(move s)
+}
+
+priv struct SolvingState {
+    stage: str, anchor: u64, selected: Option<u64>, frames: Vec<spatial.sfm.Frame>
+    landmarks: u64, points: Vec<spatial.geometry.V3>, colors: Vec<u8> = []
+}
+
+priv const SOLVING_INTERVAL: u64 = 250000000
+
+// Skip empty slots in the mapper's tie cache. Adjustment supplies initialized
+// tracks directly. Both are in the same section-local gauge as these frames.
+priv fn solving_state(event: spatial.sfm.RigPreview, frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack],
+                      ties: [Option<spatial.geometry.V3>]) -> SolvingState {
+    let (stage,id,latest) = match event {
+        .Mapping { anchor,selected } => ("mapping",anchor,Option<u64>.Some(selected)),
+        .Adjustment { anchor } => ("adjustment",anchor,Option<u64>.None),
+        .Mapped { anchor } => ("refine",anchor,Option<u64>.None),
+    }
+    let n = tracks.len
+    if !ties.is_empty() {
+        n = 0
+        for p in ties { if p.is_some() { n += 1 } }
+    }
+    let count = std.num.min(n,spatial.inspection.SOLVING_POINTS)
+    let points = Vec.with_capacity<spatial.geometry.V3>(count)
+    if ties.is_empty() {
+        for i in 0..count { points.push(tracks[i*n/count].xyz) }
+    } else if count == n {
+        for p in ties { if p is .Some(xyz) { points.push(xyz) } }
+    } else {
+        // A tie's index is stable for the whole growth pass. Walk a fixed
+        // permutation of those indices so one new tie can displace at most
+        // one displayed point. The odd multiplier visits every slot once.
+        let size = 1u64
+        while size < ties.len { size *= 2 }
+        for k in 0..size {
+            if points.len() == count { break }
+            let i = trail_rank(k) & (size-1)
+            if i < ties.len && ties[i] is .Some(xyz) { points.push(xyz) }
+        }
+    }
+    SolvingState { stage:move stage,anchor:id,selected:latest,frames:[f for f in frames],landmarks:n,points:move points }
+}
+
+priv fn solving_data(req: SolvingRequest, state: SolvingState,run_id:str="") -> str {
+    if state.frames.len() != req.frames.len() || state.anchor >= state.frames.len() ||
+       !state.frames[state.anchor].registered { return "" }
+    let data = std.bytes.Bytes.with_capacity(12*state.points.len())
+    for p in state.points {
+        if !p.x.to_f32().is_finite() || !p.y.to_f32().is_finite() || !p.z.to_f32().is_finite() { return "" }
+        data.push_u32_le(p.x.to_f32().to_bits())
+        data.push_u32_le(p.y.to_f32().to_bits())
+        data.push_u32_le(p.z.to_f32().to_bits())
+    }
+    let registered = 0u64
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version",1u64)
+    w.field("source",req.source)
+    w.field("binary_sha256",req.binary_sha256)
+    w.field("run_id",run_id)
+    w.field("calibration_sha256",req.calibration_sha256)
+    w.field("attempt",req.attempt)
+    w.field("section",req.section)
+    w.field("stage",state.stage)
+    w.field("anchor",req.frames[state.anchor])
+    let selected = Option<u64>.None
+    if state.selected is .Some(i) && i < req.frames.len() && state.frames[i].registered { selected = .Some(req.frames[i]) }
+    w.field("selected",selected)
+    w.field("total",state.frames.len())
+    w.field("landmarks",state.landmarks)
+    w.field("xyz_f32",std.enc.base64_str(data.view_of(),.Standard))
+    if !state.colors.is_empty() { w.field("rgb",std.enc.base64_str(state.colors,.Standard)) }
+    w.key("views")
+    w.begin_array()
+    for i in 0..state.frames.len() {
+        let f = state.frames[i]
+        w.begin_object()
+        w.field("frame",req.frames[i])
+        if f.registered {
+            if !spatial.geometry.valid_rotation(f.pose.r) || !f.pose.center().finite() { return "" }
+            registered += 1
+            w.field("r",rows(f.pose.r))
+            w.field("t",coords(f.pose.t))
+        } else {
+            w.field("r",Vec.new<f64>())
+            w.field("t",Vec.new<f64>())
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field("registered",registered)
+    w.end_object()
+    if registered < 2 { return "" }
+    w.finish()
+}
+
+priv fn solving_write(req: SolvingRequest, state: SolvingState) -> bool needs { std.sys.Fs } {
+    let text = solving_data(req,state,spatial.inspection.preview_owner(req.dir))
+    if text.is_empty() || text.len() > spatial.inspection.SOLVING_PREVIEW_BYTES { return false }
+    let .Ok(info) = try std.sys.Fs.stat(req.recording) else { return false }
+    if "$info" != req.original { return false }
+    let result = try std.sys.Fs.write_atomic("${req.dir}/solving-preview.json",text)
+    result.is_ok()
+}
+
+priv fn solving_writer(req: SolvingRequest, queue: std.sync.Channel<SolvingState>) needs { std.sys.Fs } {
+    while true {
+        let .Ok(state) = try queue.recv() else { return }
+        if !solving_write(req,state) { queue.close(); return }
+    }
+}
+
+// The callback runs on the coordinator. Cross-thread ownership is confined
+// to this one-slot queue. Replace an older pending snapshot without waiting.
+priv fn solving_update(queue: std.sync.Channel<SolvingState>, last: std.sync.Atomic<u64>,
+                       event: spatial.sfm.RigPreview, frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack],
+                       ties: [Option<spatial.geometry.V3>]) {
+    let now = std.perf.now_ns()
+    let before = last.load(.Relaxed)
+    if queue.is_closed() || (before != 0 && now-before < SOLVING_INTERVAL && !(event is .Mapped {..})) { return }
+    last.store(now,.Relaxed)
+    let state = solving_state(event,frames,tracks,ties)
+    let _ = queue.try_recv()
+    let _ = queue.try_send(move state)
+}
+
+priv fn map_for_studio(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<spatial.sfm.Edge>, threshold: f64,
+                       priors: [spatial.sfm.RoutePrior], turns: [spatial.geometry.M3],
+                       mut log: spatial.sfm.RouteInitialization, profiling: bool, request: Option<SolvingRequest>)
+    -> spatial.sfm.RigSolution needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let .Some(req) = request else {
+        return spatial.sfm.map_rig_from_route(rays,move edges,threshold,priors,turns,mut log) { event => progress(event,profiling) }
+    }
+    // The coordinator never waits for an earlier write. Keep at most the
+    // newest pending snapshot and drain once when the section is complete.
+    let queue = std.sync.Channel.new<SolvingState>(1)
+    defer std.sync.Channel.release(move queue)
+    let last = std.sync.Atomic.new(0u64)
+    scope {
+        let task = fork { solving_writer(req,queue) }
+        let model = spatial.sfm.map_rig_preview(rays,move edges,threshold,priors,turns,mut log,
+                                               { event => progress(event,profiling) }) { event,frames,tracks,ties =>
+            solving_update(queue,last,event,frames,tracks,ties)
+        }
+        queue.close()
+        std.tasks.Task.join_ok(move task)
+        move model
+    }
+}
+
+priv fn refine_for_studio(mut fit: spatial.sfm.RigSolution, rays: [Vec<spatial.geometry.Ray>], precision: [Vec<u8>],
+                          width: f64, revisits: [spatial.sfm.RigPair], rotations: [spatial.geometry.M3],
+                          profiling: bool, request: Option<SolvingRequest>, mapped: u64)
+    -> spatial.sfm.PolishStats needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let .Some(req) = request else {
+        return spatial.sfm.refine_with_gyro(mut fit,rays,precision,width,revisits,rotations) { event => progress(event,profiling) }
+    }
+    let queue = std.sync.Channel.new<SolvingState>(1)
+    defer std.sync.Channel.release(move queue)
+    let last = std.sync.Atomic.new(mapped)
+    scope {
+        let task = fork { solving_writer(req,queue) }
+        let stats = spatial.sfm.refine_with_preview(mut fit,rays,precision,width,revisits,rotations,
+                                                 { event => progress(event,profiling) }) { event,frames,tracks,ties =>
+            solving_update(queue,last,event,frames,tracks,ties)
+        }
+        queue.close()
+        std.tasks.Task.join_ok(move task)
+        move stats
+    }
+}
