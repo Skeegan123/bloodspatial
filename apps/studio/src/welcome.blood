@@ -1,0 +1,205 @@
+namespace studio
+
+priv struct Welcome {
+    screen:Screen, dirty:bool=true, focus:str="", source:str="", folder:str="", root:str=""
+    sample:bool=false, message:str="", page:u64=0, pages:u64=0
+}
+
+// Suggest a new directory. The child still has to create it exclusively.
+priv fn new_walk_root(folder:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    spatial.storage.check_dir(folder)?
+    let i=1u64
+    while i<std.u64.MAX {
+        let leaf=if i<10 {"Walk 00$i"} else if i<100 {"Walk 0$i"} else {"Walk $i"}
+        let path=std.path.join_in(std.path.host_flavor(),folder,leaf)
+        if !std.sys.Fs.exists(path)? {return spatial.storage.absolute(path)?}
+        i+=1
+    }
+    fail spatial.storage.Invalid {message:"No free walk folder found"}
+}
+
+priv fn choose_input(purpose:u32) -> Option<str> needs {std.sys.Fs,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    // A Windows path may occupy 32,767 UTF-16 code units.
+    let bytes=Vec.filled(32768*3,0u8)
+    let n=Desktop.choose_path(mut bytes,purpose)
+    let .Some(path)=picked_path(bytes,n)? else {return .None}
+    need(purpose!=1 || std.text.ascii_lower_str(path).ends_with(".insv"),"Choose an original X5 recording ending in .insv.")?
+    .Some(spatial.storage.absolute(path)?)
+}
+
+priv fn check_project(mut w:Follow,check:spatial.session.CaptureCheck) -> spatial.session.CaptureResult
+    needs {std.tasks.Tasks,std.sys.Fs,Desktop} {
+    let done=std.sync.Channel.new<spatial.session.CaptureResult>(1)
+    defer std.sync.Channel.release(move done)
+    w.owned=false
+    w.checking=true
+    w.confirm_stop=false
+    w.stage="Checking saved project"
+    w.dirty=true
+    let stop=std.tasks.CancelSource.new()
+    defer stop.close()
+    scope {
+        let task=fork {let _=done.try_send(spatial.session.check_capture_until(check,stop))}
+        let out=spatial.session.CaptureResult {ok:false,message:"Project check closed. Saved files are intact."}
+        while true {
+            if done.recv_timeout(1000000) is .Ok(value) {
+                if !stop.is_cancelled() {out=move value}
+                break
+            }
+            let closing=walk_event(mut w) catch {
+                spatial.storage.Invalid {message} => {out.message=move message;true},
+            }
+            if closing && !stop.is_cancelled() {
+                stop.cancel()
+                w.stage="Closing project check"
+                w.dirty=true
+            }
+        }
+        std.tasks.Task.join_ok(move task)
+        move out
+    }
+}
+
+priv fn solve_recording(mut s:Welcome) -> Option<Launch>
+    needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let root=s.root.clone()
+    need(!s.source.is_empty() && !root.is_empty(),"Choose a recording and a destination folder.")?
+    let w=Follow {screen:Screen {w:s.screen.w,h:s.screen.h,ratio:s.screen.ratio},owned:true,
+        raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
+    let limit:Option<u64> = if s.sample {
+        let rec=spatial.storage.open_recording(s.source)?
+        .Some(std.num.min(600u64,rec.count))
+    } else {.None}
+    let job=spatial.session.begin_capture(s.source,root,"",limit)?
+    defer spatial.session.close_capture(move job)
+    let result=spatial.session.CaptureResult {ok:false,message:"Walk stopped. Your recording and any saved files are intact."}
+    while !walk_tick(mut w,root,{ => spatial.session.stop_capture(mut job) })? {
+        if spatial.session.poll_capture(mut job) is .Some(check) {
+            result=check_project(mut w,check)
+            break
+        }
+    }
+    s.screen.w=w.screen.w
+    s.screen.h=w.screen.h
+    s.screen.ratio=w.screen.ratio
+    if !result.ok {s.message=result.message.clone();return .None}
+    let project="$root/project"
+    let .Some(request)=picked_project(project,project.len())? else {return .None}
+    need(!result.record_hash.is_empty(),"Missing saved walk identity")?
+    request.project.revision=.Some(result.revision)
+    request.project.expected_record=result.record_hash.clone()
+    .Some(move request)
+}
+
+priv fn welcome_action(mut s:Welcome,op:str) -> Option<Launch>
+    needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    s.message=""
+    s.focus=""
+    s.page=0
+    if op=="open" {
+        if choose_input(0)? is .Some(path) {return picked_project(path,path.len())?}
+    } else if op=="recording" {
+        if choose_input(1)? is .Some(path) {s.source=move path}
+    } else if op=="destination" {
+        if choose_input(2)? is .Some(folder) {
+            s.root=new_walk_root(folder)?
+            s.folder=move folder
+        }
+    } else if op=="back" {
+        s.source=""
+        s.folder=""
+        s.root=""
+        s.sample=false
+    } else if op=="sample" || op=="full" {
+        s.sample=op=="sample"
+    } else if op=="solve" {
+        return solve_recording(mut s)?
+    }
+    .None
+}
+
+priv fn path_turn(mut s:Welcome,next:bool) {
+    if s.pages<2 {return}
+    if next && s.page+1<s.pages {s.page+=1;s.dirty=true}
+    if !next && s.page>0 {s.page-=1;s.dirty=true}
+}
+
+priv fn welcome_key(mut s:Welcome,code:u64,key:u64,mods:u64) -> str {
+    if code==53 {return if s.source.is_empty() {"quit"} else {"back"}}
+    if mods%8>=2 && key==113 {return "quit"}
+    if mods%8>=2 && key==111 {return "open"}
+    if code>=123 && code<=126 {path_turn(mut s,code==124 || code==125)}
+    if code==48 {
+        s.page=0
+        let n=s.screen.zones.len()
+        if n==0 {return ""}
+        let index=if mods%2==1 {n-1} else {0u64}
+        for i in 0..n {
+            if s.screen.zones[i].op==s.focus {index=(i+if mods%2==1 {n-1} else {1})%n;break}
+        }
+        s.focus=s.screen.zones[index].op.clone()
+        s.dirty=true
+    }
+    if code==36 || code==76 || key==32 {
+        if !s.focus.is_empty() {return s.focus.clone()}
+        if s.source.is_empty() {return "open"}
+        if s.root.is_empty() {return "destination"}
+    }
+    ""
+}
+
+priv fn welcome_event(mut s:Welcome) -> str needs {Desktop} fails {spatial.storage.Invalid} {
+    if s.dirty {welcome_draw(mut s)?}
+    let data=[0.0f64;12]
+    let k=Desktop.next(mut data,64)
+    if resize_preview(mut s.screen,data) {
+        s.dirty=true
+        if k==1 || k==4 {return ""}
+    }
+    if k==9 {return "quit"}
+    if k==7 {return welcome_key(mut s,data[7].to_u64(),data[8].to_u64(),data[4].to_u64())}
+    if k==5 && data[3]!=0.0 {path_turn(mut s,data[3]<0.0)}
+    if k==4 || k==1 {
+        let item=hit(s.screen,data[0],data[1])
+        if item.op!=hit(s.screen,s.screen.cursor_x,s.screen.cursor_y).op {s.page=0;s.dirty=true}
+        s.screen.cursor_x=data[0];s.screen.cursor_y=data[1]
+        if k==1 {return item.op.clone()}
+    }
+    ""
+}
+
+priv fn welcome() -> u8
+    needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.os.Libc,Desktop}
+    fails {spatial.storage.Invalid} {
+    let s=Welcome {screen:Screen {w:1280.0,h:800.0}}
+    while true {
+        let op=welcome_event(mut s)?
+        if op=="quit" {return 0}
+        if op.is_empty() {continue}
+        s.dirty=true
+        let outcome=try {
+            if welcome_action(mut s,op)? is .Some(p) {
+                p.w=s.screen.w.to_u64()
+                p.h=s.screen.h.to_u64()
+                Desktop.discard_movement()
+                return launch(p,true)?
+            }
+            ""
+        } catch {
+            spatial.storage.Invalid {message} => move message,
+            std.sys.IoError {path,kind} => "Cannot access $path ($kind)",
+            std.json.Bad {..} => "The project could not be read. Choose a solved project folder.",
+        }
+        if !outcome.is_empty() {s.message=move outcome}
+        if op=="solve" {
+            // Never re-use a stopped or rejected run, even on a retry.
+            s.root=""
+            let next:Option<str> = try new_walk_root(s.folder)
+            if next is .Some(path) {s.root=move path}
+            else {s.message.push(" Choose a new destination.")}
+        }
+    }
+    0u8
+}

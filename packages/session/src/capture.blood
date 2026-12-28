@@ -1,0 +1,333 @@
+namespace spatial.session
+
+pub struct CaptureResult {
+    pub ok: bool, pub message: str
+    /// Identity of the verified solution. Empty on failure.
+    pub revision: u64 = 0, pub record_hash: str = ""
+}
+
+priv struct CaptureOutput {
+    line: std.bytes.Bytes, clipped: bool = false, message: str = "", report: str = ""
+}
+
+/// One new walk. The solver owns publication, including exclusive creation
+/// of the destination. Studio owns only its process group and output pipe.
+pub linear struct Capture {
+    priv child: Option<std.sys.IoChild>, priv output: CaptureOutput
+    priv record: CaptureRecord
+}
+
+// The process remains linear on the caller's thread. Only this immutable
+// verification input crosses the task boundary.
+priv struct CaptureRecord {
+    report: str = ""
+    source: str, original: std.sys.Stat, binary: str, solver: std.sys.Stat
+    root: str, parent: std.sys.FileId, folder: Option<std.sys.FileId> = .None
+    limit: Option<u64>
+}
+
+/// An exited process is not yet a verified project. Call check_capture before opening it.
+pub struct CaptureCheck { priv record: Option<CaptureRecord> = .None, priv error: str = "" }
+
+priv fn capture_folder(path: str) -> std.sys.FileId
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let info = std.sys.Fs.lstat(path)?
+    need(info.kind == .Dir,"Choose an existing folder for the new walk")?
+    let .Some(id) = info.file_id() else { fail spatial.storage.Invalid { message:"Cannot identify the walk folder" } }
+    id
+}
+
+// bsfm invokes ffmpeg by name, sometimes with a decode directory as cwd.
+// Never let an empty or relative search entry turn that into a program path.
+priv fn capture_path(raw: str, source: str, root: str, app: str) -> str needs { std.sys.Fs } {
+    let host = std.path.host_flavor()
+    let paths = std.path.split_paths(raw)
+    if std.os.macos() { paths.append_move(["/opt/homebrew/bin","/usr/local/bin"]) }
+    // Portable installs can keep an optional decoder beside Studio.
+    paths.push(app.clone())
+    let safe: Vec<str> = []
+    let media = spatial.storage.project_parent(source)
+    let separator = if host == .Windows { ";" } else { ":" }
+    let name = if host == .Windows { "ffmpeg.exe" } else { "ffmpeg" }
+    for path in paths {
+        if !std.path.is_abs_in(host,path) { continue }
+        let .Ok(dir) = try std.sys.Fs.resolve(path) else { continue }
+        let program = std.path.join_in(host,dir,name)
+        if dir.contains(separator) || std.path.is_under_in(host,program,media) || std.path.is_under_in(host,program,root) { continue }
+        let .Ok(target) = try std.sys.Fs.resolve(program) else { continue }
+        let .Ok(info) = try std.sys.Fs.stat(target) else { continue }
+        if info.kind != .File || safe.contains(dir) { continue }
+        if !std.path.is_under_in(host,target,media) && !std.path.is_under_in(host,target,root) { safe.push(move dir) }
+    }
+    std.text.join(safe,separator)
+}
+
+priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { spatial.storage.Invalid } {
+    let env: Vec<str> = []
+    let path = ""
+    for (key,value) in std.sys.Env.vars() {
+        let name = if std.path.host_flavor() == .Windows { std.text.ascii_upper_str(key) } else { key.clone() }
+        if name == "PATH" { path = value.clone(); continue }
+        if name == "BLOOD_THREADS" || name.starts_with("BLOOD_PROFILE") || name == "BSFM_STUDIO_PROGRESS" ||
+           name == "BSFM_STUDIO_WALK_GROUP" ||
+           name == "OPENBLAS_NUM_THREADS" || name == "OMP_NUM_THREADS" || name == "VECLIB_MAXIMUM_THREADS" { continue }
+        env.push("$key=$value")
+    }
+    let threads = std.num.min(std.os.cpu_count(),8u64)
+    // An empty PATH can also request a search of the current directory.
+    let search = capture_path(path,source,root,app)
+    need(!search.is_empty(),"FFmpeg was not found. Install it on PATH or place it beside Studio, then try again.")?
+    env.push("PATH=$search")
+    env.append_move(["BLOOD_THREADS=$threads","BSFM_STUDIO_WALK_GROUP=1",
+                     "OPENBLAS_NUM_THREADS=1","OMP_NUM_THREADS=1","VECLIB_MAXIMUM_THREADS=1"])
+    move env
+}
+
+/// Start bsfm beside Studio, or use an explicitly supplied trusted executable.
+/// Path, validation and spawn errors occur before a handle is returned.
+pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>) -> Capture
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let video = spatial.storage.absolute(source)?
+    let original = std.sys.Fs.lstat(video)?
+    need(std.text.ascii_lower_str(video).ends_with(".insv") && original.kind == .File && original.len > 0,
+         "Choose a nonempty X5 .insv recording")?
+    need((limit ?? 2) >= 2,"Choose at least two source frames")?
+    let dest = spatial.storage.absolute(root)?
+    let dir = spatial.storage.project_parent(dest)
+    spatial.storage.check_dir(dir)?
+    let parent = capture_folder(dir)?
+    need(!std.sys.Fs.exists(dest)?,"Choose a new walk folder. The destination already exists.")?
+    let exe = solver_path(binary)?
+    let solver = std.sys.Fs.lstat(exe)?
+    need(solver.file_id() != original.file_id(),"Choose a solver separate from the recording")?
+    let cmd = std.sys.command(exe)
+    cmd.cwd = spatial.storage.project_parent(std.sys.Process.self_path()?)
+    cmd.args = ["walk",video.clone(),dest.clone(),"--slam","--keyframes","--live","--loops","--backend","auto"]
+    if limit is .Some(n) { cmd.args.append_move(["--limit","$n"]) }
+    cmd.env = .Some(capture_env(video,dest,cmd.cwd)?)
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
+                                                            own_group:true,reset_sigpipe:true })?
+    Capture { child:.Some(move child),output:CaptureOutput { line:std.bytes.Bytes.new() },
+              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit } }
+}
+
+priv fn capture_line(mut out: CaptureOutput) {
+    let text = std.text.from_utf8_lossy(out.line)
+    let line = text.trim()
+    if line.starts_with("{") {
+        out.report = if out.clipped { "" } else { line.clone() }
+    } else if !line.is_empty() && !line.starts_with("Progress ") {
+        out.message = line[0..line.floor_char_boundary(std.num.min(line.len(),1024u64))].clone()
+    }
+    out.line.clear()
+    out.clipped = false
+}
+
+priv fn capture_bytes(mut out: CaptureOutput, data: [u8]) {
+    for byte in data {
+        if byte == 10 || byte == 13 { capture_line(mut out) }
+        else if out.line.len() < 4096 { out.line.push_byte(byte) }
+        else { out.clipped = true }
+    }
+}
+
+priv fn capture_progress(mut c: Capture, mut child: std.sys.IoChild) -> Option<std.sys.Exit>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let exit = child.try_wait()?
+    if c.record.folder.is_some() || std.sys.Fs.exists(c.record.root)? {
+        let id = capture_folder(c.record.root)?
+        need(c.record.folder.is_none() || c.record.folder == .Some(id),"The walk folder was replaced")?
+        c.record.folder = .Some(id)
+    }
+    let bytes = std.bytes.Bytes.new()
+    let total = 0u64
+    while total < 262144 {
+        let n = child.read_stdout_within(mut bytes,0) catch {
+            std.sys.IoError { kind:.TimedOut,.. } => break,
+            _ => ?,
+        }
+        if n == 0 { break }
+        capture_bytes(mut c.output,bytes)
+        bytes.clear()
+        total += n
+    }
+    exit
+}
+
+@derive(std.Json)
+priv struct CaptureAttempt {
+    positions: u64, revision: u64, error: str, added: Vec<u64>, omitted: Vec<spatial.storage.Omission>
+}
+
+@derive(std.Json)
+priv struct CaptureOptions { loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str }
+
+@derive(std.Json)
+priv struct CaptureMeasurements {
+    status: str, error: str = "", slam: bool, keyframes: bool, track_only: bool, preview_only: bool = false
+    binary_sha256: str, source_frames: u64, options: CaptureOptions, tracking: str
+    attempts: Vec<CaptureAttempt>, initial: u64, selected: Vec<u64>, measured: u64
+    omitted: Vec<spatial.storage.Omission>, masks: u64, distinct_lens_images: u64
+}
+
+@derive(std.Json, std.Eq)
+priv struct CaptureReport {
+    revision: u64, points: u64, registered: u64, tracks3: u64, p95_deg: f64
+    section_peak_bytes: u64, matcher: Map<str,std.json.Value>, min_cut: Option<u64>
+}
+
+@derive(std.Json)
+priv struct CaptureRevision {
+    kind: str, parent: u64, binary_sha256: str, points: u64, registered: u64
+}
+
+priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: CaptureReport, rec: spatial.storage.Recording,
+                        plan: CapturePlan, initial: [u8], stop: std.tasks.CancelSource) -> (u64,str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let root = "${c.root}/project"
+    let photos = spatial.storage.photographs(root,.None)?
+    let (points,_) = photos.source.size()
+    let attempt = m.attempts[m.attempts.len()-1]
+    need(photos.revision == report.revision && photos.revision > 0 && attempt.revision == photos.revision-1 &&
+         photos.timed && points == report.points && std.path.is_under_in(std.path.host_flavor(),photos.original,c.root),
+         "The saved project does not match the new walk")?
+    let records = "$root/records"
+    let record = spatial.storage.get_object(records,photos.record_hash,".json",spatial.storage.META_LIMIT)?
+    let rev = std.json.decode_bytes<CaptureRevision>(record)?
+    // A multi-section solution can retain immutable guidance for repairs.
+    let guidance: Option<(str,std.sys.Stat)> = .None
+    if std.json.Cursor.new(record).opt_field("walk_plan")? is .Some(walk) {
+        if walk.opt_field("guidance")? is .Some(field) {
+            let key = field.as_str()?
+            if !key.is_empty() {
+                need(spatial.storage.valid_key(key),"Invalid guidance identity")?
+                let path = "$records/$key.json"
+                let stamp = std.sys.Fs.lstat(path)?
+                let _ = text_of(spatial.storage.get_object(records,key,".json",spatial.storage.META_LIMIT)?)?
+                guidance = .Some((move path,stamp))
+            }
+        }
+    }
+    need(rev.kind == "rig" && rev.parent == attempt.revision && rev.binary_sha256 == m.binary_sha256 &&
+         rev.points == points && rev.registered == report.registered,"Unexpected walk solution revision")?
+    let receipts = capture_inputs(c,m,plan,rec,initial,photos)?
+    let header = std.json.Cursor.new(photos.source.header)
+    need(header.field("registered")?.as_u64()? == report.registered &&
+         header.field("tracks3")?.as_u64()? == report.tracks3 && header.field("p95_deg")?.as_f64()? == report.p95_deg,
+         "The saved solution differs from the walk report")?
+    photos.verify_solution(stop)?
+    for (path,stamp) in receipts {
+        need(std.sys.Fs.lstat(path)? == stamp,"The walk input changed during verification")?
+    }
+    if guidance is .Some(pair) {
+        need(std.sys.Fs.lstat(pair.0)? == pair.1,"The repair guidance changed during verification")?
+    }
+    (photos.revision,move photos.record_hash)
+}
+
+// The solver tracks on 384-pixel lenses regardless of the prepared PNG size.
+priv fn capture_calibration(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let sensors = spatial.x5.calibration(source,384) catch {
+        spatial.x5.Invalid { message } => fail spatial.storage.Invalid { message },
+        _ => ?,
+    }
+    spatial.storage.digest(sensors)
+}
+
+priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let root = c.root
+    spatial.storage.check_dir(root)?
+    let files = ["$root/measurements.json","$root/keyframes.json","$root/project/project.json"]
+    let stamps = [std.sys.Fs.lstat(path)? for path in files]
+    let data = spatial.storage.read_file(files[0],spatial.storage.META_LIMIT)?
+    let m = std.json.decode_bytes<CaptureMeasurements>(data)?
+    let report = std.json.decode<CaptureReport>(c.report)?
+    need(m.status == "accepted" && m.error.is_empty() && m.slam && m.keyframes && !m.track_only && !m.preview_only &&
+         m.options.loops && m.options.limit == c.limit && !m.attempts.is_empty() &&
+         report == std.json.decode_bytes<CaptureReport>(data)? && report.points > 0 &&
+         report.registered == m.selected.len() && m.selected.len() >= 2,"Missing or inconsistent accepted walk report")?
+    let rec = spatial.storage.open_recording(c.source)?
+    let length = c.limit ?? rec.count
+    let plan = read_capture_plan(files[1],rec,length,262144,stop)?
+    need(plan.version == 2 && plan.status == "accepted" && !plan.tracking.is_empty() && plan.tracking == m.tracking &&
+         plan.binary_sha256 == m.binary_sha256 && plan.source == rec.source && rec.count == m.source_frames &&
+         plan.side == 384 && plan.calibration_sha256 == capture_calibration(c.source)? && plan.decoder == m.options.decoder &&
+         plan.attempts.len() == m.attempts.len() && plan.attempts.len() <= 11 &&
+         m.initial == plan.selected.len() && m.initial >= 2 && plan.selected[m.initial-1] < length &&
+         m.measured == m.selected.len()+m.omitted.len() && m.measured <= length &&
+         m.distinct_lens_images == 2*m.measured && m.options.backend == "auto" &&
+         ((m.options.mask == "none" && plan.decoder == "cpu" && m.masks == 0) ||
+          (m.options.mask == "x5" && plan.decoder == "videotoolbox" && m.masks == 2*m.measured)),
+         "The accepted keyframes or mask counts do not match this walk")?
+    let initial = std.json.Cursor.new(data).field("preparation")?.raw()?
+    need(spatial.storage.file_hash(c.binary)? == m.binary_sha256,"The solver changed during the walk")?
+    let identity = capture_project(c,m,report,rec,plan,initial,stop)?
+    need(std.sys.Fs.lstat(c.binary)? == c.solver &&
+         std.sys.Fs.lstat(c.source)? == c.original,"The solver or recording changed during the walk")?
+    need(capture_folder(spatial.storage.project_parent(root))? == c.parent && c.folder == .Some(capture_folder(root)?),
+         "The walk folder changed")?
+    for i in 0..files.len() { need(std.sys.Fs.lstat(files[i])? == stamps[i],"The walk changed during verification")? }
+    move identity
+}
+
+/// Poll without waiting for the child. Delivers the terminal result once,
+/// including any read failure. Always close the process handle.
+pub fn poll_capture(mut c: Capture) -> Option<CaptureCheck> needs { std.sys.Fs, std.sys.Process } {
+    let taken = std.mem.replace(mut c.child,.None)
+    let .Some(child) = move taken else { return .None }
+    let failure = ""
+    let exit: Option<std.sys.Exit> = try { capture_progress(mut c,mut child)? } catch {
+        std.sys.IoError { path,.. } => { failure = "Could not follow the walk at $path"; .None },
+        spatial.storage.Invalid { message } => { failure = move message; .None },
+    }
+    if exit.is_none() && failure.is_empty() {
+        let old = std.mem.replace(mut c.child,.Some(move child))
+        if move old is .Some(process) { std.sys.IoChild.abort(move process) }
+        return .None
+    }
+    std.sys.IoChild.abort(move child)
+    capture_line(mut c.output)
+    if !failure.is_empty() { return .Some(CaptureCheck { error:move failure }) }
+    if exit != .Some(.Code(0)) {
+        let message = if c.output.message.is_empty() { "The walk stopped before completion" } else { c.output.message.clone() }
+        return .Some(CaptureCheck { error:move message })
+    }
+    c.record.report = c.output.report.clone()
+    .Some(CaptureCheck { record:.Some(c.record.clone()) })
+}
+
+/// Verify the accepted report, exposure clocks and saved revision without
+/// retaining a child handle. Suitable for a background file reader.
+pub fn check_capture(check: CaptureCheck) -> CaptureResult needs { std.sys.Fs } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    check_capture_until(check,stop)
+}
+
+/// Stop between report pages, geometry chunks and photographs on window close.
+pub fn check_capture_until(check: CaptureCheck, stop: std.tasks.CancelSource) -> CaptureResult needs { std.sys.Fs } {
+    let .Some(record) = check.record else { return CaptureResult { ok:false,message:check.error.clone() } }
+    try {
+        let (revision,record_hash) = verify_capture(record,stop)?
+        CaptureResult { ok:true,message:"Reconstruction accepted",revision,record_hash:move record_hash }
+    } catch {
+        std.sys.IoError { path,.. } => CaptureResult { ok:false,message:"Could not verify $path" },
+        std.json.Bad { .. } => CaptureResult { ok:false,message:"Invalid or incomplete walk report" },
+        spatial.storage.Invalid { message } => CaptureResult { ok:false,message:move message },
+    }
+}
+
+/// Reap a running solver before the UI has finished closing its preview.
+pub fn stop_capture(mut c: Capture) needs { std.sys.Process } {
+    let child = std.mem.replace(mut c.child,.None)
+    if move child is .Some(process) { std.sys.IoChild.abort(move process) }
+}
+
+/// Stop and reap the owned group. Leave all files, including partial results, in place.
+pub fn close_capture(move c: Capture) needs { std.sys.Process } {
+    let Capture { child,.. } = move c
+    if move child is .Some(process) { std.sys.IoChild.abort(move process) }
+}

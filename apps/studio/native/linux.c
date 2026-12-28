@@ -467,21 +467,22 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh, double x,
     if (n<=SIZE_MAX/4) bst_pixels((const uint8_t *)p,n*4,sw,sh,x,y,w,h);
 }
 
-static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, const char *title) {
+static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, const char *title, int purpose) {
     gboolean save=action==GTK_FILE_CHOOSER_ACTION_SAVE;
-    gboolean project=action==GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER;
-    if (project) {
-        if (!out || !n || !gtk_init_check(NULL,NULL)) return UINT64_MAX;
-    } else {
-        if (!window) return 0;
-        clear_keys();
-    }
+    if (!out || !n || !window) return purpose>=0 ? UINT64_MAX : 0;
+    clear_keys();
     GtkWidget *dialog=gtk_file_chooser_dialog_new(title,GTK_WINDOW(window),action,
         "_Cancel",GTK_RESPONSE_CANCEL,save?"_Save":"_Open",GTK_RESPONSE_ACCEPT,NULL);
     GtkFileChooser *picker=GTK_FILE_CHOOSER(dialog);
     gtk_file_chooser_set_local_only(picker,TRUE);
-    if (project) {
-        gtk_file_chooser_set_create_folders(picker,FALSE);
+    if (purpose>=0) {
+        gtk_file_chooser_set_create_folders(picker,purpose==2);
+        if (purpose==1) {
+            GtkFileFilter *filter=gtk_file_filter_new();
+            gtk_file_filter_set_name(filter,"Insta360 X5 recording");
+            gtk_file_filter_add_pattern(filter,"*.[iI][nN][sS][vV]");
+            gtk_file_chooser_add_filter(picker,filter);
+        }
         // A fresh desktop can have an empty Recent view with no active folder.
         gtk_file_chooser_set_current_folder(picker,g_get_home_dir());
         gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_ACCEPT);
@@ -491,7 +492,7 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
         gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
     }
     gint response=gtk_dialog_run(GTK_DIALOG(dialog));
-    uint64_t size=project && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
+    uint64_t size=purpose>=0 && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
     if (response==GTK_RESPONSE_ACCEPT) {
         char *path=gtk_file_chooser_get_filename(picker);
         if (path && *path) {
@@ -505,15 +506,18 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
 }
 
 uint64_t bst_save(uint8_t *out, size_t n) {
-    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks");
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks",-1);
 }
 
 uint64_t bst_choose_splats(uint8_t *out, size_t n) {
-    return choose(out,n,GTK_FILE_CHOOSER_ACTION_OPEN,"Open BloodSplat model");
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_OPEN,"Open BloodSplat model",-1);
 }
 
-uint64_t bst_choose_project(uint8_t *out, size_t n) {
-    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,"Open solved BloodSpatial project");
+uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
+    if (purpose>2) return UINT64_MAX;
+    return choose(out,n,purpose==1 ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+        purpose==1 ? "Choose X5 recording" : purpose==2 ? "Choose a location for the new walk" :
+        "Open solved BloodSpatial project",(int)purpose);
 }
 
 void bst_startup_error(const uint8_t *message, size_t n) {

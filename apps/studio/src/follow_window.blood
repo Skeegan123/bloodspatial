@@ -39,12 +39,24 @@ priv fn walk_seek(mut w:Follow,x:f64) {
 }
 
 priv fn walk_handle(mut w:Follow,k:u32,d:[f64]) -> bool {
-    if k==9 {return true}
     if k==0 {return false}
     let mods=d[4].to_u64()
+    let quit=k==9 || (k==7 && mods%8>=2 && d[8]==113.0)
+    if w.owned && w.confirm_stop {
+        let op=if k==1 {hit(w.screen,d[0],d[1]).op} else {""}
+        if op=="stop" {return true}
+        if op=="keep" || (k==7 && d[7]==53.0) {w.confirm_stop=false;w.dirty=true}
+        return false
+    }
+    if w.owned && (quit || (k==1 && hit(w.screen,d[0],d[1]).op=="cancel")) {
+        w.screen.drag=""
+        w.confirm_stop=true
+        w.dirty=true
+        return false
+    }
+    if quit {return true}
     if k==7 {
         let code=d[7].to_u64()
-        if mods%8>=2 && d[8]==113.0 {return true}
         if code==53 {w.screen.wide=false;w.dirty=true}
         if code==123 || code==124 {walk_action(mut w,if code==123 {"previous"} else {"next"})}
         if d[8]==109.0 {walk_action(mut w,"mask")}
@@ -102,24 +114,32 @@ priv fn walk_handle(mut w:Follow,k:u32,d:[f64]) -> bool {
     false
 }
 
+// Native backends can deliver a pointer event with a new window size
+// before the corresponding layout. Never activate a stale button.
+priv fn resize_preview(mut s:Screen,d:[f64]) -> bool {
+    if d[9]<800.0 || d[10]<540.0 {return false}
+    let ratio=spatial.viewport.display_ratio(d[9],d[10],d[11])
+    if s.w==d[9] && s.h==d[10] && s.ratio==ratio {return false}
+    s.w=d[9];s.h=d[10];s.ratio=ratio
+    s.zones.clear()
+    s.drag=""
+    true
+}
+
 priv fn walk_event(mut w:Follow) -> bool needs {Desktop} fails {spatial.storage.Invalid} {
     if w.dirty {follow_draw(mut w)?}
     let data=[0.0f64;12]
     let k=Desktop.next(mut data,32)
-    let ratio=spatial.viewport.display_ratio(data[9],data[10],data[11])
-    if data[9]>=800.0 && data[10]>=540.0 &&
-       (w.screen.w!=data[9] || w.screen.h!=data[10] || w.screen.ratio!=ratio) {
-        w.screen.w=data[9]
-        w.screen.h=data[10]
-        w.screen.ratio=ratio
+    if resize_preview(mut w.screen,data) {
         w.dirty=true
+        if k>0 && k<7 {return false}
     }
     walk_handle(mut w,k,data)
 }
 
 // Keep at most one read in flight. The UI alone touches Desktop. A camera
 // or lens change during decoding invalidates the old result in apply_walk.
-priv fn walk_load(mut w:Follow,root:str,r:WalkRequest) -> bool
+priv fn walk_load(mut w:Follow,root:str,r:WalkRequest,stop:() -> ()) -> bool
     needs {std.tasks.Tasks,std.sys.Fs,Desktop} fails {spatial.storage.Invalid} {
     let done=std.sync.Channel.new<WalkUpdate>(1)
     defer std.sync.Channel.release(move done)
@@ -129,14 +149,26 @@ priv fn walk_load(mut w:Follow,root:str,r:WalkRequest) -> bool
         let error=""
         while true {
             if done.recv_timeout(1000000) is .Ok(value) {
+                if closing {break}
                 let files=walk_stat(root)
                 if files==r.files && (r.frame.is_some() || w.files!=files) {apply_walk(mut w,move value)}
                 break
             }
-            closing=walk_event(mut w) catch {
+            let quit=walk_event(mut w) catch {
                 spatial.storage.Invalid {message} => {error=move message;true}
             }
-            if closing {break}
+            if quit && !closing {
+                // Reap the solver immediately. Keep servicing the window
+                // until the background reader releases its final snapshot.
+                stop()
+                closing=true
+                w.confirm_stop=false
+                w.owned=false
+                w.checking=true
+                w.stage="Closing preview"
+                w.dirty=true
+            }
+            if !error.is_empty() {break}
         }
         std.tasks.Task.join_ok(move task)
         (closing,move error)
@@ -145,31 +177,34 @@ priv fn walk_load(mut w:Follow,root:str,r:WalkRequest) -> bool
     leave.0
 }
 
+priv fn walk_tick(mut w:Follow,root:str,stop:() -> ()) -> bool
+    needs {std.tasks.Tasks,std.sys.Fs,Desktop} fails {spatial.storage.Invalid} {
+    if walk_event(mut w)? {return true}
+    if w.last_read!=0 && elapsed(w.last_read)<=450.0 {return false}
+    w.last_read=stamp()
+    let files=walk_stat(root)
+    if files.selection.is_none() && files.progress.is_none() && files.report.is_none() && (!w.plan.is_empty() || w.stage=="Refreshing") {
+        if w.stage!="Walk snapshot unavailable" {
+            w.stage="Walk snapshot unavailable"
+            w.files=WalkStamp {}
+            w.media=false
+            clear_lens(mut w)
+        }
+    } else if walk_request(w,files) is .Some(r) {
+        // A newer report invalidates even a fully decoded image.
+        // The replacement read can take several UI frames.
+        if files!=w.files && w.media {
+            w.media=false
+            w.stage="Refreshing"
+            clear_lens(mut w)
+        }
+        if walk_load(mut w,root,r,stop)? {return true}
+        w.last_read=0
+    }
+    false
+}
+
 priv fn walk_window(mut w:Follow,root:str)
     needs {std.tasks.Tasks,std.sys.Fs,Desktop} fails {spatial.storage.Invalid} {
-    let last=0u64
-    while !walk_event(mut w)? {
-        if last==0 || elapsed(last)>450.0 {
-            last=stamp()
-            let files=walk_stat(root)
-            if files.selection.is_none() && files.progress.is_none() && files.report.is_none() && (!w.plan.is_empty() || w.stage=="Refreshing") {
-                if w.stage!="Walk snapshot unavailable" {
-                    w.stage="Walk snapshot unavailable"
-                    w.files=WalkStamp {}
-                    w.media=false
-                    clear_lens(mut w)
-                }
-            } else if walk_request(w,files) is .Some(r) {
-                // A newer report invalidates even a fully decoded image.
-                // The replacement read can take several UI frames.
-                if files!=w.files && w.media {
-                    w.media=false
-                    w.stage="Refreshing"
-                    clear_lens(mut w)
-                }
-                if walk_load(mut w,root,r)? {return}
-                last=0
-            }
-        }
-    }
+    while !walk_tick(mut w,root,{ => () })? {}
 }

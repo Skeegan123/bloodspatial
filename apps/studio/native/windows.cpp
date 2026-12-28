@@ -582,13 +582,17 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
 uint64_t bst_save(uint8_t *out, size_t n) { return choose(out, n, true); }
 uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
 
-static uint64_t pick_folder(IFileOpenDialog *dialog, uint8_t *out, size_t n) {
+static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint32_t purpose) {
+    const COMDLG_FILTERSPEC video = {L"Insta360 X5 recording", L"*.insv"};
+    if (purpose == 1 && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
+    const WCHAR *title = purpose == 1 ? L"Choose X5 recording" :
+        purpose == 2 ? L"Choose a location for the new walk" : L"Open solved BloodSpatial project";
     FILEOPENDIALOGOPTIONS options;
     if (FAILED(dialog->GetOptions(&options)) ||
-        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+        FAILED(dialog->SetOptions(options | (purpose == 1 ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) | FOS_FORCEFILESYSTEM |
                                   FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT)) ||
-        FAILED(dialog->SetTitle(L"Open solved BloodSpatial project"))) return UINT64_MAX;
-    HRESULT result = dialog->Show(nullptr);
+        FAILED(dialog->SetTitle(title))) return UINT64_MAX;
+    HRESULT result = dialog->Show(window);
     if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;
     IShellItem *item = nullptr;
     if (FAILED(result) || FAILED(dialog->GetResult(&item)) || !item) return UINT64_MAX;
@@ -600,15 +604,15 @@ static uint64_t pick_folder(IFileOpenDialog *dialog, uint8_t *out, size_t n) {
     return size ? size : UINT64_MAX;
 }
 
-uint64_t bst_choose_project(uint8_t *out, size_t n) {
-    if (!out || !n) return UINT64_MAX;
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
+    if (!out || !n || !window || purpose > 2) return UINT64_MAX;
+    bst_discard_movement();
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return UINT64_MAX;
     IFileOpenDialog *dialog = nullptr;
     uint64_t size = UINT64_MAX;
     if (SUCCEEDED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(&dialog))) && dialog) {
-        size = pick_folder(dialog,out,n);
+        size = pick_path(dialog,out,n,purpose);
         dialog->Release();
     }
     CoUninitialize();
