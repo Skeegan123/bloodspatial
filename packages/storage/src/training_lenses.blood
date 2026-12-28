@@ -1,0 +1,131 @@
+namespace spatial.storage
+
+/// Replacement pixels in solved order. The decoder must still check every PNG
+/// against its hash and side. Masks remain in the original capture coordinates.
+pub struct TrainingLenses {
+    pub images: str, pub side: u64, pub sha256: str, pub samples: Vec<Photograph>
+}
+
+/// X5 training may replace RGB with a finer grid of the same square lens.
+pub fn finer_x5_lenses(width: u64, height: u64, side: u64) -> bool {
+    width == height && spatial.x5.valid_prepared_size(width) &&
+        spatial.x5.valid_prepared_size(side) && side > width
+}
+
+@derive(std.Json)
+priv struct TrainingDecode {
+    side: u64, decoder: str, orientation: str, pixels: str, scale: str, build_sha256: str
+}
+
+@derive(std.Json)
+priv struct TrainingMask { mode: str }
+
+@derive(std.Json)
+priv struct TrainingRecipe { media: str, decode: TrainingDecode, masks: Option<TrainingMask> }
+
+@derive(std.Json)
+priv struct TrainingManifest {
+    version: u64, legacy_frames: Vec<u64>, recipe: TrainingRecipe, sha256: Map<str,str>
+}
+
+priv fn training_manifest(dir: str, media: str) -> (MediaPreparation,Map<str,str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p = std.json.decode_bytes<MediaPreparation>(read_file("$dir/preparation.json",65536)?)?
+    require(p.preparation_version == 2 && spatial.x5.valid_prepared_size(p.lens_size) &&
+            p.frames >= 2 && p.frames <= 100000000 && (p.decoder == "cpu" || p.decoder == "videotoolbox"),
+            "Expected a v2 X5 preparation")?
+    let data = read_file("$dir/png-manifest.json",std.num.min(META_LIMIT,65536+512*p.frames))?
+    require(digest(data) == p.png_manifest_sha256,"Changed X5 PNG manifest")?
+    let table = std.json.decode_bytes<TrainingManifest>(data)?
+    let d = table.recipe.decode
+    let mode: Option<str> = if table.recipe.masks is .Some(mask) { .Some(mask.mode.clone()) } else { .None }
+    require(table.version == 2 && table.legacy_frames.is_empty() && table.recipe.media == media &&
+            d.side == p.lens_size && d.decoder == p.decoder && d.orientation == "encoded" && d.pixels == "rgb24" &&
+            d.scale == "lanczos" && valid_key(d.build_sha256) && mode == p.mask_mode &&
+            table.sha256.len() == p.frames*(if mode.is_some() { 4 } else { 2 }),
+            "X5 preparation does not match the original INSV or decoding recipe")?
+    (move p,move table.sha256)
+}
+
+priv fn training_calibration(video: str, side: u64) -> Vec<Map<str,std.json.Value>>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let data = spatial.x5.calibration(video,side) catch {
+        spatial.x5.Invalid { message } => fail Invalid { message },
+        _ => ?,
+    }
+    std.json.decode<Vec<Map<str,std.json.Value>>>(data)?
+}
+
+priv fn training_selection(cap: SavedCapture, samples: [Photograph], video: str, rec: Recording, media: str, dir: str)
+    -> TrainingLenses needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    // Localization retains the imported directory in cap.images. After an
+    // omission its manifest still contains the removed exposures.
+    let parent = project_parent(cap.images)
+    require(cap.images == "$parent/frames","Expected original X5 preparation images")?
+    let (old,original) = training_manifest(parent,media)?
+    let (prep,pins) = training_manifest(dir,media)?
+    let n = cap.spec.frames.len()
+    let side = prep.lens_size
+    require(old.frames >= n && old.lens_size == cap.spec.width && finer_x5_lenses(cap.spec.width,cap.spec.height,side) &&
+            prep.frames == n && samples.len == 2*n && prep.mask_mode.is_none(),
+            "Prepare the solved exposures at a larger square lens size without masks")?
+    let limit = std.num.min(META_LIMIT,65536+512*n)
+    let rig = std.json.decode_bytes<PreparedRig>(read_file("$dir/rig.json",limit)?)?
+    validate_rig(rig)?
+    let sensors = training_calibration(video,side)?
+    require(rig.width == side && rig.height == side && rig.frames == cap.spec.frames &&
+            same_sensors(sensors,rig.sensors,false)? &&
+            same_sensors(training_calibration(video,old.lens_size)?,cap.spec.sensors,false)?,
+            "Training lenses differ from the solved order or factory X5 calibration")?
+    let ids = [frame_index(frame)? for frame in rig.frames]
+    let expected = exposure_data(rec,ids)?
+    let clocks = read_file("$dir/source-frames.json",limit)?
+    require(prep.start == ids[0] && clocks.view_of().eq(expected.sidecar) &&
+            std.json.encode(cap.lenses) == expected.lenses,"Training exposures disagree with the INSV or project")?
+
+    // Fixed-width digests in lens order exclude paths and preparation timings.
+    let pin = std.crypto.Sha256.new()
+    pin.update("x5/training-lenses/v1/$side/")
+    pin.update(digest(std.json.encode(sensors)))
+    pin.update(digest(expected.lenses))
+    let out = Vec.new<Photograph>()
+    for i in 0..samples.len {
+        let s = samples[i]
+        let lens = cap.lenses[i/2][i%2]
+        require(s.slot == i/2 && s.lens == i%2 && s.id == lens.id && s.name == lens.image &&
+                original.get_view(s.name) == .Some(s.hash) && cap.hashes.get_view(s.name) == .Some(s.hash),
+                "Original X5 preparation differs from the solved photographs")?
+        let hash = pins.get(s.name) ?? ""
+        require(valid_key(hash),"Missing training PNG digest for ${s.name}")?
+        pin.update(hash)
+        let sample = s.clone()
+        sample.hash = move hash
+        out.push(move sample)
+    }
+    TrainingLenses { images:"$dir/frames",side,sha256:std.enc.hex_32(pin.finish()),samples:move out }
+}
+
+/// Verify a separate X5 preparation against a pinned solved revision and its
+/// original recording. Never substitute its rig or masks into the project.
+pub fn training_lenses(p: Photographs, path: str) -> TrainingLenses
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let dir = absolute(path)?
+    check_dir("$dir/frames")?
+    disjoint_images(p.source.root,dir)?
+    disjoint_images(p.original,dir)?
+    let project = open_project(p.source.root)?
+    let (_,rev) = revision(project,p.revision)?
+    require(p.timed && project.index.history[p.revision] == p.record_hash && p.source.record_hash == p.record_hash &&
+            rev.capture == p.capture && rev.constraints == p.constraints && rev.solution == .Some(p.solution.clone()),
+            "Expected the pinned solved X5 revision")?
+    let cap = std.json.decode<SavedCapture>(record(project.root,p.capture)?)?
+    let .Some(video) = cap.video else { fail Invalid { message:"Training lenses require the original INSV" } }
+    require(cap.images == p.original,"Original capture changed")?
+    let stamp = std.sys.Fs.lstat(video)?
+    let rec = open_recording(video)?
+    // Same file identity and change times as the native X5 preparation cache.
+    let media = digest("${stamp.dev}/${stamp.inode}/${stamp.inode_hi}/${stamp.len}/${stamp.modified.ns}/${stamp.changed.ns}")
+    let result = training_selection(cap,p.samples,video,rec,media,dir)?
+    require(std.sys.Fs.lstat(video)? == stamp,"Original INSV changed during training lens verification")?
+    move result
+}

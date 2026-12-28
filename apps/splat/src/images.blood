@@ -186,6 +186,7 @@ priv struct Photo {
 }
 
 priv struct Dataset {
+    lens_side: u64 = 0
     sky_masks_sha256: Option<str> = .None, empty_held: u64 = 0
     cameras: Vec<spatial.camera.Sensor>, width: u64, height: u64
     photos: Vec<Photo>, train: Vec<u64>, eval: Vec<u64>, schedule: Vec<u64>
@@ -214,9 +215,12 @@ priv fn target_caps(raw: [u8], pixels: u64) -> image.Caps {
     caps
 }
 
-priv fn decode_photo(images: str, sample: spatial.storage.Photograph, sw: u64, sh: u64, limit: u64) -> image.Image
+priv fn decode_photo(images: str, sample: spatial.storage.Photograph, sw: u64, sh: u64, limit: u64,
+                     prepared: bool = false) -> image.Image
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
-    let raw = read_source(images,sample,limit)?
+    let max_bytes = if prepared { std.num.min(limit,sw*sh*4+65536) } else { limit }
+    let raw = read_source(images,sample,max_bytes)?
+    if prepared { spatial.storage.check_prepared_png(raw,sw,false)? }
     let im = image.decode(raw,target_caps(raw,sw*sh)) catch {
         _ => fail spatial.storage.Invalid { message:"Cannot decode photo: ${sample.name}" }
     }
@@ -225,32 +229,58 @@ priv fn decode_photo(images: str, sample: spatial.storage.Photograph, sw: u64, s
 }
 
 priv fn decode_source(images: str, root: str, sample: spatial.storage.Photograph, sw: u64, sh: u64,
-                      limit: u64 = spatial.storage.IMAGE_LIMIT) -> (image.Image,Vec<u8>)
+                      limit: u64 = spatial.storage.IMAGE_LIMIT, lens_side: u64 = 0) -> (image.Image,Vec<u8>)
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     // Release the encoded photograph before reading any encoded mask.
-    let im = decode_photo(images,sample,sw,sh,limit)?
+    let im = if lens_side > 0 { decode_photo(images,sample,lens_side,lens_side,limit,true)? }
+             else { decode_photo(images,sample,sw,sh,limit)? }
     let mask: Vec<u8> = if sample.mask is .Some(key) {
         spatial.storage.mask_pixels(spatial.storage.get_object("$root/masks",key,".png",limit)?,sw,sh)?
     } else { [] }
     (move im,move mask)
 }
 
+// Expand the original square X5 mask in pixel-edge coordinates. A fine
+// pixel touching two parent bins must be allowed by both, including at
+// seams between non-integral scales such as 1024 to 1536.
+priv fn lens_mask(mask: [u8], side: u64, fine: u64) -> Vec<u8>
+    requires side > 0 && fine > side && fine <= 3840 && mask.len == side*side {
+    let out = Vec.filled(fine*fine,255u8)
+    for y in 0..fine {
+        let first = y*side/fine
+        let last = ((y+1)*side-1)/fine
+        for x in 0..fine {
+            let left = x*side/fine
+            let right = ((x+1)*side-1)/fine
+            if mask[first*side+left] < 128 || mask[first*side+right] < 128 ||
+               mask[last*side+left] < 128 || mask[last*side+right] < 128 {
+                out[y*fine+x] = 0
+            }
+        }
+    }
+    move out
+}
+
 priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, registered: bool,
-                    sw: u64, sh: u64, field: [u8], w: u64, h: u64, sky: Option<Foreground>) -> (Target,u64)
+                    sw: u64, sh: u64, field: [u8], w: u64, h: u64, sky: Option<Foreground>, lens_side: u64 = 0) -> (Target,u64)
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     let limit = if sky is .Some(f) { f.limit } else { spatial.storage.IMAGE_LIMIT }
     if !registered {
-        let _ = read_source(images,sample,limit)?
+        if lens_side > 0 { let _ = decode_photo(images,sample,lens_side,lens_side,limit,true)? }
+        else { let _ = read_source(images,sample,limit)? }
         if sky is .Some(f) { let _ = foreground_pixels(f,sample,sw,sh)? }
         return (Target {},0)
     }
-    let (im,mask) = decode_source(images,root,sample,sw,sh,limit)?
+    let (im,mask) = decode_source(images,root,sample,sw,sh,limit,lens_side)?
     if sky is .Some(f) {
         let pixels = foreground_pixels(f,sample,sw,sh)?
         if !mask.is_empty() {
             for i in 0..pixels.len() { if mask[i] < 128 { pixels[i] = 0 } }
         }
-        return compact(im,pixels,field,w,h)
+        mask = move pixels
+    }
+    if lens_side > 0 && !mask.is_empty() {
+        return compact(im,lens_mask(mask,sw,lens_side),field,w,h)
     }
     compact(im,mask,field,w,h)
 }
@@ -285,6 +315,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
     needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
     let sw = data.cameras[0].width
     let sh = data.cameras[0].height
+    let lens_side = data.lens_side
     let w = data.width
     let h = data.height
     let fields = [calibrated(c,w,h) for c in data.cameras]
@@ -306,7 +337,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
         let end = std.num.min(first+data.batch,samples.len)
         let batch = std.tasks.par_map(samples[first..end]) { sample =>
             let result: Result<(Target,u64),str> = try {
-                .Ok(read_target(images,root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h,sky)?)
+                .Ok(read_target(images,root,sample,poses[sample.slot].is_some(),sw,sh,fields[sample.lens],w,h,sky,lens_side)?)
             } catch {
                 spatial.storage.Invalid { message } => .Err(move message),
                 std.sys.IoError { path,kind } => .Err("Could not access $path ($kind)"),
@@ -366,7 +397,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
         if keep[k] { continue }
         let photo = data.photos[k]
         let sample = samples[photo.slot*data.cameras.len()+photo.lens]
-        let (target,valid) = read_target(images,root,sample,true,sw,sh,fields[photo.lens],w,h,sky)?
+        let (target,valid) = read_target(images,root,sample,true,sw,sh,fields[photo.lens],w,h,sky,lens_side)?
         spatial.storage.require(valid == photo.valid,"Changed training target")?
         data.photos[k].target = move target
         let available = data.cache_limit-data.cache_bytes
@@ -471,12 +502,18 @@ priv fn training_bytes(seeds: u64, active: u64, capacity: u64, bands: spatial.sp
 
 priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>], o: Options,
              count: u64, active: u64, capacity: u64, buffer_limit: u64, metal: bool,
-             bands: spatial.splat.Bands) -> Dataset
+             bands: spatial.splat.Bands, lens_side: u64) -> Dataset
     needs { std.tasks.Tasks } fails { std.json.Bad, spatial.storage.Invalid } {
     let doc = std.json.Cursor.new(p.source.header)
     let spec = doc.field("sensors")?.decode<Vec<Calibration>>()?
-    let sw = doc.field("width")?.as_u64()?/spec.len()
-    let sh = doc.field("height")?.as_u64()?
+    // Poses, calibration and all measured rays keep the solve's coordinates.
+    // Budget decoding and packed target arithmetic against the actual RGB grid.
+    let cw = doc.field("width")?.as_u64()?/spec.len()
+    let ch = doc.field("height")?.as_u64()?
+    spatial.storage.require(lens_side == 0 || spatial.storage.finer_x5_lenses(cw,ch,lens_side),
+        "Expected larger square X5 training images")?
+    let sw = if lens_side > 0 { lens_side } else { cw }
+    let sh = if lens_side > 0 { lens_side } else { ch }
     let (w,h) = dimensions(sw,sh,o.size)?
     let held: u64 = 0
     let registered: u64 = 0
@@ -549,10 +586,10 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         "Estimated output ${(export_bytes+1048575)/1048576} MiB exceeds --output-mib")?
     let cameras = Vec.new<spatial.camera.Sensor>()
     for c in spec {
-        let sensor = camera(c,sw,sh)?
+        let sensor = camera(c,cw,ch)?
         cameras.push(move sensor)
     }
-    let data = Dataset { bands,cameras:move cameras,width:w,height:h,photos:[],train:[],eval:[],schedule:[],estimate,export_bytes,batch,preview_batch,
+    let data = Dataset { bands,lens_side,cameras:move cameras,width:w,height:h,photos:[],train:[],eval:[],schedule:[],estimate,export_bytes,batch,preview_batch,
                          capacity,references,buffer_limit,scratch_limit,cache_limit,may_spill:spill > 0 }
     for sample in p.samples {
         let .Some(pose) = poses[sample.slot] else { continue }
