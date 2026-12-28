@@ -1,17 +1,63 @@
 namespace spatial.session
 
-/// A read-only video inspection stream. Each frame is a vertical stack of
-/// two equal RGBA squares in sensor order. The origin is a display frame,
-/// including after a keyframe seek. No preview is a reconstruction input.
+// A regular clock can cover the entire recording in one filter. Use a
+// bounded lookup for irregular clocks so a long clip fits in an argv entry.
+priv fn preview_ticks(ticks:[i64],first:u64,stride:u64,lo:u64,hi:u64) -> str {
+    if hi-lo==1 {return "${ticks[first+lo*stride]}"}
+    let mid=(lo+hi)/2
+    let left=preview_ticks(ticks,first,stride,lo,mid)
+    let right=preview_ticks(ticks,first,stride,mid,hi)
+    "if(lt(selected_n,$mid),$left,$right)"
+}
+
+priv fn preview_clocks(movie:spatial.storage.Recording,first:u64,stride:u64,requested:u64)
+    -> (u64,Vec<str>) fails {spatial.storage.Invalid} {
+    need((movie.streams.len()==1 || movie.streams.len()==2) && first<movie.count &&
+         stride>0 && stride<=255 && requested>0 && requested-1<=(movie.count-first-1)/stride,
+         "Invalid preview range")?
+    let regular=requested
+    for stream in movie.streams {
+        let ticks=stream.ticks
+        // MOV presentation tables are strictly increasing. The filter's
+        // double arithmetic must represent every sampled integer exactly.
+        need(ticks.len()==movie.count && ticks[first]>=-4503599627370495 &&
+             ticks[first+(requested-1)*stride]<=4503599627370495,"Unsupported preview timestamps")?
+        if regular<3 {continue}
+        let delta=ticks[first+stride]-ticks[first]
+        for i in 2..regular {
+            let j=first+i*stride
+            if ticks[j]-ticks[j-stride]!=delta {regular=i;break}
+        }
+    }
+    let linear=regular==requested || regular>=128
+    let count=if linear {regular} else {std.num.min(128u64,requested)}
+    // Once both sampled clocks are proved affine, equality at the two
+    // endpoints implies equality throughout, even with different time bases.
+    let ids:Vec<u64>=if linear && count>1 {[first,first+(count-1)*stride]}
+                     else {[first+i*stride for i in 0..count]}
+    let _=spatial.storage.exposure_rows(movie,ids)?
+    let gates=Vec.new<str>()
+    for stream in movie.streams {
+        let pts=stream.ticks[first]
+        let clock=if linear && count>1 {"$pts+selected_n*${stream.ticks[first+stride]-pts}"}
+                  else {preview_ticks(stream.ticks,first,stride,0,count)}
+        // n starts at the first decoded picture after the seek and trim.
+        // A wrong origin, missing frame or bad PTS freezes selected_n. No
+        // later picture can then slide into the unmatched slot in the pipe.
+        let check="eq(n,selected_n*$stride)*eq(TB,${stream.num}/${stream.den})*eq(pts,$clock)"
+        gates.push("trim=start_pts=$pts,trim=end_frame=${(count-1)*stride+1},select='$check'")
+    }
+    (count,move gates)
+}
+
+/// The pipe carries the returned number of stacked, square RGBA pairs in
+/// sensor order. An early EOF means the decoder could not verify a pair.
 pub fn preview_video(source:str, movie:spatial.storage.Recording, first:u64, stride:u64,
-                     count:u64, side:u64, hardware:bool) -> std.sys.IoChild
+                     requested:u64, side:u64, hardware:bool) -> (std.sys.IoChild,u64)
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc}
     fails {std.sys.IoError,spatial.storage.Invalid} {
-    need(first<movie.count && stride>0 && stride<=255 && count>0 && side>=64 && side<=768 &&
-         count-1<=(movie.count-first-1)/stride,"Invalid preview range")?
-    let last=first+(count-1)*stride
-    let ids:Vec<u64>=if last==first {[first]} else {[first,last]}
-    let _=spatial.storage.exposure_rows(movie,ids)?
+    need(side>=64 && side<=768,"Invalid preview size")?
+    let (count,gates)=preview_clocks(movie,first,stride,requested)?
     let dir=spatial.storage.project_parent(std.sys.Process.self_path()?)
     let cmd=std.sys.command("ffmpeg")
     cmd.cwd=dir.clone()
@@ -31,10 +77,7 @@ pub fn preview_video(source:str, movie:spatial.storage.Recording, first:u64, str
     for i in 0..movie.streams.len() {
         let stream=movie.streams[i]
         need(stream.width==stream.height*(if dual {1u64} else {2u64}),"Expected two square X5 lenses")?
-        let pts=stream.ticks[first]
-        graph.push("[0:${stream.index}]trim=start_pts=$pts")
-        if count==1 {graph.push(",select='eq(pts,$pts)'")}
-        else if stride>1 {graph.push(",select='not(mod(n,$stride))'")}
+        graph.push("[0:${stream.index}]${gates[i]}")
         if hardware {graph.push(",hwdownload,format=nv12")}
         if dual {graph.push("[lens$i];")}
         else {graph.push(",split=2[left][right];[left]crop=ih:ih:0:0:exact=1[lens0];[right]crop=ih:ih:ih:0:exact=1[lens1];")}
@@ -45,5 +88,6 @@ pub fn preview_video(source:str, movie:spatial.storage.Recording, first:u64, str
     graph.push("[l0][l1]vstack=inputs=2:shortest=1[out]")
     cmd.args.append_move(["-filter_complex",move graph,"-map","[out]","-fps_mode","passthrough","-frames:v","$count",
                           "-threads:v","1","-c:v","rawvideo","-pix_fmt","rgba","-f","rawvideo","pipe:1"])
-    std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    (move child,count)
 }

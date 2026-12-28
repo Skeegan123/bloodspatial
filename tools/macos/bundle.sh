@@ -7,7 +7,8 @@ if [ "$(uname -s)" != Darwin ] || [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     exit 1
 fi
 bin="$(cd "$1" && pwd)"
-target="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+parent=$(cd "$(dirname "$2")" && pwd)
+target="$parent/$(basename "$2")"
 case "$target" in
     *.app) ;;
     *) echo "Destination must end in .app" >&2; exit 1 ;;
