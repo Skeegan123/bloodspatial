@@ -70,9 +70,30 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     }
 }
 
+// The host draws synchronously on the main thread. Retain repeated faces
+// across label autorelease pools without an unbounded cache of sizes.
+static struct { double px; uint32_t face; NSFont *font; } fonts[64];
+static size_t font_count;
+
+static NSFont *studio_font(double px, uint32_t style) {
+    uint32_t face = style & 35u;
+    for (size_t i=0;i<font_count;i++)
+        if (fonts[i].px==px && fonts[i].face==face) return fonts[i].font;
+    NSFontWeight weight = (face&2) ? NSFontWeightSemibold : (face&1) ? NSFontWeightMedium : NSFontWeightRegular;
+    NSFont *font = (face&32) ? [NSFont monospacedSystemFontOfSize:px weight:weight] :
+        [NSFont monospacedDigitSystemFontOfSize:px weight:weight];
+    if (font && font_count < sizeof(fonts)/sizeof(fonts[0])) {
+        fonts[font_count].px = px;
+        fonts[font_count].face = face;
+        fonts[font_count++].font = font;
+    }
+    return font;
+}
+
 void bst_close(void) {
     @autoreleasepool {
         held = pressed = 0;
+        while (font_count) fonts[--font_count].font = nil;
         [window close]; window = nil; delegate = nil;
         if (bitmap) CGContextRelease(bitmap);
         if (space) CGColorSpaceRelease(space);
@@ -261,9 +282,7 @@ void bst_text(const uint8_t *p, size_t n, double x, double y, double w, double p
                     fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
             return;
         }
-        NSFontWeight weight = (style&2) ? NSFontWeightSemibold : (style&1) ? NSFontWeightMedium : NSFontWeightRegular;
-        NSFont *font = (style&32) ? [NSFont monospacedSystemFontOfSize:px weight:weight] :
-            [NSFont monospacedDigitSystemFontOfSize:px weight:weight];
+        NSFont *font = studio_font(px,style);
         NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
         para.lineBreakMode = NSLineBreakByTruncatingTail;
         para.alignment = (style&4) ? NSTextAlignmentCenter : (style&8) ? NSTextAlignmentRight : NSTextAlignmentLeft;
