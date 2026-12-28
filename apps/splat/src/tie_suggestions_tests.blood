@@ -2,7 +2,7 @@ namespace bsplat
 
 @derive(Copy)
 priv struct SuggestionScene {
-    blank_auxiliary: bool = false, shared_offset: Option<f64> = .None, dim_patch: bool = false
+    blank_auxiliary: bool = false, shared_offset: Option<f64> = .None, dim_patch: bool = false, origin_shift: f64 = 0.0
 }
 
 // Pinhole cameras move along X in source units. The second visit walks
@@ -60,7 +60,7 @@ priv fn suggestion_visit(reference: bool, scene: SuggestionScene = SuggestionSce
         let x = cameras[i]
         let offset = if x == -0.25 { scene.shared_offset ?? 0.0 } else { 0.0 }
         let r = if reference { "[0,1,0,-1,0,0,0,0,1]" } else { "[1,0,0,0,1,0,0,0,1]" }
-        let t = if reference { "[${4.0-2.0*x+offset},7,-9]" } else { "[${-x},0,0]" }
+        let t = if reference { "[${4.0-2.0*x+offset-scene.origin_shift},7,-9]" } else { "[${-x},0,0]" }
         std.sys.Fs.write("$root/$tag-$i-0.png",blank.clone().into_vec())?
         std.sys.Fs.write("$root/$tag-$i-1.png",spatial.storage.mask_png(192,120,images[i]).into_vec())?
         views.push("""
@@ -69,7 +69,7 @@ priv fn suggestion_visit(reference: bool, scene: SuggestionScene = SuggestionSce
     }
     let rows = std.text.join(views,",")
     let lens = std.json.encode(Calibration { model:"mei",fx:120.0,fy:120.0,cx:96.5,cy:60.5,xi:0.0,
-        max_angle_deg:70.0,d:Vec.filled(13,0.0) })
+        max_angle_deg:70.0,d:Vec.filled(13,0.0),t:[scene.origin_shift,0.0,0.0] })
     std.sys.write_text("$root/rig.json","""
         {"width":192,"height":120,"sensors":[$lens,$lens],"frames":[$rows]}
         """)?
@@ -144,6 +144,21 @@ test "splat retries a sparse shared entrance once and still checks the skipped c
         assert report.frame == explicit.frame && report.reference_frame == explicit.reference_frame
         assert report.shared_cameras == 4 && ((report.max_camera_error ?? 0.0)-0.02).abs() < 1e-9
         assert std.sys.Fs.read(o.output)? == expected
+
+        // A hand-edited file must pass the same route check at export.
+        let source = spatial.storage.photographs("/a",.Some(0))?
+        let _ = align_viewer(source,"/b",o.output,"/viewer")?
+        let edited = std.json.decode_bytes<TieFile>(expected)?
+        edited.max_error = 0.01
+        std.sys.write_text("/edited.json",std.json.encode(edited))?
+        let rejected = try {
+            let _ = align_viewer(source,"/b","/edited.json","/other")?
+            false
+        } catch {
+            spatial.storage.Invalid { message } => message.contains("Shared camera a-0"),
+            _ => ?,
+        }
+        assert rejected && !std.sys.Fs.exists("/other")?
 
         o.max_error = 0.01
         o.output = "/drift.json"
@@ -306,5 +321,49 @@ test "splat moving only a withheld coordinate cannot remove a fitting control" {
         pairs[6].y.x = x
         let ties = entrance_ties(rig,rig,idx,idx,pairs[..6],pairs[6..],0.06)?
         assert ties.len() == 8
+    }
+}
+
+test "splat export rejects a symmetric half turn but accepts a shifted rig origin" {
+    for delta in [0.0f64,0.125] {
+        provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic } {
+            suggestion_visit(false,SuggestionScene {shared_offset:.Some(0.0)})?
+            suggestion_visit(true,SuggestionScene {shared_offset:.Some(0.0),origin_shift:delta})?
+            let a = spatial.storage.photographs("/a",.Some(0))?
+            let b = spatial.storage.photographs("/b",.Some(0))?
+            let source = tie_rig(a)?
+            let reference = tie_rig(b)?
+            assert shared_cameras(a,b,source,reference).len() == 4
+            let cameras = [0.0f64,0.25,0.375]
+            for half in [false,true] {
+                let ties = Vec.new<Tie>()
+                for i in 0..8u64 {
+                    let x = 36.0*(i%4).to_f64()-54.0
+                    let y = 40.0*(i/4).to_f64()-20.0
+                    let z = 5.0+((i+i/4)%2).to_f64()
+                    let sign = if half { -1.0f64 } else { 1.0f64 }
+                    let p = [TieObservation { frame:"a-${j+1}",sensor:1,x:96.5+x-120.0*cameras[j]/z,y:60.5+y } for j in 0..3u64]
+                    let q = [TieObservation { frame:"b-${2-j}",sensor:1,x:96.5+sign*x-120.0*cameras[j]/z,y:60.5+sign*y } for j in 0..3u64]
+                    ties.push(Tie { name:"p-$i",source:move p,reference:move q,check:i >= 6 })
+                }
+                let fit = fit_ties(source,reference,ties,0.03)?
+                assert fit.controls == 6 && fit.rms < 1e-8 && fit.check_rms < 1e-8
+                let file = TieFile {version:1,source_revision_sha256:a.record_hash.clone(),reference_revision:0,
+                    reference_revision_sha256:b.record_hash.clone(),max_error:0.03,ties:move ties}
+                std.sys.write_text("/supplied.json",std.json.encode(file))?
+                if half {
+                    let rejected = try {
+                        let _ = align_viewer(a,"/b","/supplied.json","/out")?
+                        false
+                    } catch {
+                        spatial.storage.Invalid { message } => message.contains("Shared camera a-0"),
+                        _ => ?,
+                    }
+                    assert rejected
+                } else {
+                    let _ = align_viewer(a,"/b","/supplied.json","/out")?
+                }
+            }
+        }
     }
 }
