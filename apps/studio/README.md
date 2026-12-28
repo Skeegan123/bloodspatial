@@ -47,6 +47,33 @@ bin/studio runs/scene --smoke runs/inspect
 
 Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. A mask excludes features while leaving the original image visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
+### Follow a new X5 walk
+
+Launch `bin/studio` and choose **New X5 walk…**. The header shows elapsed
+time and the current operation. Each counter covers its own batch, section
+or pass. For example, decoded frames are still waiting for timestamp checks.
+The SLAM count advances after tracking and covers the whole requested clip,
+even when only the latest 2,048 frames are on the timeline.
+
+For a walk starting at frame zero, Studio requests a separate color preview
+of the first exposure while the path is still empty. During SLAM the two
+gray images show what the tracker sees. Click either lens to enlarge it.
+Drag the red **Lens pair** row to inspect up to 24 recent samples. Choose
+**Follow** to return to the latest exposure. The path keeps its orientation
+as it grows. Orbit or zoom to take control and choose **Fit path** to resume
+automatic framing. A gap means the tracker has no continuous camera path there.
+
+The red row switches to selected exposures after tracking. Prepared color
+photos and masks appear once the selection and preparation receipt agree.
+Studio checks the saved revision before opening the reconstructed project.
+
+To observe a CLI walk, add `--slam --keyframes --live` to `bsfm walk` and open
+`bin/studio --follow-walk DIR` on the new walk directory. This read-only view
+uses published snapshots. The in-app launcher also receives intermediate
+decoder and solver counters and can stop its own job. Keep `walk-start.json`
+and `tracking-preview.json` private. They can contain unmasked lens images.
+Older snapshots without previews still open.
+
 ### Open a reconstruction or source frames
 
 - **Versioned project.** Open the directory containing `project.json`, for example `bin/studio runs/new-walk/project`. Add `--revision 0` to revisit the initial import. A mask-only revision displays the closest prior solution on that branch. A change in the set of frames requires a new solve. You can browse while another process holds the write lock. Refresh **Log** to see new revisions.

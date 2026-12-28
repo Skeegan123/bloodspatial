@@ -5,13 +5,17 @@ namespace studio
 @derive(std.Eq)
 priv struct WalkStamp {
     selection:Option<std.sys.Stat> = .None, progress:Option<std.sys.Stat> = .None
-    report:Option<std.sys.Stat> = .None
+    report:Option<std.sys.Stat> = .None, poster:Option<std.sys.Stat> = .None
 }
 
 priv fn walk_stat(dir:str) -> WalkStamp needs {std.sys.Fs} {
     let selection:Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/keyframes.json")
     let progress:Option<std.sys.Stat> = if selection.is_some() {.None} else {try std.sys.Fs.lstat("$dir/tracking-preview.json")}
-    WalkStamp {selection,progress,report:try std.sys.Fs.lstat("$dir/measurements.json")}
+    let report:Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/measurements.json")
+    let poster:Option<std.sys.Stat> = if selection.is_none() && progress.is_none() && report.is_none() {
+        try std.sys.Fs.lstat("$dir/walk-start.json")
+    } else {.None}
+    WalkStamp {selection,progress,report,poster}
 }
 
 @derive(std.Json)
@@ -32,7 +36,46 @@ priv struct WalkRequest {
     source:str = "", binary:str = "", lenses:Vec<spatial.storage.LensSample> = []
 }
 
+@derive(std.Json)
+priv struct Poster {
+    source:str, binary_sha256:str, calibration_sha256:str, total:u64, lenses:Vec<str>
+}
+
+priv struct LensPair {
+    pixels:Vec<Vec<u8>> = [], side:u32 = 0, frame:u64 = 0, total:u64 = 0
+    source:str = "", binary:str = "", calibration:str = ""
+}
+
+priv fn read_poster(dir:str) -> LensPair
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let p=std.json.decode_bytes<Poster>(spatial.storage.read_file("$dir/walk-start.json",2*1024*1024)?)?
+    need(p.total>=2 && p.total<=100000000 && p.lenses.len()==2 && spatial.storage.valid_key(p.source) &&
+         spatial.storage.valid_key(p.binary_sha256) && spatial.storage.valid_key(p.calibration_sha256),"Invalid walk preview")?
+    let pair=LensPair {side:384,total:p.total,source:move p.source,binary:move p.binary_sha256,calibration:move p.calibration_sha256}
+    for lens in p.lenses {
+        let png=std.enc.base64_decode_vec(lens,.Standard) ?? []
+        spatial.storage.check_prepared_png(png,384,false)?
+        let image=decode_photo(png,384*384) catch { _ => fail spatial.storage.Invalid {message:"Invalid lens preview"} }
+        need(image.w==384 && image.h==384,"Invalid preview dimensions")?
+        pair.pixels.push(move image.pixels)
+    }
+    move pair
+}
+
+priv fn tracking_pair(mut row:spatial.inspection.WalkPreview) -> LensPair {
+    let .Some(frame)=row.sample else {return LensPair {}}
+    let pair=LensPair {side:192,frame,total:row.total,source:row.source.clone(),binary:row.binary_sha256.clone(),
+                       calibration:row.calibration_sha256.clone()}
+    for gray in std.mem.take(mut row.gray) {
+        let rgba=Vec.with_capacity<u8>(192*192*4)
+        for v in gray {rgba.push(v);rgba.push(v);rgba.push(v);rgba.push(255)}
+        pair.pixels.push(move rgba)
+    }
+    move pair
+}
+
 priv struct WalkUpdate {
+    pair:LensPair = LensPair {}
     files:WalkStamp, frame:Option<u64> = .None, lens:u64 = 0
     plan:Vec<spatial.inspection.WalkPreview> = [], message:str = ""
     photo:Photos = Photos {}, width:u64 = 0, height:u64 = 0
@@ -107,6 +150,9 @@ priv fn read_walk(dir:str,r:WalkRequest) -> WalkUpdate
             u.photo.masks.push(spatial.storage.mask_pixels(m.mask,m.width,m.height)?)
             tint(mut u.photo)
         }
+    } else if r.files.poster.is_some() {
+        u.pair=read_poster(dir)?
+        u.message="Decoding first batch"
     } else if r.files.selection.is_none() && r.files.progress.is_none() {
         let m=walk_report(dir)?
         u.message=if m.status=="rejected" {"Reconstruction rejected"} else {"Waiting for a camera path"}
@@ -129,6 +175,7 @@ priv fn read_walk(dir:str,r:WalkRequest) -> WalkUpdate
             u.stage=move stage
             u.media=media
         }
+        if u.stage=="Tracking" {u.pair=tracking_pair(mut row)}
         u.plan.push(move row)
     }
     need(walk_stat(dir)==r.files,"Walk updated while loading")?
