@@ -108,7 +108,10 @@ scale and origin. Long previews retain the full time range while sampling
 older positions more sparsely. **Fly**, **Orbit**, **Fit** and **Top** work
 in the tracking and mapping views. Moving the view disables automatic fitting.
 
-**Photos and masks** shows a preview as soon as both masks in a pair finish.
+**Photos and masks** shows fixed-interval pairs during decoding, before masking
+starts. Both lens images and their source timestamps must be complete. When
+two decoders run together, the counter includes both ranges and the displayed
+frame identifies the pictured pair. Masking has a separate counter.
 Red areas are excluded from matching. Full photo review becomes available
 when the preparation receipt matches the selection. During reconstruction
 each live section shows its registered cameras and a sample of its points.
@@ -117,8 +120,9 @@ Provisional positions can change before the final check.
 To follow an external solve, use `bsfm walk VIDEO.insv NEW_DIR --slam --keyframes --live`
 and open `bin/studio --follow-walk NEW_DIR`. For interval sampling use
 `--imu off --step N --live` instead of the tracking options. The external
-observer reads publications only. In-app walks also have original-video
-seeking, checked interval photos, process output and cancellation.
+observer reads publications only. It can review prepared interval photos
+when the solver has published the checksum of the original lens timestamps.
+In-app walks also have original-video seeking, process output and cancellation.
 Keep all walk outputs private. Preview files can contain unmasked lens images,
 timestamps and scene geometry.
 

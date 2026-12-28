@@ -2,14 +2,15 @@ namespace spatial.storage
 
 // Only the requested lens exists on disk. The middle ID represents a coverage
 // supplement, distinct from both its slot and its neighbours on the source grid.
-priv fn media_fixture(masked: bool, side: u32 = 32) -> (Vec<u8>,Vec<u8>)
+priv fn media_fixture(masked: bool, side: u32 = 32, fixed:bool=false) -> (Vec<u8>,Vec<u8>)
     needs { std.sys.Fs } fails { std.sys.IoError, Invalid, image.Error } {
     let dir = "/walk/prepared"
     std.sys.Fs.make_dir_all("$dir/frames/masks")?
-    let ids: Vec<u64> = [0,2,5]
+    let ids: Vec<u64> = [0,2,if fixed {4u64} else {5}]
     let stream = spatial.x5.Stream { index:0,width:64,height:32,num:1,den:300,ticks:[0,10,20,30,40,50] }
     let rec = Recording { source:digest("clip"),count:6,streams:[move stream] }
-    std.sys.write_text("$dir/source-frames.json",exposure_data(rec,ids)?.sidecar)?
+    let clocks=exposure_data(rec,ids)?.sidecar
+    std.sys.write_text("$dir/source-frames.json",clocks)?
     let photo = image.png_encode(image.Image { w:side,h:32,pixels:Vec.filled(side.to_u64()*32*4,255u8) })?
     let mask = mask_png(32,32,Vec.filled(1024,0u8)).into_vec()
     let frames = Vec.new<RigFrame>()
@@ -43,9 +44,14 @@ priv fn media_fixture(masked: bool, side: u32 = 32) -> (Vec<u8>,Vec<u8>)
     std.sys.write_text("$dir/preparation.json",prep)?
     let binary = digest("solver")
     let count = if masked { 6u64 } else { 0 }
+    let mode_fields=if fixed {
+        let grid=IntervalGrid {source:rec.source.clone(),calibration_sha256:digest("rig"),length:6,step:2,
+                               clocks_sha256:digest(clocks)}
+        "\"interval\":${std.json.encode(grid)}"
+    } else {r#""slam":true,"keyframes":true,"supplement":[2]"#}
     std.sys.write_text("/walk/measurements.json","""
-        {"status":"incomplete","slam":true,"keyframes":true,"binary_sha256":"$binary","initial":3,
-         "measured":3,"masks":$count,"selected":[0,2,5],"supplement":[2],"source_frames":6,
+        {"status":"incomplete",$mode_fields,"binary_sha256":"$binary","initial":3,
+         "measured":3,"masks":$count,"selected":${std.json.encode(ids)},"source_frames":6,
          "attempts":[{"positions":3,"error":""}],"preparation":$prep}
         """)?
     (move photo,move mask)
@@ -61,6 +67,36 @@ priv fn media_clocks(tick: i64 = 20) -> Vec<LensSample> {
 
 priv fn requested_media() -> Option<WalkMedia> needs { std.sys.Fs } {
     try walk_media("/walk",2,1,[0,2,5],digest("solver"),digest("clip"),media_clocks())
+}
+
+priv fn fixed_media(pin:str,expected:[LensSample]) -> Option<Vec<WalkMedia>> needs {std.sys.Fs} {
+    try walk_pair("/walk",2,[0u64,2,4],digest("solver"),digest("clip"),expected,pin)
+}
+
+test "interval pairs require both lenses and the published original clock file" {
+    provide {std.sys.MemFs} {
+        let (photo,mask)=media_fixture(true,32,true)?
+        let path="/walk/prepared/source-frames.json"
+        let pin=digest(std.sys.Fs.read(path)?)
+        let source=digest("clip")
+        let ids=[0u64,2,4]
+        assert fixed_media(pin,[]).is_none()
+        std.sys.Fs.write_atomic("/walk/prepared/frames/frame-00000002-0.png",photo)?
+        std.sys.Fs.write_atomic("/walk/prepared/frames/masks/frame-00000002-0.png",mask)?
+        let pair=walk_pair("/walk",2,ids,digest("solver"),source,[],pin)?
+        assert pair.len()==2 && pair[0].photo==photo && pair[1].mask==mask
+        assert fixed_media("",[]).is_none()
+        assert fixed_media("",media_clocks(21)).is_none()
+        assert fixed_media("",media_clocks()).is_some()
+        // The replacement is internally valid and has its own matching
+        // checksum, but it does not describe the original exposure times.
+        let rec=Recording {source:source.clone(),count:6,streams:[
+            spatial.x5.Stream {index:0,width:64,height:32,num:1,den:300,ticks:[0,10,21,30,40,50]}]}
+        let replacement=exposure_data(rec,ids)?.sidecar
+        std.sys.write_text(path,replacement)?
+        assert fixed_media(digest(replacement),[]).is_none()
+        assert fixed_media(pin,[]).is_none()
+    }
 }
 
 test "walk media binds the original display ID and returns exactly its verified photo and mask" {
