@@ -85,8 +85,10 @@ pub fn composite_visibility(t: Tiles, target: [f32], train: bool, loss: Loss, ra
 
 /// As composite_visibility, scheduling independent tile rows on the host pool.
 /// Replay density contributions in pixel order to preserve float32 sums.
+/// Extra scratch is an allowance in bytes beyond the fixed row workspace.
 pub fn composite_parallel(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
-                          mut evidence: [f32], policy: Visibility) -> Raster needs { std.tasks.Tasks } fails { Invalid } {
+                          mut evidence: [f32], policy: Visibility, extra_scratch: u64 = 0)
+    -> Raster needs { std.tasks.Tasks } fails { Invalid } {
     if ranges.len != 0 && ranges.len != t.width*t.height { fail Invalid { message:"Invalid range grid" } }
     if target.len != 4*t.width*t.height { fail Invalid { message:"Expected an RGB and validity tuple per pixel" } }
     if policy is .Clearance { rate } {
@@ -97,7 +99,7 @@ pub fn composite_parallel(t: Tiles, target: [f32], train: bool, loss: Loss, rang
     let surface = !(policy is .Nearest)
     let collect = train && evidence.len != 0
     let stats = Vec.filled(if collect { t.visible.len()*2 } else { 0u64 },0.0f32)
-    let out = paint(t,target,train,loss,ranges,mut stats,policy)
+    let out = paint(t,target,train,loss,ranges,mut stats,policy,extra_scratch)
     if collect {
         for i in 0..t.visible.len() {
             let j = 4*t.visible[i].id
@@ -180,7 +182,11 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
     let last = std.num.min(t.height,end*TILE)
     let out = Raster { rgb:Vec.filled(3*(last*t.width-base),0.0f32),
         gradient:Vec.filled(if train { STRIDE*count } else { 0u64 },0.0f32) }
-    let votes = Vec.with_capacity<Vote>(if collect && stats.len == 0 { count*TILE*TILE } else { 0u64 })
+    // with_capacity can round a small row up. Keep the exact allocation
+    // charged by band_bytes, including when the image is only one tile wide.
+    let slots = if collect && stats.len == 0 { count*TILE*TILE } else { 0u64 }
+    let votes = Vec.filled(slots,Vote { index:0,residual:0.0,peak:0.0 })
+    votes.clear()
     let zero = Terminal { rgb:spatial.geometry.v(0.0,0.0,0.0),mass:0.0,inverse:0.0,cost:0.0,first:0,end:0 }
     // SSIM consumes 8x8 tiles. Finish one tile row at a time so a
     // structural derivative can reuse the full-precision forward sweep.
@@ -305,54 +311,72 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
     RasterBand { output:move out,votes:move votes }
 }
 
-// Scratch is bounded independently of the reference count. The fixed
-// CLI allowance covers at most 32 MiB for 64 twelve-byte votes per
-// reference (24 MiB), local gradients (1.125 MiB, or 9 MiB without
-// votes) and 65,536 pixels of RGB, Terminal and structural derivatives
-// (5 MiB). Indices, gradients and two statistics cost at most 48 bytes
-// per reference outside this batch.
-priv const BATCH_PIXELS: u64 = 65536
-priv const VOTING_REFERENCES: u64 = 32768
-priv const PLAIN_REFERENCES: u64 = 262144
+// Local gradients and up to one vote per pixel in a tile. Each pixel
+// also needs RGB, a terminal state and a structural derivative.
+priv fn band_bytes(width: u64, rows: u64, references: u64, collect: bool) -> u64 {
+    let votes = if collect { TILE*TILE*std.mem.size_of<Vote>() } else { 0u64 }
+    let row = TILE*width*(std.mem.size_of<Terminal>()+6*4)+std.mem.size_of<RasterBand>()+std.mem.size_of<u64>()
+    rows*row+references*(STRIDE*4+votes)
+}
 
-priv fn parallel_rows(t: Tiles, workers: u64, limit: u64) -> bool {
+priv fn batch_budget(workers: u64, extra: u64) -> u64 {
+    // Keep the live window small even when the reference budget is huge.
+    32*1048576+std.num.min(extra,32*1048576*std.num.min(workers,8u64))
+}
+
+// A row that cannot share the window accumulates votes directly. If even
+// that row is too large, write the frame straight to the final buffers.
+priv fn parallel_rows(t: Tiles, workers: u64, budget: u64) -> bool {
     if workers <= 1 || t.height <= TILE || t.indices.len() < 512 { return false }
-    if t.indices.len() <= limit { return true }
+    if band_bytes(t.width,1,t.indices.len(),false) <= budget { return true }
     let nx = (t.width+TILE-1)/TILE
     let ny = (t.height+TILE-1)/TILE
     for row in 0..ny {
-        if t.offsets[(row+1)*nx].to_u64()-t.offsets[row*nx].to_u64() > limit { return false }
+        let refs = t.offsets[(row+1)*nx].to_u64()-t.offsets[row*nx].to_u64()
+        if band_bytes(t.width,1,refs,false) > budget { return false }
     }
     true
 }
 
+priv fn row_end(t: Tiles, first: u64, nx: u64, ny: u64, collect: bool, budget: u64) -> u64 {
+    let begin = t.offsets[first*nx].to_u64()
+    let end = first+1
+    while end < ny {
+        let refs = t.offsets[(end+1)*nx].to_u64()-begin
+        if band_bytes(t.width,end+1-first,refs,collect) > budget { break }
+        end += 1
+    }
+    end
+}
+
 priv fn paint(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f32],
-              mut stats: [f32], policy: Visibility) -> Raster needs { std.tasks.Tasks } {
+              mut stats: [f32], policy: Visibility, extra: u64) -> Raster needs { std.tasks.Tasks } {
     let collect = stats.len != 0
     let nx = (t.width+TILE-1)/TILE
     let ny = (t.height+TILE-1)/TILE
-    let limit = if collect { VOTING_REFERENCES } else { PLAIN_REFERENCES }
-    if !parallel_rows(t,std.tasks.Tasks.width(),limit) {
+    let workers = std.tasks.Tasks.width()
+    let budget = batch_budget(workers,extra)
+    if !parallel_rows(t,workers,budget) {
         let whole = paint_rows(t,target,train,loss,ranges,mut stats,collect,policy,0,ny)
         return move whole.output
     }
     // append_move on an empty Vec would discard this reservation.
-    let out = Raster { rgb:Vec.with_capacity<f32>(3*t.width*t.height),
-        gradient:Vec.with_capacity<f32>(if train { STRIDE*t.indices.len() } else { 0u64 }) }
+    let out = Raster { rgb:Vec.filled(3*t.width*t.height,0.0f32),
+        gradient:Vec.filled(if train { STRIDE*t.indices.len() } else { 0u64 },0.0f32) }
+    out.rgb.clear()
+    out.gradient.clear()
     let end = 0u64
     while end < ny {
         let first = end
-        let begin = t.offsets[first*nx].to_u64()
-        end += 1
-        while end < ny && (end+1-first)*TILE*t.width <= BATCH_PIXELS &&
-              t.offsets[(end+1)*nx].to_u64()-begin <= limit { end += 1 }
+        end = row_end(t,first,nx,ny,collect,budget)
         if end == first+1 {
             let row = paint_rows(t,target,train,loss,ranges,mut stats,collect,policy,first,end)
             out.rgb.append_copy(row.output.rgb)
             out.gradient.append_copy(row.output.gradient)
             continue
         }
-        let ids = [j for j in first..end]
+        let ids = Vec.filled(end-first,0u64)
+        for j in first..end { ids[j-first] = j }
         let rows = std.tasks.par_map_dynamic(ids,1) { j =>
             let empty = Vec.new<f32>()
             paint_rows(t,target,train,loss,ranges,mut empty,collect,policy,j,j+1)
