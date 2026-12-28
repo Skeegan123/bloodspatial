@@ -1,0 +1,136 @@
+namespace bsfm
+
+priv fn pass_ray(o: RigSample, sensors: [spatial.camera.Sensor]) -> Option<spatial.geometry.Ray> {
+    sensors[o.sensor].ray(lens_pixel(o,sensors[o.sensor].width))
+}
+
+priv fn pass_world_ray(r: spatial.geometry.Ray, p: spatial.geometry.Pose) -> spatial.geometry.Ray {
+    spatial.geometry.Ray { origin:p.r.transpose().apply(r.origin.sub(p.t)),direction:p.r.transpose().apply(r.direction) }
+}
+
+priv fn transfer_point(p: RigPoint, old: [spatial.geometry.Pose], poses: [spatial.geometry.Pose],
+                       sensors: [spatial.camera.Sensor], limit: f64) -> Option<RigPoint> {
+    let initial = triple(p.xyz,0)
+    let rays = Vec.with_capacity<spatial.geometry.Ray>(p.obs.len())
+    let predicted = Vec.with_capacity<spatial.geometry.Ray>(p.obs.len())
+    let origins = Vec.with_capacity<spatial.geometry.V3>(p.obs.len())
+    for o in p.obs {
+        let r = pass_ray(o,sensors)?
+        let ray = pass_world_ray(r,poses[o.i])
+        origins.push(ray.origin)
+        rays.push(ray)
+        if p.obs.len() > 2 {
+            let d = old[o.i].apply(initial).sub(r.origin)
+            if !(d.norm() > 0.0) { return .None }
+            let direction = poses[o.i].r.transpose().apply(d).scale(1.0/d.norm())
+            predicted.push(spatial.geometry.Ray { origin:ray.origin,direction })
+        }
+    }
+    let x = spatial.sfm.transfer_landmark(initial,rays,predicted,limit*std.f64.PI/180.0)?
+    let next = RigPoint { xyz:[],rgb:p.rgb.clone(),obs:[] }
+    if !save_landmark(x,p.obs.clone(),poses,sensors,limit,mut next,rays,origins) { return .None }
+    .Some(move next)
+}
+
+// The new pixel was not used to fit either the point or the poses. Failed
+// projections take the entire clipped loss on both sides of the comparison.
+priv fn pass_error(p: RigPoint, target: PatchSite, poses: [spatial.geometry.Pose],
+                   sensors: [spatial.camera.Sensor]) -> f64 {
+    let rays = Vec.with_capacity<spatial.geometry.Ray>(p.obs.len())
+    for o in p.obs {
+        let .Some(r) = pass_ray(o,sensors) else { return 4.0 }
+        rays.push(pass_world_ray(r,poses[o.i]))
+    }
+    let x = spatial.sfm.refit_landmark(rays,triple(p.xyz,0),std.f64.PI/720.0)
+    let .Some(q) = sensors[target.sensor].project(poses[target.i].apply(x)) else { return 4.0 }
+    let dx = q.x-target.pixel.x
+    let dy = q.y-target.pixel.y
+    std.num.min(4.0,1024.0*(dx*dx+dy*dy).sqrt()/sensors[0].width.to_f64())
+}
+
+priv fn pass_validation(held: [PassMatch], points: [RigPoint], old: [spatial.geometry.Pose],
+                        poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor], mut log: PassReport) -> bool {
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    for t in held { if t.cross_lens { log.held_cross += 1 } }
+    if held.len() < 32 || log.held_cross < 16 { return false }
+    let cross_a = 0.0
+    let cross_b = 0.0
+    for t in held {
+        let x = pass_error(points[t.point],t.target,old,sensors)
+        let y = pass_error(points[t.point],t.target,poses,sensors)
+        a.push(x)
+        b.push(y)
+        log.before += x
+        log.after += y
+        if t.cross_lens { cross_a += x; cross_b += y }
+    }
+    log.before = log.before/held.len().to_f64()
+    log.after = log.after/held.len().to_f64()
+    log.cross_before = cross_a/log.held_cross.to_f64()
+    log.cross_after = cross_b/log.held_cross.to_f64()
+    std.perf.stats.sort_f64(mut a)
+    std.perf.stats.sort_f64(mut b)
+    log.median_before = std.perf.stats.median_sorted(a)
+    log.median_after = std.perf.stats.median_sorted(b)
+    log.after < log.before && log.cross_after <= log.cross_before+0.01 && log.median_after <= log.median_before+0.01
+}
+
+priv fn adjacent_counts(points: [RigPoint], n: u64) -> Vec<u64> {
+    let counts = Vec.filled(n,0u64)
+    for p in points {
+        for j in 1..p.obs.len() {
+            let i = p.obs[j].i
+            if p.obs[j-1].i+1 == i { counts[i] += 1 }
+        }
+    }
+    move counts
+}
+
+priv fn pass_refit(mut report: RigReport, sensors: [spatial.camera.Sensor], old: [spatial.geometry.Pose],
+                   poses: [spatial.geometry.Pose], original: StereoQuality, mut log: PassReport) -> str
+    needs { std.tasks.Tasks } {
+    let .Some(base) = stereo_quality(report,sensors) else { return "unsupported input geometry" }
+    let limit = spatial.sfm.landmark_limit(report.threshold_deg)
+    let ids = [i for i in 0..report.points.len()]
+    let results = std.tasks.par_map_dynamic(ids,128) { i => transfer_point(report.points[i],old,poses,sensors,limit) }
+    let source = std.mem.take(mut report.points)
+    let trial = report.clone()
+    report.points = move source
+    for i in 0..poses.len() {
+        trial.views[i].r = rows(poses[i].r)
+        trial.views[i].t = coords(poses[i].t)
+    }
+    let j = 0u64
+    for result in move results {
+        let i = j
+        j += 1
+        let .Some(p) = move result else {
+            trial.quality_rejected_tracks += 1
+            trial.quality_rejected_obs += report.points[i].obs.len()
+            if i >= report.points.len()-report.recovered_tail { trial.recovered_tail -= 1 }
+            continue
+        }
+        trial.points.push(move p)
+    }
+    let .Some(next) = stereo_quality(trial,sensors) else { return "unsupported output geometry" }
+    log.points = next.points
+    log.measurements = next.observations
+    log.strict = next.strict
+    for i in 0..base.hits.len() {
+        let before = (base.hits[i][0]+base.hits[i][1]).to_f64()
+        let after = (next.hits[i][0]+next.hits[i][1]).to_f64()
+        if before > 0.0 { log.min_retained = std.num.min(log.min_retained,after/before) }
+    }
+    let reason = stereo_rejection(base,next)
+    if !reason.is_empty() { return reason }
+    let cumulative = stereo_rejection(original,next)
+    if !cumulative.is_empty() { return cumulative }
+    let before = adjacent_counts(report.points,poses.len())
+    let after = adjacent_counts(trial.points,poses.len())
+    for i in 1..poses.len() {
+        if before[i] >= 20 && after[i] < 20 { return "lost adjacent support at $i" }
+    }
+    report = move trial
+    ""
+}

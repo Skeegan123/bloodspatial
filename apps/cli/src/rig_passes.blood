@@ -1,0 +1,117 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct PassReport {
+    accepted: bool = false, reason: str = "lens refinement declined"
+    attempted: u64 = 0, matched: u64 = 0, train: u64 = 0, cross_lens: u64 = 0
+    held: u64 = 0, held_cross: u64 = 0, positions: u64 = 0, steps: u64 = 0
+    before: f64 = 0.0, after: f64 = 0.0, median_before: f64 = 0.0, median_after: f64 = 0.0
+    cross_before: f64 = 0.0, cross_after: f64 = 0.0
+    points: u64 = 0, measurements: u64 = 0, strict: u64 = 0, min_retained: f64 = 1.0
+    match_ms: f64 = 0.0, solve_ms: f64 = 0.0, refit_ms: f64 = 0.0
+}
+
+priv struct PassData {
+    train: Vec<spatial.sfm.PassTrack> = [], held: Vec<PassMatch> = []
+    pairs: Vec<spatial.sfm.PassPair> = [], hits: Vec<u64>
+}
+
+// Split by landmark so a second patch, or the ordinary sample of local
+// tracks, cannot bring a held point back into the normal equations.
+priv fn pass_data(points: [RigPoint], poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
+                  matches: [PassMatch], mut log: PassReport) -> PassData {
+    let n = poses.len()
+    let data = PassData { hits:Vec.filled(n,0u64) }
+    let seen = Vec.filled(n,false)
+    let first = Vec.filled(points.len(),std.u64.MAX)
+    let next = Vec.filled(matches.len(),std.u64.MAX)
+    for i in 0..matches.len() {
+        let m = matches[i]
+        if sensors[m.target.sensor].ray(m.target.pixel).is_none() { continue }
+        next[i] = first[m.point]
+        first[m.point] = i
+    }
+    for i in 0..points.len() {
+        let p = points[i]
+        for o in p.obs { data.hits[o.i] += 1 }
+        if p.obs.len() == 2 {
+            let .Some(x) = pass_ray(p.obs[0],sensors) else { continue }
+            let .Some(y) = pass_ray(p.obs[1],sensors) else { continue }
+            data.pairs.push(spatial.sfm.PassPair { a:p.obs[0].i,b:p.obs[1].i,first:x,second:y })
+            continue
+        }
+        let j = first[i]
+        if j != std.u64.MAX && i%11 == 0 {
+            while j != std.u64.MAX { data.held.push(matches[j]); j = next[j] }
+            continue
+        }
+        // Sample one original multiview track in sixteen alongside the
+        // matched tracks to constrain parts of the walk without revisits.
+        if j == std.u64.MAX && i%16 != 7 { continue }
+        // Leave a one-degree margin for linearization at the aperture.
+        // The final refit and acceptance tests still see the entire track.
+        let x = triple(p.xyz,0)
+        let rim = for o in p.obs {
+            let s = sensors[o.sensor]
+            let .Mei { calibration:k } = s.lens else { break true }
+            let v = s.sensor_from_rig.apply(poses[o.i].apply(x))
+            if v.z < (k.max_angle-0.02).cos()*v.norm() { break true }
+        } else { false }
+        if rim { continue }
+        let source = if j == std.u64.MAX { n } else { matches[j].source }
+        let obs: Vec<spatial.sfm.PassObservation> = []
+        for o in p.obs {
+            let pixel = lens_pixel(o,sensors[o.sensor].width)
+            obs.push(spatial.sfm.PassObservation { slot:o.i,lens:o.sensor,pixel,endpoint:o.i == source })
+        }
+        while j != std.u64.MAX {
+            let m = matches[j]
+            let t = m.target
+            obs.push(spatial.sfm.PassObservation { slot:t.i,lens:t.sensor,pixel:t.pixel,endpoint:true })
+            seen[t.i] = true
+            seen[m.source] = true
+            log.train += 1
+            if m.cross_lens { log.cross_lens += 1 }
+            j = next[j]
+        }
+        data.train.push(spatial.sfm.PassTrack { point:triple(p.xyz,0),observations:move obs })
+    }
+    for flag in seen { if flag { log.positions += 1 } }
+    log.held = data.held.len()
+    move data
+}
+
+priv fn pass_trial(input: RigInput, media: RigMedia, checksums: [u64], sensors: [spatial.camera.Sensor],
+                   original: StereoQuality, scale: f64, mut report: RigReport)
+    -> Result<PassReport,FrameError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let log = PassReport { reason:"insufficient independent matches" }
+    let start = std.perf.now_ns()
+    let old = [saved_pose(v) for v in report.views]
+    let primary = report.points.len()-report.recovered_tail
+    let probes = pass_probes(report.points[..primary],old,sensors,report.seed)
+    log.attempted = probes.len()
+    let matches = match_passes(input,media,checksums,move probes)?
+    log.matched = matches.len()
+    log.match_ms = elapsed(start)
+    let solve = std.perf.now_ns()
+    let data = pass_data(report.points[..primary],old,sensors,matches,mut log)
+    if log.train < 128 || log.held < 32 || log.cross_lens < 64 || log.positions*4 < old.len() {
+        log.solve_ms = elapsed(solve)
+        return .Ok(move log)
+    }
+    let .Some(fit) = spatial.sfm.refine_passes(sensors,old,data.hits,data.pairs,data.train,scale) else {
+        log.solve_ms = elapsed(solve)
+        log.reason = "unreliable camera adjustment"
+        return .Ok(move log)
+    }
+    log.steps = fit.steps
+    let ok = pass_validation(data.held,report.points,old,fit.poses,sensors,mut log)
+    log.solve_ms = elapsed(solve)
+    if !ok { log.reason = "held pass error"; return .Ok(move log) }
+    let refit = std.perf.now_ns()
+    let reason = pass_refit(mut report,sensors,old,fit.poses,original,mut log)
+    log.reason = move reason
+    log.accepted = log.reason.is_empty()
+    log.refit_ms = elapsed(refit)
+    .Ok(move log)
+}

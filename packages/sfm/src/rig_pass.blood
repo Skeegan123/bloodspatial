@@ -1,0 +1,143 @@
+namespace spatial.sfm
+
+/// A pixel in one original lens image, with centers at half integers.
+/// Both endpoints of a verified patch match receive the same extra weight.
+@derive(Copy)
+pub struct PassObservation {
+    pub slot: u64, pub lens: u64, pub pixel: spatial.geometry.Pixel, pub endpoint: bool = false
+}
+
+pub struct PassTrack { pub point: spatial.geometry.V3, pub observations: Vec<PassObservation> }
+
+/// Candidate world-to-rig poses. Refit all saved landmarks before publication.
+pub struct PassFit {
+    pub poses: Vec<spatial.geometry.Pose>, pub steps: u64, pub before: f64, pub after: f64
+}
+
+// The left rotation and world-space center are independent. Translate
+// the rig center, keeping its two sensor offsets rigidly attached.
+priv fn pass_derivative(p: spatial.geometry.Pose, q: spatial.geometry.V3, g: spatial.geometry.V3) -> Derivative {
+    let a = p.r.transpose().apply(g)
+    let b = q.cross(g)
+    Derivative { point:a,camera:[-a.x,-a.y,-a.z,b.x,b.y,b.z] }
+}
+
+priv fn pass_move(p: spatial.geometry.Pose, step: [f64], alpha: f64) -> spatial.geometry.Pose {
+    let center = p.center().add(spatial.geometry.v(step[0],step[1],step[2]).scale(alpha))
+    let w = spatial.geometry.v(step[3],step[4],step[5]).scale(alpha)
+    let r = spatial.geometry.exp_rotation(w).mul(p.r)
+    spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) }
+}
+
+priv fn pass_cost(sensors: [spatial.camera.Sensor], poses: [spatial.geometry.Pose], tracks: [PassTrack],
+                  points: [spatial.geometry.V3], weights: [f64], unit: f64) -> f64 {
+    let cost = 0.0
+    for i in 0..tracks.len() {
+        let delta = points[i].sub(tracks[i].point)
+        cost += 0.5*weights[i]*delta.dot(delta)
+        for o in tracks[i].observations {
+            let .Some(v) = sensors[o.lens].project(poses[o.slot].apply(points[i])) else { return std.f64.INFINITY }
+            let dx = (o.pixel.x-v.x)/unit
+            let dy = (o.pixel.y-v.y)/unit
+            let e = (dx*dx+dy*dy).sqrt()
+            let loss = if e <= 0.68 { 0.5*e*e } else { 0.68*(e-0.34) }
+            cost += if o.endpoint { 2.0*loss } else { loss }
+        }
+    }
+    cost
+}
+
+priv fn pass_step(mut sys: NormalSystem, mut dc: [f64], sensors: [spatial.camera.Sensor],
+                  poses: [spatial.geometry.Pose], track: PassTrack, point: spatial.geometry.V3,
+                  precision: f64, unit: f64) -> bool {
+    let start = sys.rows.len()
+    let block = spatial.geometry.identity().scale(precision)
+    let rhs = track.point.sub(point).scale(precision)
+    for o in track.observations {
+        let p = poses[o.slot]
+        let q = p.apply(point)
+        let s = sensors[o.lens]
+        let k = s.sensor_from_rig
+        let .Some(d) = s.differential(k.apply(q)) else { return false }
+        let dx = o.pixel.x-d.pixel.x
+        let dy = o.pixel.y-d.pixel.y
+        let weight = (if o.endpoint { 2.0 } else { 1.0 }) / (unit*std.num.max(unit,(dx*dx+dy*dy).sqrt()/0.68))
+        let x = pass_derivative(p,q,k.r.transpose().apply(d.du))
+        let y = pass_derivative(p,q,k.r.transpose().apply(d.dv))
+        accumulate(mut sys,mut dc,mut block,mut rhs,o.slot,x,y,dx,dy,weight)
+    }
+    eliminate(mut sys,mut dc,start,mut block,rhs)
+}
+
+/// Refine a complete, calibrated walk with a bounded set of cross-view
+/// matches. Sensor extrinsics and scale stay fixed. Scale converts original
+/// reconstruction units to output world units. No reference poses enter here.
+pub fn refine_passes(sensors: [spatial.camera.Sensor], initial: [spatial.geometry.Pose],
+                     hits: [u64], pairs: [PassPair], tracks: [PassTrack], scale: f64) -> Option<PassFit> {
+    let count = initial.len()
+    if count < 2 || count > 256 || hits.len() != count || sensors.len() != 2 ||
+       sensors[0].width == 0 || sensors[0].width != sensors[1].width || !(scale > 0.0 && scale.is_finite()) ||
+       tracks.len() < 32 { return .None }
+    let unit = sensors[0].width.to_f64()/1024.0
+    let weights = Vec.with_capacity<f64>(tracks.len())
+    let total = 0u64
+    let endpoints = 0u64
+    for track in tracks {
+        if track.observations.len() < 3 { return .None }
+        let depth = 0.0
+        for o in track.observations {
+            if o.slot >= count || o.lens >= 2 { return .None }
+            if o.endpoint { endpoints += 1 }
+            depth += track.point.sub(initial[o.slot].center()).norm()
+        }
+        total += track.observations.len()
+        let range = 0.5*depth/track.observations.len().to_f64()
+        let w = 0.5/(0.18*std.num.clamp(range,0.55*scale,12.0*scale))
+        weights.push(w*w)
+    }
+    if endpoints < 64 { return .None }
+    let prior = pass_prior(initial,hits,pairs,scale)?
+    let n = count*6
+    let pattern = [CameraRow { spans:[CameraSpan { begin:6*i,end:n }] } for i in 0..count]
+    let points = [t.point for t in tracks]
+    let poses = [p for p in initial]
+    let before = pass_cost(sensors,poses,tracks,points,weights,unit)
+    if !before.is_finite() { return .None }
+    let cost = before
+    let steps = 0u64
+    for _ in 0..8u64 {
+        let dc = Vec.filled(n,0.0f64)
+        let offset = pass_offsets(initial,poses)
+        let _ = pass_penalty(prior,offset,mut dc)
+        let sys = NormalSystem { anchor:std.u64.MAX,lambda:0.0,columns:n,upper:true,h:prior.clone(),
+            rows:Vec.with_capacity(total),blocks:Vec.with_capacity(tracks.len()) }
+        for i in 0..tracks.len() {
+            if !pass_step(mut sys,mut dc,sensors,poses,tracks[i],points[i],weights[i],unit) { return .None }
+        }
+        if !factor_cameras(mut sys.h,mut dc,pattern) { return .None }
+        let dx = Vec.filled(points.len(),spatial.geometry.v(0.0,0.0,0.0))
+        recover_points(sys,dc,mut dx)
+        let old = cost
+        for alpha in [1.0f64,0.5,0.25,0.125,0.0625] {
+            let trial = [pass_move(poses[i],dc[6*i..6*i+6],alpha) for i in 0..count]
+            let x = [points[i].add(dx[i].scale(alpha)) for i in 0..points.len()]
+            let change = pass_offsets(initial,trial)
+            let unused: Vec<f64> = []
+            let next = pass_cost(sensors,trial,tracks,x,weights,unit)+pass_penalty(prior,change,mut unused)
+            if next < cost {
+                poses = move trial
+                points = move x
+                cost = next
+                steps += 1
+                break
+            }
+        }
+        if cost >= old*(1.0-2e-6) { break }
+    }
+    if steps == 0 { return .None }
+    for i in 0..count {
+        let r = spatial.geometry.log_rotation(poses[i].r.mul(initial[i].r.transpose()))
+        if !(r.norm() < 0.02 && poses[i].center().sub(initial[i].center()).norm() < 0.1*scale) { return .None }
+    }
+    .Some(PassFit { poses:move poses,steps,before,after:cost })
+}

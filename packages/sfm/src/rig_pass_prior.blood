@@ -1,0 +1,106 @@
+namespace spatial.sfm
+
+/// Original two-view correspondence. Bearings and origins are in rig coordinates.
+pub struct PassPair {
+    pub a: u64, pub b: u64, pub first: spatial.geometry.Ray, pub second: spatial.geometry.Ray
+}
+
+priv fn joint_row(mut h: [f64], n: u64, a: u64, b: u64, t: spatial.geometry.V3, u: spatial.geometry.V3,
+                  v: spatial.geometry.V3, w: spatial.geometry.V3, weight: f64) {
+    let row = [t.x,t.y,t.z,u.x,u.y,u.z,v.x,v.y,v.z,w.x,w.y,w.z]
+    for i in 0..12u64 {
+        let k = if i < 6 { 6*a+i } else { 6*b+i-6 }
+        let x = weight*row[i]
+        for j in 0..6u64 {
+            h[k*n+6*a+j] += x*row[j]
+            h[k*n+6*b+j] += x*row[j+6]
+        }
+    }
+}
+
+// Linearize (B-A) dot (U cross V) at the input rays. Penalize changes to
+// their coplanarity, without pulling short, noisy tracks toward zero error.
+// Include the motion of each pupil about its own rig center.
+priv fn pass_pair_prior(mut h: [f64], poses: [spatial.geometry.Pose], pair: PassPair) {
+    let a = poses[pair.a]
+    let b = poses[pair.b]
+    let x = world_ray(a,pair.first)
+    let y = world_ray(b,pair.second)
+    let u = x.direction
+    let v = y.direction
+    let d = y.origin.sub(x.origin)
+    let z = d.cross(u).norm()+d.cross(v).norm()
+    if !(z > 1e-9) { return }
+    let n = u.cross(v)
+    let p = u.cross(v.cross(d)).sub(x.origin.sub(a.center()).cross(n))
+    let q = v.cross(d.cross(u)).add(y.origin.sub(b.center()).cross(n))
+    // Two endpoints with a nominal 300 pixels per radian at 1024 px.
+    joint_row(mut h,poses.len()*6,pair.a,pair.b,n.scale(-1.0),a.r.apply(p).scale(-1.0),
+              n,b.r.apply(q).scale(-1.0),180000.0/(z*z))
+}
+
+// Change in the relative motion of neighboring exposures. A common rigid
+// displacement of the whole walk has zero first-order cost. A weakly
+// observed stretch follows the original local motion more closely.
+priv fn pass_prior(poses: [spatial.geometry.Pose], hits: [u64], pairs: [PassPair], scale: f64)
+    -> Option<Vec<f64>> {
+    let count = poses.len()
+    let n = 6*count
+    let h = Vec.filled(n*n,0.0f64)
+    let lengths = [poses[i].center().sub(poses[i-1].center()).norm() for i in 1..count]
+    let support = [v.to_f64() for v in hits]
+    std.perf.stats.sort_f64(mut lengths)
+    std.perf.stats.sort_f64(mut support)
+    let floor = 0.4*std.perf.stats.median_sorted(lengths)
+    let level = std.perf.stats.median_sorted(support)
+    if !(floor > 1e-9 && support[0] >= 8.0) { return .None }
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    for i in 0..count {
+        for j in 0..6u64 {
+            let k = 6*i+j
+            h[k*n+k] = if j < 3 { 25.0/(scale*scale) } else { 156.25 }
+        }
+        if i == 0 { continue }
+        let a = poses[i-1]
+        let b = poses[i]
+        let d = b.center().sub(a.center())
+        let span = std.num.max(floor,d.norm())
+        let w = std.num.clamp(level/std.num.min(hits[i-1],hits[i]).to_f64(),1.0,16.0)
+        for j in 0..3u64 {
+            let axis = spatial.geometry.identity().row(j)
+            let lever = d.cross(axis).scale(0.5)
+            // Half a pixel noise, 0.2% change of step, 0.15 mrad in angle.
+            joint_row(mut h,n,i-1,i,axis.scale(-1.0),a.r.apply(lever),axis,b.r.apply(lever),w*62500.0/(span*span))
+            joint_row(mut h,n,i-1,i,zero,a.r.apply(axis),zero,b.r.apply(axis).scale(-1.0),w*0.25/(0.00015*0.00015))
+        }
+    }
+    for p in pairs {
+        if p.a >= p.b || p.b >= count { return .None }
+        pass_pair_prior(mut h,poses,p)
+    }
+    .Some(move h)
+}
+
+priv fn pass_offsets(initial: [spatial.geometry.Pose], poses: [spatial.geometry.Pose]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(poses.len()*6)
+    for i in 0..poses.len() {
+        let t = poses[i].center().sub(initial[i].center())
+        let r = spatial.geometry.log_rotation(poses[i].r.mul(initial[i].r.transpose()))
+        out.push(t.x); out.push(t.y); out.push(t.z)
+        out.push(r.x); out.push(r.y); out.push(r.z)
+    }
+    move out
+}
+
+priv fn pass_penalty(prior: [f64], offset: [f64], mut rhs: [f64]) -> f64 {
+    let n = offset.len()
+    let cost = 0.0
+    for i in 0..n {
+        let value = 0.0
+        let row = prior[i*n..i*n+n]
+        for j in 0..n { value += row[j]*offset[j] }
+        cost += value*offset[i]
+        if !rhs.is_empty() { rhs[i] = -value }
+    }
+    0.5*cost
+}

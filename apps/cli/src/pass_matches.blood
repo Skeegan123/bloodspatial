@@ -1,0 +1,200 @@
+namespace bsfm
+
+@derive(Copy)
+priv struct PassEye { center: spatial.geometry.V3, forward: spatial.geometry.V3 }
+
+priv struct PassProbe {
+    point: u64, a: PatchSite, b: PatchSite, warp: spatial.vision.PatchMap
+    ia: u64 = 0, ib: u64 = 0
+}
+
+@derive(Copy)
+priv struct PassMatch { point: u64, source: u64, target: PatchSite, cross_lens: bool }
+
+// Only one visit on each lens may add a constraint to this landmark.
+// Avoid the source track itself and prefer similar footprints and range.
+priv fn pass_targets(point: spatial.geometry.V3, a: PatchSite, eyes: [PassEye]) -> [u64; 2] {
+    let d = point.sub(eyes[2*a.i+a.sensor].center)
+    let depth = d.norm()
+    let best = [-1.0f64; 2]
+    let ids = [std.u64.MAX; 2]
+    for j in 0..eyes.len() {
+        let span = std.num.max(a.i,j/2)-std.num.min(a.i,j/2)
+        if span < 8 { continue }
+        let delta = point.sub(eyes[j].center)
+        let distance = delta.norm()
+        let axis = eyes[j].forward.dot(delta)
+        if axis <= 0.045*distance || distance < depth*0.69 || distance > depth*1.44 { continue }
+        let cosine = delta.dot(d)/(distance*depth)
+        if !(cosine > 0.876) { continue }
+        let ratio = (distance/depth).ln().abs()
+        if ratio >= 0.36 { continue }
+        let score = 2.0*(cosine-1.0)-0.28*ratio+0.09*axis/distance-0.0001*std.num.min(span,100u64).to_f64()
+        if score > best[j%2] { best[j%2] = score; ids[j%2] = j }
+    }
+    ids
+}
+
+priv fn pass_probe(p: RigPoint, id: u64, a: PatchSite, target: u64, poses: [spatial.geometry.Pose],
+                   sensors: [spatial.camera.Sensor]) -> Option<PassProbe> {
+    if target == std.u64.MAX { return .None }
+    let i = target/2
+    let sensor = target%2
+    for o in p.obs { if o.i == i && o.sensor == sensor { return .None } }
+    let point = triple(p.xyz,0)
+    let pixel = sensors[sensor].project(poses[i].apply(point))?
+    let warp = spatial.sfm.reciprocal_patch(sensors[a.sensor],poses[a.i],sensors[sensor],poses[i],point)?
+    let det = warp.xx*warp.yy-warp.xy*warp.yx
+    let trace = warp.xx*warp.xx+warp.xy*warp.xy+warp.yx*warp.yx+warp.yy*warp.yy
+    let high = 0.5*(trace+std.num.max(0.0,trace*trace-4.0*det*det).sqrt())
+    // Bound both stretches and the condition number, including the reverse search.
+    if !(det > 0.0 && high < 1.0/(0.58*0.58) && high < 1.65*det && high < 1.65*1.65*det*det) { return .None }
+    .Some(PassProbe { point:id,a,b:PatchSite { i,sensor,pixel },warp })
+}
+
+priv fn pass_probes(points: [RigPoint], poses: [spatial.geometry.Pose], sensors: [spatial.camera.Sensor],
+                    seed: u64) -> Vec<PassProbe> {
+    let w = sensors[0].width
+    let unit = w.to_f64()/1024.0
+    let eyes: Vec<PassEye> = []
+    for p in poses {
+        for s in sensors {
+            let k = s.sensor_from_rig
+            eyes.push(PassEye { center:p.r.transpose().apply(k.center().sub(p.t)),forward:p.r.transpose().apply(k.r.z) })
+        }
+    }
+    let plans: Vec<Vec<PassProbe>> = [[] for _ in eyes]
+    let taken = Vec.filled(1024*eyes.len(),false)
+    let count = Vec.filled(eyes.len(),0u64)
+    let rng = std.rand.seeded(seed)
+    let order = [i for i in 0..points.len()]
+    // Sample without replacement. Use at most one center per 35 px cell
+    // and 96 distinct landmarks per lens image, independent of texture.
+    for k in 0..points.len() {
+        let last = points.len()-k-1
+        let ix = rng.below(last+1)
+        let id = order[ix]
+        order[ix] = order[last]
+        let p = points[id]
+        if p.obs.len() < 3 { continue }
+        let first = rng.below(p.obs.len())
+        for j in 0..p.obs.len() {
+            let o = p.obs[(first+j)%p.obs.len()]
+            let slot = 2*o.i+o.sensor
+            if count[slot] >= 96 { continue }
+            let x = o.x-o.u
+            let y = o.y-o.v
+            if x*x+y*y > 0.56*0.56*unit*unit { continue }
+            let a = patch_site(o,w)
+            let dx = a.pixel.x/unit-512.0
+            let dy = a.pixel.y/unit-512.0
+            if dx*dx+dy*dy > 468.0*468.0 { continue }
+            let cell = 1024*slot+(a.pixel.y/(35.0*unit)).to_u64()*32+(a.pixel.x/(35.0*unit)).to_u64()
+            if taken[cell] { continue }
+            taken[cell] = true
+            count[slot] += 1
+            let ids = pass_targets(triple(p.xyz,0),a,eyes)
+            for l in [1-o.sensor,o.sensor] {
+                if pass_probe(p,id,a,ids[l],poses,sensors) is .Some(probe) { plans[slot].push(probe.clone()) }
+            }
+            break
+        }
+    }
+    let probes: Vec<PassProbe> = []
+    for k in 0..192u64 {
+        for plan in plans {
+            if k < plan.len() { probes.push(plan[k].clone()) }
+            if probes.len() == 24576 { return move probes }
+        }
+    }
+    move probes
+}
+
+// A small separable Gaussian (sigma 0.58) suppresses sampling phase
+// differences when the original feature is rotated or rescaled.
+@overflow(wrap)
+priv fn pass_crop(mut out: Vec<u8>, rgba: [u8], w: u64, x: u64, y: u64) {
+    let temp: [u32; 2703] = [0; 2703]
+    for row in 0..53u64 {
+        let start = 4*((y-26+row)*w+x-26)+1
+        for col in 0..51u64 {
+            let k = start+4*col
+            temp[51*row+col] = 5*rgba[k].to_u32()+22*rgba[k+4].to_u32()+5*rgba[k+8].to_u32()
+        }
+    }
+    for i in 0..2601u64 {
+        out.push(((5*temp[i]+22*temp[i+51]+5*temp[i+102]+512)/1024).to_u8())
+    }
+}
+
+// Keep only the pixels needed by the two reciprocal searches. The 25 px
+// halo covers a displaced peak plus the entire warped reverse template.
+priv fn pass_patches(input: RigInput, media: RigMedia, i: u64, expected: u64, sites: [PatchSite])
+    -> Result<Patches,FrameError> needs { std.sys.Fs } {
+    let patches = Patches { offsets:Vec.filled(sites.len(),std.u64.MAX),pixels:Vec.with_capacity(2601*sites.len()) }
+    if sites.is_empty() { return .Ok(move patches) }
+    let lenses = load_frame(input,media,"",i,0)?
+    if frame_checksum(lenses) != expected {
+        return .Err(FrameError { code:2,message:"Image or mask changed during pass refinement at frame $i." })
+    }
+    let w = input.width
+    for j in 0..sites.len() {
+        let p = sites[j].pixel
+        let x = p.x.to_u64()
+        let y = p.y.to_u64()
+        if x < 26 || y < 26 || x+26 >= w || y+26 >= w { continue }
+        let lens = lenses[sites[j].sensor]
+        if !lens.allowed.is_empty() {
+            let blocked = for row in y-26..=y+26 {
+                let start = row*w+x-26
+                if !unrestricted(lens.allowed[start..start+53]) { break true }
+            } else { false }
+            if blocked { continue }
+        }
+        patches.offsets[j] = patches.pixels.len()
+        pass_crop(mut patches.pixels,lens.image.pixels,w,x,y)
+    }
+    .Ok(move patches)
+}
+
+priv fn pass_match(probe: PassProbe, patches: [Patches]) -> Option<PassMatch> {
+    let a = patches[probe.a.i]
+    let b = patches[probe.b.i]
+    let x = a.offsets[probe.ia]
+    let y = b.offsets[probe.ib]
+    if x == std.u64.MAX || y == std.u64.MAX { return .None }
+    let p = probe.a.pixel
+    let q = probe.b.pixel
+    let u = spatial.geometry.Pixel { x:25.0+p.x-p.x.floor(),y:25.0+p.y-p.y.floor() }
+    let v = spatial.geometry.Pixel { x:25.0+q.x-q.x.floor(),y:25.0+q.y-q.y.floor() }
+    let hit = spatial.vision.stereo_match(a.pixels[x..x+2601],b.pixels[y..y+2601],51,51,u,v,probe.warp,true)?
+    let target = probe.b
+    target.pixel = spatial.geometry.Pixel { x:q.x+hit.x-v.x,y:q.y+hit.y-v.y }
+    .Some(PassMatch { point:probe.point,source:probe.a.i,target,cross_lens:probe.a.sensor != target.sensor })
+}
+
+priv fn match_passes(input: RigInput, media: RigMedia, checksums: [u64], move probes: Vec<PassProbe>)
+    -> Result<Vec<PassMatch>,FrameError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let query: Vec<Vec<PatchSite>> = [[] for _ in checksums]
+    for p in mut probes {
+        p.ia = query[p.a.i].len()
+        p.ib = query[p.b.i].len()
+        query[p.a.i].push(p.a)
+        query[p.b.i].push(p.b)
+    }
+    let patches: Vec<Patches> = []
+    let batch = std.num.clamp(8388608u64/(input.width*input.height),1u64,8u64)
+    let ids = [i for i in 0..checksums.len()]
+    while patches.len() < ids.len() {
+        let i = patches.len()
+        let group = std.tasks.par_map(ids[i..std.num.min(i+batch,ids.len())]) { j =>
+            pass_patches(input,media,j,checksums[j],query[j])
+        }
+        for result in move group { patches.push(result?) }
+    }
+    let work = [k for k in 0..probes.len()]
+    let found = std.tasks.par_map_dynamic(work,16) { k => pass_match(probes[k],patches) }
+    let hits: Vec<PassMatch> = []
+    for m in found { if m is .Some(hit) { hits.push(hit) } }
+    .Ok(move hits)
+}
