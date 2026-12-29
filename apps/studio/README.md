@@ -29,7 +29,7 @@ publishes anything or replaces an installed app.
 
 ## Native desktop app
 
-Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.26 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
+Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.26 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. Studio’s offscreen rendering tests use the same GTK headers. The command-line tools build without GTK.
 
 ~~~sh
 blood pkg fetch

@@ -27,8 +27,9 @@ photographs from a project or HTML export.
 
 Follow the [build instructions](docs/workflows.md#build) for x86-64 Linux or Apple
 silicon macOS. Install Python 3.13 for the independent tests.
-On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
-memory measurements. Run these commands from the repository root.
+On Linux, install GNU time for memory measurements and GTK 3 development
+files for the offscreen Studio tests. On Ubuntu, run
+`sudo apt-get install time libgtk-3-dev pkg-config`. Run these commands from the repository root.
 
 ```sh
 python3.13 -m venv .venv
