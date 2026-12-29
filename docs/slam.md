@@ -38,11 +38,13 @@ For a paired experiment, [replay a walk and compare the evidence](walk-replay.md
 
 Studio's tracked walk and `bsfm walk --slam --keyframes` check for drift after preparing the selected X5 lens images. This step needs measured scale, gravity and gyro timing. The preview-only and fixed-interval workflows skip it. The solver reads both lenses with the original calibration, shutter identities and masks. Its CPU detector uses half-integer pixel centers and up to 650 descriptors per lens. For longer inputs, the sample stride spreads the search over the walk within a budget of 1,024 exposure pairs of lenses.
 
+The global pass measures each feature’s dominant gradient direction and rotates its descriptor into that frame. Retrieval, adjacent depth matching and return verification use these rows on every image. Pixel coordinates and calibrated rays stay in the original lens frame. This is separate from the local section solver’s roll search.
+
 Appearance retrieval considers either lens order and favors detours after keeping the closest appearance match. A local depth needs parallax from an adjacent selected image in the same measured interval. The two visits must use disjoint depth neighborhoods. The solver rejects inconsistent similarities and checks a proposed change of origin on camera pairs excluded from that fit. It optimizes position, rotation about the measured vertical and log scale together. Each connected component has a fixed first knot. Smoothness stops at a tracking break.
 
 Read `global.json` for the decision, tested lens pairs, used exposure IDs and the reserved-pair costs. Several lens pairs can describe the same return. The solver keeps the original guidance for components with inadequate support or a failed reserved-pair check. The log counts the camera pairs tested, including any rejected components. An accepted fit saves the original measured intervals in `global-before.json`, in span order starting at each zero-based `before_index`. The span transform `scale * q * X + d` takes a corrected local point into the indicated common origin. The mapper receives corrected poses in their original interval coordinates. A shared origin never supplies an unmeasured pose or authorizes a rotation across a tracking break.
 
-### Check the optional preview correction
+### Check a return on an X5 walk
 
 Use an original X5 `.insv` with synchronized dual-fisheye streams, factory calibration and usable IMU data. The experimental `--revisits` option checks whether seeing the same place again can correct drift in the **preview**. It is off by default and requires all three flags `--slam --keyframes --track-step 4`, even when the default interval would be four. On a mapping run an explicitly requested preview correction takes precedence when verified. If it declines, the global fit still checks the prepared images. Only one correction can change the route. The separate `--loops` option searches for returns during the full solve.
 
