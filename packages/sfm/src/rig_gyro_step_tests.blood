@@ -1,0 +1,158 @@
+namespace spatial.sfm
+
+test "gyro step diagnostics report a signed residual in the later rig axes even when polish is skipped" {
+    let a = spatial.geometry.exp_rotation(spatial.geometry.v(0.1,-0.5,0.2))
+    let g = spatial.geometry.exp_rotation(spatial.geometry.v(-0.2,0.05,0.3))
+    let w = spatial.geometry.v(0.4,-0.25,0.3)
+    let b = spatial.geometry.exp_rotation(w.scale(std.f64.PI/180.0)).mul(g).mul(a)
+    let offset = spatial.geometry.exp_rotation(spatial.geometry.v(0.31,0.09,0.1))
+    let rotations = [offset,g.mul(offset),offset]
+    let t = spatial.geometry.v(0.0,0.0,0.0)
+    let model = RigSolution { frames:[
+        Frame { pose:spatial.geometry.Pose { r:a,t },registered:true },
+        Frame { pose:spatial.geometry.Pose { r:b,t },registered:true },
+        Frame { pose:spatial.geometry.Pose { r:a,t },registered:false }
+    ],tracks:[] }
+    let rays: Vec<Vec<spatial.geometry.Ray>> = [[],[],[]]
+    provide { std.tasks.Tasks.Deterministic } {
+        let stats = refine_with_gyro(mut model,rays,[],0.005,[],rotations,quiet)
+        assert stats.tracks == 0 && stats.gyro_factors == 0 && stats.gyro_checks.len() == 2
+        let saved = std.json.decode<Vec<GyroStep>>(std.json.encode(stats.gyro_checks))?
+        let step = saved[0]
+        assert step.reason == "invalid anchors" && !step.applied
+        assert step.a == 0 && step.b == 1 && step.support == 0
+        let .Some(before) = step.before_deg else { assert false; return }
+        let .Some(after) = step.after_deg else { assert false; return }
+        assert (before-w.norm()).abs() < 1e-10 && before == after
+        assert step.residual_deg.len() == 3
+        for i in 0..3u64 { assert (step.residual_deg[i]-w.at(i)).abs() < 1e-10 }
+        let missing = saved[1]
+        assert missing.reason == "unregistered" && !missing.applied
+        assert missing.before_deg.is_none() && missing.after_deg.is_none() && missing.residual_deg.is_empty()
+        assert refine_with_gyro(mut model,rays,[],0.005,[],rotations[0..2],quiet).gyro_checks.is_empty()
+        assert refine_measurements(mut model,rays,[],0.005,[],quiet).gyro_checks.is_empty()
+    }
+}
+
+test "gyro step diagnostics separate a weak edge, a bad turn and a rejected batch" {
+    let r = spatial.geometry.identity()
+    let pose = spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,0.0) }
+    let frames = [Frame { pose,registered:true } for i in 0..7u64]
+    let tracks: Vec<RigTrack> = []
+    for k in 0..16u64 {
+        let start: u64 = if k < 3 { 0 } else { 1 }
+        let obs = [spatial.vision.Link { a:i,b:k } for i in start..frames.len()]
+        tracks.push(RigTrack { xyz:spatial.geometry.v(0.0,0.0,4.0),obs:move obs })
+    }
+    let turn = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.05,0.0))
+    let checks: Vec<GyroStep> = []
+    let offered = gyro_factors(frames,tracks,[r,r,r,r,turn,r,r],mut checks,"")
+    assert offered.is_empty() && checks.len() == 6
+    for check in checks {
+        assert !check.applied && check.before_deg.is_some() && check.after_deg == check.before_deg
+        if check.a == 0 {
+            assert check.support == 3 && check.reason == "insufficient shared tracks"
+        } else if check.a == 3 || check.a == 4 {
+            assert check.support == tracks.len() && check.reason == "gyro disagreement"
+            assert check.residual_deg[1].abs() > 2.0
+        } else {
+            assert check.reason == "batch rejected" && check.residual_deg[1] == 0.0
+        }
+    }
+}
+
+// Overlapping four-view tracks on a translated rig. Only the initial
+// orientation estimate is perturbed, leaving measured rays independent.
+priv fn gyro_test_walk(no_baseline: bool) -> (RigSolution,Vec<Vec<spatial.geometry.Ray>>) {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let groups: u64 = 3
+    let model = RigSolution { frames:[],tracks:[],anchor:0,second:1 }
+    let rays: Vec<Vec<spatial.geometry.Ray>> = []
+    for i in 0..(3*groups+1) {
+        let x = if i == 1 && no_baseline { 0.0 } else { 0.12*i.to_f64() }
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-x,0.0,0.0) }
+        model.frames.push(Frame { pose,registered:true })
+        rays.push([])
+    }
+    for g in 0..groups {
+        for k in 0..16u64 {
+            let xyz = spatial.geometry.v(0.36*g.to_f64()+(k%4).to_f64()-1.5,(k/4).to_f64()-1.5,3.0+0.2*(k%5).to_f64())
+            let obs: Vec<spatial.vision.Link> = []
+            for i in (3*g)..(3*g+4) {
+                let d = model.frames[i].pose.apply(xyz)
+                obs.push(spatial.vision.Link { a:i,b:rays[i].len() })
+                rays[i].push(spatial.geometry.Ray { origin:zero,direction:d.scale(1.0/d.norm()) })
+            }
+            model.tracks.push(RigTrack { xyz,obs:move obs })
+        }
+    }
+    model.frames[8].pose.r = spatial.geometry.exp_rotation(spatial.geometry.v(0.003,-0.002,0.001))
+    (move model,move rays)
+}
+
+test "gyro step diagnostics preserve the explicit factor solution and measure the returned poses" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (model,rays) = gyro_test_walk(false)
+        let reference = model.clone()
+        let rotations = Vec.filled(model.frames.len(),spatial.geometry.identity())
+        rotations[9] = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.05,0.0))
+        let factors: Vec<GyroFactor> = []
+        for b in 1..rotations.len() {
+            if b != 9 { factors.push(GyroFactor { a:b-1,b,rotation:spatial.geometry.identity() }) }
+        }
+        let stats = polish_tracks(mut model,rays,0.005,[],[],rotations,quiet,skip_preview)
+        assert stats.tracks == model.tracks.len() && stats.gyro_factors == factors.len()
+        assert stats.gyro_checks.len()+1 == model.frames.len()
+        assert refine_steps(mut reference.frames,rays,mut reference.tracks,0,1,0.0025,10,[],[],factors,1e-6,quiet)
+        for i in 0..model.frames.len() {
+            let p = model.frames[i].pose
+            let q = reference.frames[i].pose
+            assert p.t.sub(q.t).norm() == 0.0 && gyro_distance(p.r,q.r) == 0.0
+        }
+        for step in stats.gyro_checks {
+            assert step.applied == (step.b != 9)
+            assert step.reason == (if step.applied { "applied" } else { "gyro disagreement" })
+            let .Some(after) = step.after_deg else { assert false; return }
+            let p = model.frames[step.b].pose.r.mul(model.frames[step.a].pose.r.transpose())
+            let g = rotations[step.b].mul(rotations[step.a].transpose())
+            let measured = spatial.geometry.log_rotation(p.mul(g.transpose())).scale(180.0/std.f64.PI)
+            assert (after-measured.norm()).abs() < 1e-10
+            for j in 0..3u64 { assert (step.residual_deg[j]-measured.at(j)).abs() < 1e-10 }
+        }
+        let .Some(start) = stats.gyro_checks[7].before_deg else { assert false; return }
+        let .Some(end) = stats.gyro_checks[7].after_deg else { assert false; return }
+        assert start > 0.1 && end < 0.1*start
+    }
+}
+
+test "gyro step diagnostics retain unused factors on optimizer and camera support failures" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (model,rays) = gyro_test_walk(true)
+        let rotations = Vec.filled(model.frames.len(),spatial.geometry.identity())
+        let initial = model.frames.clone()
+        let failed = polish_tracks(mut model,rays,0.005,[],[],rotations,quiet,skip_preview)
+        assert failed.tracks == 0 && failed.gyro_factors == 0 && failed.gyro_checks.len()+1 == rotations.len()
+        for step in failed.gyro_checks {
+            assert !step.applied && step.reason == "optimizer failed" && step.support == 16
+            assert step.before_deg.is_some() && step.before_deg == step.after_deg
+            assert gyro_distance(initial[step.b].pose.r,model.frames[step.b].pose.r) == 0.0
+        }
+        // A valid component can still be polished in its original gauge
+        // when the nominal baseline is degenerate and a tail is missing.
+        model.tracks.truncate(model.tracks.len()-16)
+        model.frames[2].pose.r = yaw_turn(0.0025)
+        let partial = polish_tracks(mut model,rays,0.005,[],[],rotations,quiet,skip_preview)
+        assert partial.tracks > 0 && partial.gyro_factors > 0
+        assert gyro_distance(model.frames[2].pose.r,initial[2].pose.r) < 0.001
+        for i in 7..model.frames.len() {
+            assert model.frames[i].pose.center().sub(initial[i].pose.center()).norm() == 0.0
+        }
+        model.tracks.clear()
+        let sparse = polish_tracks(mut model,rays,0.005,[],[],rotations,quiet,skip_preview)
+        assert sparse.tracks == 0 && sparse.gyro_factors == 0 && sparse.gyro_checks.len()+1 == rotations.len()
+        for step in sparse.gyro_checks {
+            assert !step.applied && step.reason == "insufficient camera support"
+            assert step.support == 0
+        }
+    }
+}

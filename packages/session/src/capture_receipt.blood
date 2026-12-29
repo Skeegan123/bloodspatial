@@ -132,7 +132,10 @@ priv struct CapturePreparation {
 }
 
 @derive(std.Json)
-priv struct CaptureMasking { mode: str, padding_px: u64, frames: u64, images: u64 }
+priv struct CaptureMasking {
+    mode: str, padding_px: u64, frames: u64, images: u64
+    recipe: str = "", sources: Map<str,str> = Map.new()
+}
 
 // Use the same v2 compatibility fields and defaults as the X5 preparation cache.
 @derive(std.Json, std.Eq)
@@ -165,7 +168,7 @@ priv fn capture_manifest(dir: str, c: CaptureRecord, options: CaptureOptions, p:
     need(spatial.storage.digest(data) == p.png_manifest_sha256,"The walk PNG manifest changed")?
     let table = std.json.decode_bytes<CaptureManifest>(data)?
     let recipe = table.recipe
-    let masked = options.mask == "x5"
+    let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
     need(table.version == 2 && table.legacy_frames.is_empty() && recipe.media == capture_media(c.original) &&
          recipe.decode.side == p.lens_size && recipe.decode.decoder == p.decoder &&
          table.sha256.len() == p.frames*(if masked { 4 } else { 2 }),"Inconsistent walk PNG recipe")?
@@ -179,8 +182,18 @@ priv fn capture_manifest(dir: str, c: CaptureRecord, options: CaptureOptions, p:
         let .Some(mask) = recipe.masks else { fail spatial.storage.Invalid { message:"Missing X5 mask recipe" } }
         let report = std.json.decode_bytes<CaptureMasking>(spatial.storage.read_file("$dir/masking.json",65536)?)?
         let padding = spatial.x5.walk_mask_padding(c.lens_size)
-        need(p.mask_mode == .Some("x5") && mask.mode == "x5" && mask.padding == .Some(padding) &&
-             report.mode == "x5" && report.padding_px == padding && report.frames == p.frames-cached && report.images == 2*report.frames,
+        if spatial.masking.sam(options.mask) {
+            need(mask.revision == spatial.masking.SAM_REVISION && report.recipe == mask.revision &&
+                 report.sources == mask.sources && mask.sources.lookup("ort") == .Some(spatial.masking.ORT_VERSION.clone()) &&
+                 spatial.storage.valid_key(mask.sources.get("plugin") ?? "") &&
+                 (mask.sources.lookup("device") == .Some("cpu") || mask.sources.lookup("device") == .Some("directml")),
+                 "SAM receipt disagrees with model selection")?
+            for file in spatial.masking.assets(options.mask) {
+                need(mask.sources.lookup(file.name) == .Some(file.hash.clone()),"Unexpected SAM weights")?
+            }
+        }
+        need(p.mask_mode == .Some(options.mask.clone()) && mask.mode == options.mask && mask.padding == .Some(padding) &&
+             report.mode == options.mask && report.padding_px == padding && report.frames == p.frames-cached && report.images == 2*report.frames,
              "The X5 mask receipt disagrees with preparation")?
     } else {
         need(p.mask_mode.is_none() && recipe.masks.is_none(),"Unexpected walk masks")?
@@ -212,7 +225,7 @@ priv fn pin_receipt(mut state: CaptureInputs, move path: str) needs { std.sys.Fs
 // Match every manifest with the revision that actually imported it. Omissions
 // and retries that only change the solve need no new preparation.
 priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: CaptureOptions,
-                      rec: spatial.storage.Recording, frames: Vec<u64>, folder: str, evidence: [u8])
+                      rec: spatial.storage.Recording, frames: Vec<u64>, folder: str, evidence: [u8], clocks: str = "")
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let records = "${c.root}/project/records"
     let id = state.next
@@ -235,7 +248,7 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
          "The saved lens dimensions differ from the requested walk size")?
     let masks = std.json.decode_bytes<Map<str,str>>(
         spatial.storage.get_object(records,rev.constraints,".json",spatial.storage.META_LIMIT)?)?
-    let masked = options.mask == "x5"
+    let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
     need(cap.video == c.source && cap.lenses == spatial.storage.exposure_rows(rec,frames)? &&
          cap.hashes.len() == 2*frames.len() && masks.len() == (if masked { 2*frames.len() } else { 0 }),
          "The project lenses or masks differ from the selection")?
@@ -262,6 +275,11 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
         }
         let rig = spatial.storage.read_file("$dir/rig.json",spatial.storage.META_LIMIT)?
         let sidecar = spatial.storage.read_file("$dir/source-frames.json",spatial.storage.META_LIMIT)?
+        // The published grid describes the first preparation. Insertions
+        // have their own checked source IDs and lens clocks below.
+        if id == 0 && options.fixed_interval {
+            need(spatial.storage.digest(sidecar) == clocks,"The fixed-interval lens clocks changed")?
+        }
         let sensors = std.json.Cursor.new(data).field("spec")?.field("sensors")?.raw()?
         need(spatial.storage.digest(rig) == std.json.Cursor.new(record).field("origin")?.field("rig_sha256")?.as_str()? &&
              spatial.storage.check_exposures(rec,text_of(rig)?,sidecar,text_of(sensors)?,p.lens_size,masked)? == frames,
@@ -310,7 +328,8 @@ priv fn capture_inputs(c: CaptureRecord, m: CaptureMeasurements, plan: CaptureSe
     let seen = Set.new<u64>()
     for frame in frames { let _ = seen.insert(frame) }
     let skipped = 0u64
-    capture_input(mut state,c,m.options,rec,frames,c.root,initial)?
+    let clocks = if m.interval is .Some(grid) { grid.clocks_sha256 } else { "" }
+    capture_input(mut state,c,m.options,rec,frames,c.root,initial,clocks)?
     for i in 0..m.attempts.len() {
         let row = m.attempts[i]
         let last = i+1 == m.attempts.len()

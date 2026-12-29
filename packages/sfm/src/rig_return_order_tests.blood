@@ -1,0 +1,109 @@
+namespace spatial.sfm
+
+// A walk reaches the same scene on two passes. Each shutter pair sees a
+// partly overlapping set of features and can independently certify a return.
+priv fn repeated_passes() -> (Vec<Frame>,Vec<Vec<spatial.geometry.Ray>>,Vec<RigTrack>,Vec<RigPair>) {
+    let frames = Vec.new<Frame>()
+    let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+    let tracks = Vec.new<RigTrack>()
+    for k in 0..8u64 {
+        let r = if k < 4 { spatial.geometry.identity() } else { yaw_turn(std.f64.PI) }
+        let c = spatial.geometry.v(0.17*(k%4).to_f64(),0.0,0.0)
+        let t = r.apply(c).scale(-1.0)
+        frames.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t } })
+        rays.push([])
+    }
+    for j in 0..32u64 {
+        let xyz = spatial.geometry.v((j%4).to_f64()-1.5,(j/4).to_f64()*0.42-1.4,2.7+0.2*(j%3).to_f64())
+        for start in [0u64,4] {
+            let obs = Vec.new<spatial.vision.Link>()
+            for k in start..(start+4) {
+                let origin = spatial.geometry.v(0.001,0.0,if k < 4 { 0.017 } else { -0.017 })
+                let v = frames[k].pose.apply(xyz).sub(origin)
+                rays[k].push(spatial.geometry.Ray { origin,direction:v.scale(1.0/v.norm()) })
+                obs.push(spatial.vision.Link { a:k,b:j })
+            }
+            tracks.push(RigTrack { xyz,obs:move obs })
+        }
+    }
+    let first = RigPair { a:0,b:4,links:[spatial.vision.Link { a:j,b:j } for j in 0..18u64] }
+    let second = RigPair { a:2,b:6,links:[spatial.vision.Link { a:j,b:j } for j in 10..32u64] }
+    (move frames,move rays,move tracks,[move first,move second])
+}
+
+test "a peeled point and a temporary return tie cannot shift the next landmark owner" {
+    let (frames,rays,tracks,pairs) = repeated_passes()
+    let active = tracks.clone()
+    let sources = [i for i in 0..tracks.len()]
+    // A weak camera owns one irreplaceable bearing and one redundant one.
+    let weak = frames.len()
+    frames.push(frames[0])
+    rays.push(rays[0].clone())
+    active[0].obs.truncate(3)
+    active[0].obs[0].a = weak
+    active[1].obs.push(spatial.vision.Link { a:weak,b:0 })
+    let model = RigSolution { frames:frames.clone(),tracks:active.clone() }
+    let support = Vec.filled(frames.len(),0u64)
+    for t in active { for l in t.obs { support[l.a] += 1 } }
+    supported_polish(frames,rays,mut active,mut support)
+    assert active[0].obs.is_empty() && active[1].obs.len() == 4
+    let stats = PolishStats {}
+    tie_revisits(frames,rays,mut active,[pairs[0].clone()],mut stats)
+    compact_polish(mut active,mut sources)
+    assert stats.links > 0 && sources.len()+stats.links+1 == tracks.len()
+    let last = tracks.len()-1
+    assert sources[0] == 1 && sources[1] == 2 && active[1].obs.len() == 8
+    assert sources[sources.len()-1] == last
+    let behind = spatial.geometry.v(0.0,0.0,-2.0)
+    for i in [0u64,1,2,3,last] { model.tracks[i].xyz = behind }
+    let healthy = tracks[last-1].xyz.scale(1.01)
+    model.tracks[last-1].xyz = healthy
+    recover_polished(mut model,rays,active,sources)
+    for i in 0..4u64 { assert model.tracks[i].xyz.sub(behind).norm() == 0.0 }
+    assert model.tracks[last-1].xyz.sub(healthy).norm() == 0.0
+    assert model.tracks[last].xyz.sub(tracks[last].xyz).norm() == 0.0
+}
+
+test "verified overlapping returns keep every distinct landmark once in either proposal order" {
+    let (frames,rays,tracks,pairs) = repeated_passes()
+    let reversed: Vec<RigPair> = [pairs[1].clone(),pairs[0].clone(),pairs[1].clone()]
+    for batch in [move pairs,move reversed] {
+        let active = tracks.clone()
+        let stats = PolishStats {}
+        let sources = [i for i in 0..active.len()]
+        tie_revisits(frames,rays,mut active,batch,mut stats)
+        compact_polish(mut active,mut sources)
+        assert stats.links == tracks.len()/2 && active.len() == stats.links
+        for row in active {
+            assert row.obs.len() == frames.len()
+            for o in row.obs { assert o.b == row.obs[0].b }
+        }
+        assert stats.pairs == 2
+    }
+}
+
+test "two plausible matches with a common endpoint abstain in either descriptor order" {
+    let (frames,rays,tracks,pairs) = repeated_passes()
+    // A third track is visually indistinguishable at the second pass.
+    let alternate = tracks[1].clone()
+    for link in mut alternate.obs {
+        let ray = rays[link.a][link.b]
+        link.b = rays[link.a].len()
+        rays[link.a].push(ray)
+    }
+    let other = spatial.vision.Link { a:0,b:alternate.obs[0].b }
+    tracks.push(move alternate)
+    for flip in [false,true] {
+        let pair = pairs[0].clone()
+        let original = pair.links[0]
+        pair.links[0] = if flip { other } else { original }
+        pair.links.push(if flip { original } else { other })
+        let active = tracks.clone()
+        let stats = PolishStats {}
+        let sources = [i for i in 0..active.len()]
+        tie_revisits(frames,rays,mut active,[move pair],mut stats)
+        compact_polish(mut active,mut sources)
+        assert stats.links == pairs[0].links.len()-1 && active[0].obs.len() == 4
+        assert active[1].obs.len() == 4 && active[active.len()-1].obs.len() == 4
+    }
+}

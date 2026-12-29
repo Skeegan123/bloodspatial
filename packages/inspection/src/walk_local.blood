@@ -1,0 +1,109 @@
+namespace spatial.inspection
+
+/// A continuous measured interval has a separate origin even when a
+/// later exposure relocalizes in the same visual map. IDs are inclusive.
+@derive(std.Json)
+pub struct LiveInterval {
+    pub anchor: u64, pub first: u64, pub last: u64
+    pub gravity: Vec<f64> = []
+    @std.Json(omit_empty)
+    pub return_corrected_poses: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct LocalPose { r: Vec<f64>, t: Vec<f64> }
+
+priv struct LocalPath { range: LiveInterval, cameras: Vec<Camera> = [] }
+
+// A saved selection owns both the visual map and the local measurements.
+// Read only the bounded numerical part of the latter. Rows can precede
+// or follow the submaps in a v2 file.
+priv fn local_path(data: [u8], anchor: u64, mut remaining: u64) -> LocalPath
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let path = LocalPath { range:LiveInterval { anchor,first:std.u64.MAX,last:0 } }
+    let p = std.json.Pull.new(data)
+    let seen = Set.new<str>()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        spatial.storage.require(raw.len <= 256 && seen.len() < 256,"Oversized local header")?
+        let key = std.json.key_str(raw)?
+        spatial.storage.require(seen.insert(key.clone()),"Duplicate local field")?
+        if key == "first" { path.range.first = p.read_u64()? }
+        else if key == "last" { path.range.last = p.read_u64()? }
+        else if key == "return_corrected_poses" { path.range.return_corrected_poses = .Some(p.read_u64()?) }
+        else if key == "gravity" {
+            let a = p.read_raw()?
+            if a.len < 256 { path.range.gravity = std.json.decode_bytes<Vec<f64>>(a)? }
+        }
+        else if key == "poses" {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                let a = p.read_raw()?
+                spatial.storage.require(a.len <= 2048 && remaining > 0,"Oversized local trajectory")?
+                let v = std.json.decode_bytes<LocalPose>(a)?
+                let pose = spatial.storage.archive_pose(v.r,v.t)?
+                spatial.storage.require(pose.center().norm().is_finite(),"Invalid local camera center")?
+                path.cameras.push(Camera { pose,registered:true })
+                remaining -= 1
+            }
+        } else { p.skip_value()? }
+    }
+    let r = path.range
+    spatial.storage.require(r.first < r.last && r.last < 100000000 &&
+                            path.cameras.len() == r.last-r.first+1,"Invalid local trajectory")?
+    move path
+}
+
+@derive(std.Json)
+priv struct LocalMap { anchor: u64, scale_source: str = "" }
+
+priv fn saved_paths(data: [u8], mut paths: Vec<LocalPath>, mut remaining: u64)
+    fails { std.json.Bad, spatial.storage.Invalid } {
+    let map = std.json.decode_bytes<LocalMap>(data)?
+    if map.scale_source != "span-local" { return }
+    let p = std.json.Pull.new(data)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        if std.json.key_str(raw)? != "metric_spans" { p.skip_value()?; continue }
+        p.enter_array()?
+        while p.next_elem_kind()?.is_some() {
+            let v = p.read_raw()?
+            paths.push(local_path(v,map.anchor,mut remaining)?)
+        }
+    }
+}
+
+// Live poses are already expressed in the displayed coordinates. In a
+// saved selection replace the camera only in this read-only display copy.
+// Never show another coordinate system under the same local origin.
+priv fn display_intervals(mut preview: WalkPreview, mut paths: Vec<LocalPath>)
+    fails { spatial.storage.Invalid } {
+    if paths.is_empty() { return }
+    paths.sort_by() { (a: LocalPath,b: LocalPath) -> Ordering => a.range.first.cmp(b.range.first) }
+    let live = preview.status == "tracking"
+    let i = 0u64
+    for j in 0..paths.len() {
+        let range = paths[j].range
+        spatial.storage.require(range.first < range.last && range.last < 100000000 &&
+            range.anchor <= range.first && live == paths[j].cameras.is_empty() &&
+            !preview.estimates.contains(range.anchor) && (j == 0 || paths[j-1].range.last < range.first),
+            "Invalid display interval")?
+        while i < preview.frames.len() && preview.frames[i].frame < range.first { i += 1 }
+        let begin = i
+        while i < preview.frames.len() && preview.frames[i].frame <= range.last {
+            let v = preview.frames[i]
+            spatial.storage.require(v.submap == .Some(range.anchor) && v.span.is_some() &&
+                v.span == preview.frames[begin].span && preview.cameras[i].registered &&
+                (live || v.frame-range.first == i-begin),"Local poses disagree with the tracked interval")?
+            let offset = v.frame-range.first
+            preview.frames[i].local = .Some(range.first)
+            if !live { preview.cameras[i] = paths[j].cameras[offset] }
+            i += 1
+        }
+        let count = range.last-range.first+1
+        spatial.storage.require(live || i-begin == count,"Missing local exposure")?
+        if begin == i { continue }
+        preview.local_estimates.insert(range.first,WalkEstimate {
+            gravity:walk_vertical(range.gravity),return_corrected:range.return_corrected_poses == .Some(count) })
+    }
+}

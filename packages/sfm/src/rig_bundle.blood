@@ -117,7 +117,17 @@ priv fn refine_preview(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
                      factors: [GyroFactor], tolerance: f64, observe: RigEvent -> (),
                      preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
     -> bool needs { std.tasks.Tasks } {
-    let accepted = false
+    let effort = BearingEffort {}
+    refine_counted(mut frames,rays,mut tracks,anchor,second,width,steps,fixed,quality,factors,tolerance,
+                   observe,preview,mut effort)
+}
+
+priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>], mut tracks: Vec<RigTrack>,
+                       anchor: u64, second: u64, width: f64, steps: u64, fixed: [bool], quality: [Vec<u8>],
+                       factors: [GyroFactor], tolerance: f64, observe: RigEvent -> (),
+                       preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> (),
+                       mut effort: BearingEffort, transfer_from: u64 = 0) -> bool needs { std.tasks.Tasks } {
+    effort = BearingEffort { limit:steps }
     preview(.Adjustment { anchor },frames,tracks,[])
     if tracks.len() < 8 { return false }
     let xyz = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
@@ -150,7 +160,14 @@ priv fn refine_preview(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
     if !cost.is_finite() { return false }
     // The second adjustment starts at an already optimized solution.
     let lambda = if quality.is_empty() { 1e-3 } else { 1e-4 }
+    // On a provisional subset the final work is better spent after
+    // restoring all tracks once the large improvements have subsided.
+    // Use half the requested digits on the log scale. Two accepted
+    // steps must agree because damping can produce a single tiny step.
+    let coarse = tolerance.sqrt()
+    let small = false
     for step in 0..steps {
+        effort.attempted += 1
         let dc = Vec.filled(6*free,0.0f64)
         let ok = if bands.is_empty() {
             bearing_step(frames,rays,tracks,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
@@ -187,15 +204,24 @@ priv fn refine_preview(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
             lambda *= 10.0
             continue
         }
-        accepted = true
+        effort.accepted += 1
+        if cost > 0.0 { effort.gain = .Some((cost-next)/cost) }
         frames = move trial
         for i in 0..tracks.len() { tracks[i].xyz = xyz[i] }
         preview(.Adjustment { anchor },frames,tracks,[])
-        if cost-next <= 1e-12+tolerance*cost { break }
+        if cost-next <= 1e-12+tolerance*cost { effort.converged = true; break }
+        if transfer_from > 0 {
+            let marginal = cost-next <= cost*coarse
+            if marginal && small && effort.attempted >= transfer_from {
+                effort.deferred = true
+                break
+            }
+            small = marginal
+        }
         cost = next
         lambda = std.num.max(1e-10,lambda*0.3)
     }
-    accepted
+    effort.accepted > 0
 }
 
 /// Revisit global camera drift using the refined measurements, with the
@@ -205,48 +231,73 @@ priv fn refine_preview(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
 /// A zero track count means the original poses and points are untouched.
 pub fn polish_rig(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64, pairs: [RigPair]) -> PolishStats {
     if !valid_measurements(model,rays,[],width) { return PolishStats {} }
-    let stats = provide { std.tasks.Tasks.Deterministic } { polish_rig_observed(mut model,rays,width,pairs,[],[],quiet,skip_preview) }
-    if stats.tracks != 0 { refit_pairs(mut model,rays) }
+    let stats = provide { std.tasks.Tasks.Deterministic } { polish_rig_observed(mut model,rays,width,pairs,[],[],[],quiet,skip_preview) }
+    if stats.tracks != 0 {
+        // The optimizer works on a filtered copy that can temporarily
+        // join two observations of a return. Publish each original track
+        // separately in the new camera frame, including multiview tracks.
+        refit_multiview(mut model,rays,[],width)
+        refit_pairs(mut model,rays)
+    }
     move stats
 }
 
 priv fn polish_rig_observed(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64,
-                            pairs: [RigPair], quality: [Vec<u8>], rotations: [spatial.geometry.M3], observe: RigEvent -> (),
+                            pairs: [RigPair], quality: [Vec<u8>], rotations: [spatial.geometry.M3], blocks: [GyroBlock],
+                            observe: RigEvent -> (),
                             preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
     -> PolishStats needs { std.tasks.Tasks } {
-    if model.frames.len() <= 64 || model.frames.len() > 256 || model.anchor == model.second ||
-       model.anchor >= model.frames.len() || model.second >= model.frames.len() { return PolishStats {} }
+    if model.anchor == model.second || model.anchor >= model.frames.len() || model.second >= model.frames.len() {
+        return skipped_gyro(model.frames,[],rotations,blocks,"invalid anchors")
+    }
+    if model.frames.len() < 3 || model.frames.len() > 256 {
+        return skipped_gyro(model.frames,[],rotations,blocks,"outside the supported bundle size")
+    }
+    polish_tracks(mut model,rays,width,pairs,quality,rotations,observe,preview,blocks)
+}
+
+priv fn polish_tracks(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64,
+                      pairs: [RigPair], quality: [Vec<u8>], rotations: [spatial.geometry.M3], observe: RigEvent -> (),
+                      preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> (),
+                      blocks: [GyroBlock] = [])
+    -> PolishStats needs { std.tasks.Tasks } {
     let active: Vec<RigTrack> = []
+    let sources = Vec.new<u64>()
     let support = Vec.filled(model.frames.len(),0u64)
-    for t in model.tracks {
+    for i in 0..model.tracks.len() {
+        let t = model.tracks[i]
         if t.obs.len() < 3 { continue }
         let obs: Vec<spatial.vision.Link> = []
         for l in t.obs {
             let f = model.frames[l.a]
             if ray_error(rays[l.a][l.b],f.pose.apply(t.xyz)) < 2.0*width { obs.push(l) }
         }
-        if obs.len() < 3 { continue }
-        // A subset left after trimming may have lost its only usable
-        // baseline. Do not let one unobservable depth abort the bundle.
-        let first = obs[0]
-        let d = t.xyz.sub(world_ray(model.frames[first.a].pose,rays[first.a][first.b]).origin)
-        let depth = for l in obs {
-            let v = t.xyz.sub(world_ray(model.frames[l.a].pose,rays[l.a][l.b]).origin)
-            let cross = d.cross(v)
-            if cross.dot(cross) > 0.0001*d.dot(d)*v.dot(v) { break true }
-        } else { false }
-        if !depth { continue }
+        if !polish_depth(model.frames,rays,t.xyz,obs) { continue }
         for l in obs { support[l.a] += 1 }
+        sources.push(i)
         active.push(RigTrack { xyz: t.xyz, obs: move obs })
     }
-    for n in support { if n < 12 { return PolishStats {} } }
-    let stats = PolishStats { tracks: active.len() }
-    tie_revisits(model.frames,rays,mut active,pairs,mut stats)
-    let factors = gyro_factors(model.frames,active,rotations)
-    stats.gyro_factors = factors.len()
-    if !refine_preview(mut model.frames,rays,mut active,model.anchor,model.second,width*0.5,10,[],quality,factors,1e-6,observe,preview) {
-        return PolishStats {}
+    let partial = for n in support { if n < POLISH_SUPPORT { break true } } else { false }
+    if partial { supported_polish(model.frames,rays,mut active,mut support) }
+    let fixed = polish_pins(model.frames,model.anchor,active,support)
+    if !fixed.is_empty() && !fixed.contains(false) {
+        if partial { compact_polish(mut active,mut sources) }
+        return skipped_gyro(model.frames,active,rotations,blocks,"insufficient camera support")
     }
+    let stats = PolishStats { tracks: active.len() }
+    if partial { for t in active { if t.obs.is_empty() { stats.tracks -= 1 } } }
+    tie_revisits(model.frames,rays,mut active,pairs,mut stats)
+    if partial || stats.links > 0 { compact_polish(mut active,mut sources) }
+    let candidates = gyro_factors(model.frames,active,rotations,mut stats.gyro_checks,"",blocks)
+    let factors = supported_factors(move candidates,fixed,support,mut stats.gyro_checks)
+    if !refine_preview(mut model.frames,rays,mut active,model.anchor,model.second,width*0.5,POLISH_STEPS,fixed,quality,factors,1e-6,observe,preview) {
+        reject_gyro(mut stats.gyro_checks,"optimizer failed")
+        return PolishStats { gyro_checks:std.mem.take(mut stats.gyro_checks),per_pair:std.mem.take(mut stats.per_pair) }
+    }
+    recover_polished(mut model,rays,active,sources)
+    for check in mut stats.per_pair { check.applied = check.submitted }
+    stats.gyro_factors = factors.len()
+    update_gyro(mut stats.gyro_checks,model.frames,rotations,blocks)
     move stats
 }
 
