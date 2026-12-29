@@ -1,0 +1,150 @@
+namespace spatial.storage
+
+// Simulate an external writer at a specific read without scheduling a race.
+priv layer ChangeRecord(trigger: str, target: str, replacement: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == trigger {
+            if replacement.is_empty() { std.sys.Fs.remove(target)? }
+            else { std.sys.write_text(target,replacement)? }
+        }
+        std.sys.Fs.open(path,how)?
+    }
+    ..
+}
+
+test "offline audit rechecks reused captures even after switching to a different capture" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let p = portable_fixture()?
+        let first = snapshot(p,0)?
+        let target = "/scene/records/${first.rev.capture}.json"
+        let trigger = "/scene/records/${p.index.history[2]}.json"
+        assert audit(p,.None,true)? == audit(p,.None,false)?
+        let changed = first.capture.replace("/frames","/broken")
+        assert changed != first.capture && changed.len() == first.capture.len()
+        provide { ChangeRecord(trigger,target,changed) } {
+            let error = try { audit(p,.None,true)? } catch { Invalid { message } => message, _ => ? }
+            assert error == "Damaged project object: ${first.rev.capture}"
+        }
+        std.sys.write_text(target,first.capture)?
+        provide { ChangeRecord(trigger,target,"") } {
+            let missing: Option<str> = try audit(p,.None,true)
+            assert missing.is_none()
+        }
+        let _ = audit(p,.Some(2),true)?
+    }
+}
+
+test "each audit revision rereads capture bytes and online sources" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let p = portable_fixture()?
+        let first = snapshot(p,0)?
+        let target = "/scene/records/${first.rev.capture}.json"
+        let trigger = "/scene/records/${p.index.history[1]}.json"
+        // Restore the original at the next revision. A final digest alone would miss this.
+        let restore = "/scene/records/${p.index.history[2]}.json"
+        let changed = first.capture.replace("/frames","/broken")
+        provide { ChangeRecord(trigger,target,changed), ChangeRecord(restore,target,first.capture) } {
+            let error = try { audit(p,.None,true)? } catch { Invalid { message } => message, _ => ? }
+            assert error == "Damaged project object: ${first.rev.capture}"
+        }
+        std.sys.write_text(target,first.capture)?
+        let _ = p.index.history.pop()?
+        provide { ChangeRecord(trigger,"/frames/a.png","z") } {
+            let _ = audit(p,.None,true)?
+            std.sys.write_text("/frames/a.png","a")?
+            let error = try { audit(p,.None,false)? } catch { Invalid { message } => message, _ => ? }
+            assert error == "Source image changed: a.png"
+        }
+    }
+}
+
+priv fn audit_fixture() -> Project
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    std.sys.Fs.make_dir_all("/images")?
+    for name in ["a","b","c","d","e","f"] { std.sys.write_text("/images/$name",name)? }
+    std.sys.write_text("/rig.json","""
+        {"width":128,"height":128,"sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+        {"name":"a","images":["a","b"]},{"name":"b","images":["c","d"]},{"name":"c","images":["e","f"]}]}
+        """)?
+    let _ = initialize("/scene",Prepared { rig:"/rig.json", images:"/images" },"",0)?
+    let p = open_project("/scene")?
+    let first = snapshot(p,0)?
+    let _ = edit_mask(p,first,1,0,.Exclude { x:1,y:1,width:2,height:2 })?
+    open_project(p.root)?
+}
+
+test "offline reuse still authenticates historical masks and solutions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let edited = audit_fixture()?
+        let first = snapshot(edited,0)?
+        let ids = capture_ids(first.capture)?
+        let edit = snapshot(edited,1)?
+        let masks = std.json.decode<Map<str,str>>(edit.constraints)?
+        let .Some(mask) = masks.lookup(ids[0][0]) else { assert false; return }
+        let path = "/scene/masks/$mask.png"
+        let bytes = std.sys.Fs.read(path)?
+        let rev = next_revision(edited,"solve",.Some(0),first.rev.capture,first.rev.constraints)
+        std.sys.write_text("/run.json",archive_report(archive_record(7)))?
+        let key = save_archive(edited.root,"/run.json",ids)?
+        rev.solution = .Some(key.clone())
+        let _ = append(edited,rev,"{}")?
+        let solved = open_project(edited.root)?
+        let _ = edit_mask(solved,first,2,1,.Exclude { x:4,y:4,width:2,height:2 })?
+        let history = open_project(edited.root)?
+        assert audit(history,.None,true)? == audit(history,.None,false)?
+        std.sys.write_text(path,"damaged")?
+        let _ = audit(history,.Some(3),true)?
+        let damaged = try { audit(history,.None,true)? } catch { Invalid { message } => message, _ => ? }
+        assert damaged == "Damaged project object: $mask"
+        std.sys.Fs.write(path,bytes)?
+        let archive = open_archive(edited.root,key,ids)?
+        let block = archive.chunks[0].geometry
+        std.sys.write_text("/scene/objects/$block","damaged")?
+        let broken = try { audit(history,.None,true)? } catch { Invalid { message } => message, _ => ? }
+        assert broken == "Damaged project object: $block"
+    }
+}
+
+// Revision 1 shares its capture with revision 0. Selecting it directly forces
+// a fresh inspection of the same inputs, even in offline mode.
+priv fn expect_edit_error(p: Project, expected: str)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let selections: Vec<Option<u64>> = [.None,.Some(1)]
+    for selected in selections {
+        for offline in [true,false] {
+            let error = try { audit(p,selected,offline)? } catch { Invalid { message } => message, _ => ? }
+            assert error == expected
+        }
+    }
+}
+
+test "fresh and reused captures report the same first mask failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let edited = audit_fixture()?
+        let edit = snapshot(edited,1)?
+        let ids = capture_ids(edit.capture)?
+        let masks = std.json.decode<Map<str,str>>(edit.constraints)?
+        let .Some(mask) = masks.remove(ids[0][1]) else { assert false; return }
+        std.sys.write_text("/scene/records/${edit.rev.constraints}.json","{}")?
+        expect_edit_error(edited,"Damaged project object: ${edit.rev.constraints}")?
+
+        edit.rev.constraints = store_record(edited.root,std.json.encode(masks))?
+        edited.index.history[1] = store_record(edited.root,std.json.encode(edit.rev))?
+        let .Some(first) = masks.lookup(ids[0][0]) else { assert false; return }
+        let path = "/scene/masks/$first.png"
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.write_text(path,"damaged")?
+        // A damaged first mask precedes a changed second image and missing sibling mask.
+        provide { ChangeRecord("/scene/records/${edited.index.history[1]}.json","/images/b","z") } {
+            let error = try { audit(edited,.None,false)? } catch { Invalid { message } => message, _ => ? }
+            assert error == "Damaged project object: $first"
+        }
+        std.sys.write_text("/images/b","b")?
+        expect_edit_error(edited,"Damaged project object: $first")?
+        std.sys.Fs.write(path,bytes)?
+        expect_edit_error(edited,"Incomplete frame masks")?
+        edit.rev.constraints = store_record(edited.root,"{\"unknown\":\"$mask\"}")?
+        edited.index.history[1] = store_record(edited.root,std.json.encode(edit.rev))?
+        expect_edit_error(edited,"Unbound mask or image hash")?
+    }
+}

@@ -21,27 +21,56 @@ priv fn solution(root: str, s: Snapshot) -> Archive
     open_archive(root,key,capture_ids(s.capture)?)?
 }
 
+// Only the last verified capture survives between revisions. Keep the original
+// bytes for exact comparison and the ordered samples for masks and archive binding.
+priv struct AuditCapture {
+    key: str = "", text: str = "", lenses: Vec<Vec<LensSample>> = []
+}
+
+priv fn audit_inputs(root: str, rev: Revision, check: Check, mut last: AuditCapture, mut reused: Set<str>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if check == .Offline && last.key == rev.capture {
+        let data = read_file("$root/records/${rev.capture}.json",META_LIMIT)?
+        require(std.bytes.eq(data,last.text),"Damaged project object: ${rev.capture}")?
+        let _ = reused.insert(rev.capture.clone())
+        let masks = std.json.decode<Map<str,str>>(record(root,rev.constraints)?)?
+        inspect_masks(root,last.lenses,masks) { _,_ => () }?
+        return masks.len()
+    }
+    last = AuditCapture {}
+    let text = record(root,rev.capture)?
+    let constraints = record(root,rev.constraints)?
+    let (_,count,lenses) = checked_capture(root,text,constraints,check)?
+    last = AuditCapture { key:rev.capture.clone(), text:move text, lenses:move lenses }
+    count
+}
+
 priv fn audit(p: Project, selected: Option<u64>, offline: bool) -> str
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let w = std.json.Writer.new()
     w.begin_array()
+    let last = AuditCapture {}
+    let reused = Set.new<str>()
     for id in 0..p.index.history.len() {
         if selected.is_some() && selected != .Some(id) { continue }
-        let s = snapshot(p,id)?
-        let _ = checked_images(p.root,s.capture,s.constraints,if offline { .Offline } else { .Full })?
+        let (text,rev) = revision(p,id)?
+        let count = audit_inputs(p.root,rev,if offline { .Offline } else { .Full },mut last,mut reused)?
         w.begin_object()
         w.field("revision",id)
-        if s.rev.solution.is_some() {
-            let a = solution(p.root,s)?
+        if rev.solution is .Some(key) {
+            let a = open_archive(p.root,key,lens_ids(last.lenses))?
             verify_archive(p.root,a)?
-            check_guidance(p.root,s.text)?
+            check_guidance(p.root,text)?
             w.field("points",a.count)
             w.field("registered",std.json.Cursor.new(a.header).field("registered")?.as_u64()?)
         } else {
-            w.field("constraints",std.json.decode<Map<str,str>>(s.constraints)?.len())
+            w.field("constraints",count)
         }
         w.end_object()
     }
+    // Recheck even evicted captures after the last mask and archive read.
+    // The index size bounds the set of keys, regardless of capture sizes.
+    for key in reused.items_view() { let _ = get_object("${p.root}/records",key,".json",META_LIMIT)? }
     w.end_array()
     w.finish()
 }
