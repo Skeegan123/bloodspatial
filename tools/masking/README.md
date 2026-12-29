@@ -121,7 +121,9 @@ layer, pass the generated `geometry-masks` directory to the solver's
 Blood processes one unrotated lens at a time, filters person detections,
 retries weak fisheye detections once at 90 degrees, encodes a lens once
 for all its boxes and combines the highest-scoring
-foreground masks before padding. Empty detections skip SAM entirely. The
+foreground masks before padding. The minimum detector score is 0.30, rising
+to 0.50 for boxes covering more than half a lens to reduce false exclusions
+of the entire image circle. Empty detections skip SAM entirely. The
 [adapter](../../apps/cli/native/onnx/sam.c) keeps sessions open within the
 job and shares a bounded thread pool. It runs without Spirula or Python.
 Preparing video still uses FFmpeg. There is no temporal tracking or seam
