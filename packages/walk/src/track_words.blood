@@ -62,51 +62,53 @@ priv struct TrackWord { first: u64, second: u64 }
 
 // These finite scores come from normalized byte descriptors. Only scan
 // blocks that can beat the runner-up. Ties keep the earlier index.
-priv fn track_word_vote(row: [f32]) -> TrackWord {
-    let hit = TrackWinner {}
+priv fn track_score_range(mut hit: TrackWinner, row: [f32], base: u64) {
     let j = 0u64
     while j+16 <= row.len() {
         if track_group_max(row,j) > hit.next {
-            for t in j..j+16 { track_score(mut hit,t,row[t]) }
+            for t in j..j+16 { track_score(mut hit,base+t,row[t]) }
         }
         j += 16
     }
-    while j < row.len() { track_score(mut hit,j,row[j]); j += 1 }
-    TrackWord {first:hit.index,second:hit.runner}
+    while j < row.len() { track_score(mut hit,base+j,row[j]); j += 1 }
 }
 
-priv fn track_labels(rows: [f32], centers: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
+priv fn track_labels(rows: [f32], centers: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks} fails {Invalid} {
     let n = rows.len()/128
     let k = centers.len()/128
-    if n == 0 { return [] }
-    require(k >= 2 && k <= 4096,"Invalid visual vocabulary dimensions")?
-    // Keep the original 2,048-row SGEMM shapes, including the last short
-    // block. Reuse each score buffer and cap all active buffers at 128 MiB.
-    let blocks = (n+2047)/2048
-    let lanes = std.num.min(blocks,std.num.min(std.tasks.Tasks.width(),16384/k))
-    let jobs = [i for i in 0..lanes]
-    let chunks = std.tasks.par_map(jobs) { lane =>
-        let begin = lane*blocks/lanes
-        let end = (lane+1)*blocks/lanes
-        let scores = Vec.filled(k*std.num.min(n,2048u64),0.0f32)
-        let votes = Vec.with_capacity<TrackWord>(std.num.min(n,end*2048)-begin*2048)
-        for block in begin..end {
-            let first = block*2048
-            let count = std.num.min(n-first,2048u64)
-            if !track_scores(rows[first*128..(first+count)*128],centers,mut scores) { break }
-            for i in 0..count { votes.push(track_word_vote(scores[i*k..(i+1)*k])) }
+    require(rows.len()%128 == 0 && centers.len()%128 == 0 && k >= 2 && k <= 4096,
+            "Invalid visual vocabulary dimensions")?
+    let labels = Vec.filled(n,TrackWord {first:0,second:0})
+    // Keep a 64 KiB panel of centers hot across the query chunk. Winners
+    // span panels in center order, with just two score rows per worker.
+    let width = 256u64
+    let span = std.num.min(k,128u64)
+    std.tasks.par_for_chunks_mut(mut labels,width) { block, mut votes =>
+        let scores = Vec.filled(2*span,0.0f32)
+        let hits = Vec.filled(votes.len,TrackWinner {})
+        let base = 0u64
+        while base < k {
+            let count = std.num.min(k-base,span)
+            let targets = centers[base*128..(base+count)*128]
+            let i = 0u64
+            while i < votes.len {
+                let start = (block*width+i)*128
+                let end = start+128*std.num.min(2u64,votes.len-i)
+                track_scores(rows[start..start+128],rows[start+128..end],targets,mut scores)
+                track_score_range(mut hits[i],scores[..count],base)
+                if i+1 < votes.len { track_score_range(mut hits[i+1],scores[count..2*count],base) }
+                i += 2
+            }
+            base += count
         }
-        move votes
+        for i in 0..votes.len { votes[i] = TrackWord {first:hits[i].index,second:hits[i].runner} }
     }
-    let labels = Vec.with_capacity<TrackWord>(n)
-    for batch in move chunks { labels.append_move(move batch) }
-    require(labels.len() == n,"Invalid visual vocabulary dimensions")?
     move labels
 }
 
 priv fn track_word_count(n: u64) -> u64 { std.num.clamp(n/256,2u64,4096u64) }
 
-priv fn track_words(features: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks,blas.cblas.Sys} fails {Invalid} {
+priv fn track_words(features: [f32]) -> Vec<TrackWord> needs {std.tasks.Tasks} fails {Invalid} {
     let n = features.len()/128
     let k = track_word_count(n)
     let centers = {

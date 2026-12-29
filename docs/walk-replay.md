@@ -13,7 +13,7 @@ settings. Both runs search for returns during mapping. The second also
 checks returns during tracking. This option is experimental.
 
 ~~~sh
-export BLOOD_THREADS=8 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+export BLOOD_THREADS=8 OMP_NUM_THREADS=1
 ffmpeg -version
 replay_walk() {
     output=$1

@@ -20,11 +20,11 @@ retain in a separate directory outside the checkout.
 
 ## Build
 
-Start with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later, LLD and the LP64 OpenBLAS development package. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
+Start with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later and LLD. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
 
 ```sh
 sudo apt-get update
-sudo apt-get install clang lld libopenblas-dev git curl
+sudo apt-get install clang lld git curl
 mkdir -p .blood
 sh tools/ci/install-blood.sh .blood/toolchain
 export PATH="$PWD/.blood/toolchain:$PATH"
@@ -39,7 +39,7 @@ mkdir -p bin runs
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 ```
 
-The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
 
 ### Windows x86-64
 
@@ -57,21 +57,17 @@ from the repository root. Check that `$env:VSCMD_ARG_TGT_ARCH` is `x64`.
 The developer shell supplies the SDK and runtime library paths in `LIB`.
 
 Run the [download helper](../tools/ci/install-windows.ps1) once with a new
-directory. It verifies the Windows archives for Blood 0.0.26 and LP64
-OpenBLAS 0.3.34 before unpacking them. Keep Blood beside its standard library.
+directory. It verifies the Blood 0.0.26 archive before unpacking it. Keep Blood beside its standard library.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools\ci\install-windows.ps1 .blood\windows
 ```
 
-In each build shell, prepend OpenBLAS to the existing library search path.
-Blood 0.0.26's CBLAS package supplies no Windows link setting. The walk
-package links `libopenblas.lib` to resolve `cblas_sgemm`, even for a photo-only build.
+In each build shell, put the pinned compiler on PATH.
 
 ```powershell
 $tools = (Resolve-Path .blood\windows).Path
 $env:PATH = "$tools\blood\bin;$env:PATH"
-$env:LIB = "$tools\openblas\lib;$env:LIB"
 $env:BLOOD_CC = (Get-Command clang.exe).Source
 $env:BLOOD_TOOLCHAIN_AUTO = '0'
 blood --version
@@ -81,11 +77,10 @@ blood check
 New-Item -ItemType Directory -Force bin | Out-Null
 blood --frozen build --release --opt 3 --lto full bsfm.main -o bin/bsfm.exe
 if ($LASTEXITCODE -ne 0) { throw "Windows build exited with $LASTEXITCODE" }
-Copy-Item "$tools\openblas\bin\libopenblas.dll" bin
 .\bin\bsfm.exe --devices
 ```
 
-Keep the DLL beside the executable. The solver runs without Python.
+The solver runs without Python.
 For the public example, install Python 3 and use a fresh output directory.
 Only the optional scoring step needs NumPy.
 
@@ -93,7 +88,6 @@ Only the optional scoring step needs NumPy.
 python datasets/fetch.py
 if ($LASTEXITCODE -ne 0) { throw "Dataset verification exited with $LASTEXITCODE" }
 $env:BLOOD_THREADS = '8'
-$env:OPENBLAS_NUM_THREADS = '1'
 .\bin\bsfm.exe datasets/fountain-p11.json datasets/local/images "runs\Fountain CPU" --backend cpu
 if ($LASTEXITCODE -ne 0) { throw "CPU reconstruction exited with $LASTEXITCODE" }
 python tools/evaluate/score.py "runs\Fountain CPU\run.json"
@@ -172,7 +166,7 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 ### Longer X5 walks
 
-The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Descriptor search uses Apple Accelerate on macOS and OpenBLAS on Linux.
+The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms.
 
 To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. With usable inertial data, `--loops` searches throughout the walk for places visited more than once. It can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
 

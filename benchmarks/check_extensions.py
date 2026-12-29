@@ -97,7 +97,7 @@ def verify(out):
 
 
 def evaluate(name, binary, config, out, threads):
-    env = dict(os.environ, BLOOD_THREADS=str(threads), OPENBLAS_NUM_THREADS="1")
+    env = dict(os.environ, BLOOD_THREADS=str(threads))
     with rss_command([binary, "fuse", config, out]) as (args, peak):
         start = time.monotonic()
         with subprocess.Popen(args, env=env) as child:

@@ -52,7 +52,7 @@ STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-clang" \
 ~~~
 
 On x64 Windows, first follow the [Windows build steps](../../docs/workflows.md#windows-x86-64)
-to prepare the compiler, `bin/bsfm.exe` and OpenBLAS. In that developer shell
+to prepare the compiler and `bin/bsfm.exe`. In that developer shell
 build the Win32 host with the system GDI+ library.
 
 ~~~powershell

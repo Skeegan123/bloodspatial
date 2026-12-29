@@ -63,7 +63,7 @@ not change the native pipeline, Studio or the input project.
 
 ~~~sh
 study=$(python3 benchmarks/experiments.py global-route-01 --reserve-gib 1 --create) || exit 1
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+export OMP_NUM_THREADS=1
 python3 benchmarks/global_slam.py "$walk/prepared" "$walk/keyframes.json" "$study/global.json"
 ~~~
 
@@ -187,7 +187,7 @@ eight CPU threads, `ps` and, on Linux, GNU time.
 
 ~~~sh
 study=$(python3 benchmarks/experiments.py walk-memory-01 --reserve-gib 6 --create) || exit 1
-export BLOOD_THREADS=8 OPENBLAS_NUM_THREADS=1
+export BLOOD_THREADS=8
 PYTHONPATH=benchmarks python3 - "$study" <<'PY'
 from pathlib import Path
 import sys
