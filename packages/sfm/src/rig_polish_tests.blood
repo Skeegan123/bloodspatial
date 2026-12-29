@@ -1,0 +1,125 @@
+namespace spatial.sfm
+
+test "unsupported positions can neither disable measured neighbors nor couple disjoint bundles" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for bad in [false,true] {
+            let (m,rays) = gyro_test_walk(false)
+            let model = m.clone()
+            model.tracks = [t.clone() for t in m.tracks if t.obs[0].a != 3]
+            let rotations = Vec.filled(model.frames.len(),spatial.geometry.identity())
+            model.frames[1].pose.r = yaw_turn(-0.0025)
+            // Both missing positions can have plausible registration bits,
+            // or one can have a completely incorrect orientation.
+            if bad {
+                model.frames[4].pose.r = yaw_turn(0.6)
+                model.frames[5].registered = false
+            }
+            let prior = model.frames.clone()
+            let stats = polish_rig_observed(mut model,rays,0.005,[],[],rotations,[],quiet,skip_preview)
+            assert stats.tracks == model.tracks.len() && stats.gyro_factors == 6
+            for i in [0u64,3,4,5,6,9] {
+                assert model.frames[i].registered == prior[i].registered
+                assert model.frames[i].pose.center().sub(prior[i].pose.center()).norm() == 0.0
+                assert gyro_distance(model.frames[i].pose.r,prior[i].pose.r) == 0.0
+            }
+            for step in stats.gyro_checks {
+                assert step.applied == (step.b <= 3 || step.a >= 6)
+                if !step.applied {
+                    assert step.reason == "insufficient camera support" || step.reason == "unregistered"
+                }
+            }
+            for i in [1u64,8] {
+                let before = gyro_distance(prior[i].pose.r,rotations[i])
+                let after = gyro_distance(model.frames[i].pose.r,rotations[i])
+                assert before > 0.0 && after < 0.01*before
+            }
+        }
+    }
+}
+
+test "a stray point does not set relative scale across unsupported cameras" {
+    let (m,_) = gyro_test_walk(false)
+    let tracks = [t.clone() for t in m.tracks if t.obs[0].a != 3]
+    let support = Vec.filled(m.frames.len(),0u64)
+    for t in tracks { for o in t.obs { support[o.a] += 1 } }
+    let separate = polish_pins(m.frames,m.anchor,tracks,support)
+    for j in 0..2u64 {
+        let t = tracks[j]
+        let v = tracks[tracks.len()-1-j]
+        let bridge = RigTrack { xyz:t.xyz,obs:[t.obs[1],t.obs[2],v.obs[1],v.obs[2]] }
+        tracks.push(move bridge)
+        assert polish_pins(m.frames,m.anchor,tracks,support) == separate
+    }
+}
+
+test "a short measured run has the same accepted factors as its isolated component" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (m,rays) = gyro_test_walk(false)
+        let rotations = Vec.filled(m.frames.len(),spatial.geometry.identity())
+        let plain = m.clone()
+        let joined = m.clone()
+        let reference = polish_tracks(mut plain,rays,0.005,[],[],rotations,quiet,skip_preview)
+        let observed = polish_rig_observed(mut joined,rays,0.005,[],[],rotations,[],quiet,skip_preview)
+        assert reference.gyro_factors > 0 && observed.gyro_factors == reference.gyro_factors
+        assert std.json.encode(observed.gyro_checks) == std.json.encode(reference.gyro_checks)
+        for i in 0..m.frames.len() {
+            assert joined.frames[i].pose.center().sub(plain.frames[i].pose.center()).norm() < 1e-12
+        }
+    }
+}
+
+test "a visual-only component can refine a weak orientation with no external prior" {
+    let (model,rays) = gyro_test_walk(false)
+    let before = gyro_distance(model.frames[8].pose.r,spatial.geometry.identity())
+    let stats = polish_rig(mut model,rays,0.005,[])
+    let after = gyro_distance(model.frames[8].pose.r,spatial.geometry.identity())
+    assert stats.tracks > 0 && stats.gyro_factors == 0 && before > 0.0 && after < before
+}
+
+test "visual polish returns the points in the refined camera frame" {
+    for shift in [0.003f64,-0.007] {
+        let (model,rays) = gyro_test_walk(false)
+        // Start the landmarks consistently off their measured bearings.
+        // Refining a temporary copy without publishing its results leaves
+        // the public chart inconsistent even when the cameras converge.
+        for t in mut model.tracks { t.xyz.y += shift }
+        let stats = polish_rig(mut model,rays,0.005,[])
+        assert stats.tracks > 0
+        let better = model.clone()
+        refit_multiview(mut better,rays,[],0.005)
+        for k in 0..model.tracks.len() {
+            let track = model.tracks[k]
+            let cost = 0.0
+            let refit = 0.0
+            for l in track.obs {
+                let pose = model.frames[l.a].pose
+                let ray = rays[l.a][l.b]
+                let a = ray_error(ray,pose.apply(track.xyz))
+                let b = ray_error(ray,pose.apply(better.tracks[k].xyz))
+                cost += a*a
+                refit += b*b
+            }
+            assert cost <= 1.01*refit + 1e-12
+        }
+    }
+}
+
+test "peeling an isolated observation rechecks the remaining parallax and support" {
+    let (model,rays) = gyro_test_walk(false)
+    let active = [t.clone() for t in model.tracks if t.obs[0].a == 0]
+    // Leave a thin fourth view. Losing it exposes two-view tracks whose
+    // removal must propagate to previously supported cameras.
+    for k in 0..active.len() {
+        if k == 0 { active[k].obs = active[k].obs.slice(1,4) }
+        else { active[k].obs = active[k].obs.slice(0,3) }
+    }
+    let support = Vec.filled(model.frames.len(),0u64)
+    for t in active { for l in t.obs { support[l.a] += 1 } }
+    let sources = [i for i in 0..active.len()]
+    supported_polish(model.frames,rays,mut active,mut support)
+    compact_polish(mut active,mut sources)
+    assert active.len() == model.tracks.len()/3-1
+    for i in 0..3u64 { assert support[i] == active.len() }
+    for i in 3..support.len() { assert support[i] == 0 }
+    for t in active { assert t.obs.len() == 3 && t.obs[2].a == 2 }
+}

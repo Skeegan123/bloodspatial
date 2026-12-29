@@ -1,0 +1,218 @@
+namespace spatial.walk
+
+priv fn seam_points(lens: spatial.camera.Sensor, poses: [spatial.geometry.Pose], slots: [u64])
+    -> Vec<Landmark> fails { Invalid } {
+    let points = Vec.new<Landmark>()
+    let random = std.rand.seeded(943)
+    for k in 0..32u64 {
+        let d = spatial.geometry.v(random.normal(),random.normal(),random.normal())
+        let x = d.scale(9.0/d.norm())
+        let point = Landmark { xyz:[x.x,x.y,x.z],rgb:[10,20,30],obs:[] }
+        for i in slots {
+            let .Some(p) = lens.project(poses[i].apply(x)) else { fail Invalid { message:"Invalid test pixel" } }
+            point.obs.push(Observation { i,feature:k,sensor:0,x:p.x,y:p.y,u:p.x,v:p.y,error_deg:0.0 })
+        }
+        points.push(move point)
+    }
+    move points
+}
+
+priv fn seam_visit(lens: spatial.camera.Sensor, first: u64, last: u64) -> Control
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let v = two_passes(first,last)
+    v.path = "/loop-$first-$last.json"
+    let points = seam_points(lens,v.views,[i for i in 0..v.views.len()])?
+    let count = points.len()
+    let views = [VisitView { name:"view-$i",feature_key:"features-$i",registered:true,features:count,
+                             features_per_sensor:[count],observations_per_sensor:[count] } for i in v.slots]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("registered",v.slots.len())
+    w.field("suspect_scale",false)
+    w.field("width",lens.width)
+    w.field("height",lens.height)
+    w.field("tracks3",count)
+    w.field("views",views)
+    w.field("points",points)
+    w.end_object()
+    std.sys.Fs.write_atomic(v.path,w.finish())?
+    move v
+}
+
+priv fn seam_fixture() -> (Scene,Vec<Section>) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let lens = spatial.camera.Sensor { width:512,height:256,lens:.Equirectangular,
+        sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.identity(),t:zero } }
+    let local: Vec<Section> = [measured_part(0,53),measured_part(45,104),measured_part(96,153)]
+    for part in mut local {
+        part.path = "/section-${part.start}.json"
+        let points = seam_points(lens,part.views,[0,5,24,part.views.len()-1])?
+        std.sys.Fs.write_atomic(part.path,std.json.encode(Cloud { points:move points }))?
+    }
+    let scene = Scene { width:lens.width,height:lens.height,sensors:[move lens],images:"",masks:"",frames:[] }
+    (move scene,move local)
+}
+
+
+test "a visit validates the whole report but recovered observations never vote for closure" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let path = [circuit_view(i) for i in 0..153u64]
+        let visit = seam_visit(scene.sensors[0],4,120)?
+        let base = verify_visit(scene,visit,local,path,false).geometry
+        assert base.accepted && base.strict_crossing > 0
+        let cloud = section_cloud(visit.path)?
+        let summary = std.json.decode<VisitReport>(section_header(visit.path)?)?
+        let n = visit.views.len()
+        let count = cloud.points.len()
+        for tail in [1u64,count] {
+            let extra = Vec.filled(n,tail)
+            let views = std.json.encode(summary.views)
+            let points = std.json.encode(cloud.points)
+            let prefix = "{\"registered\":$n,\"width\":${scene.width},\"height\":${scene.height},\"suspect_scale\":false"
+            let header = "$prefix,\"views\":$views,\"tracks3\":$count,\"recovered_tail\":$tail"
+            let body = ",\"points\":$points}"
+            // Older reports have the same tail, without per-view summaries.
+            for key in ["",",\"recovered_by_view\":${std.json.encode(extra)}"] {
+                std.sys.write_text(visit.path,"$header$key$body")?
+                let support = verify_visit(scene,visit,local,path,false).geometry
+                assert support.crossing == count-tail && support.strict_crossing <= base.strict_crossing
+                assert support.accepted == (tail == 1)
+                assert section_points(visit.path)?.len() == count-tail
+            }
+            extra[0] -= 1
+            std.sys.write_text(visit.path,"$header,\"recovered_by_view\":${std.json.encode(extra)}$body")?
+            assert !verify_visit(scene,visit,local,path,false).geometry.accepted
+        }
+        // Repeated detector IDs in an excluded track are still corruption.
+        cloud.points[count-1].obs[0].feature = cloud.points[0].obs[0].feature
+        let report = std.json.Writer.new()
+        report.begin_object()
+        report.field("registered",n)
+        report.field("suspect_scale",false)
+        report.field("width",scene.width)
+        report.field("height",scene.height)
+        report.field("tracks3",count)
+        report.field("views",summary.views)
+        report.field("recovered_tail",1u64)
+        report.field("points",cloud.points)
+        report.end_object()
+        std.sys.Fs.write_atomic(visit.path,report.finish())?
+        let bad = verify_visit(scene,visit,local,path,false)
+        assert !bad.geometry.accepted && bad.geometry.reason == "Feature claimed by multiple loop tracks"
+    }
+}
+
+test "A verified seam visit cannot abort independent section witnesses in the same batch" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let path = [circuit_view(i) for i in 0..153u64]
+        let ordinary = seam_visit(scene.sensors[0],4,120)?
+        let expected = section_support(scene,[ordinary.clone()],local)?
+        assert expected[0].accepted && expected[0].outside >= 10
+        let split = seam_visit(scene.sensors[0],40,104)?
+        assert verify_visit(scene,split,local,path,false).geometry.accepted
+        let right = seam_visit(scene.sensors[0],4,94)?
+        let both = seam_visit(scene.sensors[0],40,94)?
+        let result = section_support(scene,[split,ordinary,right,both],local)?
+        assert result.len() == 4
+        assert std.json.encode(result[1]) == std.json.encode(expected[0])
+        for i in [0u64,2,3] {
+            assert !result[i].accepted && !result[i].reason.is_empty()
+            assert result[i].sections == [0u64,1,2] && result[i].support == 0 && result[i].pairs == 0
+        }
+    }
+}
+
+priv fn seam_error(scene: Scene, v: Control, local: [Section]) -> str needs { std.sys.Fs } {
+    try {
+        let _ = section_support(scene,[v.clone()],local)?
+        ""
+    } catch {
+        Invalid { message } => message.clone(),
+        std.sys.IoError { .. } => "io",
+        std.json.Bad { .. } => "json",
+    }
+}
+
+test "An unsupported witness cannot hide changed identities, invalid order or missing poses" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let visit = seam_visit(scene.sensors[0],40,104)?
+        let duplicate = visit.clone()
+        duplicate.slots[3] = duplicate.slots[2]
+        assert seam_error(scene,duplicate,local) == "Invalid visit positions"
+        let missing = visit.clone()
+        missing.views.truncate(31)
+        assert seam_error(scene,missing,local) == "Invalid visit arms"
+        let bad = visit.clone()
+        bad.views[9].t.y = std.f64.NAN
+        assert seam_error(scene,bad,local) == "Invalid visit arms"
+        let beyond = visit.clone()
+        beyond.slots[31] = 153
+        assert seam_error(scene,beyond,local) == "Incomplete loop overlap"
+        local[1].keys[4] = "different"
+        assert seam_error(scene,visit,local) == "Mismatched overlap exposures"
+        local[1] = measured_part(54,104)
+        assert seam_error(scene,visit,local) == "Incomplete loop overlap"
+    }
+}
+
+test "An unfit arm or two possible local owners cannot supply an independent vote" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let v = seam_visit(scene.sensors[0],4,120)?
+        let still = v.clone()
+        for i in 0..16u64 { still.views[i].t = spatial.geometry.v(0.0,0.0,0.0) }
+        let mixed = section_support(scene,[still,v.clone()],local)?
+        assert !mixed[0].accepted && mixed[0].reason == "Inconsistent visit section fit"
+        assert mixed[1].accepted && mixed[1].reason.is_empty()
+        // Each visiting track now links to two disjoint local tracks through
+        // frames 5 and 6. Identical 3D positions cannot break the tie.
+        let points = section_points(local[0].path)?
+        let extra = seam_points(scene.sensors[0],local[0].views,[6,25])?
+        for point in move extra { points.push(move point) }
+        std.sys.Fs.write_atomic(local[0].path,std.json.encode(Cloud { points:move points }))?
+        let result = section_support(scene,[v],local)?
+        assert !result[0].accepted && !result[0].reason.is_empty() && result[0].pairs == 0
+    }
+}
+
+test "Unreadable or malformed straddling controls remain hard errors" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let visit = two_passes(40,104)
+        visit.path = "/missing.json"
+        assert seam_error(scene,visit,local) == "io"
+        std.sys.write_text(visit.path,r#"{"registered":32,"views":[],"points":[]}"#)?
+        assert seam_error(scene,visit,local) == "json"
+    }
+}
+
+test "Weak or shared witnesses stay unconfirmed and invalid lens observations still fail" {
+    provide { std.sys.MemFs } {
+        let (scene,local) = seam_fixture()?
+        let v = seam_visit(scene.sensors[0],4,120)?
+        let same = seam_visit(scene.sensors[0],0,24)?
+        let points = section_points(local[0].path)?
+        points[0].obs[0].sensor = 1
+        std.sys.Fs.write_atomic(local[0].path,std.json.encode(Cloud { points:points.clone() }))?
+        assert seam_error(scene,v,local) == "Invalid lens"
+        points[0].obs[0].sensor = 0
+        points.truncate(19)
+        std.sys.Fs.write_atomic(local[0].path,std.json.encode(Cloud { points:move points }))?
+        let result = section_support(scene,[same,v],local)?
+        assert result[0].sections.is_empty() && !result[0].accepted && !result[0].reason.is_empty()
+        assert result[1].sections == [0u64,2] && result[1].pairs == 19
+        assert !result[1].accepted && !result[1].reason.is_empty()
+    }
+}
+
+test "An eight-position arm always has an owner at the minimum walk overlap" {
+    let local = [measured_part(0,53),measured_part(45,104),measured_part(96,153)]
+    for first in 0..146u64 {
+        let slots = [first+i for i in 0..8u64]
+        let index = visit_section(slots,local)?
+        assert local[index].start <= first && first+8 <= local[index].start+local[index].views.len()
+    }
+}

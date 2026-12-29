@@ -1,0 +1,216 @@
+namespace spatial.walk
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn score_without_scratch(x: [f32], y: [f32], targets: [f32], mut scores: [f32]) {
+    track_scores(x,y,targets,mut scores)
+}
+
+test "Descriptor tiles and tails agree with double precision and preserve tied scores" (seed: u64) {
+    let data = Vec.filled(14*128,0.0f32)
+    let state = seed & 4294967295
+    for i in 0..13u64 {
+        for j in 0..128u64 {
+            state = (1664525*state+1013904223)&4294967295
+            data[i*128+j] = (state>>24).to_f32()
+        }
+        track_normalize(mut data[i*128..])
+    }
+    // A repeated target can land in a full tile or a short tail. The last
+    // target is all zero, a valid descriptor for a featureless patch.
+    for j in 0..128u64 { data[10*128+j] = data[2*128+j] }
+    let x = data[..128]
+    let y = data[128..256]
+    let scores = Vec.filled(25,-2.0f32)
+    for n in 0..=12u64 {
+        let targets = data[256..256+n*128]
+        scores[2*n] = -2.0
+        score_without_scratch(x,y,targets,mut scores)
+        assert scores[2*n] == -2.0f32
+        for i in 0..2u64 {
+            for j in 0..n {
+                let exact = 0.0f64
+                for k in 0..128u64 { exact += data[128*i+k].to_f64()*targets[128*j+k].to_f64() }
+                // Less than half the mutual-match tie margin per score.
+                assert (exact-scores[i*n+j].to_f64()).abs() < 5e-7
+            }
+            if n > 8 { assert scores[i*n] == scores[i*n+8] }
+        }
+        let odd = Vec.filled(2*n,0.0f32)
+        score_without_scratch(y,x[..0],targets,mut odd)
+        for j in 0..n { assert odd[j] == scores[n+j] && odd[n+j] == -1.0f32 }
+    }
+}
+
+test "Vocabulary rejects partial descriptors instead of dropping their last components" {
+    provide { std.tasks.PoolTasks, TrackDevice.Cpu } {
+        let data = Vec.filled(257,0.0f32)
+        let rows: Option<Vec<TrackWord>> = try track_labels(data[..129],data[..256])
+        let centers: Option<Vec<TrackWord>> = try track_labels(data[..128],data)
+        assert rows.is_none() && centers.is_none()
+    }
+}
+
+test "The last unpaired query can displace or tie an earlier reciprocal winner" {
+    let b = TrackBlocks {order:[10,11,12,20,21],frames:[0,1,2,20,21],starts:[0,3],sizes:[3,2]}
+    let d = Vec.filled(5*128,0.0f32)
+    d[0] = 0.8
+    d[1] = 0.6
+    d[128+2] = 1.0
+    d[256] = 1.0
+    d[384] = 1.0
+    d[512+3] = 1.0
+    let unique = track_match(b,d,1)
+    assert unique.len() == 1 && unique[0].a == 12 && unique[0].b == 20
+    d[0] = 1.0
+    d[1] = 0.0
+    assert track_match(b,d,1).is_empty()
+    // A nonzero lead inside the 1e-6 ambiguity margin is still a rejection.
+    d[0] = 0.9999995
+    d[1] = 0.001
+    assert track_match(b,d,1).is_empty()
+    d[0] = 0.999998
+    d[1] = 0.002
+    let clear = track_match(b,d,1)
+    assert clear.len() == 1 && clear[0].a == 12 && clear[0].b == 20
+}
+
+test "Vocabulary and gallery ties retain the first two eligible targets across gaps" {
+    provide { std.tasks.PoolTasks, TrackDevice.Cpu } {
+        let x = Vec.filled(128,0.0f32)
+        x[0] = 1.0
+        let centers = Vec.filled(259*128,0.0f32)
+        for i in [127u64,128,258] { centers[i*128] = 1.0 }
+        let labels = track_labels(x,centers)?
+        assert labels[0].first == 127 && labels[0].second == 128
+
+        // Target 128 is local to probe 129. The same peak after the
+        // excluded interval must become the runner, not replace the winner.
+        centers[129*128] = 1.0
+        let blocks = TrackBlocks {order:[],frames:[],block:[(i/128)*4 for i in 0..259u64]}
+        let hits = track_bucket([129],[127,128,258],centers,blocks)
+        assert hits.len() == 1 && hits[0].index == 127 && hits[0].runner == 258
+        assert hits[0].best == 1.0 && hits[0].next == 1.0
+    }
+}
+
+test "Refining confidence cannot promote an ambiguous reciprocal match" {
+    let b = TrackBlocks {order:[0,1,2,3],frames:[0,1,8,9],starts:[0,2],sizes:[2,2]}
+    let d = Vec.filled(4*128,0.0f32)
+    for i in [0u64,256] {
+        d[i] = 35.0
+        d[i+1] = 196.0
+        d[i+128] = 36.0
+        d[i+129] = 200.0
+        track_normalize(mut d[i..i+128])
+        track_normalize(mut d[i+128..i+256])
+    }
+    // Each gap is below 1e-6. Refining just the first winner before
+    // testing its gap would round it across the ambiguity boundary.
+    assert track_match(b,d,1).is_empty()
+}
+
+test "Reciprocal confidence retains precision when both runners score near one" {
+    // Both competitors are the first basis vector. Their dot products are
+    // exact, so the only error amplified by the small denominator is in s.
+    let b = TrackBlocks {order:[0,1,2,3],frames:[0,1,8,9],starts:[0,2],sizes:[2,2]}
+    let d = Vec.filled(4*128,0.0f32)
+    let r = 0.99f32
+    d[0] = r
+    d[1] = (1.0-r*r).sqrt()
+    d[128] = 1.0
+    d[256] = r
+    d[257] = 0.13
+    d[258] = (1.0-r*r-d[257]*d[257]).sqrt()
+    d[384] = 1.0
+    let links = track_match(b,d,1)
+    assert links.len() == 2 && links[0].a == 0 && links[0].b == 2
+    let s = r.to_f64()*r.to_f64()+d[1].to_f64()*d[257].to_f64()
+    assert (links[0].score-(s-r.to_f64())/(1.0-r.to_f64())).abs() < 1e-8
+}
+
+test "A later winner in another column still sets the earlier column margin" {
+    let b = TrackBlocks {order:[0,1,2,3,4],frames:[0,1,2,8,9],starts:[0,3],sizes:[3,2]}
+    let d = Vec.filled(5*128,0.0f32)
+    d[0] = 0.6
+    d[2] = 0.8
+    d[128+3] = 1.0
+    d[256] = 0.5
+    d[257] = (0.75f32).sqrt()
+    d[384] = 1.0
+    d[512+1] = 1.0
+    let links = track_match(b,d,1)
+    assert links.len() == 2 && links[0].a == 0 && links[0].b == 3
+    // The last row wins column 1, but raises column 0's runner from 0
+    // to 0.5. Its two margins are now 0.6 and (0.6-0.5)/(1-0.5).
+    assert (links[0].score-0.36).abs() < 1e-7
+}
+
+test "Parallel block pairs retain proposal order and skip singleton comparisons" {
+    provide { std.tasks.PoolTasks, TrackDevice.Cpu } {
+        let b = TrackBlocks {order:[i for i in 0..7u64],frames:[0,1,8,9,16,17,24],
+                             starts:[0,2,4,6],sizes:[2,2,2,1]}
+        let d = Vec.filled(7*128,0.0f32)
+        for i in 0..7u64 { d[i*128+i%2] = 1.0 }
+        let attempted = Set.new<u64>()
+        let stats = TrackSearchStats {}
+        let links = track_candidates(b,d,[],mut attempted,mut stats)?
+        assert links.len() == 6 && stats.block_pairs == 6
+        let source: [u64;6] = [0,1,0,1,2,3]
+        let target: [u64;6] = [2,3,4,5,4,5]
+        for i in 0..6u64 { assert links[i].a == source[i] && links[i].b == target[i] }
+        let short: Option<Vec<TrackLink>> = try track_candidates(b,d[..6*128],[],mut attempted,mut stats)
+        assert short.is_none()
+    }
+}
+
+test "Device proposals use the CPU tie order and reciprocal confidence" {
+    let d = Vec.filled(8*128,0.0f32)
+    let b = TrackBlocks {order:[i for i in 0..8u64],frames:[0,1,2,3,8,9,10,11],starts:[0,4],sizes:[4,4]}
+    for i in 0..8u64 {
+        d[128*i+i%4] = 0.8
+        d[128*i+4] = 0.6
+    }
+    let expected = track_match(b,d,1)
+    assert expected.len() == 4
+    let words: Vec<u32> = [65536,1,2,3,65536,1,2,3]
+    // One uncertain winner, one uncertain runner-up and a malformed
+    // proposal must all be resolved from the original descriptors.
+    words[1] = std.u32.MAX
+    words[4] = 65535 << 16
+    words[3] = 12
+    words[6] = 0
+    let actual = track_device_match(b,d,1,words)
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i].a == expected[i].a && actual[i].b == expected[i].b
+        assert actual[i].score == expected[i].score
+    }
+    let tied = track_resolve(d[4..132],Vec.filled(5*128,0.0f32),std.u32.MAX)
+    assert tied.first == 0 && tied.second == 1
+}
+
+priv layer FailedTrackDevice: TrackDevice {
+    fn enabled() -> bool { true }
+    fn rank(_rows: [f32], _centers: [f32], _jobs: [u32], mut out: [u32]) -> bool {
+        // A partially written result must not suppress a real match.
+        out[0] = 65538
+        false
+    }
+}
+
+test "An interrupted device batch keeps small pairs and retries all proposals in order" {
+    provide { std.tasks.PoolTasks, FailedTrackDevice } {
+        let n = 1536u64
+        let b = TrackBlocks {order:[i for i in 0..2*n+2],frames:[i/n*8 for i in 0..2*n+2],
+                             starts:[0,n,2*n],sizes:[n,n,2]}
+        let d = Vec.filled((2*n+2)*128,0.0f32)
+        for i in [0u64,n,2*n] {
+            d[i*128] = 1.0
+            d[(i+1)*128+1] = 1.0
+        }
+        let links = track_match_pairs(b,d,[2,1])
+        assert links.len() == 4
+        assert links[0].a == 0 && links[0].b == 2*n && links[1].b == 2*n+1
+        assert links[2].a == 0 && links[2].b == n && links[3].b == n+1
+    }
+}

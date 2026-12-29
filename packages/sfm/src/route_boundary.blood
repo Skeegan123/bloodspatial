@@ -1,0 +1,135 @@
+namespace spatial.sfm
+
+/// Evidence for a resected exposure outside the range of the starting
+/// poses. Neither the exposure nor any other exterior view supplies
+/// depth. Errors are angular, measured in the camera's own pupil.
+@derive(std.Json)
+pub struct BoundaryView {
+    pub slot: u64, pub tested: u64, pub supported: u64, pub regions: u64
+    pub varied: bool, pub accepted: bool
+    pub rms_deg: Option<f64> = .None, pub bias_deg: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct BoundaryProof {
+    pub first: u64, pub last: u64, pub leading: bool, pub trailing: bool
+    pub predictions: Vec<BoundaryView> = [], pub adjusted: Vec<BoundaryView> = []
+    pub accepted: bool = false
+}
+
+priv struct BoundaryVotes {
+    tested: u64 = 0, spread: StartWitnesses = StartWitnesses {}
+    squared: f64 = 0.0, bias: spatial.geometry.V3
+}
+
+// Rebuild the landmark from the interior measurements only. In particular
+// do not use the solver's XYZ even as a starting point: it saw the endpoint.
+priv fn interior_depth(group: [spatial.vision.Link], frames: [Frame],
+                       rays: [Vec<spatial.geometry.Ray>], limit: f64) -> Option<spatial.geometry.V3> {
+    if group.len < 3 { return .None }
+    let initial = rig_locate(group,rays,frames,limit,group.len)?
+    let rows = Vec.with_capacity<spatial.geometry.Ray>(group.len)
+    for o in group {
+        let f = frames[o.a].pose
+        let ray = rays[o.a][o.b]
+        if ray_error(ray,f.apply(initial)) < limit { rows.push(world_ray(f,ray)) }
+    }
+    if rows.len() < 3 { return .None }
+    let xyz = refit_landmark(rows,initial,limit)
+    let origins = Vec.with_capacity<spatial.geometry.V3>(rows.len())
+    for row in rows { if ray_error(row,xyz) < limit { origins.push(row.origin) } }
+    if origins.len() < 3 || !supported_landmark(xyz,origins,0.0) { return .None }
+    .Some(xyz)
+}
+
+priv fn predict_boundary(group: [spatial.vision.Link], frames: [Frame],
+                         rays: [Vec<spatial.geometry.Ray>], proof: BoundaryProof,
+                         limit: f64, mut votes: [BoundaryVotes]) {
+    if group.len < 4 || !(proof.leading && group[0].a < proof.first ||
+                         proof.trailing && group[group.len-1].a > proof.last) { return }
+    let first = 0u64
+    let end = group.len
+    while first < end && group[first].a < proof.first { first += 1 }
+    while end > first && group[end-1].a > proof.last { end -= 1 }
+    if end-first < 3 { return }
+    let .Some(xyz) = interior_depth(group[first..end],frames,rays,limit) else { return }
+    for o in group {
+        if !(proof.leading && o.a < proof.first || proof.trailing && o.a > proof.last) { continue }
+        let r = rays[o.a][o.b]
+        let q = frames[o.a].pose.apply(xyz)
+        votes[o.a].tested += 1
+        let e = ray_error(r,q)
+        if !(e < limit) { continue }
+        let d = q.sub(r.origin)
+        let v = d.scale(1.0/d.norm()).sub(r.direction)
+        votes[o.a].squared += e*e
+        votes[o.a].bias = votes[o.a].bias.add(v)
+        start_witness(mut votes[o.a].spread,r.direction,r.direction)
+    }
+}
+
+priv fn boundary_predictions(frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                             groups: [Vec<spatial.vision.Link>], ids: [u64], proof: BoundaryProof,
+                             width: f64) -> Vec<BoundaryView> {
+    let limit = std.num.min(width,(std.f64.PI/720.0).sin())
+    let votes = [BoundaryVotes { bias:spatial.geometry.v(0.0,0.0,0.0) } for _ in frames]
+    for i in ids {
+        let group = groups[i]
+        if group.len() < 4 { continue }
+        let start = 0u64
+        for k in 1..group.len() {
+            if group[k].a-group[k-1].a <= 12 { continue }
+            predict_boundary(group[start..k],frames,rays,proof,limit,mut votes)
+            start = k
+        }
+        predict_boundary(group[start..],frames,rays,proof,limit,mut votes)
+    }
+    let result = Vec.new<BoundaryView>()
+    for i in 0..frames.len {
+        if !(proof.leading && i < proof.first || proof.trailing && i > proof.last) { continue }
+        let w = votes[i]
+        let count = w.spread.hits
+        let row = BoundaryView { slot:i,tested:w.tested,supported:count,regions:w.spread.regions.len(),
+                                 varied:w.spread.spread,accepted:false }
+        if count > 0 {
+            let bias = w.bias.norm()/count.to_f64()
+            row.bias_deg = .Some(bias*180.0/std.f64.PI)
+            row.rms_deg = .Some((w.squared/count.to_f64()).sqrt().asin()*180.0/std.f64.PI)
+            // Use the same held crossing, distributed return and angular
+            // resolution criteria as the independent depth comparison.
+            row.accepted = 8*count >= 90 && 2*count > w.tested && row.regions >= 3 && row.varied &&
+                           bias <= limit/8.0
+        }
+        result.push(move row)
+    }
+    move result
+}
+
+// A scale at a pivot inside the seeded interval is never optional. At a
+// resected end, a camera may hardly move. Its pose can still be checked
+// directly from well-separated interior rays on held landmarks.
+priv fn resected_boundary(joints: RouteJoints, seeded: [u64], trained: [Frame], adjusted: [Frame],
+                           rays: [Vec<spatial.geometry.Ray>], groups: [Vec<spatial.vision.Link>],
+                           held: [u64], width: f64) -> Option<BoundaryProof> {
+    if joints.disputed == 0 || joints.unsupported != 0 || joints.tested+2 != trained.len || seeded.len < 3 ||
+       adjusted.len != trained.len || joints.profile.len() != joints.tested { return .None }
+    let first = seeded[0]
+    let last = seeded[seeded.len-1]
+    // Keep all cameras connected by fully supported pivots, including
+    // ordinary resection. Predict only cameras outside a disputed pivot.
+    let proof = BoundaryProof { first:0,last:trained.len-1,leading:false,trailing:false }
+    for q in joints.profile {
+        if 2*q.consistent > q.resolved { continue }
+        if q.slot <= first { proof.leading = true; proof.first = std.num.max(proof.first,q.slot) }
+        else if q.slot >= last { proof.trailing = true; proof.last = std.num.min(proof.last,q.slot) }
+        else { return .None }
+    }
+    if !proof.leading && !proof.trailing { return .None }
+    proof.predictions = boundary_predictions(trained,rays,groups,held,proof,width)
+    proof.adjusted = boundary_predictions(adjusted,rays,groups,held,proof,width)
+    if proof.predictions.is_empty() || proof.predictions.len() != proof.adjusted.len() { return .None }
+    for row in proof.predictions { if !row.accepted { return .Some(move proof) } }
+    for row in proof.adjusted { if !row.accepted { return .Some(move proof) } }
+    proof.accepted = true
+    .Some(move proof)
+}

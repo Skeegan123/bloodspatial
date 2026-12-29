@@ -13,23 +13,58 @@ priv fn safe_plan(plan: [Span], n: u64, overlap: u64) -> bool {
     true
 }
 
+// A repair inside an overlap can split both parent sections at nearly
+// identical locations. Keep each requested interval in full. Combining
+// two changed intervals must fit the peak of the old and new plans and cost no more even
+// under a cubic dense factorization estimate. Counts are bounded by the
+// local solver limit in safe_plan, so these products cannot overflow.
+priv fn compact_repairs(parts: [Span], changed: [bool], previous_peak: u64) -> Vec<Span> {
+    let peak = std.num.min(256u64,previous_peak)
+    for p in parts { peak = std.num.max(peak,p.end-p.start) }
+    let next = Vec.new<Span>()
+    for i in 0..parts.len {
+        let p = parts[i]
+        if i > 0 && changed[i-1] && changed[i] {
+            let k = next.len()-1
+            let left = next[k]
+            let joined = p.end-left.start
+            let a = left.end-left.start
+            let b = p.end-p.start
+            if joined <= peak && joined*joined*joined <= a*a*a+b*b*b {
+                next[k].end = p.end
+                continue
+            }
+        }
+        next.push(p)
+    }
+    move next
+}
+
 priv fn remap(plan: [Span], old: [u64], frames: [u64]) -> Vec<Span> fails { spatial.storage.Invalid } {
     let next: Vec<Span> = []
+    let changed = Vec.new<bool>()
+    let peak = 0u64
     for w in plan {
+        peak = std.num.max(peak,w.end-w.start)
         let lo = lower_frame(frames,old[w.start])
         let hi = lower_frame(frames,old[w.end-1]+1)
+        let same = hi-lo == w.end-w.start && (for k in 0..hi-lo {
+            if frames[lo+k] != old[w.start+k] { break false }
+        } else { true })
         for part in windows(hi-lo) {
             let item = Span { start:lo+part.start,end:lo+part.end }
             if !next.is_empty() && next[next.len()-1].end >= item.end { continue }
             while !next.is_empty() && next[next.len()-1].start >= item.start {
                 let n = next.len()-1
                 next.truncate(n)
+                changed.truncate(n)
             }
             next.push(item)
+            changed.push(!same)
         }
     }
     x5_require(safe_plan(next,frames.len(),8),"Retry has no safe overlap")?
-    move next
+    compact_repairs(next,changed,peak)
 }
 
 @derive(std.Json)
@@ -43,8 +78,8 @@ priv fn retained_plan(data: str, source: str, ids: [u64]) -> Vec<Span> fails { s
     for j in 1..ids.len() { x5_require(ids[j] > ids[j-1],"Retained windows require ordered exposure numbers")? }
     let frames = p.source_frames
     x5_require(p.status == "rejected" && !source.is_empty() && source == p.source && frames.len() == p.count &&
-               p.count > 256 && ids.len() >= p.count && frames[0] == ids[0] && frames[p.count-1] == ids[ids.len()-1],
-               "Expected rejected long-walk evidence from the same capture")?
+               p.count >= 3 && ids.len() >= p.count && frames[0] == ids[0] && frames[p.count-1] == ids[ids.len()-1],
+               "Expected rejected walk evidence from the same capture")?
     let index: Vec<u64> = []
     for i in 0..frames.len() {
         let slot = lower_frame(ids,frames[i])
@@ -86,6 +121,9 @@ priv fn collect_missing(mut plan: [Span], sections: [SectionLog], frames: [u64],
         let b = plan[i].end
         let missing = sections[i].missing
         if sections[i].accepted { continue }
+        if sections[i].turns is .Some(audit) {
+            for conflict in audit.conflicts { cuts[conflict.cut] = true }
+        }
         if missing.len() == 1 {
             let k = missing[0]
             if k == a && i > 0 && sections[i-1].accepted && plan[i-1].end > a+36 {
@@ -245,6 +283,15 @@ priv fn join_retry_extras(plan: [Span], e: Evidence, frames: [u64], added: [u64]
     move extra
 }
 
+// A failed worker or an incomplete pass has no geometry decision for
+// every requested interval. Propagate the original failure and leave the
+// measurements intact, even when a different section needs more views.
+priv fn repairable_walk(expected: u64, e: Evidence, row: Attempt) -> bool {
+    if row.section_work.failed > 0 || row.loop_work.failed > 0 || expected != e.sections.len() { return false }
+    for s in e.sections { if !s.accepted { return true } }
+    e.failed_overlap.is_some() || e.failed_fusion
+}
+
 // Validate all slots against the original sections before a duplicate
 // trim changes their boundaries or a diagnostic indexes the cuts array.
 priv fn valid_retry_evidence(plan: [Span], e: Evidence, frames: [u64]) -> bool {
@@ -255,6 +302,12 @@ priv fn valid_retry_evidence(plan: [Span], e: Evidence, frames: [u64]) -> bool {
         let s = e.sections[i]
         if s.start != w.start || s.count != w.end-w.start { return false }
         for k in s.missing { if k < w.start || k >= w.end { return false } }
+        if s.turns is .Some(audit) {
+            for t in audit.conflicts {
+                if s.accepted || t.cut <= w.start || t.cut >= w.end ||
+                   t.frame_a != frames[t.cut-1] || t.frame_b != frames[t.cut] { return false }
+            }
+        }
     }
     for k in e.weak_fused { if k == 0 || k >= frames.len { return false } }
     for w in e.weak_cuts {

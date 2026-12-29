@@ -1,0 +1,200 @@
+namespace spatial.sfm
+
+/// Ratios compare displacement lengths after a single common change of
+/// gauge. A cut at k separates slots before k from slots starting at k.
+/// step_error is fractional with a floor at the smaller of the typical
+/// stride and capped mean travel. A pause cannot establish a length ratio.
+@derive(Copy,std.Json)
+pub struct RouteChords {
+    pub chords: u64, pub cuts: u64, pub scale: f64
+    pub predicted_cuts: u64 = 0, pub predictions: u64 = 0
+    @std.Json(omit_empty)
+    pub contradicted: Option<u64> = .None
+    pub smallest: f64, pub smallest_cut: u64, pub largest: f64, pub largest_cut: u64
+    pub step_error: f64, pub step_from: u64, pub step_to: u64
+    @std.Json(omit_empty)
+    pub uncovered: Option<u64> = .None
+}
+
+// Weight votes by distance travelled. Dense samples of a pause supply
+// little scale information. Cap leverage at the third longest step so
+// one bad center and its two incident jumps cannot set the length unit
+// of an otherwise well-sampled route. All distances are in the initial
+// gauge. The quantities being compared can be lengths or scale ratios.
+// Also return the capped travel per interval. Long strides can set the
+// common gauge without granting that same error allowance to short steps.
+priv fn motion_median(lengths: [f64], values: [f64]) -> (f64,f64) {
+    let order = [i for i in 0..lengths.len]
+    order.sort_by { a,b => lengths[a].cmp(lengths[b]) }
+    let cap = lengths[order[lengths.len-std.num.min(3u64,lengths.len)]]
+    let sum = 0.0
+    for d in lengths { sum += std.num.min(d,cap)/cap }
+    let mean = cap*(sum/lengths.len.to_f64())
+    order.sort_by { a,b => values[a].cmp(values[b]) }
+    let margin = 16.0*std.f64.EPSILON*sum*lengths.len.to_f64()
+    let total = 0.0
+    for j in 0..order.len() {
+        let i = order[j]
+        total += std.num.min(lengths[i],cap)/cap
+        if total > 0.5*sum+margin { return (values[i],mean) }
+        if total >= 0.5*sum-margin && j+1 < order.len() {
+            return (0.5*values[i]+0.5*values[order[j+1]],mean)
+        }
+    }
+    (values[order[order.len()-1]],mean)
+}
+
+priv const CHORD_NEIGHBORS: u64 = 12
+
+// A missing start is not necessarily a missing measurement. Where a
+// requested cut has no seeded chord, test the withheld positions between
+// two trusted anchors in the same continuous gauge. No completed pose can
+// act as its own reference. These checks never vote for scale or a seed.
+priv fn check_interval(measured: [Frame], fitted: [Frame], k: u64, factor: f64, typical: f64,
+                       qa: spatial.geometry.M3, qb: spatial.geometry.M3, mut ratios: Vec<f64>) -> bool {
+    let left = 0u64
+    let right = 0u64
+    let bad_left = 0u64
+    let bad_right = 0u64
+    let opposed = 0u64
+    for gap in 1..(std.num.min(CHORD_NEIGHBORS,k)+1) {
+        let i = k-gap
+        if !measured[i].registered || !fitted[i].registered { break }
+        let a = measured[i].pose.center()
+        let start = fitted[i].pose.center()
+        for j in k..std.num.min(i+CHORD_NEIGHBORS+1,measured.len) {
+            if !measured[j].registered || !fitted[j].registered { break }
+            let b = measured[j].pose.center()
+            let u = b.sub(a)
+            let length = u.norm()
+            let x = length*factor
+            let roundoff = 16.0*std.f64.EPSILON*((a.norm()+b.norm())*factor+typical)
+            if !(x > roundoff && x+roundoff >= typical) { continue }
+            let v = fitted[j].pose.center().sub(start)
+            let y = v.norm()
+            let ratio = y/x
+            if !ratio.is_finite() { ratios.clear(); return false }
+            ratios.push(ratio)
+            left |= 1u64 << (gap-1)
+            right |= 1u64 << (j-k)
+            let limit = ROUTE_DIRECTION_COS*length*y
+            if qa.apply(u).dot(v) < limit && qb.apply(u).dot(v) < limit {
+                bad_left |= 1u64 << (gap-1)
+                bad_right |= 1u64 << (j-k)
+                opposed += 1
+            }
+        }
+    }
+    // A collection of chords sharing one shutter cannot distinguish
+    // the motion of that shutter from an offset between the two sides.
+    if left.popcount() < 2 || right.popcount() < 2 { ratios.clear(); return false }
+    2*opposed > ratios.len() && bad_left.popcount() >= 2 && bad_right.popcount() >= 2
+}
+
+// Each nearby chord votes at all the cuts it traverses. This measures
+// persistent changes in scale separately from a single displaced shutter.
+// Only the originally trusted poses set the common length unit.
+priv fn route_chords(before: [Frame], after: [Frame], seeded: [u64], required: [u64] = [],
+                     measured: [Frame] = [], factor: f64 = 1.0) -> Option<RouteChords> {
+    if seeded.len < 3 || after.len != before.len { return .None }
+    let lengths = Vec.new<f64>()
+    let initial = [f.pose.center() for f in before]
+    let fitted = [f.pose.center() for f in after]
+    for i in 1..seeded.len {
+        let a = seeded[i-1]
+        let b = seeded[i]
+        if a >= b || b >= before.len || !before[a].registered || !before[b].registered ||
+           !after[a].registered || !after[b].registered { return .None }
+        let dx = initial[b].sub(initial[a]).norm()
+        if dx > 0.0 && dx.is_finite() { lengths.push(dx) }
+    }
+    if lengths.is_empty() { return .None }
+    let (typical,mean) = motion_median(lengths,lengths)
+    let ratios = Vec.new<f64>()
+    let local = [Vec.new<f64>() for _ in 0..before.len]
+    for i in 0..seeded.len {
+        let a = seeded[i]
+        for j in (i+1)..seeded.len {
+            let b = seeded[j]
+            if b-a > CHORD_NEIGHBORS { break }
+            let x = initial[b].sub(initial[a]).norm()
+            if x < typical {
+                // Equal steps at different world offsets can straddle
+                // the median after subtracting their camera centres.
+                let roundoff = 16.0*std.f64.EPSILON*(initial[a].norm()+initial[b].norm()+typical)
+                if x <= roundoff || x+roundoff < typical { continue }
+            }
+            let y = fitted[b].sub(fitted[a]).norm()
+            let ratio = y/x
+            if !ratio.is_finite() { return .None }
+            ratios.push(ratio)
+            for k in (a+1)..(b+1) { local[k].push(ratio) }
+        }
+    }
+    if ratios.is_empty() { return .None }
+    std.perf.stats.sort_f64(mut ratios)
+    let scale = std.perf.stats.median_sorted(ratios)
+    if !(scale > 0.0) { return .None }
+    let out = RouteChords { chords:ratios.len(),cuts:0,scale,smallest:0.0,smallest_cut:0,largest:0.0,
+                            largest_cut:0,step_error:0.0,step_from:0,step_to:0 }
+    let pending = Vec.filled(before.len,false)
+    for k in required { if k < before.len { pending[k] = true } }
+    if measured.len == before.len && !required.is_empty() {
+        let extra = Vec.new<f64>()
+        for j in 1..seeded.len {
+            let a = seeded[j-1]
+            let b = seeded[j]
+            let full = for i in a..(b+1) {
+                if !measured[i].registered || !after[i].registered { break false }
+            } else { true }
+            if !full { continue }
+            // Each trusted rig fixes a rotation from the measured world
+            // into the fitted world. A twisted bend can preserve every
+            // length and even the orientations relative to its interior.
+            let qa = after[a].pose.r.transpose().mul(measured[a].pose.r)
+            let qb = after[b].pose.r.transpose().mul(measured[b].pose.r)
+            let trace = qa.x.dot(qb.x)+qa.y.dot(qb.y)+qa.z.dot(qb.z)
+            for k in (a+1)..(b+1) {
+                if !pending[k] { continue }
+                // A seeded chord can check length but still turn about its
+                // anchor. Check both rotations and the displacement field.
+                // Never add the measured chords to the seeded scale votes.
+                extra.clear()
+                let turned = check_interval(measured,after,k,factor,typical,qa,qb,mut extra)
+                if out.contradicted.is_none() && (turned || trace < 1.0+2.0*ROUTE_DIRECTION_COS) {
+                    out.contradicted = .Some(k)
+                }
+                if local[k].is_empty() && !extra.is_empty() {
+                    out.predicted_cuts += 1
+                    out.predictions += extra.len()
+                    local[k] = std.mem.take(mut extra)
+                }
+            }
+        }
+    }
+    for k in required {
+        if k >= before.len || local[k].is_empty() { out.uncovered = .Some(k); break }
+    }
+    for k in 1..before.len {
+        if local[k].is_empty() { continue }
+        std.perf.stats.sort_f64(mut local[k])
+        let value = std.perf.stats.median_sorted(local[k])/scale
+        if !value.is_finite() { return .None }
+        if pending[k] && out.contradicted.is_none() && !(value >= 0.8 && value <= 1.25) {
+            out.contradicted = .Some(k)
+        }
+        if out.cuts == 0 || value < out.smallest { out.smallest = value; out.smallest_cut = k }
+        if out.cuts == 0 || value > out.largest { out.largest = value; out.largest_cut = k }
+        out.cuts += 1
+    }
+    for i in 1..seeded.len {
+        let a = seeded[i-1]
+        let b = seeded[i]
+        let x = initial[b].sub(initial[a]).norm()
+        let y = fitted[b].sub(fitted[a]).norm()
+        let error = (y/scale-x).abs()/std.num.max(x,typical.min(mean))
+        if !error.is_finite() { return .None }
+        if i == 1 || error > out.step_error { out.step_error = error; out.step_from = a; out.step_to = b }
+    }
+    .Some(out)
+}

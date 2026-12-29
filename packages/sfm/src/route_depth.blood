@@ -1,0 +1,157 @@
+namespace spatial.sfm
+
+/// A run comprises at least three local observations of one landmark.
+/// A cut at k divides exposures before k from those at or after k. A
+/// through track at k must observe both strictly before and after k.
+@derive(Copy,std.Json)
+pub struct RouteDepth {
+    pub runs: u64 = 0, pub min_view: u64 = 0, pub view: u64 = 0
+    pub min_crossing: u64 = 0, pub cut: u64 = 0
+    pub min_through: u64 = 0, pub joint: u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct RouteSplit {
+    pub training: RouteDepth, pub reserved: RouteDepth
+    pub training_runs: u64, pub reserved_runs: u64
+    pub min_combined: u64 = 0, pub combined_cut: u64 = 0
+    pub failures: u64 = 0, pub cut: u64 = 0
+    pub training_total: u64 = 0, pub training_passed: u64 = 0
+    pub reserved_total: u64 = 0, pub reserved_passed: u64 = 0
+}
+
+// A cut can look well measured on raw reprojection alone even if
+// distant rays carry little information about depth. Contradicted or
+// disconnected splits are never eligible for a second opinion.
+priv fn supported_split(split: RouteSplit) -> bool {
+    split.failures == 0 && split.training.min_through > 0 && split.reserved.min_through > 0
+}
+
+priv struct LocalSupport {
+    runs: u64 = 0, views: Vec<u64>, cuts: Vec<u64>, through: Vec<u64>
+}
+
+priv fn local_support(n: u64) -> LocalSupport {
+    LocalSupport { views:Vec.filled(n,0u64),cuts:Vec.filled(n,0u64),through:Vec.filled(n,0u64) }
+}
+
+priv fn count_local_run(mut tally: LocalSupport, ids: [u64]) {
+    tally.runs += 1
+    for i in ids { tally.views[i] += 1 }
+    let last = ids[ids.len-1]
+    for k in (ids[0]+1)..last { tally.through[k] += 1 }
+    for k in (ids[0]+1)..(last+1) { tally.cuts[k] += 1 }
+}
+
+priv fn support_minima(tally: LocalSupport) -> RouteDepth {
+    let n = tally.views.len()
+    if n < 3 { return RouteDepth {} }
+    let out = RouteDepth { runs:tally.runs,min_view:tally.views[0],min_crossing:tally.cuts[1],cut:1,
+                           min_through:tally.through[1],joint:1 }
+    for i in 1..n {
+        if tally.views[i] < out.min_view { out.min_view = tally.views[i]; out.view = i }
+        if tally.cuts[i] < out.min_crossing { out.min_crossing = tally.cuts[i]; out.cut = i }
+        if i+1 < n && tally.through[i] < out.min_through { out.min_through = tally.through[i]; out.joint = i }
+    }
+    out
+}
+
+// A distant revisit cannot turn two local sightings into a three-view
+// observation. Estimate depths with the measured rig pupil offsets.
+priv fn depth_support(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], tracks: [RigTrack],
+                      width: f64) -> LocalSupport {
+    let tally = local_support(frames.len)
+    let ids = Vec.with_capacity<u64>(frames.len)
+    let origins = Vec.with_capacity<spatial.geometry.V3>(frames.len)
+    let limit = std.num.min(width,(std.f64.PI/720.0).sin())
+    for track in tracks {
+        if track.obs.len() < 3 { continue }
+        ids.clear()
+        origins.clear()
+        for o in track.obs {
+            let frame = frames[o.a]
+            let ray = rays[o.a][o.b]
+            if !frame.registered || !(ray_error(ray,frame.pose.apply(track.xyz)) < limit) { continue }
+            if !ids.is_empty() && o.a-ids[ids.len()-1] > 12 {
+                if ids.len() >= 3 && supported_landmark(track.xyz,origins,0.0) { count_local_run(mut tally,ids) }
+                ids.clear()
+                origins.clear()
+            }
+            ids.push(o.a)
+            origins.push(frame.pose.r.transpose().apply(ray.origin.sub(frame.pose.t)))
+        }
+        if ids.len() >= 3 && supported_landmark(track.xyz,origins,0.0) { count_local_run(mut tally,ids) }
+    }
+    move tally
+}
+
+// A held track starts from a two-ray hypothesis. A training track may
+// already have benefited from nonlinear adjustment. Re-estimate both
+// sets at fixed poses with the same robust angular loss.
+priv fn prediction_depth(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], mut tracks: Vec<RigTrack>,
+                         width: f64) -> LocalSupport {
+    let world = Vec.with_capacity<spatial.geometry.Ray>(frames.len)
+    for track in mut tracks {
+        if track.obs.len() < 3 { continue }
+        world.clear()
+        for o in track.obs { world.push(world_ray(frames[o.a].pose,rays[o.a][o.b])) }
+        track.xyz = refit_landmark(world,track.xyz,width)
+    }
+    depth_support(rays,frames,tracks,width)
+}
+
+priv fn possible_support(groups: [Vec<spatial.vision.Link>], n: u64) -> LocalSupport {
+    let tally = local_support(n)
+    let ids = Vec.with_capacity<u64>(n)
+    for group in groups {
+        if group.len() < 3 { continue }
+        ids.clear()
+        for o in group {
+            if !ids.is_empty() && o.a-ids[ids.len()-1] > 12 {
+                if ids.len() >= 3 { count_local_run(mut tally,ids) }
+                ids.clear()
+            }
+            ids.push(o.a)
+        }
+        if ids.len() >= 3 { count_local_run(mut tally,ids) }
+    }
+    move tally
+}
+
+// Compare whole-landmark pass rates by local cut. The Wilson intervals
+// are a conservative disparity screen, not an independence claim. Both
+// sets influenced earlier verification. Inflate the width with the number
+// of inspected cuts to avoid extra rejections on long sections.
+priv fn rate_bounds(passed: u64, total: u64, z2: f64) -> (f64,f64) {
+    if total == 0 || passed > total { return (0.0,1.0) }
+    let count = total.to_f64()
+    let hits = passed.to_f64()
+    let center = hits+0.5*z2
+    let radius = (z2*(hits*(1.0-hits/count)+0.25*z2)).sqrt()
+    ((center-radius)/(count+z2),(center+radius)/(count+z2))
+}
+
+priv fn split_rates(training: LocalSupport, train_total: LocalSupport, reserved: LocalSupport, held_total: LocalSupport)
+    -> RouteSplit {
+    let n = training.cuts.len()
+    let stats = RouteSplit { training:support_minima(training),reserved:support_minima(reserved),
+                             training_runs:train_total.runs,reserved_runs:held_total.runs }
+    let z2 = 2.0*(40.0*n.to_f64()).ln()
+    let worst = 0.0
+    for i in 1..n {
+        let both = training.cuts[i]+reserved.cuts[i]
+        if i == 1 || both < stats.min_combined { stats.min_combined = both; stats.combined_cut = i }
+        let (a,_) = rate_bounds(training.cuts[i],train_total.cuts[i],z2)
+        let (_,b) = rate_bounds(reserved.cuts[i],held_total.cuts[i],z2)
+        if b < a { stats.failures += 1 }
+        if stats.cut == 0 || a-b > worst {
+            worst = a-b
+            stats.cut = i
+            stats.training_total = train_total.cuts[i]
+            stats.training_passed = training.cuts[i]
+            stats.reserved_total = held_total.cuts[i]
+            stats.reserved_passed = reserved.cuts[i]
+        }
+    }
+    stats
+}

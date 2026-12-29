@@ -1,0 +1,194 @@
+namespace bsfm
+
+test "walk jobs keep a pinned SAM model and auto never silently disables masking" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher } {
+        std.sys.write_text("/bsfm","solver")?
+        std.sys.write_text("/walk.insv","recording")?
+        for mode in ["sam-tiny","sam"] {
+            let rejected: Option<WalkRun> = try walk_options(["/walk.insv","/out","--fixed-interval","--mask",mode.clone()],0,"/bsfm")
+            assert rejected.is_none() && !std.sys.Fs.exists("/out")?
+            let preview = walk_options(["/walk.insv","/out-$mode","--slam","--keyframes","--preview-only",
+                                        "--mask",mode.clone(),"--decoder","cpu"],0,"/bsfm")?
+            assert preview.report.options.mask == mode && preview.opts.sam.paths.is_empty()
+        }
+        if std.os.macos() {
+            assert default_mask(true)? == "x5" && default_mask(false)? == "accurate"
+        } else {
+            assert (try default_mask(true)).is_err() && (try default_mask(false)).is_err()
+        }
+    }
+}
+
+test "a fresh unmasked solve can measure overlap and turns independently of gyro and mask workers" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher } {
+        std.sys.write_text("/bsfm","solver")?
+        std.sys.write_text("/walk.insv","recording")?
+        let run = walk_options(["/walk.insv","/out","--slam","--keyframes","--imu","off","--decoder","cpu",
+                                "--mask","none","--size","512","--track-turns","--track-overlap","0.8","--threads","1"],0,"/bsfm")?
+        assert run.report.options.track_turns && run.report.options.strict && run.opts.mode.is_empty()
+        assert run.track_overlap == 0.8 && run.report.options.imu == "off" && run.opts.size == 512
+        let preview = walk_options(["/walk.insv","/preview","--slam","--keyframes","--preview-only",
+                                    "--track-turns","--mask","none"],0,"/bsfm")?
+        assert preview.report.options.track_turns && !preview.report.options.strict && preview.track_overlap == 0.0
+        for flag in ["--preview-only","--reuse","--step","--mask"] {
+            let args: Vec<str> = ["/walk.insv","/invalid","--slam","--keyframes","--track-overlap","0.8",
+                                  "--decoder","cpu",flag.clone()]
+            if flag == "--reuse" { args.push("/out") }
+            if flag == "--step" { args.push("1") }
+            if flag == "--mask" { args.push("x5") }
+            let ok: Option<WalkRun> = try walk_options(args,0,"/bsfm")
+            assert ok.is_none() && !std.sys.Fs.exists("/invalid")?
+        }
+    }
+}
+
+test "a live fixed interval accepts IMU auto, off and require without enabling SLAM" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher } {
+        std.sys.write_text("/bsfm","solver")?
+        std.sys.write_text("/walk.insv","recording")?
+        for imu in ["auto","off","require"] {
+            let run=walk_options(["/walk.insv","/walk-$imu","--fixed-interval","--step","12","--imu",imu.clone(),"--live"],0,"/bsfm")?
+            assert run.live && !run.report.slam && !run.report.keyframes && run.report.options.step==12
+            assert run.report.options.fixed_interval && run.report.options.imu==imu && run.opts.imu==imu
+            let report=walk_measurements(run.dest,run.report)?
+            let opts=std.json.Cursor.new(report).field("options")?
+            assert opts.field("fixed_interval")?.as_bool()? && opts.field("imu")?.as_str()?==imu
+        }
+        let original=walk_options(["/walk.insv","/original","--imu","off","--live"],0,"/bsfm")?
+        assert original.live && !original.report.options.fixed_interval && original.opts.imu=="off"
+        assert original.report.options.window.is_none()
+        for reach in [1u64,2,4,5,9,31,63] {
+            let run = walk_options(["/walk.insv","/pinned-$reach","--window","$reach"],0,"/bsfm")?
+            assert run.report.options.window == .Some(reach)
+        }
+        for invalid in ["0","64","1.5","-1"] {
+            let run: Option<WalkRun> = try walk_options(["/walk.insv","/invalid","--window",invalid.clone()],0,"/bsfm")
+            assert run.is_none() && !std.sys.Fs.exists("/invalid")?
+        }
+        let old=std.json.decode<WalkOptions>(r#"{"step":9,"imu":"auto"}"#)?
+        assert old.step==9 && !old.fixed_interval
+        std.sys.Fs.create_dir("/cache")?
+        let reused=walk_options(["/walk.insv","/reused","--fixed-interval","--reuse","/cache"],0,"/bsfm")?
+        assert reused.report.options.fixed_interval && !reused.live && reused.opts.imu=="auto"
+    }
+}
+
+test "fixed interval rejects tracking and live reuse before creating a destination" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher } {
+        std.sys.write_text("/bsfm","solver")?
+        std.sys.write_text("/walk.insv","recording")?
+        std.sys.Fs.create_dir("/cache")?
+        let conflicts:Vec<Vec<str>>=[
+            ["--slam"],["--keyframes"],["--slam","--keyframes"],["--preview-only"],
+            ["--start","3"],["--spool","/cache"],["--track-step","4"],["--track-overlap","0.8"],
+            ["--adaptive-track"],["--track-turns"],["--revisits"],["--live","--reuse","/cache"],["--fixed-interval"],["--imu","yes"]]
+        for flags in conflicts {
+            let args:Vec<str>=["/walk.insv","/out","--fixed-interval"]
+            args.append_move(flags.clone())
+            let accepted=try {let _=walk_options(args,0,"/bsfm")?; true} catch {spatial.storage.Invalid {..} => false, _ => ?}
+            assert !accepted && !std.sys.Fs.exists("/out")?
+        }
+        let accepted=try {let _=walk_options(["/walk.insv","/out","--imu","auto","--live"],0,"/bsfm")?; true}
+                     catch {spatial.storage.Invalid {..} => false, _ => ?}
+        assert !accepted
+    }
+}
+
+// Synthetic X5 v3 metadata with a steady turn and a pre-video shutter.
+// The motion selector adds an intermediate exposure and the last frame.
+priv fn interval_record(mut data: std.bytes.Bytes, mut index: std.bytes.Bytes, at: u64, kind: u8, format: u8) {
+    let size=(data.len()-at).to_u32()
+    data.push_byte(format)
+    data.push_byte(kind)
+    data.push_u32_le(size)
+    index.push_byte(kind)
+    index.push_byte(format)
+    index.push_u32_le(size)
+    index.push_u32_le(at.to_u32())
+}
+
+priv fn interval_imu() -> Vec<u8> {
+    let data=std.bytes.Bytes.new()
+    let index=std.bytes.Bytes.new()
+    for i in 0..515u64 {
+        data.push_u64_le(995000+i*1000)
+        for axis in [32768u16,32768,33787,32768,32768,34816] { data.push_u16_le(axis) }
+    }
+    interval_record(mut data,mut index,0,3,0)
+    let shutter=data.len()
+    for i in 0..17u64 {
+        data.push_u64_le(966667+i*33333)
+        let duration=if i==13 {0.004f64} else {0.002}
+        data.push_u64_le(duration.to_bits())
+    }
+    interval_record(mut data,mut index,shutter,4,0)
+    let profile=data.len()
+    data.push_bytes(b"\x12\x0bInsta360 X5\xa0\x01\x1e\xc0\x01\xc0\x84\x3d\xe1\x01")
+    data.push_u64_le(0)
+    data.push_bytes(b"\xe8\x01\x01\xf0\x03\x01\x8a\x04\x05\x08\x20\x10\xd0\x0f\x80\x05\x01")
+    interval_record(mut data,mut index,profile,1,1)
+    data.push_bytes(index)
+    data.push_u16_le(0)
+    data.push_u32_le(index.len().to_u32())
+    let length=data.len()+72
+    data.resize(data.len()+32,0)
+    data.push_u32_le(length.to_u32())
+    data.push_u32_le(3)
+    data.push_str("8db42d694ccc418790edff439fe026bf")
+    std.bytes.Bytes.into_vec(move data)
+}
+
+test "turns and endpoints stay off the fixed grid while preserving motion policy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/motion",interval_imu())?
+        let normal=Measurements {start:0,source_frames:16,binary_sha256:"",options:WalkOptions {step:12}}
+        let _=walk_candidates(mut normal,"/motion",0,16)?
+        assert normal.selected==[0,6,12,15] && normal.grid==2 && normal.motion!="null"
+        for policy in ["auto","off","require"] {
+            let opts=WalkOptions {step:12,fixed_interval:true,imu:policy.clone()}
+            let report=Measurements {start:0,source_frames:16,binary_sha256:"",options:move opts}
+            let tracking=walk_candidates(mut report,"/motion",0,16)?
+            assert !walk_sensors_present(tracking) && report.grid==2 && report.selected==[0,12]
+            assert (report.motion=="null")==(policy=="off") && report.imu_rejected.is_empty()
+            if policy!="off" {assert report.motion==normal.motion}
+        }
+        std.sys.write_text("/bad","missing IMU")?
+        let fallback=Measurements {start:0,source_frames:16,binary_sha256:"",options:WalkOptions {step:12,fixed_interval:true}}
+        let _=walk_candidates(mut fallback,"/bad",0,16)?
+        assert fallback.selected==[0,12] && fallback.motion=="null" && !fallback.imu_rejected.is_empty()
+        fallback.options.imu="require"
+        let accepted=try {let _=walk_candidates(mut fallback,"/bad",0,16)?; true}
+                     catch {spatial.x5.Invalid {..} => false, _ => ?}
+        assert !accepted
+    }
+}
+
+test "fixed interval keeps measured shutter centers when a source exposure is omitted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/motion",interval_imu())?
+        let report=Measurements {start:0,source_frames:16,binary_sha256:"",options:WalkOptions {step:1,fixed_interval:true}}
+        let _=walk_candidates(mut report,"/motion",0,16)?
+        let raw=spatial.x5.read_motion("/motion",report.source_frames)?
+        report.selected.retain {i => i!=7}
+        let motion=walk_grid_motion(raw,report.selected,report.options.step)?
+        assert motion.is_some()
+        if motion is .Some(m) {
+            // Frame 12 moves to slot 11. Its 4 ms shutter puts its center
+            // 1 ms earlier relative to the initial 2 ms shutter.
+            assert report.selected[11]==12 && m.times.len()==15
+            assert (m.times[11]-m.times[0]-0.398996).abs()<1e-9
+        }
+    }
+}
+
+test "a disconnected recording is optional only for image-only replay" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/source.insv","connected")?
+        let original = prepared_source("/source.insv",true)?
+        assert original == .Some(std.sys.Fs.lstat("/source.insv")?)
+        std.sys.Fs.remove("/source.insv")?
+        assert prepared_source("/source.insv",true)?.is_none()
+        let required: Option<Option<std.sys.Stat>> = try prepared_source("/source.insv",false)
+        assert required.is_none()
+    }
+}

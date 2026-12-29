@@ -1,0 +1,256 @@
+namespace bsfm
+
+// The rig worker interprets an omitted list as consecutive offsets.
+priv fn local_test_gaps(times: [f64], slots: [u64], window: u64, wide: bool) -> Vec<u64> {
+    let gaps=offsets(times,slots,window,wide)
+    if gaps.is_empty() { return [1+i for i in 0..std.num.min(window,slots.len-1)] }
+    move gaps
+}
+
+test "larger local budgets keep useful timed pairs and never exceed the worker bounds" {
+    for dt in [0.033f64,0.08,0.25] {
+        let times=[i.to_f64()*dt for i in 0..90u64]
+        let slots=walk_slots(0,times.len(),1)
+        for wide in [false,true] {
+            let previous=Vec.new<u64>()
+            for window in 1..64u64 {
+                let gaps=local_test_gaps(times,slots,window,wide)
+                assert gaps.len()>=window && gaps.len()<=63 && (wide || gaps.len()==window)
+                // Without direct neighbors a weak turn can split into
+                // separate chains despite ample nominal pair budget.
+                assert gaps.contains(1)
+                if window>1 {assert gaps.contains(2)}
+                for i in 0..gaps.len() {
+                    assert gaps[i]>0 && gaps[i]<=63 && (i==0 || gaps[i]>gaps[i-1])
+                }
+                for old in previous {assert gaps.contains(old)}
+                previous=move gaps
+            }
+        }
+    }
+}
+
+test "short local windows keep each scheduled gap in range after sampling" {
+    let times=[i.to_f64()/30.0 for i in 0..45u64]
+    for n in 2..times.len() {
+        let slots=walk_slots(0,n,1)
+        for wide in [false,true] {
+            let gaps=local_test_gaps(times,slots,5,wide)
+            assert gaps.len()>=std.num.min(n-1,5u64)
+            for gap in gaps {assert gap<n}
+        }
+    }
+    let slots=walk_slots(0,45,6)
+    assert local_test_gaps(times,slots,5,false)==[1,2,3,4,5]
+    assert local_test_gaps([],slots,3,false)==[1,2,3]
+}
+
+// Use the real request keys and report loader without starting a worker.
+// The provisional recording only supplies identities and exposure clocks.
+priv fn rotation_fixture() -> Walk
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    std.sys.Fs.create_dir("/frames")?
+    std.sys.Fs.create_dir("/work")?
+    std.sys.Fs.create_dir("/sections")?
+    std.sys.write_text("/solver","fixture")?
+    let ids=walk_slots(0,257,1)
+    let stream=spatial.x5.Stream {index:0,width:64,height:32,num:1,den:30,ticks:[i.to_i64()*5 for i in ids]}
+    let rec=spatial.storage.Recording {source:spatial.storage.digest("test"),count:ids.len(),streams:[move stream]}
+    let samples=spatial.storage.exposure_data(rec,ids)?
+    let s=SensorSpec {model:"equidistant",f:9.0,cx:16.0,cy:16.0,max_angle_deg:130.0}
+    let sensors:Vec<SensorSpec>=[s.clone(),move s]
+    let rig=x5_rig(X5Options {source:"",size:32},std.json.encode(sensors),x5_frames(ids,false),"separate")?
+    let src=spatial.storage.ProvisionalInput {rig:move rig,images:"/frames",lenses:move samples.lenses}
+    let options=spatial.storage.SolveOptions {binary:"/solver",threads:1}
+    let job=spatial.storage.provisional_job("/work",move src,options)?
+    let history=History {folder:"/sections"}
+    let r=walk_input(move job,"/work",options,move history,.None,false,false,false,"")?
+    r.history.windows=[Span {start:2,end:16}]
+    let roll=spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,std.f64.PI/6.0))
+    for i in ids {
+        for image in r.rig.frames[i].images {r.hashes.insert(image.clone(),spatial.storage.digest(image))}
+        let turn=if i<5 {spatial.geometry.identity()} else {roll}
+        r.route.push(RoutePose {frame:i,span:.Some(0),r:rows(turn)})
+    }
+    move r
+}
+
+priv fn rotation_report(r: Walk, slots: [u64], accepted: bool) -> RigReport {
+    let h=RigReport {layout:"separate",width:64,height:32,sensors:r.rig.sensors.clone(),threshold_deg:0.2,
+                     high_detail:false,adaptive:true,pair_window:r.options.window,threads:1,cache_enabled:true}
+    for i in 0..slots.len {
+        let frame=r.rig.frames[slots[i]]
+        let registered=accepted || i!=3
+        h.views.push(RigView {name:frame.name.clone(),images:frame.images.clone(),masks:frame.masks.clone(),
+                              features:160,features_per_sensor:[80,80],observations_per_sensor:[0,0],registered,
+                              r:r.route[slots[i]].r.clone(),t:[i.to_f64(),0.0,0.0]})
+        if registered { h.registered+=1 }
+    }
+    h.pairs.push(RigPairRow {a:2,b:3,candidates:14,verified_inliers:.Some(if accepted {14} else {0})})
+    move h
+}
+
+priv fn rotation_cache(mut r: Walk, q: SectionRequest, report: RigReport, exit: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json=std.json.encode(report)
+    let route=RouteUse {sha256:spatial.storage.digest(q.route),frames:[],seeded:[1]}
+    let text=if q.route.is_empty() {json} else {"{\"slam_route\":${std.json.encode(route)},${json[1..]}"}
+    std.sys.write_text("/sections/${q.key}.json",text)?
+    r.history.requests.insert(q.key.clone(),RequestRecord {hash:spatial.storage.digest(text),exit})
+}
+
+test "a measured roll gets one local retry with the same timed gaps, budget and guidance" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.tasks.Tasks.Deterministic, BackendSetup, NativeMatcher } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,16,1)
+        let ordinary=section_request(r,slots,false,false,false,false,false)?
+        let corrected=section_request(r,slots,false,false,false,false,false,true)?
+        assert !ordinary.roll && corrected.roll && ordinary.key!=corrected.key
+        assert ordinary.budget==corrected.budget && ordinary.gaps==corrected.gaps
+        assert !ordinary.route.is_empty() && ordinary.route==corrected.route && ordinary.links==corrected.links
+        let failed=rotation_report(r,slots,false)
+        let accepted=rotation_report(r,slots,true)
+        rotation_cache(mut r,ordinary,failed,3)?
+        rotation_cache(mut r,corrected,accepted,0)?
+        assert local_sections(mut r)?
+        assert r.row.solves.len()==2 && r.row.solves[1].key==corrected.key && r.row.solves[1].label.ends_with("-roll")
+        assert r.evidence.sections[0].roll && !r.evidence.sections[0].wide
+        assert r.evidence.retries.len()==1 && r.evidence.retries[0].reason.contains("measured lens roll")
+        assert r.row.section_work.reused==2 && r.row.section_work.fresh==0
+        let lens=r.rig.frames[slots[3]].images[1].clone()
+        r.hashes.insert(move lens,spatial.storage.digest("changed right lens"))
+        let changed=section_request(r,slots,false,false,false,false,false,true)?
+        assert changed.key!=corrected.key && !r.history.requests.contains(changed.key)
+    }
+}
+
+test "a successful first pass never requests rotation recovery" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.tasks.Tasks.Deterministic, BackendSetup, NativeMatcher } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,16,1)
+        let ordinary=section_request(r,slots,false,false,false,false,false)?
+        let accepted=rotation_report(r,slots,true)
+        rotation_cache(mut r,ordinary,accepted,0)?
+        assert local_sections(mut r)?
+        assert r.row.solves.len()==1 && r.row.solves[0].key==ordinary.key && r.evidence.retries.is_empty()
+        assert !r.evidence.sections[0].roll && !r.evidence.sections[0].wide
+    }
+}
+
+test "a failed compensated request preserves unguided then wider recovery" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.tasks.Tasks.Deterministic, BackendSetup, NativeMatcher } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,16,1)
+        let ordinary=section_request(r,slots,false,false,false,false,false)?
+        let corrected=section_request(r,slots,false,false,false,false,false,true)?
+        let unguided=section_request(r,slots,false,false,false,false,true)?
+        let wide=section_request(r,slots,true,false,false,false,false)?
+        let failed=rotation_report(r,slots,false)
+        let accepted=rotation_report(r,slots,true)
+        accepted.pair_window=wide.budget
+        rotation_cache(mut r,ordinary,failed,3)?
+        rotation_cache(mut r,corrected,failed,3)?
+        rotation_cache(mut r,unguided,failed,3)?
+        rotation_cache(mut r,wide,accepted,0)?
+        assert local_sections(mut r)?
+        let steps=[s.key.clone() for s in r.row.solves]
+        assert steps==[ordinary.key.clone(),corrected.key.clone(),unguided.key.clone(),wide.key.clone()]
+        assert r.evidence.sections[0].wide && r.evidence.sections[0].roll
+        assert r.evidence.retries.len()==3
+    }
+}
+
+test "a short failed roll with every gap measured cannot retry the same pairs as wide" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.tasks.Tasks.Deterministic, BackendSetup, NativeMatcher } {
+        let r=rotation_fixture()?
+        r.history.windows=[Span {start:2,end:8}]
+        let slots=walk_slots(2,8,1)
+        let ordinary=section_request(r,slots,false,false,false,false,false)?
+        let corrected=section_request(r,slots,false,false,false,false,false,true)?
+        let unguided=section_request(r,slots,false,false,false,false,true)?
+        let failed=rotation_report(r,slots,false)
+        rotation_cache(mut r,ordinary,failed,3)?
+        rotation_cache(mut r,corrected,failed,3)?
+        rotation_cache(mut r,unguided,failed,3)?
+        assert !local_sections(mut r)?
+        assert r.row.solves.len()==3 && r.row.solves[2].key==unguided.key
+        assert !r.evidence.sections[0].reason.is_empty()
+    }
+}
+
+test "local coverage survives changes in cadence while decimated controls and independent returns retain their budgets" {
+    provide { std.sys.MemFs } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,32,1)
+        r.times=[i.to_f64()/30.0 for i in r.indices]
+        r.options.window=6
+        let local=section_request(r,slots,false,false,false,false,false)?
+        let control=section_request(r,slots,false,true,false,false,false)?
+        let exhaustive=section_request(r,slots,false,false,true,true,false)?
+        let wide=section_request(r,slots,true,false,false,false,false)?
+        assert local.gaps.is_empty() && local.budget==r.options.window && !local.roll
+        for k in 1..=local.budget {assert wide.gaps.contains(k)}
+        assert control.gaps.contains(1) && !control.roll && control.budget==r.options.window
+        assert exhaustive.budget==slots.len()-1 && exhaustive.gaps.is_empty() && !exhaustive.roll
+        r.times=[i.to_f64()/4.0 for i in r.indices]
+        let sparse=section_request(r,slots,false,false,false,false,false)?
+        assert sparse.key==local.key && sparse.budget==local.budget
+        let backup=section_request(r,slots,false,true,false,false,false)?
+        assert backup.gaps.is_empty() && backup.key!=control.key
+    }
+}
+
+test "pinned local searches have the same meaning before and after a saved revision" {
+    provide { std.sys.MemFs } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,32,1)
+        r.times=[i.to_f64()/30.0 for i in r.indices]
+        assert record_plan(r,"").window.is_none()
+        r.options.fixed_window=true
+        for reach in [1u64,3,r.options.window,9,12] {
+            r.options.window=reach
+            let narrow=section_request(r,slots,false,false,false,false,false)?
+            let control=section_request(r,slots,false,true,false,false,false)?
+            assert narrow.gaps.is_empty() && narrow.budget==reach && !narrow.roll
+            assert control.gaps.is_empty() && control.budget==reach
+            let saved=std.json.decode<WalkPlan>(std.json.encode(record_plan(r,"")))?
+            assert saved.window==.Some(reach)
+        }
+    }
+}
+
+test "roll recovery requires a shared frame, usable features, and a failed short match across a measured roll" {
+    provide { std.sys.MemFs } {
+        let r=rotation_fixture()?
+        let slots=walk_slots(2,16,1)
+        let h=rotation_report(r,slots,false)
+        let sensors=r.scene.sensors
+        let route=r.route.clone()
+        route[5].span=.Some(5)
+        let (split,_)=local_roll_check(h,slots,sensors,.None,route,r.indices)
+        assert !split
+        let motion=spatial.adjust.Motion {times:r.times.clone(),keyframes:[],lever:spatial.geometry.v(0.0,0.0,0.0),
+             rotations:Vec.filled(r.indices.len(),spatial.geometry.identity()),key_forces:[],returns:[]}
+        motion.rotations[5]=spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.5,0.0))
+        let (yaw,_)=local_roll_check(h,slots,sensors,.Some(motion.clone()),r.route,r.indices)
+        assert !yaw
+        motion.rotations[5]=spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,-0.5))
+        let (gyro,_)=local_roll_check(h,slots,sensors,.Some(move motion),[],r.indices)
+        assert gyro
+        h.suspect_scale=true
+        let (scale,why)=local_roll_check(h,slots,sensors,.None,r.route,r.indices)
+        assert !scale && why.contains("scale")
+        h.suspect_scale=false
+        h.pairs[0].verified_inliers=.Some(28)
+        let (strong,_)=local_roll_check(h,slots,sensors,.None,r.route,r.indices)
+        assert !strong
+        h.pairs[0].verified_inliers=.Some(0)
+        h.views[3].features_per_sensor=[7,3]
+        let (weak,_)=local_roll_check(h,slots,sensors,.None,r.route,r.indices)
+        assert !weak
+    }
+}

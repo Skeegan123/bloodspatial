@@ -1,0 +1,105 @@
+namespace spatial.sfm
+
+// World to rig. Stable descriptor identities, two optical centers, noise
+// near the angular gate and outliers distributed through both lens rows.
+priv fn sampling_fixture(retry: bool) -> (Vec<spatial.geometry.Ray>,Vec<spatial.geometry.Ray>,spatial.geometry.M3,RigPair) {
+    let rng = std.rand.seeded(718)
+    let r = exp_rotation(spatial.geometry.v(0.08,0.17,-0.04))
+    let a = Vec.new<spatial.geometry.Ray>()
+    let b = Vec.new<spatial.geometry.Ray>()
+    let pair = RigPair { a:1,b:2,links:[] }
+    for i in 0..144u64 {
+        let sign = if i%2 == 0 { 1.0 } else { -1.0 }
+        let origin = spatial.geometry.v(0.0,0.0,sign*0.03)
+        // Coplanar initial bearings make the unrestricted eight-point
+        // fit singular. Translation out of that plane remains observable
+        // when a relative rotation is supplied.
+        let y = if retry { 0.0 } else { rng.range_f64(-1.8,1.8) }
+        let xyz = spatial.geometry.v(rng.range_f64(-2.5,2.5),y,sign*rng.range_f64(2.0,6.0))
+        let first = xyz.sub(origin)
+        let next = r.apply(xyz.sub(spatial.geometry.v(0.1,0.43,-0.03))).sub(origin)
+        let noise = spatial.geometry.v(rng.normal(),rng.normal(),rng.normal()).scale(0.0014)
+        let second = next.scale(1.0/next.norm()).add(noise)
+        a.push(spatial.geometry.Ray { origin,direction:first.scale(1.0/first.norm()) })
+        b.push(spatial.geometry.Ray { origin,direction:second.scale(1.0/second.norm()) })
+        pair.links.push(spatial.vision.Link { a:i,b:if i%6 < 2 { (i+6)%144 } else { i } })
+    }
+    (move a,move b,r,move pair)
+}
+
+priv fn same_verified_pair(expected: Edge, actual: Edge, pair: RigPair) {
+    assert actual.a == pair.a && actual.b == pair.b
+    assert expected.links.len() == actual.links.len()
+    for i in 0..expected.links.len() {
+        assert expected.links[i].a == actual.links[i].a && expected.links[i].b == actual.links[i].b
+    }
+    assert expected.pose.t.sub(actual.pose.t).norm() == 0.0 && expected.parallax == actual.parallax
+    assert expected.pose.r.x.sub(actual.pose.r.x).norm() == 0.0
+    assert expected.pose.r.y.sub(actual.pose.r.y).norm() == 0.0
+    assert expected.pose.r.z.sub(actual.pose.r.z).norm() == 0.0
+}
+
+priv fn check_sampling_layout(retry: bool) needs { std.tasks.Tasks } {
+    let (a,b,turn,pair) = sampling_fixture(retry)
+    let width = 0.003
+    let seed = 941u64
+    let identity = spatial.geometry.identity()
+    let (baseline,assisted) = verify_rig_assisted_pair([[],a.clone(),b.clone()],pair,width,seed,[identity,identity,turn])
+    let .Some(reference) = baseline else { assert false; return }
+    assert assisted == retry && reference.links.len() > 48
+    assert gyro_distance(reference.pose.r,turn) < 0.025
+    let guided = verify_from_route([[],a.clone(),b.clone()],[pair.clone()],width,seed,[],[.None,.Some(identity),.Some(turn)])
+    assert guided.seeded.len() == 1 && guided.edges.len() == 1
+    for (start,size) in [(1u64,89u64),(4,9),(7,24)] {
+        let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+        for _ in 0..size { rays.push([]) }
+        let attitudes = Vec.filled(size,identity)
+        pair.a = start
+        pair.b = start+1
+        rays[pair.a] = a.clone()
+        rays[pair.b] = b.clone()
+        attitudes[pair.b] = turn
+        let (trial,gyro) = verify_rig_assisted_pair(rays,pair,width,seed,attitudes)
+        let .Some(edge) = trial else { assert false; return }
+        assert gyro == retry
+        same_verified_pair(reference,edge,pair)
+        // Two sections can schedule their pairs in different orders.
+        let other = RigPair { a:0,b:size-1,links:pair.links.clone() }
+        rays[other.a] = a.clone()
+        rays[other.b] = b.clone()
+        attitudes[other.b] = turn
+        let work = if start%2 == 0 { [pair.clone(),other.clone()] } else { [other.clone(),pair.clone()] }
+        let (parallel,count) = verify_rig_assisted(rays,work,width,seed,attitudes)
+        assert count == (if retry { 2u64 } else { 0u64 }) && parallel.len() == 2
+        for i in 0..2u64 { same_verified_pair(reference,parallel[i],work[i]) }
+        let route = verify_from_spans(rays,[pair.clone()],width,seed,attitudes,[])
+        assert route.gyro*2 == count && route.edges.len() == 1
+        same_verified_pair(reference,route.edges[0],pair)
+        let hints = [Option<spatial.geometry.M3>.Some(r) for r in attitudes]
+        let guided_again = verify_from_route(rays,[pair.clone()],width,seed,[],hints)
+        assert guided_again.seeded.len() == 1 && guided_again.edges.len() == 1
+        same_verified_pair(guided.edges[0],guided_again.edges[0],pair)
+    }
+}
+
+test "rig sampling keeps noisy visual inliers and pose when a measured pair moves between sections" {
+    provide { std.tasks.PoolTasks } { check_sampling_layout(false) }
+}
+
+test "rig sampling keeps a gyro recovery when the same measured pair moves between sections" {
+    provide { std.tasks.PoolTasks } { check_sampling_layout(true) }
+}
+
+test "rig sampling rejects invalid feature references and ignores unrelated detections" {
+    let (a,b,turn,pair) = sampling_fixture(false)
+    let baseline = verify_rig_pair([[],a.clone(),b.clone()],pair,0.003,91)
+    let .Some(reference) = baseline else { assert false; return }
+    a.push(b[0])
+    b.push(a[0])
+    let rays: Vec<Vec<spatial.geometry.Ray>> = [[],move a,move b]
+    let .Some(fit) = verify_rig_pair(rays,pair,0.003,91) else { assert false; return }
+    same_verified_pair(reference,fit,pair)
+    pair.links[0].a = rays[1].len()
+    let (bad,_) = verify_rig_assisted_pair(rays,pair,0.003,91,[spatial.geometry.identity(),spatial.geometry.identity(),turn])
+    assert bad.is_none()
+}
