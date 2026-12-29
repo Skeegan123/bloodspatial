@@ -4,9 +4,12 @@ namespace bsfm
 // itself is disposable, including a partial write left by a cancelled solve.
 @derive(std.Json)
 priv struct WalkPlan {
+    @std.Json(omit_empty)
+    motion_gaps: Vec<spatial.x5.MotionGap> = []
     step: u64, imu: bool, loops: bool, frames: Vec<u64>, windows: Vec<Span>
     omitted: Vec<spatial.storage.Omission>, requests: Map<str,RequestRecord>
     walk_patch_retry: bool = false
+    window: Option<u64> = .None
     guidance: str = ""
 }
 
@@ -22,9 +25,13 @@ priv fn new_guidance(r: Walk, poses: str) -> str fails { std.json.Bad } {
        poses.len() > spatial.storage.META_LIMIT { return "" }
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field("version",1u64)
+    let metric = for row in r.route { if !row.metric_t.is_empty() { break true } } else { false }
+    let relative = for row in r.route { if !row.relative_t.is_empty() { break true } } else { false }
+    let separate = for row in r.route { if !row.position_r.is_empty() { break true } } else { false }
+    let local = for row in r.route { if row.position_origin.is_some() || row.overlap_from.is_some() { break true } } else { false }
+    w.field("version",if local { 5u64 } else if separate { 4u64 } else if relative { 3u64 } else if metric { 2u64 } else { 1u64 })
     w.field("source",r.source)
-    w.field("imu",r.motion.is_some())
+    w.field("imu",r.motion.is_some() || !r.motion_runs.is_empty())
     w.field_raw("poses",poses)?
     w.end_object()
     let text = w.finish()
@@ -33,7 +40,9 @@ priv fn new_guidance(r: Walk, poses: str) -> str fails { std.json.Bad } {
 }
 
 priv fn record_plan(r: Walk, guidance: str) -> WalkPlan {
-    WalkPlan { step:r.history.step,imu:r.motion.is_some(),loops:r.loops,frames:r.indices.clone(),
+    WalkPlan { step:r.history.step,imu:r.motion.is_some() || !r.motion_runs.is_empty(),loops:r.loops,frames:r.indices.clone(),
+               motion_gaps:r.motion_gaps.clone(),
+               window:if r.options.fixed_window { .Some(r.options.window) } else { .None },
                walk_patch_retry:r.rig.walk_patch_retry,guidance:guidance.clone(),
                windows:r.history.windows.clone(),omitted:r.history.omitted.clone(),requests:r.history.requests.clone() }
 }
@@ -65,8 +74,10 @@ priv fn inherited_windows(plan: WalkPlan, ids: [u64]) -> Vec<Span> {
 // Preview rotations are measured independently of project mask edits.
 // They are solver inputs, including on a fresh solve. Only exact exposure
 // matches can receive a prior. An insertion breaks the old adjacent edge.
-priv fn inherited_route(saved: SavedRoute, ids: [u64], source: str) -> Vec<RoutePose> fails { spatial.storage.Invalid } {
-    if saved.version != 1 || source.is_empty() || saved.source != source || saved.poses.is_empty() { return [] }
+priv fn inherited_route(saved: SavedRoute, ids: [u64], source: str, calibrated_fit: bool = false)
+    -> Vec<RoutePose> fails { spatial.storage.Invalid } {
+    if (saved.version < 1 || saved.version > 5) || source.is_empty() ||
+       saved.source != source || saved.poses.is_empty() { return [] }
     if !ordered_exposures(ids) { return [] }
     let rows = Vec.with_capacity<RoutePose>(ids.len)
     let i = 0u64
@@ -76,7 +87,26 @@ priv fn inherited_route(saved: SavedRoute, ids: [u64], source: str) -> Vec<Route
             continue
         }
         let row = saved.poses[i].clone()
-        x5_require(row.metric_t.is_empty() && row.check_rotation.is_empty(),"Unexpected metric walk guidance")?
+        x5_require(row.check_rotation.is_empty() && (row.metric_t.is_empty() ||
+                   (saved.version >= 2 && saved.imu && fusion_pose(row.r,row.metric_t).is_some())),
+                   "Unexpected metric walk guidance")?
+        x5_require((saved.version == 5 || row.position_origin.is_none()) && valid_position_origin(row),
+                   "Unexpected position origin")?
+        if !row.position_r.is_empty() {
+            x5_require(saved.version >= 4 && row.metric_t.is_empty() && row.span.is_some() &&
+                       fusion_pose(row.position_r,row.relative_t).is_some(),"Unexpected position-only guidance")?
+        } else {
+            x5_require(row.relative_t.is_empty() || (saved.version >= 3 && row.span.is_some() &&
+                       (row.metric_t.is_empty() || row.relative_t == row.metric_t) &&
+                       fusion_pose(row.r,row.relative_t).is_some()),"Unexpected relative walk guidance")?
+        }
+        // Insertions preserve independent rotations. The metric initializer
+        // must see the same cameras and fresh gyro samples for every row.
+        if !calibrated_fit || ids.len != saved.poses.len() { row.metric_t.clear() }
+        if row.overlap_from is .Some(first) {
+            x5_require(saved.version == 5 && first < row.frame,"Unexpected overlap evidence")?
+            if rows.is_empty() || rows[rows.len()-1].frame != first { row.overlap_from = .None }
+        }
         if row.direct is .Some(d) {
             if rows.is_empty() || rows[rows.len()-1].frame != d.from { row.direct = .None }
         }

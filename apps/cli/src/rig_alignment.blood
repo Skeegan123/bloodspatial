@@ -2,7 +2,7 @@ namespace bsfm
 
 // Sampling after registration keeps the workspace proportional to the
 // observations used, rather than retaining a video of grayscale images.
-priv struct Patches { offsets: Vec<u64>, pixels: Vec<u8> }
+priv struct Patches { offsets: Vec<u64>, pixels: Vec<u8>, clear: Vec<bool> = [] }
 
 priv fn frame_checksum(lenses: [LensImage]) -> u64 {
     let h: u64 = 0
@@ -14,7 +14,7 @@ priv fn frame_checksum(lenses: [LensImage]) -> u64 {
 }
 
 priv fn read_patches(input: RigInput, media: RigMedia, i: u64, expected: u64,
-                     samples: [Detection], ids: [u64]) -> Result<Patches, FrameError>
+                     samples: [Detection], ids: [u64], cross: [bool] = []) -> Result<Patches, FrameError>
     needs { std.sys.Fs } {
     let patches = Patches { offsets: Vec.filled(samples.len(), std.u64.MAX), pixels: Vec.with_capacity(ids.len()*289) }
     if ids.is_empty() { return .Ok(move patches) }
@@ -25,6 +25,7 @@ priv fn read_patches(input: RigInput, media: RigMedia, i: u64, expected: u64,
     let w = input.width
     let h = input.height
     let gray = [luminance(l.image) for l in lenses]
+    if !cross.is_empty() { patches.clear = Vec.filled(samples.len(),false) }
     for id in ids {
         let m = samples[id]
         let x = m.pixel.x.to_u64()
@@ -41,6 +42,17 @@ priv fn read_patches(input: RigInput, media: RigMedia, i: u64, expected: u64,
                 }
             }
             if !clear { continue }
+        }
+        // Rotated sampling and its reverse can touch the outer halo.
+        // Retain the ordinary mask contract for all same-lens fits.
+        if !cross.is_empty() && cross[id] {
+            patches.clear[id] = true
+            if !mask.is_empty() {
+                for v in (y-8)..=(y+8) {
+                    let start = v*w+x-8
+                    if !unrestricted(mask[start..start+17]) { patches.clear[id] = false; break }
+                }
+            }
         }
         patches.offsets[id] = patches.pixels.len()
         for v in (y-8)..=(y+8) {
@@ -60,6 +72,8 @@ priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64]
     needs { std.sys.Fs, std.tasks.Tasks } {
     let wanted: Vec<Vec<u64>> = []
     let ready: Vec<Vec<u64>> = []
+    let cross: Vec<Vec<bool>> = [[] for _ in samples]
+    let swapped = input.walk_swap_after
     // Local slopes come from tracks with independent depth evidence.
     // Group them by frame so only one frame's index is live per worker.
     let anchors: Vec<Vec<spatial.vision.Link>> = []
@@ -74,8 +88,18 @@ priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64]
         if obs.len() < 2 { continue }
         let end = obs[obs.len()-1].a
         ready[end].push(t)
+        let mixed = false
+        if obs.len() >= 3 && sensors.len() == 2 && (input.walk_patch_retry ||
+           (swapped > 0 && obs[0].a < swapped && end >= swapped)) {
+            let lens = samples[obs[0].a][obs[0].b].sensor
+            for o in obs { if samples[o.a][o.b].sensor != lens { mixed = true; break } }
+        }
         for o in obs {
             wanted[o.a].push(o.b)
+            if mixed {
+                if cross[o.a].is_empty() { cross[o.a] = Vec.filled(samples[o.a].len(),false) }
+                cross[o.a][o.b] = true
+            }
             if obs.len() >= 3 { anchors[o.a].push(spatial.vision.Link { a:o.b, b:t }) }
             last[o.a] = std.num.max(last[o.a],end)
         }
@@ -85,10 +109,11 @@ priv fn align_rig(input: RigInput, media: RigMedia, batch: u64, checksums: [u64]
     while patches.len() < samples.len() {
         let end = std.num.min(samples.len(),patches.len()+batch)
         let ids = [i for i in patches.len()..end]
-        let group = std.tasks.par_map(ids) { i => read_patches(input,media,i,checksums[i],samples[i],wanted[i]) }
+        let group = std.tasks.par_map(ids) { i => read_patches(input,media,i,checksums[i],samples[i],wanted[i],cross[i]) }
         for result in move group { patches.push(result?) }
+        for i in ids { cross[i] = [] }
         let adjusted = std.tasks.par_map_dynamic(ids,1) { i =>
-            align_tracks(frames,tracks,ready[i],sensors,patches,samples,i,anchors[i],input.walk_patch_retry)
+            align_tracks(frames,tracks,ready[i],sensors,patches,samples,i,anchors[i],input.walk_patch_retry,swapped)
         }
         for updates in move adjusted {
             for u in move updates {
@@ -119,7 +144,7 @@ priv fn patch_center(p: spatial.geometry.Pixel) -> spatial.geometry.Pixel {
 
 priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack], ready: [u64], sensors: [spatial.camera.Sensor],
                      patches: [Patches], samples: [Vec<Detection>], index: u64,
-                     anchors: [spatial.vision.Link], retry: bool) -> Vec<Adjustment> {
+                     anchors: [spatial.vision.Link], retry: bool, swapped: u64 = 0) -> Vec<Adjustment> {
     let updates: Vec<Adjustment> = []
     if ready.is_empty() { return [] }
     // A 32 px radius is about two patch widths. Assign both the query
@@ -211,6 +236,14 @@ priv fn align_tracks(frames: [spatial.sfm.Frame], tracks: [spatial.sfm.RigTrack]
                 align_reference(frames,track,sensors,patches,samples,near,third_ref,.Some(id),mut updates)
             }
         }
+        // Leave every ordinary fit and deferred same-lens retry untouched.
+        // A reversed visit can request this check without coverage edits.
+        if (retry || swapped > 0) && updates.len() == previous && track.obs.len() >= 3 &&
+           sensors.len() == 2 && runner.is_finite() {
+            if cross_lens_retry(frames,track,sensors,patches,samples,ref,id,swapped) is .Some(u) {
+                updates.push(u)
+            }
+        }
     }
     move updates
 }
@@ -250,6 +283,98 @@ priv fn world_measurement(p: spatial.geometry.Pose, ray: spatial.geometry.Ray) -
 priv fn retry_angle(ray: spatial.geometry.Ray, point: spatial.geometry.V3) -> f64 {
     let d = point.sub(ray.origin)
     d.cross(ray.direction).norm().atan2(d.dot(ray.direction))*180.0/std.f64.PI
+}
+
+priv fn cross_lens_counts(deferred: [Adjustment], samples: [Vec<Detection>]) -> (u64,u64) {
+    let offered = 0u64
+    let accepted = 0u64
+    for u in deferred {
+        let a = samples[u.ref.a][u.ref.b]
+        let b = samples[u.frame][u.id]
+        if a.sensor == b.sensor { continue }
+        offered += 1
+        if a.recovered && b.recovered { accepted += 1 }
+    }
+    (offered,accepted)
+}
+
+// Use the interior fraction from revisit remeasurement and also check
+// the actual calibrated field at the four cutout corners.
+priv fn cross_lens_support(s: spatial.camera.Sensor, p: spatial.geometry.Pixel) -> bool {
+    let x = p.x-s.width.to_f64()*0.5
+    let y = p.y-s.height.to_f64()*0.5
+    let radius = 0.896*std.num.min(s.width,s.height).to_f64()*0.5
+    if !(x*x+y*y < radius*radius) { return false }
+    for u in [-7.5f64,8.5] {
+        for v in [-7.5f64,8.5] {
+            if s.ray(spatial.geometry.Pixel { x:p.x.floor()+u,y:p.y.floor()+v }).is_none() { return false }
+        }
+    }
+    true
+}
+
+// Do not substitute an identity warp for a failed projection. The
+// reciprocal differential uses the actual pupil centers and both mounts.
+priv fn cross_lens_retry(frames: [spatial.sfm.Frame], track: spatial.sfm.RigTrack, sensors: [spatial.camera.Sensor],
+                         patches: [Patches], samples: [Vec<Detection>], ref: spatial.vision.Link,
+                         id: u64, swapped: u64) -> Option<Adjustment> {
+    if patches[ref.a].clear.is_empty() || !patches[ref.a].clear[ref.b] { return .None }
+    let source = samples[ref.a][ref.b]
+    let sa = sensors[source.sensor]
+    let pa = frames[ref.a].pose
+    let a = world_measurement(pa,sa.ray(source.pixel)?)
+    if !(retry_angle(a,track.xyz) < 0.14) { return .None }
+    let offset = track.xyz.sub(a.origin)
+    let depth = offset.norm()
+    if !(depth > 0.0 && depth.is_finite()) { return .None }
+    let best = std.f64.INFINITY
+    let target = ref
+    // Choose at most one pair, using the remeasurement view and range
+    // envelope and the minimum baseline required by confirm_retry.
+    for o in track.obs {
+        if !frames[o.a].registered { return .None }
+        if o.a == ref.a || (swapped > 0 && (o.a < swapped) == (ref.a < swapped)) { continue }
+        let m = samples[o.a][o.b]
+        if m.sensor == source.sensor || patches[o.a].clear.is_empty() || !patches[o.a].clear[o.b] { continue }
+        let .Some(ray) = sensors[m.sensor].ray(m.pixel) else { continue }
+        let b = world_measurement(frames[o.a].pose,ray)
+        let delta = track.xyz.sub(b.origin)
+        let length = delta.norm()
+        if !(length > 0.0 && length.is_finite()) { continue }
+        let ratio = depth/length
+        let cosine = offset.dot(delta)/(depth*length)
+        let error = retry_angle(b,track.xyz)
+        if !(error < 0.14 && ratio > 0.75 && ratio < 1.33 && cosine > 0.93 &&
+             cosine < (2.0*std.f64.PI/180.0).cos()) { continue }
+        let score = 1.0-cosine+0.1*(ratio-1.0).abs()/(1.0+ratio)+0.04*error
+        if score < best { target = o; best = score }
+    }
+    if !best.is_finite() { return .None }
+    let m = samples[target.a][target.b]
+    let sb = sensors[m.sensor]
+    if !cross_lens_support(sa,source.pixel) || !cross_lens_support(sb,m.pixel) { return .None }
+    let warp = spatial.sfm.reciprocal_patch(sa,pa,sb,frames[target.a].pose,track.xyz)?
+    let det = warp.xx*warp.yy-warp.xy*warp.yx
+    if !(det > 0.5 && det < 2.0 && stereo_warp(warp)) { return .None }
+    let inverse = spatial.vision.PatchMap { xx:warp.yy/det,xy:-warp.xy/det,yx:-warp.yx/det,yy:warp.xx/det }
+    let i = patches[ref.a].offsets[ref.b]
+    let j = patches[target.a].offsets[target.b]
+    if i == std.u64.MAX || j == std.u64.MAX { return .None }
+    let src = patches[ref.a].pixels[i..i+289]
+    let dst = patches[target.a].pixels[j..j+289]
+    let p = patch_center(source.pixel)
+    let q = patch_center(m.pixel)
+    let t = spatial.vision.align_mapped(src,dst,17,17,p,q,warp)?
+    if !spatial.vision.patch_context(src,dst,17,17,p,t,warp) { return .None }
+    let back = spatial.vision.align_mapped(dst,src,17,17,t,p,inverse)?
+    let dx = back.x-p.x
+    let dy = back.y-p.y
+    if !(dx*dx+dy*dy < 0.16 && spatial.vision.patch_context(dst,src,17,17,t,back,inverse)) { return .None }
+    // Estimate precision at the converged strict fit. Keep the proposal
+    // out of pose refinement until an unadjusted third bearing confirms it.
+    let (_,precision) = spatial.vision.align_weighted(src,dst,17,17,p,t,warp)?
+    let pixel = spatial.geometry.Pixel { x:m.pixel.x+(t.x-q.x),y:m.pixel.y+(t.y-q.y) }
+    .Some(Adjustment { ref,frame:target.a,id:target.b,pixel,ray:sb.ray(pixel)?,precision,retry:.Some(id) })
 }
 
 // Triangulate from the proposed pair independently of the raw track.

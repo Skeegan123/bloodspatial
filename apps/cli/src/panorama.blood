@@ -16,10 +16,14 @@ priv struct Capture { name: str, images: Vec<str>, masks: Vec<str> = [] }
 priv struct RigInput {
     width: u64, height: u64
     sensors: Vec<SensorSpec>, frames: Vec<Capture>
+    @std.Json(omit_empty)
+    walk_visit_keys: Vec<bool> = []
     walk_gaps: Vec<u64> = []
     walk_roll: bool = false
     walk_swap_after: u64 = 0
     walk_rotations: Vec<Vec<f64>> = []
+    @std.Json(omit_empty)
+    walk_gyro_blocks: Vec<GyroRows> = []
     walk_gyro_ba: bool = false
     walk_patch_retry: bool = false
     revisits: bool = true, adaptive: Option<bool> = .None
@@ -63,6 +67,7 @@ priv fn rig_cameras(spec: RigInput) -> Option<Vec<spatial.camera.Sensor>> {
     if spec.width < 32 || spec.height < 32 || spec.width > 65535 || spec.height > 65535 ||
        spec.sensors.is_empty() || spec.sensors.len()*spec.width > 65535 ||
        spec.frames.len() < 2 || spec.frames.len() > 256 ||
+       !valid_visit_sample(spec.walk_visit_keys,spec.frames.len()) ||
        !(spec.threshold_deg > 0.0 && spec.threshold_deg*std.f64.PI/180.0 < 0.2) { return .None }
     let sensors: Vec<spatial.camera.Sensor> = []
     for s in spec.sensors {
@@ -100,6 +105,11 @@ priv struct Channel { features: spatial.vision.Features, indices: Vec<u64> }
 // preview is limited to 65535x65535 and each sensor to 12300 corners.
 priv struct Detection { sensor: u64, pixel: spatial.geometry.Pixel, feature: u32, rgb: [u8; 3], precision: u8 = 0, recovered: bool = false }
 
+priv fn fully_masked(allowed: [u8], pixels: u64) -> bool {
+    // The high bit admits a center (>= 128). An absent mask is unrestricted.
+    !allowed.is_empty() && allowed.len() == pixels && std.bytes.is_ascii(allowed)
+}
+
 priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [u8],
                       high_detail: bool, adaptive: bool) -> spatial.vision.Features {
     let w = sensor.width
@@ -108,6 +118,7 @@ priv fn lens_features(sensor: spatial.camera.Sensor, im: image.Image, allowed: [
     // feature centers only on the original copy of the panorama.
     let pad: u64 = if sensor.lens is .Equirectangular { 32 } else { 0 }
     let stride = w+2*pad
+    if fully_masked(allowed,w*h) { return spatial.vision.Features.empty(stride,h) }
     let mask = Vec.filled(stride*h,0u8)
     let gray = luminance(im)
     let data = if pad == 0 {
@@ -324,19 +335,11 @@ priv fn frame_features(sensors: [spatial.camera.Sensor], lenses: [LensImage], hi
 
 // Once a frame leaves the match window, no later local edge can
 // reference it. Only retain rays on verified edges, in detector order.
-// Keyframes also retain the prefix used for long-range matching. The
-// repair solver uses original indices throughout and skips this step.
+// The repair solver uses original indices throughout and skips this step.
 priv fn compact_frame(i: u64, mut rays: Vec<spatial.geometry.Ray>, mut samples: Vec<Detection>,
-                      mut edges: Vec<spatial.sfm.Edge>, mut keys: Vec<Keyframe>, mut pending: Vec<spatial.sfm.RigPair>) {
+                      mut edges: Vec<spatial.sfm.Edge>, mut keys: Vec<Keyframe>, mut pending: Vec<spatial.sfm.RigPair>,
+                      channels: [Channel], save: bool) {
     let ids = Vec.filled(rays.len(),std.u64.MAX)
-    let saved = !keys.is_empty() && keys[keys.len()-1].index == i
-    if saved {
-        for channel in keys[keys.len()-1].channels {
-            for id in channel.indices {
-                if id != std.u64.MAX { ids[id] = 0 }
-            }
-        }
-    }
     for e in edges {
         if e.a == i { for l in e.links { ids[l.a] = 0 } }
         if e.b == i { for l in e.links { ids[l.b] = 0 } }
@@ -358,14 +361,7 @@ priv fn compact_frame(i: u64, mut rays: Vec<spatial.geometry.Ray>, mut samples: 
         kept.push(rays[j])
         obs.push(samples[j])
     }
-    if saved {
-        let k = keys.len()-1
-        for channel in mut keys[k].channels {
-            for id in mut channel.indices {
-                if id != std.u64.MAX { id = ids[id] }
-            }
-        }
-    }
+    if save { keys.push(tracked_keyframe(i,channels,ids)) }
     rays = move kept
     samples = move obs
     for p in mut pending {
@@ -410,7 +406,16 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         return 2
     }
     let rotations: Vec<spatial.geometry.M3> = []
-    if !input.walk_rotations.is_empty() || input.walk_gyro_ba {
+    let .Some(blocks) = section_gyro_blocks(input.walk_gyro_blocks,total) else {
+        std.sys.Stdio.eprintln("Invalid local gyro intervals.")
+        return 2
+    }
+    if !blocks.is_empty() {
+        if repairing || !input.walk_rotations.is_empty() {
+            std.sys.Stdio.eprintln("Expected a single source of walk rotations.")
+            return 2
+        }
+    } else if !input.walk_rotations.is_empty() || input.walk_gyro_ba {
         if repairing || input.walk_rotations.len() != total {
             std.sys.Stdio.eprintln("Expected one world-to-rig rotation per frame in a reconstruction.")
             return 2
@@ -431,7 +436,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     let geometry = spatial.storage.pin_geometry_masks(geometry_masks,raw,masks,!project_masks.is_empty())?
     let media = RigMedia { images:dir.clone(),masks:move masks,geometry:move geometry }
     let previews = if project_masks.is_empty() { out.clone() } else { "" }
-    let window = if (total > 64 || repairing) && requested_window == 0 { 5u64 } else { requested_window }
+    let window = if requested_window == 0 && (!input.raw_tracks || total > 64 || repairing) { 5u64 } else { requested_window }
+    let visits = if !input.revisits || input.raw_tracks || window >= total-1 { [] }
+                 else if input.walk_visit_keys.is_empty() { visit_sample(input.frames) }
+                 else { input.walk_visit_keys.clone() }
     let offset: u64 = 0
     let sources: Option<Components> = .None
     if repairing {
@@ -472,9 +480,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         if !cache_parent.is_empty() { std.sys.Fs.make_dir_all(cache_parent)? }
         std.sys.Fs.create_dir_mode(cache,0o700)?
     }
+    let (_,adaptive) = spatial.storage.rig_detector("default",input.high_detail,input.adaptive,input.raw_tracks)
     let report = RigReport { cache_enabled: !cache.is_empty(), width, height: h, layout: input.layout.clone(), sensors: [],
         backend_requested: device.requested.clone(), backend: backend_name(backend), backend_ms: device.ms,
-        threads: std.tasks.Tasks.width(), adaptive: !input.high_detail && !input.raw_tracks && (input.adaptive ?? (input.frames.len() > 64)),
+        threads: std.tasks.Tasks.width(), adaptive,
         raw_tracks: input.raw_tracks, high_detail: input.high_detail, threshold_deg: input.threshold_deg, pair_window: window }
     let domain = rig_domain(w,h,report.adaptive,report.high_detail,input.sensors)
     let channels: Vec<Vec<Channel>> = []
@@ -504,7 +513,11 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(slam_route,1048576)?
         let route = std.json.decode_bytes<Vec<RoutePose>>(bytes)?
         let .Some(checks) = checked_turns(route) else { return 2 }
-        if !checks.is_empty() && !rotations.is_empty() { return 2 }
+        if !checks.is_empty() && (!rotations.is_empty() || !blocks.is_empty()) { return 2 }
+        if !blocks.is_empty() {
+            // A metric initializer requires a single common reference.
+            for row in route { if !row.metric_t.is_empty() { return 2 } }
+        }
         verify_turns = move checks
         if !route_inputs(route,input.frames,mut priors,mut guidance) {
             std.sys.Stdio.eprintln("Mismatched SLAM route.")
@@ -535,14 +548,18 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     // Halve the pixel budget there to leave room for that extra state.
     let batch = std.num.min(report.threads, std.num.max(1u64, (32*1024*1024)/(width*h)))
     let colors = !cache.is_empty() && previews.is_empty() && input.layout == "separate" &&
-                  input.width == 1024 && h == 1024 && report.adaptive && !input.high_detail &&
+                  input.width == h && spatial.x5.valid_prepared_size(h) && report.adaptive && !input.high_detail &&
                   sensors.len() == 2 && !(sensors[0].lens is .Equirectangular) && !(sensors[1].lens is .Equirectangular)
-    // The full frame count participates in pair seeding, even before the
-    // last batch has been decoded. Pair order stays lexicographic.
+    // Reserve stable local slots before decoding the last batch. Pair
+    // sampling depends only on the ordered measurements.
     for _ in 0..n { rays.push([]) }
     let edges: Vec<spatial.sfm.Edge> = []
     let threshold = report.threshold_deg*std.f64.PI/180.0
     let keys: Vec<Keyframe> = []
+    let gallery = spatial.vision.ReturnIndex.new()
+    let offered = for p in priors { if p.relative_t.is_some() { break true } } else { false }
+    // Up to 16 KiB per exposure, independent of the feature count.
+    let prefix = if visits.is_empty() || !offered { 0u64 } else { 128u64/sensors.len() }
     let first: u64 = 0
     let base: u64 = 0
     while first < n {
@@ -595,6 +612,11 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
                 return 2
             }
             checksums.push(f.checksum)
+            if prefix > 0 {
+                for c in f.channels {
+                    if !gallery.append(index,c.features,prefix) { return 2 }
+                }
+            }
             channels.push(move f.channels)
             rays[report.views.len()-1] = move f.bearings
             samples.push(move f.obs)
@@ -628,7 +650,7 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
                                        input.walk_roll && p.b-p.a <= 3, p.a < input.walk_swap_after && p.b >= input.walk_swap_after)
             let count = found.pair.links.len()
             let (checked,retry) = if fused {
-                spatial.sfm.verify_rig_assisted_pair(rays,found.pair,threshold,seed,rotations)
+                spatial.sfm.verify_rig_assisted_pair(rays,found.pair,threshold,seed,rotations,blocks)
             } else { (Option<spatial.sfm.Edge>.None,false) }
             if fused { found.pair.links = [] }
             (move found,count,move checked,retry)
@@ -662,9 +684,9 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         let (verified,assisted) = if fused {
             (move fused_edges,fused_gyro)
         } else if priors.is_empty() {
-            spatial.sfm.verify_rig_assisted(rays,pairs,threshold,report.seed,rotations)
+            spatial.sfm.verify_rig_assisted(rays,pairs,threshold,report.seed,rotations,blocks)
         } else {
-            let fit = spatial.sfm.verify_from_spans(rays,pairs,threshold,report.seed,rotations,priors)
+            let fit = spatial.sfm.verify_from_spans(rays,pairs,threshold,report.seed,rotations,priors,blocks)
             guidance.attempted += fit.attempted
             guidance.pairs += pairs.len()
             guidance.direct.append_move(move fit.direct)
@@ -687,12 +709,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         }
         edges.append_move(move verified)
         for i in base..limit {
-            if input.revisits && !report.raw_tracks && n > 64 && i%4 == 2 {
-                keys.push(keyframe(i,channels[0]))
-            }
+            let save = !visits.is_empty() && visits[offset+i]
             if !repairing {
-                compact_frame(i,mut rays[i],mut samples[i],mut edges,mut keys,mut pending)
-            }
+                compact_frame(i,mut rays[i],mut samples[i],mut edges,mut keys,mut pending,channels[0],save)
+            } else if save { keys.push(keyframe(i,channels[0])) }
             let _ = channels.try_remove(0)
         }
         base = limit
@@ -717,7 +737,9 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     std.sys.Stdio.eprintln("Progress mapping 0/$n")
     let start = std.perf.now_ns()
     let turns = if verify_turns.is_empty() { rotations[0..] } else { verify_turns[0..] }
-    let fit = map_for_studio(rays,move edges,threshold,priors,turns,mut guidance.initialization,profiling,request)
+    let alternate = spatial.sfm.StartTrial { requested:!report.raw_tracks && !keys.is_empty() }
+    let fit = map_for_studio(rays,move edges,threshold,priors,turns,mut guidance.initialization,mut alternate,
+                             profiling,request,blocks)
     report.map_ms = elapsed(start)
     profile_stage(profiling,"map",n)
     std.sys.Stdio.eprintln("Progress mapping $n/$n")
@@ -725,6 +747,15 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     let refine = std.perf.now_ns()
     let extra = MatchStats {}
     if !report.raw_tracks {
+        let proposals = select_revisits(mut fit,move alternate,mut guidance.initialization,rays,move keys,gallery,gaps,mut report,
+                                        backend,mut extra,checksums,samples) { i =>
+            probe_features(input,media,sensors,i,adaptive,cache,domain)
+        }
+        let revisits = match move proposals {
+            .Ok(rows) => move rows,
+            .Err(issue) => { std.sys.Stdio.eprintln(issue.message); return issue.code },
+        }
+        profile_stage(profiling,"revisit",n)
         let patch_batch = std.num.min(report.threads, std.num.max(1u64, (16*1024*1024)/(width*h)))
         let deferred = Vec.new<Adjustment>()
         let result = align_rig(input,media,patch_batch,checksums,sensors,fit.frames,fit.tracks,mut samples,mut rays,mut deferred)
@@ -735,22 +766,25 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         profile_stage(profiling,"align",n)
         let limit_deg = spatial.sfm.landmark_limit(report.threshold_deg)
         let robust_width = limit_deg*std.f64.PI/360.0
-        let revisits = find_revisits(fit.frames,keys,mut report,backend,mut extra)
-        keys.clear()
-        profile_stage(profiling,"revisit",n)
         let precision: Vec<Vec<u8>> = []
         for frame in samples { precision.push([m.precision for m in frame]) }
-        if !input.walk_gyro_ba { rotations.clear() }
-        let stats = refine_for_studio(mut fit,rays,precision,robust_width,revisits,rotations,profiling,request,refine)
+        if !input.walk_gyro_ba { rotations.clear(); blocks.clear() }
+        let stats = refine_for_studio(mut fit,rays,precision,robust_width,revisits,rotations,blocks,profiling,request,refine)
         report.recovered = recover_patches(deferred,mut fit,sensors,mut samples,mut rays,limit_deg)
+        let (offered,accepted) = cross_lens_counts(deferred,samples)
+        report.cross_lens_deferred = offered
+        report.cross_lens_recovered = accepted
         report.aligned += report.recovered
         report.pose_tracks = stats.tracks
         report.gyro_factors = stats.gyro_factors
+        report.gyro_checks = move stats.gyro_checks
         profile_stage(profiling,"polish",n)
         report.revisit_pairs = revisits.len()
         let local_count = report.pairs.len()-revisits.len()
         for i in 0..stats.per_pair.len() {
-            report.pairs[local_count+i].revisit_links = stats.per_pair[i]
+            let check = stats.per_pair[i]
+            report.pairs[local_count+i].return_check = .Some(check)
+            if check.applied { report.pairs[local_count+i].revisit_links = check.supported-check.shared }
         }
         report.revisit_inliers = stats.links
         report.revisit_verified = stats.pairs
@@ -760,7 +794,8 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
     match move sources {
         .None => {
             if refine_lenses {
-                let result = stereo_trial(input,media,checksums,sensors,move fit,mut rays,samples,mut report,refine_passes)
+                let result = stereo_trial(input,media,checksums,sensors,mut fit,mut rays,samples,mut report,
+                                          refine_passes,!priors.is_empty())
                 if result is .Err(issue) { std.sys.Stdio.eprintln(issue.message); return issue.code }
                 if report.stereo is .Some(log) {
                     if log.accepted {
@@ -779,7 +814,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
                 }
                 std.sys.Stdio.eprintln("Progress refine 1/1")
             } else {
-                measure_rig(move fit,sensors,rays,samples,mut report)
+                let _ = measure_solution(fit,sensors,rays,samples,mut report)
+            }
+            if !priors.is_empty() && !report.raw_tracks {
+                published_scale(move fit,rays,samples,report,threshold,mut guidance.initialization)
             }
         },
         .Some(parts) => {
@@ -811,6 +849,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         spatial.storage.verify_geometry_masks(layer)?
         report.geometry_masks_sha256 = .Some(layer.sha256.clone())
     }
+    if !priors.is_empty() {
+        let ids = section_exposures(guidance,priors,[v.registered for v in report.views])
+        guidance.exposures = move ids
+    }
     published = publish_measured(out,mut report,if priors.is_empty() { "" } else { std.json.encode(guidance) },
                                  inline_check,request,fixed)?
     profile_stage(profiling,"publish",n)
@@ -829,6 +871,10 @@ priv fn run_rig(config: str, dir: str, out: str, requested_window: u64, cache: s
         std.sys.Stdio.eprintln("Filtered ${report.quality_rejected_tracks} tracks for angular error, weak depth or insufficient patch support.")
     }
     std.sys.Stdio.eprintln("${report.registered}/$total rig frames, ${report.points.len()} points, ${report.tracks3} in 3+ frames. See $out/run.json")
+    if guidance.initialization.lost_scale {
+        std.sys.Stdio.eprintln("Guided section lost scale support after adjustment.")
+        return 3
+    }
     if report.suspect_scale {
         std.sys.Stdio.eprintln("Unreliable scale. Most observations are closer than the lens spacing. Check calibration and try a different frame interval.")
         return 3

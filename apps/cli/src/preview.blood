@@ -10,6 +10,7 @@ priv struct PreviewPair {
 }
 
 priv struct PreviewMap {
+    archive: ArchiveRecovery = ArchiveRecovery {}
     preview: TrackingPreview = TrackingPreview {}, color_rejected: bool = false
     tables: spatial.vision.DescriptorTables = spatial.vision.descriptor_tables()
     revisits: RevisitCapture = RevisitCapture {}
@@ -75,6 +76,7 @@ priv fn preview_image(mut tracking: PreviewMap, mut plan: Selection, frame: u64,
     if step.reference is .Some(k) { view.reference = .Some(plan.views[k].frame) }
     view.gyro_error_deg = step.gyro_error_deg
     view.gyro_used = step.gyro_used
+    if !step.joint_center.is_empty() { view.joint_center = .Some(step.joint_center.clone()) }
     view.second = step.second.clone()
     view.held = step.held
     view.confirmed = step.confirmed
@@ -149,8 +151,18 @@ priv fn preview_image(mut tracking: PreviewMap, mut plan: Selection, frame: u64,
     plan.views.push(move view)
 }
 
-// Compare the entire decided interval, including the final candidate.
-// A provisional omission at the cut can be restored by a weak batch.
+// Each decoder batch needs its first pair for PNG verification. Preserve
+// the provisional tail too before releasing raw pixels. Only final selected
+// IDs leave scratch, so neither requirement can force a camera into the map.
+priv fn staged_preview(views: [Preview]) -> Vec<Preview> {
+    let staged = [v.clone() for v in views]
+    for i in 0..views.len {
+        if i == 0 || i+PREVIEW_TAIL >= views.len { staged[i].keep = true }
+    }
+    move staged
+}
+
+// Compare every staged exposure in order, including the last at the cut.
 priv fn selected_prefix(views: [Preview], written: [u64]) -> bool {
     let n = 0u64
     for v in views {
@@ -201,10 +213,11 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
     let work = spatial.storage.scratch_dir(dir)?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
     let first = plan.views.len()
+    let decided = first
     let read = 0u64
     let sent = 0u64
     let lenses = spatial.storage.exposure_rows(rec,ids)?
-    let batch = PreviewBatch { job:MaskJob { dir:stage.clone(),mode:opts.mode.clone(),side:opts.size,padding:opts.padding },
+    let batch = PreviewBatch { job:MaskJob { dir:stage.clone(),mode:if spatial.masking.sam(opts.mode) { "" } else { opts.mode.clone() },side:opts.size,padding:opts.padding },
                                sensors:[s.clone() for s in specs] }
     let start = std.perf.now_ns()
     let rgb = plan.single_decode
@@ -225,12 +238,11 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
                 track_prefix(mut tracking,mut plan,work,rec,ids,mut lenses,read,end,seek,opts.size,false)?
                 read = end
                 if !plan.single_decode { continue }
-                // Withhold a boundary guard and recheck the selected prefix
-                // after the complete batch, including its confidence gate.
-                let prefix = Selection { step:plan.step, views:[plan.views[i].clone() for i in first..first+end] }
-                choose_frames(mut prefix,0)
-                let cut = end-3
-                if !encode_preview(work,stage,opts,prefix.views[sent..cut],sent,mut batch,mut plan)? {
+                choose_frames(mut plan,decided)
+                decided = plan.views.len()
+                let cut = end-PREVIEW_TAIL
+                let prefix = staged_preview(plan.views[first..first+end])
+                if !encode_preview(work,stage,opts,prefix[sent..cut],sent,mut batch,mut plan)? {
                     plan.single_decode = false
                     plan.decode_fallback = "RGB encoding or PNG metadata mismatch"
                 }
@@ -268,11 +280,11 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
         }
     }
     track_prefix(mut tracking,mut plan,work,rec,ids,mut lenses,read,ids.len,seek,if rgb { opts.size } else { 0u64 },true)?
-    choose_frames(mut plan,first)
+    choose_frames(mut plan,decided)
     if plan.single_decode {
-        let agree = selected_prefix(plan.views[first..first+sent],batch.written)
-        let remaining = [plan.views[i].clone() for i in first+sent..plan.views.len()]
-        if agree && encode_preview(work,stage,opts,remaining,sent,mut batch,mut plan)? {
+        let staged = staged_preview(plan.views[first..])
+        let agree = selected_prefix(staged[0..sent],batch.written)
+        if agree && encode_preview(work,stage,opts,staged[sent..ids.len],sent,mut batch,mut plan)? {
             finish_masks(mut batch,mut plan)?
         } else {
             plan.single_decode = false
@@ -283,8 +295,8 @@ priv fn read_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial
 }
 
 priv fn decode_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording, run: WalkRun,
-                       recipe: X5Recipe, flag: str, stage: str, motion: Option<spatial.adjust.Motion>)
-    needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+                       recipe: X5Recipe, flag: str, stage: str, motion: WalkSensors)
+    needs { std.sys.Clock, PersonVision, std.sys.Fs, ScratchVolume, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad, spatial.x5.Invalid } {
     let opts = run.opts
     if tracking.temporal || plan.spool || plan.start > 0 {
@@ -314,8 +326,8 @@ priv fn decode_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spati
 }
 
 priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: str,
-                         motion: Option<spatial.adjust.Motion>) -> (Selection,Option<ReturnWork>)
-    needs { std.sys.Clock, PersonVision, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, BackendSetup, std.tasks.Tasks }
+                         motion: WalkSensors) -> (Selection,Option<ReturnWork>,TrackingPreview)
+    needs { std.sys.Clock, PersonVision, std.sys.Fs, ScratchVolume, std.sys.Process, std.sys.Env, std.sys.Stdio, NativeMatcher, BackendSetup, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad, spatial.x5.Invalid } {
     let start = std.perf.now_ns()
     let opts = run.opts
@@ -363,7 +375,6 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
             decode_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)?
         }
     } else { decode_preview(mut tracking,mut plan,rec,run,recipe,flag,stage,motion)? }
-    if run.live { update_tracking_preview(mut tracking.preview,plan,true,[],[],tracking.live,[]) }
     if !tracking.temporal {
         plan.calibration_units_per_unit = .None
         for map in mut plan.submaps { map.calibration_units_per_unit = .None }
@@ -371,11 +382,16 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
     x5_require(allow_fallbacks(o.backend,tracking.stats.fallbacks),"Preview matcher failed")?
     plan.gpu_pairs = tracking.stats.gpu
     plan.gpu_fallbacks = tracking.stats.fallbacks
+    plan.archive = move tracking.archive
     plan.preview_s = seconds(start)
     let length = 0u64
     let streak = 0u64
     for view in plan.views {
         if view.submap.is_none() && plan.spans > 0 { plan.post_bootstrap_missing += 1 }
+        if view.joint_center is .Some(reason) {
+            let n = plan.gyro_center_checks.lookup(reason) ?? 0
+            plan.gyro_center_checks.insert(reason.clone(),n+1)
+        }
         if view.mapping {
             streak = if view.bridge.is_some() { streak+1 } else { 0 }
             plan.longest_flow_update_run = std.num.max(plan.longest_flow_update_run,streak)
@@ -384,6 +400,7 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
             }
         }
         if view.reliable { plan.reliable_poses += 1 }
+        if view.rotation_only { plan.rotation_only_poses += 1 }
         if view.span == .Some(view.frame) { plan.spans += 1; length = 0 }
         if view.span.is_some() { length += 1 }
         plan.longest_span = std.num.max(plan.longest_span,length)
@@ -399,21 +416,26 @@ priv fn select_keyframes(run: WalkRun, rec: spatial.storage.Recording, stage: st
     if plan.submaps.len() > 1 { plan.tracking = "independent submaps" }
     else if plan.continuous { plan.tracking = "continuous after bootstrap" }
     else if plan.poses > 0 { plan.tracking = "interrupted" }
+    // Metric interval checks need the final pose, loss and span counts.
+    if run.live { update_tracking_preview(mut tracking.preview,plan,true,[],[],tracking.live,[],.None,true) }
     let pending: Option<ReturnWork> = .None
     if run.report.revisits {
+        tracking.preview.trail = ""
         let work = ReturnWork { cap:move tracking.revisits,sensors:move tracking.sensors,
-                                backend,requested:o.backend.clone() }
+                                backend,requested:o.backend.clone(),
+                                preview:std.mem.replace(mut tracking.preview,TrackingPreview {}) }
         // Only full-resolution prefetch completed with masks is independent
         // of the corrected route. An early section solve needs that route.
         if plan.mask_batches > 0 && plan.prefetch.is_some() && !work.cap.dir.is_empty() {
             pending = .Some(move work)
         } else {
             let solution = revisit_solution(work,plan)?
-            revisit_finish(run.dest,work.requested,mut plan,move solution)?
+            revisit_finish(run.dest,work,mut plan,move solution)?
+            tracking.preview = move work.preview
             if !scratch.is_empty() { std.sys.Fs.remove_tree(scratch)? }
         }
         plan.preview_s = seconds(start)
     }
     plan.status = if run.report.preview_only { "preview only" } else { "selected" }
-    (move plan,move pending)
+    (move plan,move pending,move tracking.preview)
 }

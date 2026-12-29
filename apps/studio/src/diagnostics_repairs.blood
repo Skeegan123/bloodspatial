@@ -1,0 +1,140 @@
+namespace studio
+
+@derive(Copy,std.Json)
+priv struct TurnSample {
+    cut:u64, frame_a:u64, frame_b:u64
+    gyro_deg:f64, preview_deg:f64, reference_deg:f64
+    shared_tracks:Option<u64> = .None
+}
+
+@derive(Copy,std.Json)
+priv struct TurnCoverage {steps:u64, measured:u64, tracked:u64, agreeing:u64}
+
+// The two reference increments may share gyro data. Show their difference
+// separately from the fit errors, without calling this an independent check.
+priv fn turn_sample(row:std.json.Cursor,start:Option<u64>,count:Option<u64>) -> Option<TurnSample>
+    fails {std.json.Bad} {
+    let .Some(audit)=row.opt_field("turns")? else {return .None}
+    let data=audit.decode<TurnCoverage>()?
+    if data.agreeing==0 || data.agreeing>data.tracked || data.tracked>data.measured ||
+       data.measured>data.steps {return .None}
+    if count is .Some(n) && (n<2 || data.steps!=n-1) {return .None}
+    let rows=audit.field("conflicts")?
+    let .Some(first)=rows.next_elem()? else {return .None}
+    let t=first.decode<TurnSample>()?
+    if t.cut==0 || t.frame_a>=t.frame_b {return .None}
+    if start is .Some(i) && (t.cut<=i || t.cut-i>data.steps) {return .None}
+    for degrees in [t.gyro_deg,t.preview_deg,t.reference_deg] {
+        if !degrees.is_finite() || degrees<0.0 || degrees>180.0 {return .None}
+    }
+    .Some(t)
+}
+
+@derive(std.Json)
+priv struct FitNote {
+    start:Option<u64> = .None, count:Option<u64> = .None, accepted:Option<bool> = .None
+    roll:bool=false, wide:bool=false, reason:str=""
+}
+
+priv struct FitSummary {
+    declined:u64=0, truncated:bool=false
+    index:u64=0, sample:FitNote=FitNote {}, turn:Option<TurnSample> = .None
+    kept:str=""
+}
+
+// Alternate rows include both failed replacements and the original fit
+// when a replacement won. Array order alone cannot identify the winner.
+priv fn fit_summary(walk:std.json.Cursor,key:str,prior:FitNote=FitNote {}) -> FitSummary fails {std.json.Bad} {
+    let result=FitSummary {}
+    let .Some(rows)=walk.opt_field(key)? else {return move result}
+    let i=0u64
+    let matching=0u64
+    while rows.next_elem()? is .Some(row) {
+        if i==256 {result.truncated=true;break}
+        i+=1
+        let fit=row.decode<FitNote>()?
+        let turn=turn_sample(row,fit.start,fit.count) ?? .None
+        if prior.accepted==.Some(false) && prior.start.is_some() && (prior.count ?? 0)>=2 &&
+           fit.start==prior.start && fit.count==prior.count {
+            matching+=1
+            if fit.accepted==.Some(true) && turn.is_none() {
+                let method=if fit.roll && fit.wide {"wide search with roll"} else if fit.roll {"roll search"}
+                           else if fit.wide {"wide search"} else {""}
+                result.kept=if method.is_empty() {"Section $i accepted"} else {"Section $i used $method"}
+            }
+        }
+        if fit.accepted==.Some(false) {result.declined+=1}
+        if result.turn.is_some() || (turn.is_none() && (result.index!=0 || fit.reason.is_empty())) {continue}
+        result.index=i
+        fit.reason=short_reason(fit.reason)
+        result.sample=move fit
+        result.turn=turn
+    }
+    if matching!=1 || result.truncated {result.kept=""}
+    move result
+}
+
+priv struct SavedRepairs {
+    failure:str="", section:str="", alternate:str="", kept:str=""
+    declined:u64=0, truncated:bool=false
+    turn:Option<TurnSample> = .None, origin:str=""
+}
+
+priv fn saved_repairs(header:str) -> SavedRepairs fails {std.json.Bad} {
+    let .Some(walk)=diagnostic_walk(std.json.Cursor.new(header))? else {return SavedRepairs {}}
+    let result=SavedRepairs {}
+    let rejected=rejected_walk(walk)?
+    if rejected && walk.opt_field("reason")? is .Some(why) {result.failure=short_reason(why.as_str()?)}
+    let other=fit_summary(walk,"retries")?
+    let selected=fit_summary(walk,"sections",other.sample)?
+    result.declined=other.declined
+    result.truncated=other.truncated
+    if !rejected {result.kept=move selected.kept}
+    if !selected.sample.reason.is_empty() {result.section="Section ${selected.index}  ·  ${selected.sample.reason}"}
+    if !other.sample.reason.is_empty() {result.alternate="Alternate ${other.index}  ·  ${other.sample.reason}"}
+    // A section overlap can contain the same cut twice. Keep one explicit
+    // example in its own scope, without summing or linking these records.
+    let count:Option<u64>=if walk.opt_field("count")? is .Some(n) {.Some(n.as_u64()?)} else {.None}
+    result.turn=turn_sample(walk,.Some(0),count) ?? .None
+    if result.turn.is_some() {
+        result.origin=if rejected {"Rejected path"} else {"Path"}
+    } else if walk.opt_field("discarded_returns")? is .Some(old) && old.opt_field("applied")? is .Some(applied) &&
+              !applied.as_bool()? && walk.opt_field("loops")?.is_none() {
+        result.turn=turn_sample(old,.Some(0),count) ?? .None
+        result.origin="Discarded trial"
+    }
+    if result.turn.is_none() && selected.turn.is_some() {
+        result.turn=selected.turn
+        result.origin="Section ${selected.index}"
+    }
+    if result.turn.is_none() && other.turn.is_some() {
+        result.turn=other.turn
+        result.origin="Alternate ${other.index}"
+    }
+    move result
+}
+
+priv fn repair_panel(saved:SavedRepairs,y:f64,w:f64) -> f64 needs {Desktop} {
+    if saved.failure.is_empty() && saved.section.is_empty() && saved.alternate.is_empty() &&
+       saved.declined==0 && saved.turn.is_none() {return y}
+    heading("Walk checks",y,w)
+    let top=y+35.0
+    if !saved.failure.is_empty() {top=wrapped("Rejected  ·  ${saved.failure}",top,w,GOLD)}
+    if saved.declined>0 {
+        let suffix=if saved.truncated {"+"} else {""}
+        metric("Other fits rejected","${number(saved.declined)}$suffix",top,w)
+        top+=26.0
+    }
+    if !saved.kept.is_empty() {top=wrapped(saved.kept,top,w,INK)}
+    if !saved.section.is_empty() {top=wrapped(saved.section,top,w,DIM)}
+    if !saved.alternate.is_empty() {top=wrapped(saved.alternate,top,w,DIM)}
+    if saved.turn is .Some(t) {
+        top=wrapped("${saved.origin}  ·  Turn conflict on source frames ${t.frame_a} and ${t.frame_b}",top,w,GOLD)
+        metric("Fit vs gyro","${dec(t.gyro_deg)}°",top,w)
+        metric("Fit vs preview","${dec(t.preview_deg)}°",top+26.0,w)
+        metric("Gyro vs preview","${dec(t.reference_deg)}°",top+52.0,w)
+        top+=78.0
+        if t.shared_tracks is .Some(n) {metric("Shared tracks",number(n),top,w);top+=26.0}
+    }
+    top+20.0
+}

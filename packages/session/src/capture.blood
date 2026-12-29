@@ -8,7 +8,7 @@ pub struct CaptureResult {
 
 priv struct CaptureOutput {
     recent:Vec<str>=[]
-    counter: Option<Counter> = .None, section: str = ""
+    counters: Vec<Counter> = [], section: str = ""
     line: std.bytes.Bytes, clipped: bool = false, message: str = "", report: str = ""
 }
 
@@ -26,7 +26,7 @@ priv struct CaptureRecord {
     source: str, original: std.sys.Stat, binary: str, solver: std.sys.Stat
     root: str, parent: std.sys.FileId, folder: Option<std.sys.FileId> = .None
     limit: Option<u64>, lens_size: u64, step: u64 = 19, people: Option<bool> = .None
-    slam: bool = true
+    slam: bool = true, mask_model: str = ""
 }
 
 /// An exited process is not yet a verified project. Call check_capture before opening it.
@@ -73,8 +73,7 @@ priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
         let name = if std.path.host_flavor() == .Windows { std.text.ascii_upper_str(key) } else { key.clone() }
         if name == "PATH" { path = value.clone(); continue }
         if name == "BLOOD_THREADS" || name.starts_with("BLOOD_PROFILE") || name == "BSFM_STUDIO_PROGRESS" ||
-           name == "BSFM_STUDIO_WALK_GROUP" ||
-           name == "OPENBLAS_NUM_THREADS" || name == "OMP_NUM_THREADS" || name == "VECLIB_MAXIMUM_THREADS" { continue }
+           name == "BSFM_STUDIO_WALK_GROUP" || name == "OMP_NUM_THREADS" { continue }
         env.push("$key=$value")
     }
     let threads = std.num.min(std.os.cpu_count(),8u64)
@@ -82,15 +81,14 @@ priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
     let search = capture_path(path,source,root,app)
     need(!search.is_empty(),"FFmpeg was not found. Install it on PATH or place it beside Studio, then try again.")?
     env.push("PATH=$search")
-    env.append_move(["BLOOD_THREADS=$threads","BSFM_STUDIO_WALK_GROUP=1","BSFM_STUDIO_PROGRESS=1",
-                     "OPENBLAS_NUM_THREADS=1","OMP_NUM_THREADS=1","VECLIB_MAXIMUM_THREADS=1"])
+    env.append_move(["BLOOD_THREADS=$threads","BSFM_STUDIO_WALK_GROUP=1","BSFM_STUDIO_PROGRESS=1","OMP_NUM_THREADS=1"])
     move env
 }
 
 /// Start bsfm beside Studio, or use an explicitly supplied trusted executable.
 /// Path, validation and spawn errors occur before a handle is returned.
 pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, lens_size: u64 = 1024,
-                     step: u64 = 19, people: Option<bool> = .None, slam:bool=true) -> Capture
+                     step: u64 = 19, people: Option<bool> = .None, slam:bool=true, mask_model:str="") -> Capture
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let video = spatial.storage.absolute(source)?
@@ -111,29 +109,36 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     let cmd = std.sys.command(exe)
     cmd.cwd = spatial.storage.project_parent(std.sys.Process.self_path()?)
     cmd.args = ["walk",video.clone(),dest.clone()]
-    // The normal walk also uses IMU motion to add frames. A fixed interval
-    // needs both adaptive selection and preview tracking switched off.
+    // Keep the exposure grid independent of motion used during reconstruction.
     if slam {cmd.args.append_move(["--slam","--keyframes"])}
-    else {cmd.args.append_move(["--imu","off"])}
+    else {cmd.args.append_move(["--fixed-interval","--imu","auto"])}
     cmd.args.append_move(["--live","--loops","--backend","auto"])
     if limit is .Some(n) { cmd.args.append_move(["--limit","$n"]) }
     if step != 19 { cmd.args.append_move(["--step","$step"]) }
-    if people is .Some(enabled) { cmd.args.append_move(["--mask",if enabled { "x5" } else { "none" }]) }
+    if people is .Some(enabled) {
+        let mode = if mask_model.is_empty() { if enabled { "x5" } else { "none" } } else { mask_model.clone() }
+        need(if enabled { mode=="x5" || spatial.masking.sam(mode) } else { mode=="none" },"Invalid walk mask model")?
+        cmd.args.append_move(["--mask",move mode])
+    } else { need(mask_model.is_empty(),"Missing walk mask setting")? }
     if lens_size != 1024 { cmd.args.append_move(["--size","$lens_size"]) }
     cmd.env = .Some(capture_env(video,dest,cmd.cwd)?)
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
                                                             own_group:true,reset_sigpipe:true })?
     Capture { child:.Some(move child),output:CaptureOutput { line:std.bytes.Bytes.new() },
-              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people,slam } }
+              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people,slam,mask_model:mask_model.clone() } }
 }
 
-/// Consume only the newest complete progress line. Diagnostics and the
-/// final JSON receipt have their own slots, independent of UI polling.
+/// Drain in publication order. Coalesce preparation and solver updates
+/// separately, since a section can run while later pairs are masked.
 pub fn take_capture_counter(mut c: Capture) -> Option<Counter> {
-    c.output.counter.take()
+    c.output.counters.try_remove(0)
 }
 
 pub fn capture_section(c: Capture) -> str { c.output.section.clone() }
+
+pub fn Counter.preparing(c: Counter) -> bool {
+    c.name == "images" || c.name == "photos" || c.name == "masks" || c.name == "import"
+}
 
 priv fn capture_counter(mut out: CaptureOutput, line: str) {
     let words = line.split(" ")
@@ -144,7 +149,10 @@ priv fn capture_counter(mut out: CaptureOutput, line: str) {
     if name.len() > 32 { return }
     let .Some(pair) = fraction(if prepared { words[1] } else { words[2] }) else { return }
     if pair.1 == 0 || pair.0 > pair.1 { return }
-    out.counter = .Some(Counter { name:move name,done:pair.0,total:pair.1 })
+    let next = Counter { name:move name,done:pair.0,total:pair.1 }
+    let preparing = next.preparing()
+    out.counters.retain { c => c.preparing() != preparing }
+    out.counters.push(move next)
 }
 
 priv fn capture_line(mut out: CaptureOutput) {
@@ -208,7 +216,10 @@ priv struct CaptureAttempt {
 }
 
 @derive(std.Json)
-priv struct CaptureOptions { loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str, step: u64 = 19, imu:str="auto" }
+priv struct CaptureOptions {
+    loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str
+    step: u64 = 19, imu: str = "", fixed_interval: bool = false
+}
 
 @derive(std.Json)
 priv struct CaptureMeasurements {
@@ -294,7 +305,8 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     let m = std.json.decode_bytes<CaptureMeasurements>(data)?
     let report = std.json.decode<CaptureReport>(c.report)?
     need(m.status == "accepted" && m.error.is_empty() && m.slam==c.slam && m.keyframes==c.slam && !m.track_only && !m.preview_only &&
-         m.options.loops && m.options.limit == c.limit && m.options.step == c.step && !m.attempts.is_empty() &&
+         m.options.loops && m.options.fixed_interval == !c.slam && m.options.limit == c.limit &&
+         m.options.step == c.step && !m.attempts.is_empty() &&
          report == std.json.decode_bytes<CaptureReport>(data)? && report.points > 0 &&
          report.registered == m.selected.len() && m.selected.len() >= 2,"Missing or inconsistent accepted walk report")?
     let rec = spatial.storage.open_recording(c.source)?
@@ -309,7 +321,7 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
         CaptureSelection {selected:move track.selected,attempts:move track.attempts}
     } else {
         let .Some(grid)=m.interval else {fail spatial.storage.Invalid {message:"Missing fixed-interval selection"}}
-        need(m.options.imu=="off" && m.tracking.is_empty() && grid.source==rec.source && grid.length==length &&
+        need(m.options.imu=="auto" && m.tracking.is_empty() && grid.source==rec.source && grid.length==length &&
              grid.step==c.step && grid.calibration_sha256==capture_calibration(c.source,c.lens_size)?,
              "The fixed-interval selection does not match this recording")?
         CaptureSelection {selected:spatial.storage.interval_frames(grid,m.initial)?,attempts:[]}
@@ -319,9 +331,11 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
          m.initial == plan.selected.len() && m.initial >= 2 && plan.selected[m.initial-1] < length &&
          m.measured == m.selected.len()+m.omitted.len() && m.measured <= length &&
          m.distinct_lens_images == 2*m.measured && m.options.backend == "auto" &&
-         (c.people.is_none() || c.people == .Some(m.options.mask == "x5")) &&
+         (c.people.is_none() || c.people == .Some(m.options.mask != "none")) &&
+         (if c.mask_model.is_empty() { !spatial.masking.sam(m.options.mask) } else { c.mask_model == m.options.mask }) &&
          ((m.options.mask == "none" && (decoder == "cpu" || (c.people == .Some(false) && decoder == "videotoolbox")) && m.masks == 0) ||
-          (m.options.mask == "x5" && decoder == "videotoolbox" && m.masks == 2*m.measured)),
+          (m.options.mask == "x5" && decoder == "videotoolbox" && m.masks == 2*m.measured) ||
+          (spatial.masking.sam(m.options.mask) && (decoder=="cpu" || decoder=="videotoolbox") && m.masks==2*m.measured)),
          "The accepted photos or mask counts do not match this walk")?
     let initial = std.json.Cursor.new(data).field("preparation")?.raw()?
     need(spatial.storage.file_hash(c.binary)? == m.binary_sha256,"The solver changed during the walk")?
