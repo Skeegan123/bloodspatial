@@ -1,0 +1,126 @@
+namespace spatial.sfm
+
+test "gyro runs keep gaps and reference seams unavailable when polish is skipped" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (model,rays) = gyro_test_walk(false)
+        model.second = model.anchor
+        let p = spatial.geometry.identity()
+        let q = yaw_turn(0.8)
+        let blocks = [GyroBlock { first:1,rotations:[p,p,p] },GyroBlock { first:4,rotations:[q,q] },
+                      GyroBlock { first:7,rotations:[p,p,p] }]
+        let stats = refine_gyro_runs(mut model,rays,[],0.005,[],[],blocks,quiet)
+        assert stats.tracks == 0 && stats.gyro_factors == 0 && stats.gyro_checks.len()+1 == model.frames.len()
+        for check in stats.gyro_checks {
+            assert !check.applied && check.b == check.a+1
+            if check.b == 1 || check.b == 4 || check.b == 6 || check.b == 7 {
+                assert check.reason == "gyro gap" && check.before_deg.is_none()
+                assert check.after_deg.is_none() && check.residual_deg.is_empty()
+            } else {
+                assert check.reason == "invalid anchors" && check.before_deg.is_some()
+                assert check.before_deg == check.after_deg
+            }
+        }
+    }
+}
+
+test "gyro runs neither hide a bad batch nor reject its clean neighbors" {
+    let (model,_) = gyro_test_walk(false)
+    let r = spatial.geometry.identity()
+    let turn = yaw_turn(0.07)
+    for two_bad in [false,true] {
+        let middle: Vec<spatial.geometry.M3> = if two_bad { [r,r,turn,r] } else { [r,r,turn] }
+        let blocks = [GyroBlock { first:0,rotations:[r,r,r] },GyroBlock { first:3,rotations:move middle },
+                      GyroBlock { first:7,rotations:[turn,turn,turn] }]
+        let checks: Vec<GyroStep> = []
+        let factors = gyro_factors(model.frames,model.tracks,[],mut checks,"",blocks)
+        assert factors.len() == 4 && checks.len()+1 == model.frames.len()
+        for check in checks {
+            if check.a < 2 || check.a >= 7 {
+                assert check.applied && check.reason == "applied"
+            } else if check.a == 3 {
+                assert !check.applied && check.reason == "batch rejected"
+            } else if check.a == 4 || (two_bad && check.a == 5) {
+                assert !check.applied && check.reason == "gyro disagreement"
+            } else {
+                assert !check.applied && check.reason == "gyro gap" && check.residual_deg.is_empty()
+            }
+        }
+    }
+}
+
+test "gyro runs use only supported relative turns in the solve and returned diagnostics" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (model,rays) = gyro_test_walk(false)
+        let reference = model.clone()
+        let r = spatial.geometry.identity()
+        let q = spatial.geometry.M3 { x:r.z,y:r.y,z:r.x.scale(-1.0) }
+        let w = spatial.geometry.exp_rotation(spatial.geometry.v(0.001,0.0,-0.0015))
+        let blocks = [GyroBlock { first:1,rotations:[r,r,r] },GyroBlock { first:4,rotations:[q,q] },
+                      GyroBlock { first:7,rotations:[q,w.mul(q),q] }]
+        let stats = polish_tracks(mut model,rays,0.005,[],[],[],quiet,skip_preview,blocks)
+        let factors = [GyroFactor { a:1,b:2,rotation:r },GyroFactor { a:2,b:3,rotation:r },
+                       GyroFactor { a:4,b:5,rotation:r },GyroFactor { a:7,b:8,rotation:w },
+                       GyroFactor { a:8,b:9,rotation:w.transpose() }]
+        assert stats.tracks == model.tracks.len() && stats.gyro_factors == factors.len()
+        assert refine_steps(mut reference.frames,rays,mut reference.tracks,0,1,0.0025,10,[],[],factors,1e-6,quiet)
+        let n = 0u64
+        for check in stats.gyro_checks {
+            let p = model.frames[check.b].pose
+            let expected = reference.frames[check.b].pose
+            assert gyro_distance(p.r,expected.r) < 1e-10 && p.t.sub(expected.t).norm() < 1e-10
+            assert check.support > 0
+            if !check.applied {
+                assert check.reason == "gyro gap" && check.before_deg.is_none() && check.after_deg.is_none()
+                assert check.residual_deg.is_empty()
+                continue
+            }
+            let factor = factors[n]
+            n += 1
+            assert check.a == factor.a && check.b == factor.b
+            let prediction = factor.rotation.mul(model.frames[check.a].pose.r)
+            let error = gyro_error_deg(prediction,p.r)
+            let .Some(after) = check.after_deg else { assert false; return }
+            assert (error.norm()-after).abs() < 1e-10
+            for j in 0..3u64 { assert (error.at(j)-check.residual_deg[j]).abs() < 1e-10 }
+        }
+        assert n == factors.len()
+    }
+}
+
+test "gyro runs require visual co-observation and match a complete attitude table" {
+    let (model,_) = gyro_test_walk(false)
+    let r = spatial.geometry.identity()
+    let rotations = Vec.filled(model.frames.len(),r)
+    let blocks = [GyroBlock { first:0,rotations:rotations.clone() }]
+    // Co-observation disappears at the cut while both ends still have
+    // many visual tracks on their own side.
+    for t in mut model.tracks {
+        if t.obs[0].a == 3 { t.obs.retain { l => l.a != 3 } }
+    }
+    let all: Vec<GyroStep> = []
+    let sparse: Vec<GyroStep> = []
+    let a = gyro_factors(model.frames,model.tracks,rotations,mut all,"")
+    let b = gyro_factors(model.frames,model.tracks,[],mut sparse,"",blocks)
+    assert !a.is_empty() && a.len() == b.len() && std.json.encode(all) == std.json.encode(sparse)
+    assert !sparse[3].applied && sparse[3].reason == "insufficient shared tracks"
+    for i in 0..a.len() {
+        assert a[i].a == b[i].a && a[i].b == b[i].b && gyro_distance(a[i].rotation,b[i].rotation) == 0.0
+    }
+}
+
+test "gyro runs reject mixed or malformed sources before admitting any factor" {
+    let (model,_) = gyro_test_walk(false)
+    let r = spatial.geometry.identity()
+    let good = GyroBlock { first:2,rotations:[r,r,r] }
+    let checks: Vec<GyroStep> = []
+    let rotations = Vec.filled(model.frames.len(),r)
+    assert gyro_factors(model.frames,model.tracks,rotations,mut checks,"",[good.clone()]).is_empty()
+    assert checks.is_empty()
+    for bad in [GyroBlock { first:4,rotations:[r,r] },GyroBlock { first:0,rotations:[r,r] },
+                GyroBlock { first:5,rotations:[r] },GyroBlock { first:5,rotations:[r,r.scale(-1.0)] },
+                GyroBlock { first:std.u64.MAX,rotations:[r,r] }] {
+        let blocks = [good.clone(),bad.clone()]
+        assert gyro_factors(model.frames,model.tracks,[],mut checks,"",blocks).is_empty()
+        assert checks.is_empty()
+    }
+}

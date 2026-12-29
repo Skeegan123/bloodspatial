@@ -1,0 +1,333 @@
+namespace bsfm
+
+priv fn live_scale_plan(n: u64) -> Selection {
+    let plan = scale_preview(n)
+    plan.submaps.clear()
+    plan.source = spatial.storage.digest("camera")
+    plan.binary_sha256 = spatial.storage.digest("binary")
+    plan.calibration_sha256 = spatial.storage.digest("rig")
+    for v in mut plan.views { v.state = "tracked" }
+    move plan
+}
+
+priv fn live_maps(tail: u64) -> Selection {
+    let plan = live_scale_plan(1401+tail)
+    plan.views[700] = Preview { frame:780,state:"lost" }
+    plan.poses -= 1
+    plan.continuous = false
+    plan.spans = 2
+    let second = 781u64
+    for i in 701..1401u64 {
+        plan.views[i].submap = .Some(second)
+        plan.views[i].span = .Some(second)
+    }
+    plan.submaps = [PreviewSubmap { anchor:80,bootstrap:80,poses:700 },
+                    PreviewSubmap { anchor:second,bootstrap:second,poses:700 }]
+    scale_observations(mut plan,0,4,0.25)
+    scale_observations(mut plan,701,4,0.5)
+    for i in 4..8u64 {
+        plan.scale_windows[i].submap = second
+        plan.scale_windows[i].gravity = [0.0,0.6,0.8]
+    }
+    if tail > 0 {
+        plan.views[1401] = Preview { frame:1481,state:"lost" }
+        plan.poses -= 1
+    }
+    if tail > 1 {
+        plan.submaps.push(PreviewSubmap { anchor:1482,bootstrap:1482,poses:tail-1 })
+        plan.spans += 1
+        for i in 1402..plan.views.len() {
+            plan.views[i].span = .Some(1482)
+            plan.views[i].submap = .Some(1482)
+        }
+    }
+    stabilize_preview(mut plan,no_ramp_motion())
+    move plan
+}
+
+test "live scale metadata survives a lost tail and independent later maps" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("/source","recording")?
+        for tail in [1u64,0,900] {
+            let plan = live_maps(tail)
+            assert plan.submaps[0].scale_source == "visual-inertial" && plan.submaps[1].scale_source == "visual-inertial"
+            let out = TrackingPreview { path:"/live",source:"/source",total:plan.views.len(),
+                                        original:.Some(std.sys.Fs.stat("/source")?) }
+            update_tracking_preview(mut out,plan,true,[],[],new_preview(0),[],.None,true)
+            let p = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+            assert p.estimates.len() == 2 && p.point_origin.is_none()
+            let .Some(a) = p.estimates.lookup(80) else { assert false; return }
+            let .Some(b) = p.estimates.lookup(781) else { assert false; return }
+            let .Some(ga) = a.gravity else { assert false; return }
+            let .Some(gb) = b.gravity else { assert false; return }
+            assert ga.sub(spatial.geometry.v(0.0,1.0,0.0)).norm() < 1e-9
+            assert gb.sub(spatial.geometry.v(0.0,0.6,0.8)).norm() < 1e-9
+            assert (p.cameras[0].pose.center().x-3.0).abs() < 1e-5
+            assert (p.cameras[701].pose.center().x-356.5).abs() < 1e-5
+            if tail > 1 {
+                assert !p.estimates.contains(1482) && (p.cameras[1402].pose.center().x-1414.0).abs() < 1e-5
+            }
+        }
+    }
+}
+
+test "live scale compact rows beyond the checkpoint follow a revised endpoint median" {
+    let out = TrackingPreview {}
+    let plan = live_scale_plan(700)
+    scale_observations(mut plan,0,4,0.1)
+    plan.scale_windows[3].metres_per_unit = 0.5
+    let first = live_geometry(mut out,plan,652)
+    extend_trail(mut out,plan.views[0..652],first)?
+    assert out.checkpoint.is_some() && !out.trail.is_empty()
+    let more = live_scale_plan(850)
+    for v in more.views[700..] { plan.views.push(v.clone()) }
+    plan.poses = more.poses
+    scale_observations(mut plan,512,1,0.1)
+    let second = live_geometry(mut out,plan,802)
+    extend_trail(mut out,plan.views[0..802],second)?
+    let clean = TrackingPreview {}
+    let reference = live_geometry(mut clean,plan,802)
+    extend_trail(mut clean,plan.views[0..802],reference)?
+    assert out.trail == clean.trail
+}
+
+test "live scale shares the force window checks and normalized vertical of the final integration" {
+    let plan = live_scale_plan(850)
+    scale_observations(mut plan,0,5,0.3)
+    plan.scale_windows[0].gravity = []
+    plan.scale_windows[1].gravity = [0.0,1.000004,0.0]
+    let growing = live_fit(plan,.None,0)
+    assert growing.maps.len() == 1 && growing.points.is_some()
+    assert (triple(growing.maps[0].gravity,0).norm()-1.0).abs() < 1e-12
+    let original = plan.clone()
+    plan.submaps.push(PreviewSubmap { anchor:80,bootstrap:80,poses:plan.poses })
+    stabilize_preview(mut plan,no_ramp_motion())
+    let final = live_fit(plan,.None,0)
+    assert final.maps.len() == 1 && final.maps[0].gravity == growing.maps[0].gravity
+    for scale in [0.0f64,-0.1,std.f64.NAN,1.0/0.0] {
+        let bad = original.clone()
+        bad.scale_windows[4].metres_per_unit = scale
+        assert live_fit(bad,.None,0).maps.is_empty()
+        bad.submaps.push(PreviewSubmap { anchor:80,bootstrap:80,poses:bad.poses })
+        stabilize_preview(mut bad,no_ramp_motion())
+        assert bad.submaps[0].scale_source == "local" && bad.views[0].visual_r.is_empty()
+        let changed = plan.clone()
+        changed.scale_windows[4].metres_per_unit = scale
+        let result = live_fit(changed,.None,0)
+        assert result.maps.is_empty() && result.points.is_none()
+    }
+    let separate = live_maps(0)
+    separate.scale_windows[5].gravity = [0.0,0.0,0.0]
+    let fit = live_fit(separate,.None,0)
+    assert fit.maps.len() == 1 && fit.maps[0].anchor == 80 && fit.points.is_none()
+}
+
+// Move in a straight line at 0.02 m per exposure. The visual units
+// change rapidly inside the compact history. End exactly at the real
+// tracker pose so the independently observed bearings can be checked.
+priv fn live_ramp(last: spatial.geometry.Pose) -> (Selection,spatial.adjust.Motion) {
+    let n = 2817u64
+    let plan = live_scale_plan(n)
+    let m = no_ramp_motion()
+    let x = Vec.new<f64>()
+    let distance = 0.0
+    for i in 0..n {
+        let t = std.num.clamp((i.to_f64()-480.5)/16.0,0.0,1.0)
+        if i > 0 { distance += 0.2/(7.0f64.ln()*t).exp() }
+        x.push(distance)
+        m.times.push(i.to_f64()/30.0)
+        m.rotations.push(last.r)
+        if i%8 == 0 {
+            m.keyframes.push(i)
+            if i > 0 && i+1 < n { m.key_forces.push(last.r.apply(spatial.geometry.v(0.0,9.80665,0.0))) }
+        }
+        if i%256 == 0 && i+248 < n { scale_observations(mut plan,i,1,if i < 480 { 0.1 } else { 0.7 }) }
+    }
+    for i in 0..n {
+        let center = last.center().add(spatial.geometry.v(x[i]-distance,0.0,0.0))
+        plan.views[i].r = rows(last.r)
+        plan.views[i].t = coords(last.r.apply(center).scale(-1.0))
+    }
+    (move plan,move m)
+}
+
+test "live scale publishes the validated ramp and real map landmarks only in their active gauge" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("/source","recording")?
+        let live = new_preview(0)
+        let _ = live.tracker.observe(repeated_room(0.0),[],0.012)
+        let links = [spatial.vision.Link { a:i,b:i } for i in 0..96u64]
+        let .Some(seed) = live.tracker.observe(repeated_room(0.45),[spatial.sfm.RigPair { a:0,b:1,links:move links }],0.012)
+            else { assert false; return }
+        let .Some(raw) = seed.pose else { assert false; return }
+        live.map_id = .Some(0)
+        live.anchor = .Some(80)
+        let (plan,motion) = live_ramp(raw)
+        let n = plan.views.len()
+        let out = TrackingPreview { path:"/live",source:"/source",total:n,original:.Some(std.sys.Fs.stat("/source")?) }
+        let prefix = n-TRACKING_PREVIEW_ROWS
+        let provisional = live_geometry(mut out,plan,prefix)
+        extend_trail(mut out,plan.views[0..prefix],provisional)?
+        let previous = out.trail.clone()
+        plan.submaps.push(PreviewSubmap { anchor:80,bootstrap:80,poses:n })
+        stabilize_preview(mut plan,motion)
+        assert plan.submaps[0].ramps.len() == 1 && plan.submaps[0].ramps[0].end < prefix
+        let gray = Vec.filled(PREVIEW_SIDE*PREVIEW_SIDE,35u8)
+        update_tracking_preview(mut out,plan,true,gray,gray,live,[],.None,true)
+        let p = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert p.history == prefix && p.estimates.contains(80) && out.trail != previous
+        assert p.point_origin == .Some(80) && p.points.len() > 60
+        let shown = p.cameras[n-1].pose
+        let .Some(expected) = fusion_pose(plan.views[prefix-1].r,plan.views[prefix-1].t) else { assert false; return }
+        assert p.cameras[prefix-1].pose.center().sub(expected.center()).norm() < 1e-5
+        let actual = live.tracker.preview_landmarks()
+        for point in p.points {
+            let q = spatial.geometry.v(point.x.to_f64(),point.y.to_f64(),point.z.to_f64())
+            let found = false
+            for (_,x) in actual {
+                if shown.apply(q).sub(raw.apply(x).scale(0.7)).norm() < 1e-5 { found = true; break }
+            }
+            assert found
+        }
+        // A return accepted after the final photo changes compact history
+        // and the endpoint. Preserve rays and the last verified lens pair.
+        let delta = spatial.geometry.v(0.3,-0.4,1.5)
+        for i in [prefix-1,n-1] {
+            let .Some(x) = fusion_pose(plan.views[i].r,plan.views[i].t) else { assert false; return }
+            plan.views[i].t = coords(x.t.sub(x.r.apply(delta)))
+        }
+        assert !(p.estimates.lookup(80) ?? spatial.inspection.WalkEstimate {}).return_corrected
+        plan.submaps[0].return_corrected_poses = .Some(n)
+        corrected_tracking(out,plan)
+        let changed = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert changed.tracking != p.tracking && changed.history == p.history && p.sample.is_some() && changed.sample == p.sample
+        assert (changed.estimates.lookup(80) ?? spatial.inspection.WalkEstimate {}).return_corrected
+        assert changed.points.len() == p.points.len() && changed.point_origin == p.point_origin
+        for i in [prefix-1,n-1] {
+            assert changed.cameras[i].pose.center().sub(p.cameras[i].pose.center()).sub(delta).norm() < 1e-5
+        }
+        for i in 0..p.points.len() {
+            let a = p.points[i]
+            let b = changed.points[i]
+            let d = spatial.geometry.v((b.x-a.x).to_f64(),(b.y-a.y).to_f64(),(b.z-a.z).to_f64())
+            assert d.sub(delta).norm() < 1e-5
+        }
+        let other = TrackingPreview { path:"/other",source:"/source",total:n,original:out.original }
+        live.map_id = .Some(1)
+        update_tracking_preview(mut other,plan,true,[],[],live,[],.None,true)
+        let stale = spatial.inspection.walk_preview(std.sys.Fs.read(other.path)?)?
+        assert stale.estimates.contains(80) && stale.point_origin.is_none() && stale.points.is_empty()
+        // A corrected camera without its original endpoint cannot carry
+        // the active visual XYZ into the adjusted world.
+        let missing = TrackingPreview { path:"/missing",source:"/source",total:n,original:out.original }
+        live.map_id = .Some(0)
+        plan.views[n-1].visual_r.clear()
+        plan.views[n-1].visual_t.clear()
+        update_tracking_preview(mut missing,plan,true,[],[],live,[],.None,true)
+        let unsupported = spatial.inspection.walk_preview(std.sys.Fs.read(missing.path)?)?
+        assert unsupported.point_origin.is_none() && unsupported.points.is_empty()
+    }
+}
+
+test "live camera increments use the measured scale and up without changing tracker inputs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("/source","recording")?
+        let out = TrackingPreview { path:"/live",source:"/source",total:4000,
+                                    original:.Some(std.sys.Fs.stat("/source")?) }
+        let plan = live_scale_plan(2460)
+        scale_observations(mut plan,0,18,0.1)
+        let live = new_preview(0)
+        let raw = plan.views[0].t.clone()
+        update_tracking_preview(mut out,plan,true,[],[],live,[])
+        let a = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert plan.views[0].t == raw && plan.views[0].visual_t.is_empty()
+        assert (a.cameras[0].pose.center().x-1.2).abs() < 1e-5
+        let .Some(estimate) = a.estimates.lookup(80) else { assert false; return }
+        let .Some(up) = estimate.gravity else { assert false; return }
+        assert (up.y-1.0).abs() < 1e-10
+        assert (a.cameras[2459].pose.center().x-247.1).abs() < 1e-6
+
+        // A change of scale and tilt near the end must leave the older
+        // trail in exactly the same gauge as the latest detailed rows.
+        let more = live_scale_plan(3017)
+        for v in more.views[2460..] { plan.views.push(v.clone()) }
+        plan.poses = more.poses
+        scale_observations(mut plan,18*128,4,0.5)
+        let vertical = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,0.08)).apply(spatial.geometry.v(0.0,1.0,0.0))
+        for k in 18..22u64 { plan.scale_windows[k].gravity = coords(vertical) }
+        update_tracking_preview(mut out,plan,true,[],[],live,[])
+        let b = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert b.estimates.contains(80)
+        plan.submaps.push(PreviewSubmap { anchor:80,bootstrap:80,poses:plan.poses })
+        stabilize_preview(mut plan,no_ramp_motion())
+        assert plan.submaps[0].scale_source == "visual-inertial"
+        for i in [0u64,213,971,2318,3016] {
+            let .Some(expected) = fusion_pose(plan.views[i].r,plan.views[i].t) else { assert false; return }
+            let shown = b.cameras[i].pose
+            assert shown.center().sub(expected.center()).norm() < 1e-4
+            assert shown.r.apply(spatial.geometry.v(1.0,0.0,0.0)).sub(expected.r.apply(spatial.geometry.v(1.0,0.0,0.0))).norm() < 1e-5
+        }
+    }
+}
+
+test "a stale force profile or recovered span drops the previous metric trail" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("/source","recording")?
+        let out = TrackingPreview { path:"/live",source:"/source",total:4200,
+                                    original:.Some(std.sys.Fs.stat("/source")?) }
+        let plan = live_scale_plan(2370)
+        scale_observations(mut plan,0,17,0.05)
+        let live = new_preview(0)
+        update_tracking_preview(mut out,plan,true,[],[],live,[])
+        assert out.checkpoint.is_some() && !out.trail.is_empty()
+        let more = live_scale_plan(3097)
+        for v in more.views[2370..] { plan.views.push(v.clone()) }
+        plan.poses = more.poses
+        update_tracking_preview(mut out,plan,true,[],[],live,[])
+        let weak = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert weak.estimates.is_empty() && out.checkpoint.is_none()
+        assert (weak.cameras[0].pose.center().x-12.0).abs() < 1e-6
+        assert (weak.cameras[3096].pose.center().x-3108.0).abs() < 1e-6
+        let origin = plan.views[2390].frame
+        plan.views[2389] = Preview { frame:origin-1,state:"lost" }
+        plan.poses -= 1
+        for i in 2390..3097u64 { plan.views[i].span = .Some(origin) }
+        scale_observations(mut plan,2390,4,0.35)
+        assert live_fit(plan,.None,0).points.is_none()
+    }
+}
+
+test "active landmarks and the current camera retain identical rig rays after scale and tilt" {
+    let a = spatial.geometry.exp_rotation(spatial.geometry.v(0.5,0.2,-0.9))
+    let b = spatial.geometry.exp_rotation(spatial.geometry.v(-0.04,0.0,0.02)).mul(a)
+    let raw = spatial.geometry.Pose { r:a,t:spatial.geometry.v(2.0,7.5,-1.0) }
+    let shown = spatial.geometry.Pose { r:b,t:spatial.geometry.v(50.0,-1.5,3.0) }
+    for scale in [0.1f64,4.0,211.0] {
+        let fit = active_similarity(raw,shown,scale)
+        for x in [raw.center(),spatial.geometry.v(1.2,-0.3,1.0),spatial.geometry.v(-0.1,1.5,-2.0)] {
+            let expected = raw.r.apply(x).add(raw.t).scale(scale)
+            assert shown.r.apply(fit.apply(x)).add(shown.t).sub(expected).norm() < 1e-9
+        }
+    }
+}
+
+test "the last verified color pair and the final corrected trajectory publish atomically" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("/source","recording")?
+        let out = TrackingPreview { path:"/live",source:"/source",total:777,
+                                    original:.Some(std.sys.Fs.stat("/source")?) }
+        let plan = live_scale_plan(777)
+        scale_observations(mut plan,0,5,0.25)
+        let live = new_preview(0)
+        let pixels = Vec.filled(384*384,93u8)
+        let color = Vec.filled(192*192*3,71u8)
+        update_tracking_preview(mut out,plan,true,pixels,pixels,live,[color.clone(),move color])
+        plan.submaps.push(PreviewSubmap { anchor:80,bootstrap:80,poses:plan.poses })
+        stabilize_preview(mut plan,no_ramp_motion())
+        update_tracking_preview(mut out,plan,true,[],[],live,[],.None,true)
+        let p = spatial.inspection.walk_preview(std.sys.Fs.read(out.path)?)?
+        assert p.estimates.contains(80) && p.sample == .Some(856)
+        assert p.rgb.len() == 2 && p.rgb[0][0] == 71 && p.gray[1][0] == 93
+        assert (p.cameras[776].pose.center().x-197.0).abs() < 1e-6
+    }
+}

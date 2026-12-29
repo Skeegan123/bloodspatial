@@ -18,14 +18,25 @@ priv fn weak_sections(mut r: Walk, limit: u64)
         let part = r.local[i]
         let n = part.views.len()
         if n == 0 { continue }
+        if i < r.reports.len() && r.reports[i].cut_support is .Some(s) &&
+           s.start == .Some(part.start) && complete_support(s,n) {
+            for j in 0..s.local3.len() {
+                if s.local3[j] < limit {
+                    r.evidence.weak_cuts.push(WeakCut { section:i,cut:part.start+j+1,crossing3:s.local3[j] })
+                }
+            }
+            continue
+        }
         let delta = Vec.filled(n,0i64)
         let points = spatial.walk.section_points(part.path)?
         for p in points {
             if p.obs.len() < 3 { continue }
-            let last = p.obs[p.obs.len()-1].i
-            x5_require(last < n,"Invalid position in section track")?
-            delta[p.obs[0].i] += 1
-            delta[last] -= 1
+            for k in 1..p.obs.len() {
+                let a = p.obs[k-1].i
+                let b = p.obs[k].i
+                x5_require(a < b && b < n,"Invalid position in section track")?
+                count_local_step(mut delta,a,b)
+            }
         }
         let total = 0i64
         for k in 1..n {
@@ -37,24 +48,31 @@ priv fn weak_sections(mut r: Walk, limit: u64)
     }
 }
 
-// Prefer the wider search on a sparse but well tracked path when more
-// than a quarter of the adjacent preview links lack a direct check.
+// Prefer a wider search on a sparse but well tracked path. An omitted
+// candidate with measured overlap still supports its retained neighbors.
 // This choice depends on the measurements, never on cache availability.
 priv fn wide_route(route: [RoutePose], part: Span) -> bool {
     if part.end > route.len || part.end <= part.start+1 { return false }
     let tracked = 0u64
     let adjacent = 0u64
+    let direct = false
     let span = Option<u64>.None
     for i in part.start..part.end {
         let row = route[i]
-        if i > part.start && row.direct is .Some(d) && d.from == route[i-1].frame { adjacent += 1 }
+        if i > part.start {
+            let previous = route[i-1].frame
+            if row.direct is .Some(d) && d.from == previous { adjacent += 1; direct = true }
+            else if row.overlap_from == .Some(previous) { adjacent += 1 }
+        }
         if row.r.len() != 9 || row.span.is_none() { continue }
         if span.is_some() && span != row.span { return false }
         span = row.span
         tracked += 1
     }
     let n = part.end-part.start
-    tracked*4 >= n*3 && adjacent*4 < (n-1)*3
+    // Rotation-only guides and old reports can contain no direct fits.
+    // Their absence alone cannot predict that local matching will fail.
+    tracked*4 >= n*3 && direct && adjacent*4 < (n-1)*3
 }
 
 // The manifest is a function of the window, never of the retry order.
@@ -66,32 +84,30 @@ priv fn section_label(i: u64, wide: bool) -> str {
 priv fn local_sections(mut r: Walk) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let failures = 0u64
     let complete = true
     for i in 0..r.history.windows.len() {
         let part = r.history.windows[i]
         if !r.early_dir.is_empty() && !speculative_ready(mut r,part.end)? { return false }
-        let sparse = if r.motion is .Some(m) {
-            r.options.window == 5 && (m.times[part.end-1]-m.times[part.start])/(part.end-part.start-1).to_f64() > 0.2
-        } else { false }
-        let predicted = sparse && failures < 2 && wide_route(r.route,part)
-        let wide = predicted || (sparse && failures >= 2)
-        if predicted { r.predicted_wide.push(i) }
-        if wide { r.row.wide_first.push(i) }
+        // Guide the first attempt from this interval alone. Failures in
+        // unrelated windows say nothing about its correspondence support.
+        let wide = !r.options.fixed_window && wide_route(r.route,part)
+        if wide { r.predicted_wide.push(i); r.row.wide_first.push(i) }
         let name = section_label(i,wide)
         let slots = walk_slots(part.start,part.end,1)
-        let c = walk_candidate(mut r,slots,name,wide)?
-        if !c.info.accepted && r.options.window == 5 {
+        let before = r.evidence.retries.len()
+        let c = walk_candidate(mut r,slots,name,wide,false,false,false,false,.Check)?
+        // A short section may already have tried every possible pair
+        // with roll enabled. Widening it cannot add any measurements.
+        let covered = !wide && slots.len() <= r.options.window+1 &&
+            (c.info.roll || (for row in r.evidence.retries[before..] { if row.roll { break true } } else { false }))
+        if !c.info.accepted && !r.options.fixed_window && !covered {
             let label = section_label(i,!wide)
             let other = walk_candidate(mut r,slots,label,!wide)?
-            if !wide || other.info.accepted {
+            if prefer_alternative(c.info,other.info,!wide) {
                 r.evidence.retries.push(c.info.clone())
                 c = move other
             } else { r.evidence.retries.push(move other.info) }
         }
-        // A prediction is not evidence that the narrow window failed.
-        if !sparse || !c.info.wide { failures = 0 }
-        else if !wide { failures += 1 }
         if !c.info.accepted { complete = false }
         r.local.push(local_section(c))
         r.reports.push(move c.report)
@@ -148,7 +164,7 @@ priv fn retry_join(mut r: Walk, i: u64, left: u64, right: u64, wide: bool, label
         if std.json.decode<RouteHeader>(header)?.slam_route is .Some(use) { again = applied_route(use) }
     }
     c.info.accepted = false
-    c.info.reason = "Replacement failed its neighbors"
+    if c.info.reason.is_empty() { c.info.reason = "Replacement failed its neighbors" }
     r.evidence.retries.push(move c.info)
     if again { return retry_join(mut r,i,left,right,wide,"$label-unguided",true)? }
     false
@@ -157,7 +173,7 @@ priv fn retry_join(mut r: Walk, i: u64, left: u64, right: u64, wide: bool, label
 priv fn join_sections(mut r: Walk) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
-    let tried = Vec.filled(r.local.len(),r.options.window != 5)
+    let tried = Vec.filled(r.local.len(),r.options.fixed_window)
     for i in 0..tried.len() { tried[i] = tried[i] || r.evidence.sections[i].wide || r.row.wide_first.contains(i) }
     for right in 1..r.local.len() {
         let left = right-1
@@ -194,32 +210,19 @@ priv fn join_sections(mut r: Walk) -> bool
     true
 }
 
-priv fn sparse_timing(r: Walk) -> bool {
-    if r.motion is .Some(m) {
-        let last = m.times.len()-1
-        return (m.times[last]-m.times[0])/last.to_f64() > 0.2
-    }
-    false
-}
-
 priv fn backbone(mut r: Walk)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    if sparse_timing(r) { return }
-    let n = r.indices.len()
-    let stride = (n+255)/256
-    let slots = walk_slots(0,n,stride)
-    let c = walk_candidate(mut r,slots,"backbone",false,true)?
-    if c.info.accepted { r.anchors = .Some(walk_control(c,slots,0)) }
-    r.evidence.sparse.push(move c.info)
-    if r.anchors.is_none() && stride > 2 {
-        let start = 0u64
-        while start < n-256 {
-            let subset = walk_slots(start,std.num.min(n,start+480),2)
-            let b = walk_candidate(mut r,subset,"bridge-$start",false,true)?
-            if b.info.accepted { r.bridges.push(walk_control(b,subset,0)) }
-            r.evidence.sparse.push(move b.info)
-            start += 288
+    let work = overlap_trials(r.local,mut r.evidence.overlaps)
+    for span in work {
+        let full = span.start == 0 && span.end == r.indices.len()
+        let label = if full { "backbone" } else { "bridge-${span.start}" }
+        let slots = walk_slots(span.start,span.end,2)
+        let c = walk_candidate(mut r,slots,label,false,true)?
+        if c.info.accepted {
+            if full { r.anchors = .Some(walk_control(c,slots,0)) }
+            else { r.bridges.push(walk_control(c,slots,0)) }
         }
+        r.evidence.sparse.push(move c.info)
     }
 }

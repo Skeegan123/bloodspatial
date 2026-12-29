@@ -1,0 +1,226 @@
+namespace spatial.sfm
+
+/// Distinct landmark runs on the two charts, evaluated at the same
+/// location. Shared means at least three of the very same detections
+/// resolve depth under both charts.
+@derive(Copy,std.Json)
+pub struct DepthChange {
+    pub slot: u64 = 0, pub ordinary: u64 = 0, pub relative: u64 = 0
+    pub shared: u64 = 0, pub joint: bool = false
+    @std.Json(omit_empty)
+    pub fit: Option<JointFit> = .None
+}
+
+@derive(Copy,std.Json)
+pub struct PairedDepth {
+    pub crossing: DepthChange = DepthChange {}
+    pub through: DepthChange = DepthChange {}
+    pub conflict: Option<DepthChange> = .None
+    pub worst_loss: Option<DepthChange> = .None
+    pub replacement: Option<DepthChange> = .None
+    pub weakest_shared: DepthChange = DepthChange {}
+}
+
+/// Angular residual on exactly the same local observations in both
+/// solutions. Each independently triangulated landmark contributes one
+/// mean square irrespective of how long the detector tracked it.
+@derive(Copy,std.Json)
+pub struct JointFit {
+    pub ordinary_rms_deg: f64 = 0.0, pub relative_rms_deg: f64 = 0.0
+    pub excess: f64 = 0.0, pub worse: u64 = 0
+}
+
+@derive(Copy)
+priv struct JointResiduals {
+    tracks: u64 = 0, worse: u64 = 0, ordinary: f64 = 0.0, relative: f64 = 0.0, energy: f64 = 0.0
+}
+
+priv fn add_residuals(mut s: JointResiduals, ordinary: f64, relative: f64, worse: bool) {
+    s.tracks += 1
+    if worse { s.worse += 1 }
+    s.ordinary += ordinary
+    s.relative += relative
+    s.energy += ordinary*ordinary+relative*relative
+}
+
+priv fn joint_fit(s: JointResiduals) -> Option<JointFit> {
+    if s.tracks == 0 { return .None }
+    let k = 180.0/std.f64.PI
+    // Differences at roundoff after a gauge change carry no information.
+    let resolved = s.ordinary+s.relative > 1e-20*s.tracks.to_f64()
+    .Some(JointFit { worse:s.worse,ordinary_rms_deg:k*(s.ordinary/s.tracks.to_f64()).sqrt(),
+               relative_rms_deg:k*(s.relative/s.tracks.to_f64()).sqrt(),
+               excess:if resolved && s.energy > 0.0 { (s.relative-s.ordinary)/s.energy.sqrt() } else { 0.0 } })
+}
+
+priv struct SharedDepth {
+    resolution: f64, cuts: Vec<JointResiduals>, through: Vec<JointResiduals>, changed: Vec<bool>
+}
+
+priv fn add_shared_run(mut out: SharedDepth, ids: [u64], first: [spatial.geometry.V3], second: [spatial.geometry.V3],
+                       x: spatial.geometry.V3, y: spatial.geometry.V3, sum_a: f64, sum_b: f64) {
+    if ids.len < 3 || !supported_landmark(x,first,0.0) || !supported_landmark(y,second,0.0) { return }
+    let a = sum_a/ids.len.to_f64()
+    let b = sum_b/ids.len.to_f64()
+    let last = ids[ids.len-1]
+    // Interleave cut k (2*k-1) and pivot k (2*k). Between events
+    // exactly the same tracks contribute exactly the same residuals.
+    out.changed[2*ids[0]+1] = true
+    out.changed[2*last] = true
+    let worse = b.sqrt() > a.sqrt()+out.resolution
+    for k in (ids[0]+1)..(last+1) {
+        add_residuals(mut out.cuts[k],a,b,worse)
+        if k < last { add_residuals(mut out.through[k],a,b,worse) }
+    }
+}
+
+// Both adjustments used the same disjoint input groups. Require the same
+// measured ray in each. Neither the 3D position nor a spatial nearest
+// neighbor can establish the identity of the other arm's landmark.
+priv fn common_depth(a: RigSolution, b: RigSolution, rays: [Vec<spatial.geometry.Ray>], limit: f64)
+    -> Option<SharedDepth> {
+    let n = rays.len
+    let .Some(owner) = transfer_owners(a.frames,a.tracks,rays,Vec.filled(n,true)) else { return .None }
+    let ids = Vec.with_capacity<u64>(n)
+    let left = Vec.with_capacity<spatial.geometry.V3>(n)
+    let right = Vec.with_capacity<spatial.geometry.V3>(n)
+    let common = SharedDepth { resolution:limit.asin()/8.0,cuts:Vec.filled(n,JointResiduals {}),
+                               through:Vec.filled(n,JointResiduals {}),changed:Vec.filled(2*n,false) }
+    for y in b.tracks {
+        if y.obs.len() < 3 { continue }
+        let prior = a.tracks.len()
+        let sum_a = 0.0
+        let sum_b = 0.0
+        ids.clear()
+        left.clear()
+        right.clear()
+        for o in y.obs {
+            let i = owner[o.a][o.b]
+            if i >= a.tracks.len() { continue }
+            let p = a.frames[o.a].pose
+            let q = b.frames[o.a].pose
+            let x = a.tracks[i].xyz
+            let ray = rays[o.a][o.b]
+            let ea = ray_error(ray,p.apply(x))
+            let eb = ray_error(ray,q.apply(y.xyz))
+            if !(ea < limit && eb < limit) { continue }
+            if !ids.is_empty() && prior != i { return .None }
+            if !ids.is_empty() && o.a-ids[ids.len()-1] > 12 {
+                add_shared_run(mut common,ids,left,right,x,y.xyz,sum_a,sum_b)
+                sum_a = 0.0
+                sum_b = 0.0
+                ids.clear()
+                left.clear()
+                right.clear()
+            }
+            let u = ea.asin()
+            let v = eb.asin()
+            sum_a += u*u
+            sum_b += v*v
+            prior = i
+            ids.push(o.a)
+            left.push(world_ray(p,ray).origin)
+            right.push(world_ray(q,ray).origin)
+        }
+        if !ids.is_empty() { add_shared_run(mut common,ids,left,right,a.tracks[prior].xyz,y.xyz,sum_a,sum_b) }
+    }
+    .Some(move common)
+}
+
+priv fn loses_support(row: DepthChange) -> bool {
+    let a = row.ordinary
+    let b = row.relative
+    if b == 0 || row.shared > std.num.min(a,b) { return true }
+    // Keep the absolute guards at every depth. Counts near a hard
+    // reprojection or parallax boundary can exchange a few landmarks
+    // without a measurable loss on the tracks common to both charts.
+    if 3*b < 2*a { return true }
+    if 3*row.shared < 2*std.num.min(a,b) {
+        // A failing reference can have almost nothing to retain. A
+        // net gain must exceed both the number of old landmarks lost
+        // and the root count of all changes of support.
+        // Independent training and reserved depths are checked separately.
+        if b <= a { return true }
+        let lost = a-row.shared
+        let gain = b-a
+        return gain <= lost || gain*gain <= lost+(b-row.shared)
+    }
+    if b >= a { return false }
+    let .Some(fit) = row.fit else { return true }
+    // Require both a net loss beyond the discordant set's root count
+    // and a rise in error on the same rays beyond one root-sum-square
+    // of the per-landmark squared errors. Neither is a probability.
+    (a-b)*(a-b) > (a-row.shared)+(b-row.shared) && fit.excess > 1.0
+}
+
+// One-sided binomial deviance against equal signs, in log units. Even
+// unanimity supplies at most n*ln(2), so one or two shared landmarks
+// cannot veto a well supported replacement. This is an evidence score,
+// not a probability for correlated rays in two fitted reconstructions.
+priv fn resolved_rise(worse: u64, shared: u64) -> f64 {
+    if worse <= shared/2 || worse > shared { return 0.0 }
+    let a = worse.to_f64()
+    let b = (shared-worse).to_f64()
+    let gain = a*(2.0*a/shared.to_f64()).ln()
+    if worse == shared { return gain }
+    gain+b*(2.0*b/shared.to_f64()).ln()
+}
+
+@derive(Copy)
+priv struct DepthLimits { resolution_deg: f64, excess: f64, signs: f64 }
+
+// Check each run on exactly its shared rays. Count each landmark once
+// at a given location. Do not pool neighboring cuts which can contain
+// the very same landmarks. A count gain must not hide coherent motion.
+priv fn fit_regression(row: DepthChange, limits: DepthLimits) -> bool {
+    let .Some(fit) = row.fit else { return false }
+    // Excess is at most sqrt(shared). A thin but coherent joint can
+    // never clear a large multiplicity bound. Check individual angular
+    // changes as well, still requiring a resolved rise in overall RMS.
+    fit.relative_rms_deg > fit.ordinary_rms_deg+limits.resolution_deg &&
+        (fit.excess > limits.excess || resolved_rise(fit.worse,row.shared) > limits.signs)
+}
+
+priv fn assess_depth(mut out: PairedDepth, row: DepthChange, limits: DepthLimits) {
+    if loses_support(row) || fit_regression(row,limits) {
+        if out.conflict.is_none() { out.conflict = .Some(row) }
+    } else if row.relative > row.ordinary && 3*row.shared < 2*row.ordinary && out.replacement.is_none() {
+        out.replacement = .Some(row)
+    }
+    if row.relative >= row.ordinary { return }
+    if out.worst_loss is .Some(worst) && worst.relative*row.ordinary <= row.relative*worst.ordinary { return }
+    out.worst_loss = .Some(row)
+}
+
+priv fn start_depth(a: RigSolution, b: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64)
+    -> Option<PairedDepth> {
+    let n = rays.len
+    if n < 3 || n != a.frames.len() || n != b.frames.len() { return .None }
+    let limit = std.num.min(width,(std.f64.PI/720.0).sin())
+    let both = common_depth(a,b,rays,limit)?
+    let left = depth_support(rays,a.frames,a.tracks,limit)
+    let right = depth_support(rays,b.frames,b.tracks,limit)
+    // The relative-scale test uses one eighth of a bearing width as
+    // its angular resolution. Apply the split-rate multiplicity allowance
+    // to both cuts and joints. Excess is a scale-free diagnostic, not a
+    // probability that two correlated reconstructions differ.
+    let resolution_deg = limit.asin()*180.0/(8.0*std.f64.PI)
+    let changes = 0u64
+    for i in 1..(2*n-2) { if both.changed[i] { changes += 1 } }
+    let limits = DepthLimits { resolution_deg,excess:(2.0*(40.0*(2*n-3).to_f64()).ln()).sqrt(),
+                               signs:(40.0*std.num.max(changes,1u64).to_f64()).ln() }
+    let result = PairedDepth {}
+    for k in 1..n {
+        let cut = DepthChange { slot:k,ordinary:left.cuts[k],relative:right.cuts[k],
+                                shared:both.cuts[k].tracks,fit:joint_fit(both.cuts[k]) }
+        if k == 1 || cut.relative < result.crossing.relative { result.crossing = cut }
+        if k == 1 || cut.shared < result.weakest_shared.shared { result.weakest_shared = cut }
+        assess_depth(mut result,cut,limits)
+        if k+1 == n { continue }
+        let joint = DepthChange { slot:k,ordinary:left.through[k],relative:right.through[k],joint:true,
+                                  shared:both.through[k].tracks,fit:joint_fit(both.through[k]) }
+        if k == 1 || joint.relative < result.through.relative { result.through = joint }
+        assess_depth(mut result,joint,limits)
+    }
+    .Some(result)
+}

@@ -1,0 +1,155 @@
+namespace spatial.sfm
+
+// Record both hypotheses on a common pair of local landmarks. An owner
+// number is meaningful only within the corresponding map.
+@derive(Copy)
+priv struct TransferMark {
+    forward: f64, reverse: f64, verified: bool, won: bool
+}
+
+@derive(Copy)
+priv struct TransferRow {
+    i: u64, j: u64, k: u64, m: u64, pair: u64, link: u64
+    ordinary: TransferMark, relative: TransferMark
+}
+
+priv fn transfer_mark(fit: RigSolution, rays: [Vec<spatial.geometry.Ray>], x: RigTrack, y: RigTrack,
+                      f: CrossResidual, r: CrossResidual, other_f: CrossResidual, other_r: CrossResidual) -> TransferMark {
+    let verified = f.at_key.max(r.at_key) < 0.05 && f.worst.max(r.worst) < 0.1 &&
+        predicts_track(x.xyz,y,fit.frames,rays) && predicts_track(y.xyz,x,fit.frames,rays)
+    TransferMark { forward:f.at_key,reverse:r.at_key,verified,
+                   won:verified && wins_transfer(f,other_f) && wins_transfer(r,other_r) }
+}
+
+@derive(Copy)
+priv struct Claim { owner: u64 = 0, verified: bool = false }
+
+// A raw descriptor alternative must not hide a verified match. When
+// either map verifies competing identities, neither identity can vote.
+priv fn claim_track(mut claim: Claim, owner: u64, verified: bool) {
+    if claim.owner == 0 || (verified && !claim.verified) { claim = Claim { owner,verified } }
+    else if claim.verified == verified && claim.owner != owner { claim.owner = std.u64.MAX }
+}
+
+priv fn same_landmarks(a: TransferRow, b: TransferRow) -> bool {
+    a.i == b.i && a.j == b.j && a.k == b.k && a.m == b.m
+}
+
+@derive(Copy)
+priv struct DirectionVote {
+    verified: bool = false, won: bool = false, paired: bool = false
+}
+
+priv fn record_mark(mut vote: DirectionVote, a: TransferMark, b: TransferMark) {
+    if a.forward < b.forward && a.reverse < b.reverse { vote.paired = true }
+    if !a.verified { return }
+    vote.verified = true
+    if a.won { vote.won = true }
+}
+
+priv fn record_witness(mut pair: StartWitnesses, a: TransferMark, left: spatial.geometry.V3,
+                       right: spatial.geometry.V3) {
+    if !a.verified { return }
+    pair.verified += 1
+    if a.won { start_witness(mut pair,left,right) }
+}
+
+// Voting uses the whole set. A contradiction abstains. Use a fixed
+// shutter pair for the descriptive errors, never the lowest residual.
+priv fn score_landmark(mut summary: StartArm, a: DirectionVote, b: DirectionVote, key: TransferMark) -> f64 {
+    if a.won && !b.won { summary.winning += 1 }
+    if a.paired && !b.paired { summary.paired_wins += 1 }
+    if a.verified { summary.verified += 1 }
+    let limit = (std.f64.PI/360.0).sin()
+    if key.forward < limit { summary.forward += 1 }
+    if key.reverse < limit { summary.reverse += 1 }
+    let error = key.forward.max(key.reverse)
+    if error < limit { summary.half_deg += 1 }
+    error.min(1.0).asin()*180.0/std.f64.PI
+}
+
+priv struct PairVotes { ordinary: StartWitnesses = StartWitnesses {}, relative: StartWitnesses = StartWitnesses {}, common: u64 = 0 }
+
+priv fn tally_returns(move rows: Vec<TransferRow>, pairs: [RigPair], rays: [Vec<spatial.geometry.Ray>],
+                      ordinary: u64, relative: u64, mut check: StartComparison) {
+    rows.sort_by { a,b =>
+        if a.i != b.i { a.i.cmp(b.i) }
+        else if a.j != b.j { a.j.cmp(b.j) }
+        else if a.k != b.k { a.k.cmp(b.k) }
+        else if a.m != b.m { a.m.cmp(b.m) }
+        else { a.pair.cmp(b.pair) }
+    }
+    let left = Vec.filled(ordinary,Claim {})
+    let right = Vec.filled(relative,Claim {})
+    let starts = Vec.new<u64>()
+    for t in 0..rows.len() {
+        let row = rows[t]
+        if t == 0 || !same_landmarks(rows[t-1],row) { starts.push(t) }
+        let verified = row.ordinary.verified || row.relative.verified
+        let group = starts.len()
+        claim_track(mut left[row.i],group,verified)
+        claim_track(mut left[row.j],group,verified)
+        claim_track(mut right[row.k],group,verified)
+        claim_track(mut right[row.m],group,verified)
+    }
+    let votes = [PairVotes {} for _ in 0..pairs.len]
+    let reference = Vec.new<f64>()
+    let adjusted = Vec.new<f64>()
+    starts.push(rows.len())
+    for group in 1..starts.len() {
+        let key = rows[starts[group-1]]
+        let unique = left[key.i].owner == group && left[key.j].owner == group &&
+                     right[key.k].owner == group && right[key.m].owner == group
+        let a = DirectionVote {}
+        let b = DirectionVote {}
+        let prev = pairs.len
+        for t in starts[group-1]..starts[group] {
+            let row = rows[t]
+            let index = row.pair
+            if prev == index { continue }
+            prev = index
+            votes[index].common += 1
+            if !unique { continue }
+            let p = pairs[index]
+            record_mark(mut a,row.ordinary,row.relative)
+            record_mark(mut b,row.relative,row.ordinary)
+            if p.a < pairs[key.pair].a || (p.a == pairs[key.pair].a && p.b < pairs[key.pair].b) { key = row }
+        }
+        if !unique { check.ambiguous += 1; continue }
+        check.common += 1
+        // A conflicted landmark cannot supply the missing region or
+        // twelfth witness on either of the two individual shutter pairs.
+        if a.won && b.won { check.contradictory += 1 }
+        else {
+            prev = pairs.len
+            for t in starts[group-1]..starts[group] {
+                let row = rows[t]
+                let index = row.pair
+                if prev == index { continue }
+                prev = index
+                let p = pairs[index]
+                let l = p.links[row.link]
+                let x = rays[p.a][l.a].direction
+                let y = rays[p.b][l.b].direction
+                record_witness(mut votes[index].ordinary,row.ordinary,x,y)
+                record_witness(mut votes[index].relative,row.relative,x,y)
+            }
+        }
+        reference.push(score_landmark(mut check.ordinary,a,b,key.ordinary))
+        adjusted.push(score_landmark(mut check.relative,b,a,key.relative))
+    }
+    for t in 0..pairs.len {
+        let p = pairs[t]
+        let set = votes[t]
+        add_witnesses(mut check.ordinary,set.ordinary,set.common,p.a,p.b)
+        add_witnesses(mut check.relative,set.relative,set.common,p.a,p.b)
+    }
+    check.status = "no shared depth evidence"
+    if check.common > 0 {
+        std.perf.stats.sort_f64(mut reference)
+        std.perf.stats.sort_f64(mut adjusted)
+        check.ordinary.median_deg = .Some(std.perf.stats.median_sorted(reference))
+        check.relative.median_deg = .Some(std.perf.stats.median_sorted(adjusted))
+        check.status = "measured"
+    }
+}

@@ -408,7 +408,7 @@ if __name__ == "__main__":
     parser.add_argument("--failures", action="store_true", help="Test wrong rooms, a failed join and a partial worker write")
     args = parser.parse_args()
     require(0 < args.threads <= min(64, os.cpu_count() or 1), "Invalid thread count")
-    os.environ.update(BLOOD_THREADS=str(args.threads), OPENBLAS_NUM_THREADS="1")
+    os.environ.update(BLOOD_THREADS=str(args.threads))
     binary = args.binary.resolve(strict=True)
     args.out.mkdir(parents=True)
     scene = args.scene or args.out/"render"

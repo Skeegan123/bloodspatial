@@ -16,15 +16,15 @@ retain in a separate directory outside the checkout.
 | **[Offline viewer](../apps/pack/README.md)** · `bpack` | Turn a saved reconstruction into one interactive HTML file you can open without a server. |
 | **[Match map](match-comparison.md)** · `bmap` | Inspect which images connect two parts of a walk and compare the evidence across revisions. |
 
-[Visual SLAM](slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. A single section can also [start from calibrated camera positions](slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
+[Visual SLAM](slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. Each section can also [start from checked camera positions](slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
 
 ## Build
 
-Start with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later, LLD and the LP64 OpenBLAS development package. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
+Start with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a native compiler. On macOS, install the Xcode Command Line Tools. Linux builds need Clang 16 or later and LLD. On Ubuntu 24.04 x86-64 you can install the dependencies and the pinned compiler from the repository root.
 
 ```sh
 sudo apt-get update
-sudo apt-get install clang lld libopenblas-dev git curl
+sudo apt-get install clang lld git curl
 mkdir -p .blood
 sh tools/ci/install-blood.sh .blood/toolchain
 export PATH="$PWD/.blood/toolchain:$PATH"
@@ -39,7 +39,7 @@ mkdir -p bin runs
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 ```
 
-The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Long walks use Accelerate on macOS or OpenBLAS on Linux. Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
 
 ### Windows x86-64
 
@@ -57,21 +57,17 @@ from the repository root. Check that `$env:VSCMD_ARG_TGT_ARCH` is `x64`.
 The developer shell supplies the SDK and runtime library paths in `LIB`.
 
 Run the [download helper](../tools/ci/install-windows.ps1) once with a new
-directory. It verifies the Windows archives for Blood 0.0.26 and LP64
-OpenBLAS 0.3.34 before unpacking them. Keep Blood beside its standard library.
+directory. It verifies the Blood 0.0.26 archive before unpacking it. Keep Blood beside its standard library.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools\ci\install-windows.ps1 .blood\windows
 ```
 
-In each build shell, prepend OpenBLAS to the existing library search path.
-Blood 0.0.26's CBLAS package supplies no Windows link setting. The walk
-package links `libopenblas.lib` to resolve `cblas_sgemm`, even for a photo-only build.
+In each build shell, put the pinned compiler on PATH.
 
 ```powershell
 $tools = (Resolve-Path .blood\windows).Path
 $env:PATH = "$tools\blood\bin;$env:PATH"
-$env:LIB = "$tools\openblas\lib;$env:LIB"
 $env:BLOOD_CC = (Get-Command clang.exe).Source
 $env:BLOOD_TOOLCHAIN_AUTO = '0'
 blood --version
@@ -81,11 +77,10 @@ blood check
 New-Item -ItemType Directory -Force bin | Out-Null
 blood --frozen build --release --opt 3 --lto full bsfm.main -o bin/bsfm.exe
 if ($LASTEXITCODE -ne 0) { throw "Windows build exited with $LASTEXITCODE" }
-Copy-Item "$tools\openblas\bin\libopenblas.dll" bin
 .\bin\bsfm.exe --devices
 ```
 
-Keep the DLL beside the executable. The solver runs without Python.
+The solver runs without Python.
 For the public example, install Python 3 and use a fresh output directory.
 Only the optional scoring step needs NumPy.
 
@@ -93,7 +88,6 @@ Only the optional scoring step needs NumPy.
 python datasets/fetch.py
 if ($LASTEXITCODE -ne 0) { throw "Dataset verification exited with $LASTEXITCODE" }
 $env:BLOOD_THREADS = '8'
-$env:OPENBLAS_NUM_THREADS = '1'
 .\bin\bsfm.exe datasets/fountain-p11.json datasets/local/images "runs\Fountain CPU" --backend cpu
 if ($LASTEXITCODE -ne 0) { throw "CPU reconstruction exited with $LASTEXITCODE" }
 python tools/evaluate/score.py "runs\Fountain CPU\run.json"
@@ -172,7 +166,7 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 ### Longer X5 walks
 
-The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Descriptor search uses Apple Accelerate on macOS and OpenBLAS on Linux.
+The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
 To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. With usable inertial data, `--loops` searches throughout the walk for places visited more than once. It can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
 
@@ -190,7 +184,11 @@ To keep a walk, [localize and verify the project](project-storage.md) inside the
 
 The walk uses CPU matching by default. Add `--backend metal` on supported Macs, or choose `auto` or `vulkan` with the appropriate driver. Use `bin/bsfm --devices` to check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
 
-To try another solve on the same recording, reuse the first walk’s prepared images and masks on the same filesystem. The command verifies the original recording and links compatible files into the new run. Keep these PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+Use `bin/bsfm mask-all --models` to inspect local [masking models and setup](../tools/masking/README.md#native-sam-21). Use `--mask auto`, `--mask sam-tiny`, `--mask sam` or `--mask none` for a walk. `x5 prepare` takes `--mask-mode` and `mask-all` takes `--mode`. Both resolve `auto` before saving the recipe. Changing the model allows matching photos to be reused and regenerates the masks.
+
+To try another solve on the same recording, reuse the first walk’s prepared images and masks. The command verifies the original recording and checks the preparation recipe, lens clocks and image hashes. Keep prepared PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+
+When the source and destination report the same device, reuse requires hard links between them. Some mount boundaries can prevent this even on one device. For a different device, preparation writes verified copies and needs room for them on the destination. Check `reused_frames`, `shared_png_bytes` and `new_png_bytes` in `preparation.json`. A reused image copied across volumes counts toward new bytes.
 
 ~~~sh
 bin/bsfm walk /path/to/video.insv runs/repeat --loops --backend metal --reuse runs/new-walk/prepared
@@ -331,7 +329,9 @@ bin/bpack runs/walkthrough/result --masks runs/walkthrough/frames/masks
 
 Use `--mask-people` for the original accurate Apple Vision pass, or `--mask-mode x5` to check the seams too. Review the **Mask** overlay for missed people or excluded scenery. **The original photos remain visible in Studio.** Masks exclude feature centers and provide no privacy redaction. Other platforms can supply [per-lens masks](phase-4.md#rig-inputs). `--high-detail` admits weaker corners at higher runtime and memory cost. Inspect **3+ views** and **Reprojection** before trusting the extra points.
 
-On walks longer than 64 frames the default detector searches for faint corners in sparsely covered image regions. After local mapping the solver checks for return visits outside the local window and refines the camera poses using calibrated landmark observations. Pass `--local-only` to limit matching to the window. The rig manifest equivalents are `"revisits": false` to disable return searches and `"adaptive": false` to disable the extra corner search. Set `"adaptive": true` to try it on shorter rigs. High detail already searches for weak corners throughout the image.
+The default rig detector searches for faint corners where both image scales left sparse coverage. This choice depends on each lens image and its mask. Selecting fewer exposures or splitting a walk keeps the same detector. High detail already searches for weak corners throughout the image. Set `"adaptive": false` in the rig manifest to disable the extra search. A prepared walk inherits the accepted detector unless you choose a new one with `--detector standard`, `--detector adaptive` or `--detector detail`.
+
+Refined rigs start with a five-position matching window. Set `--window N` to choose a different local budget. After local mapping the solver checks for return visits outside the window and refines the camera poses using calibrated landmark observations. Pass `--local-only` or set `"revisits": false` in the rig manifest to disable return searches.
 
 Solver commands accept `--backend auto|cpu|metal|vulkan`. Automatic selection checks Metal, then a [configured Vulkan plugin](../apps/cli/native/README.md), then CPU. Use `BLOOD_THREADS=1` with `--backend cpu` for a serial replay or `BLOOD_THREADS=8` to limit the pool to eight workers. `--raw-tracks` reproduces the old detector and unfiltered mapping output, skipping adaptive detection, revisit searches and final refinement. Its camera poses can differ from the default. You can combine it with `--high-detail`. Keep images and masks available and unchanged until refinement finishes.
 
