@@ -16,7 +16,7 @@ retain in a separate directory outside the checkout.
 | **[Offline viewer](../apps/pack/README.md)** · `bpack` | Turn a saved reconstruction into one interactive HTML file you can open without a server. |
 | **[Match map](match-comparison.md)** · `bmap` | Inspect which images connect two parts of a walk and compare the evidence across revisions. |
 
-[Visual SLAM](slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. A single section can also [start from calibrated camera positions](slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
+[Visual SLAM](slam.md) selects keyframes, shares image measurements and suggests camera rotations for the final solve. Each section can also [start from checked camera positions](slam.md#check-which-camera-positions-were-reused). The mapper refines the route from image measurements. Check coverage before training a splat, especially after difficult turns.
 
 ## Build
 
@@ -190,7 +190,9 @@ To keep a walk, [localize and verify the project](project-storage.md) inside the
 
 The walk uses CPU matching by default. Add `--backend metal` on supported Macs, or choose `auto` or `vulkan` with the appropriate driver. Use `bin/bsfm --devices` to check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
 
-To try another solve on the same recording, reuse the first walk’s prepared images and masks on the same filesystem. The command verifies the original recording and links compatible files into the new run. Keep these PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+To try another solve on the same recording, reuse the first walk’s prepared images and masks. The command verifies the original recording and checks the preparation recipe, lens clocks and image hashes. Keep prepared PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+
+When the source and destination report the same device, reuse requires hard links between them. Some mount boundaries can prevent this even on one device. For a different device, preparation writes verified copies and needs room for them on the destination. Check `reused_frames`, `shared_png_bytes` and `new_png_bytes` in `preparation.json`. A reused image copied across volumes counts toward new bytes.
 
 ~~~sh
 bin/bsfm walk /path/to/video.insv runs/repeat --loops --backend metal --reuse runs/new-walk/prepared
@@ -331,7 +333,9 @@ bin/bpack runs/walkthrough/result --masks runs/walkthrough/frames/masks
 
 Use `--mask-people` for the original accurate Apple Vision pass, or `--mask-mode x5` to check the seams too. Review the **Mask** overlay for missed people or excluded scenery. **The original photos remain visible in Studio.** Masks exclude feature centers and provide no privacy redaction. Other platforms can supply [per-lens masks](phase-4.md#rig-inputs). `--high-detail` admits weaker corners at higher runtime and memory cost. Inspect **3+ views** and **Reprojection** before trusting the extra points.
 
-On walks longer than 64 frames the default detector searches for faint corners in sparsely covered image regions. After local mapping the solver checks for return visits outside the local window and refines the camera poses using calibrated landmark observations. Pass `--local-only` to limit matching to the window. The rig manifest equivalents are `"revisits": false` to disable return searches and `"adaptive": false` to disable the extra corner search. Set `"adaptive": true` to try it on shorter rigs. High detail already searches for weak corners throughout the image.
+The default rig detector searches for faint corners where both image scales left sparse coverage. This choice depends on each lens image and its mask. Selecting fewer exposures or splitting a walk keeps the same detector. High detail already searches for weak corners throughout the image. Set `"adaptive": false` in the rig manifest to disable the extra search. A prepared walk inherits the accepted detector unless you choose a new one with `--detector standard`, `--detector adaptive` or `--detector detail`.
+
+Refined rigs start with a five-position matching window. Set `--window N` to choose a different local budget. After local mapping the solver checks for return visits outside the window and refines the camera poses using calibrated landmark observations. Pass `--local-only` or set `"revisits": false` in the rig manifest to disable return searches.
 
 Solver commands accept `--backend auto|cpu|metal|vulkan`. Automatic selection checks Metal, then a [configured Vulkan plugin](../apps/cli/native/README.md), then CPU. Use `BLOOD_THREADS=1` with `--backend cpu` for a serial replay or `BLOOD_THREADS=8` to limit the pool to eight workers. `--raw-tracks` reproduces the old detector and unfiltered mapping output, skipping adaptive detection, revisit searches and final refinement. Its camera poses can differ from the default. You can combine it with `--high-detail`. Keep images and masks available and unchanged until refinement finishes.
 

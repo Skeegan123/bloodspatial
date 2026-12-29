@@ -102,10 +102,13 @@ priv fn section_key(r: Walk, slots: [u64], config: str, budget: u64) -> str fail
     std.enc.hex_32(hash.finish())
 }
 
-priv fn section_config(r: Walk, slots: [u64], wide: bool, optional: bool, exhaustive: bool, swapped: bool)
+priv fn section_config(r: Walk, slots: [u64], wide: bool, optional: bool, exhaustive: bool, swapped: bool,
+                       compensate: bool = false)
     -> (str,u64,Vec<u64>,bool) {
-    let gaps = if exhaustive { [] } else { offsets(r.times,slots,r.options.window,wide) }
-    let roll = wide && (for g in gaps { if g <= 3 { break true } } else { false })
+    let gaps = if exhaustive || r.options.fixed_window { [] }
+               else { offsets(r.times,slots,r.options.window,wide,optional) }
+    let roll = !optional && !exhaustive && !swapped && (wide || compensate) &&
+               (gaps.is_empty() || gaps[0] <= 3)
     let budget = if exhaustive { slots.len()-1 } else if wide { gaps.len() } else { r.options.window }
     let base = r.rig
     let spec = RigInput { width:base.width,height:base.height,layout:base.layout.clone(),
@@ -113,8 +116,20 @@ priv fn section_config(r: Walk, slots: [u64], wide: bool, optional: bool, exhaus
         walk_gaps:gaps.clone(),walk_roll:roll,walk_swap_after:if swapped { slots.len()/2 } else { 0 },
         revisits:base.revisits,adaptive:base.adaptive,high_detail:base.high_detail,threshold_deg:base.threshold_deg }
     if !optional && !exhaustive {
+        if !base.walk_visit_keys.is_empty() && slots.len > 0 && slots[slots.len-1] == slots[0]+slots.len-1 {
+            spec.walk_visit_keys = [base.walk_visit_keys[i] for i in slots]
+        }
         if r.motion is .Some(m) {
             spec.walk_rotations = [rows(m.rotations[i]) for i in slots]
+        } else {
+            spec.walk_gyro_blocks = section_gyro_rows(r.motion_runs,r.indices,slots)
+            if spec.walk_gyro_blocks.len() == 1 && spec.walk_gyro_blocks[0].first == 0 &&
+               spec.walk_gyro_blocks[0].rotations.len() == slots.len {
+                spec.walk_rotations = std.mem.take(mut spec.walk_gyro_blocks[0].rotations)
+                spec.walk_gyro_blocks.clear()
+            }
+        }
+        if !spec.walk_rotations.is_empty() || !spec.walk_gyro_blocks.is_empty() {
             spec.walk_gyro_ba = true
             spec.walk_patch_retry = base.walk_patch_retry
         }
@@ -126,12 +141,13 @@ priv struct SectionRequest {
     config: str, budget: u64, gaps: Vec<u64>, roll: bool, links: str, route: str, key: str
 }
 
-priv fn section_request(r: Walk, slots: [u64], wide: bool, optional: bool, exhaustive: bool, swapped: bool, unguided: bool)
+priv fn section_request(r: Walk, slots: [u64], wide: bool, optional: bool, exhaustive: bool, swapped: bool, unguided: bool,
+                        compensate: bool = false)
     -> SectionRequest fails { spatial.storage.Invalid } {
-    let (config,budget,gaps,roll) = section_config(r,slots,wide,optional,exhaustive,swapped)
+    let (config,budget,gaps,roll) = section_config(r,slots,wide,optional,exhaustive,swapped,compensate)
     let links = if optional || exhaustive || swapped { "" } else { slam_section(r.slam,slots,gaps,budget) }
     let route = if r.route.is_empty() || optional || exhaustive || swapped || unguided { "" }
-                else { section_route(r.route,slots) }
+                else { section_route(r.route,slots,section_motion(r,slots)) }
     let key = section_key(r,slots,config,budget)?
     if !route.is_empty() { key = spatial.storage.digest("$key/route/$route") }
     if !links.is_empty() { key = spatial.storage.digest("$key/$links") }
@@ -143,11 +159,12 @@ priv fn walk_control(c: Candidate, slots: [u64], trial: u64) -> spatial.walk.Con
 }
 
 priv fn walk_candidate(mut r: Walk, slots: [u64], label: str, wide: bool = false, optional: bool = false,
-                       exhaustive: bool = false, swapped: bool = false, unguided: bool = false) -> Candidate
+                       exhaustive: bool = false, swapped: bool = false, unguided: bool = false,
+                       rotation: LocalRoll = .Ordinary) -> Candidate
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let solver = LoopSolver {}
-    solve_candidate(mut solver,mut r,slots,label,wide,optional,exhaustive,swapped,unguided)?
+    solve_candidate(mut solver,mut r,slots,label,wide,optional,exhaustive,swapped,unguided,rotation)?
 }
 
 // Only the parent and its serialized helpers can write this directory.
@@ -157,20 +174,21 @@ priv fn charge_measurements(mut h: History, written: u64) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     h.measurement_bytes += written
     let reclaimed = 0u64
-    if h.measurement_bytes > PREFETCH_SCRATCH && h.color_bytes > 0 {
+    if h.measurement_bytes > h.measurement_limit && h.color_bytes > 0 {
         prepare_early_cache("${h.measurements}/cache",false)?
         reclaimed = h.color_bytes
         h.measurement_bytes -= reclaimed
         h.color_bytes = 0
     }
-    if h.measurement_bytes > PREFETCH_SCRATCH {
-        h.measurement_bytes = spatial.storage.trim_cache(h.measurements,PREFETCH_SCRATCH-PREFETCH_RANKS,true)?
+    if h.measurement_bytes > h.measurement_limit {
+        let reserve = std.num.min(PREFETCH_RANKS,h.measurement_limit/8)
+        h.measurement_bytes = spatial.storage.trim_cache(h.measurements,h.measurement_limit-reserve,true)?
     }
     reclaimed
 }
 
 priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label: str, wide: bool, optional: bool,
-                        exhaustive: bool, swapped: bool, unguided: bool = false) -> Candidate
+                        exhaustive: bool, swapped: bool, unguided: bool = false, rotation: LocalRoll = .Ordinary) -> Candidate
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let start = std.perf.now_ns()
@@ -179,7 +197,7 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
         x5_require(slots[i] < r.indices.len() && (i == 0 || slots[i] > slots[i-1]),"Invalid section slots")?
     }
     let SectionRequest { config,budget,gaps,roll,links,route,key } =
-        section_request(r,slots,wide,optional,exhaustive,swapped,unguided)?
+        section_request(r,slots,wide,optional,exhaustive,swapped,unguided,rotation == .Compensate)?
     let manifest = "${r.work}/$label.json"
     std.sys.Fs.write_atomic(manifest,config)?
     let path = "${r.history.folder}/$key.json"
@@ -257,6 +275,7 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     let header = spatial.storage.section_header(path)?
     spatial.storage.compatible_report(header,config)?
     let h = std.json.decode<RigReport>(header)?
+    h.cut_support = section_record(h.cut_support,slots,h.tracks3,h.recovered_tail)
     if !hit && !r.history.measurements.is_empty() {
         let reclaimed = charge_measurements(mut r.history,h.cache_written_bytes)?
         if exhaustive { r.row.loop_work.color_reclaimed_bytes += reclaimed }
@@ -271,9 +290,17 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
                 pairs:h.pairs_reused,returns:h.revisit_pairs,write_failures:h.cache_write_failures }
     }
     let peak = if hit { 0u64 } else { h.peak_bytes }
-    let accepted = code == 0 && h.registered == slots.len() && !h.suspect_scale
+    let turns: Option<TurnAudit> = if !optional && !exhaustive && !swapped { section_turns(r,h,slots) } else { .None }
+    let conflict = turn_conflict(turns)
+    let guided: Option<RouteUse> = if route.is_empty() { .None } else { std.json.decode<RouteHeader>(header)?.slam_route }
+    let lost = if guided is .Some(use) { use.initialization.lost_scale } else { false }
+    let accepted = code == 0 && h.registered == slots.len() && !h.suspect_scale && !conflict && !lost
     let time = if early { r.history.early[recorded].seconds } else { seconds(start) }
     let info = SectionLog {
+        primary:section_floor(h.cut_support),
+        turns:move turns,reason:if lost { "Guided section lost scale support after adjustment" }
+                                else if conflict { "Section turns contradict both tracking and gyro" } else { "" },
+        gyro:local_gyro(h.gyro_checks,slots,r.indices)?,
         start:slots[0],count:slots.len(),stride:if exhaustive { .None } else { .Some(slots[1]-slots[0]) },
         gaps:move gaps,roll,wide,accepted,cached_section:hit,section_key:key.clone(),seconds:time,reused:hits,
         verified_pairs:h.verified_pairs,attempted_pairs:h.pairs.len(),registered:h.registered,suspect_scale:h.suspect_scale,
@@ -292,12 +319,44 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     else { record_work(mut r.row.section_work,h,hit,time) }
     r.row.solves.push(SolveLog { label:label.clone(),key:move key,reused:hit,exit:code,seconds:time,in_process,
         registered:h.registered,positions:slots.len(),gyro_pairs:h.gyro_pairs,gyro_factors:h.gyro_factors })
-    if !accepted && !route.is_empty() && std.json.decode<RouteHeader>(header)?.slam_route is .Some(use) {
-        if applied_route(use) {
-            info.reason = "Guided section rejected"
-            r.evidence.retries.push(move info)
-            return walk_candidate(mut r,slots,"$label-unguided",wide,optional,exhaustive,swapped,true)?
+    if !accepted && !conflict && !lost && rotation == .Check && !roll && !wide && !optional && !exhaustive && !swapped && !unguided {
+        let (retry,reason) = local_roll_check(h,slots,r.scene.sensors,r.motion,r.route,r.indices,r.motion_runs)
+        info.reason = move reason
+        if retry {
+            // Keep the same slots, row budget and guidance. The worker
+            // still has to verify every new descriptor proposal.
+            let other = walk_candidate(mut r,slots,"$label-roll",false,false,false,false,false,.Compensate)?
+            if other.info.accepted {
+                r.evidence.retries.push(move info)
+                return move other
+            }
+            if !turn_conflict(other.info.turns) {
+                other.info.reason = if other.info.suspect_scale { "Rejected scale after roll search" }
+                                    else { "Roll search did not recover the section" }
+            }
+            if prefer_alternative(info,other.info,false) {
+                r.evidence.retries.push(move info)
+                info = move other.info
+                h = move other.report
+                path = move other.path
+            } else { r.evidence.retries.push(move other.info) }
         }
+    }
+    if !accepted && rotation != .Compensate && guided is .Some(use) {
+        if applied_route(use) {
+            if info.reason.is_empty() { info.reason = "Guided section rejected" }
+            let other = walk_candidate(mut r,slots,"$label-unguided",wide,optional,exhaustive,swapped,true)?
+            if prefer_alternative(info,other.info,true) {
+                r.evidence.retries.push(move info)
+                return move other
+            }
+            r.evidence.retries.push(move other.info)
+        }
+    }
+    if !accepted && !optional && !exhaustive && info.reason.is_empty() {
+        info.reason = if h.suspect_scale { "Rejected section scale" }
+                      else if h.registered < slots.len() { "Only ${h.registered} of ${slots.len()} cameras registered" }
+                      else { "Section solver rejected the reconstruction" }
     }
     Candidate { info:move info,report:move h,path:move path }
 }

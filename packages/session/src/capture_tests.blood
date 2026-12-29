@@ -225,6 +225,18 @@ priv fn capture_checked(c: CaptureRecord) -> CaptureResult needs { std.sys.Fs } 
     check_capture(CaptureCheck { record:.Some(c.clone()) })
 }
 
+priv fn fixed_capture_report(c: CaptureRecord, grid: spatial.storage.IntervalGrid) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path="${c.root}/measurements.json"
+    let contents=std.sys.Fs.read_text(path)?
+    let fixed=contents.replace("\"tracking\":\"test\",\"slam\":true,\"track_only\":false,\"keyframes\":true",
+        "\"interval\":${std.json.encode(grid)}").replace("\"loops\":true",
+        "\"loops\":true,\"fixed_interval\":true,\"imu\":\"auto\",\"step\":${grid.step}")
+    std.sys.Fs.remove("${c.root}/keyframes.json")?
+    std.sys.write_text(path,fixed)?
+    move fixed
+}
+
 test "fixed interval verifies the requested grid and every saved input without a tracking report" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c=capture_test_record()?
@@ -233,12 +245,10 @@ test "fixed interval verifies the requested grid and every saved input without a
         assert !capture_checked(c).ok
         let path="/walk/measurements.json"
         let rec=spatial.storage.open_recording(c.source)?
-        let g=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,length:2,step:1}
-        let contents=std.sys.Fs.read_text(path)?
-        let fixed=contents.replace("\"tracking\":\"test\",\"slam\":true,\"track_only\":false,\"keyframes\":true",
-            "\"interval\":${std.json.encode(g)}").replace("\"loops\":true","\"loops\":true,\"imu\":\"off\",\"step\":1")
-        std.sys.Fs.remove("/walk/keyframes.json")?
-        std.sys.write_text(path,fixed)?
+        let clocks=spatial.storage.file_hash("/walk/prepared/source-frames.json")?
+        let g=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,
+                                           length:2,step:1,clocks_sha256:clocks.clone()}
+        let fixed=fixed_capture_report(c,g)?
         assert capture_checked(c).ok
         c.slam=true
         assert !capture_checked(c).ok
@@ -247,7 +257,38 @@ test "fixed interval verifies the requested grid and every saved input without a
         assert !capture_checked(c).ok
         std.sys.write_text(path,fixed.replace(rec.source,spatial.storage.digest("other")))?
         assert !capture_checked(c).ok
-        std.sys.write_text(path,fixed.replace("\"imu\":\"off\"","\"imu\":\"auto\""))?
+        std.sys.write_text(path,fixed.replace("\"imu\":\"auto\"","\"imu\":\"off\""))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"fixed_interval\":true","\"fixed_interval\":false"))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace(clocks,spatial.storage.digest("changed clocks")))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"imu\":\"auto\",",""))?
+        assert !capture_checked(c).ok
+    }
+}
+
+test "fixed interval keeps the original clocks across an explicit insertion and omission" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record(false,true)?
+        c.step=2
+        c.slam=false
+        let rec=spatial.storage.open_recording(c.source)?
+        let initial=spatial.storage.file_hash("/walk/prepared/source-frames.json")?
+        let retry=spatial.storage.file_hash("/walk/attempt-0/prepared/source-frames.json")?
+        assert initial!=retry
+        let grid=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,
+                                              length:3,step:2,clocks_sha256:initial.clone()}
+        let fixed=fixed_capture_report(c,grid)?
+        let verified=capture_checked(c)
+        assert verified.ok && verified.revision==3
+        let path="/walk/measurements.json"
+        std.sys.write_text(path,fixed.replace(initial,retry))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"added\":[1]","\"added\":[2]"))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed)?
+        std.sys.write_text("/walk/attempt-0/prepared/source-frames.json",std.sys.Fs.read_text("/walk/prepared/source-frames.json")?)?
         assert !capture_checked(c).ok
     }
 }
@@ -650,11 +691,16 @@ test "capture verifies the initial and retry preparations across insertion and o
 test "walk counters handle fragmented writes without overriding the final report or failure" {
     let out = CaptureOutput { line:std.bytes.Bytes.new() }
     capture_bytes(mut out,"Solving section-2 · 42 positions\nProgress match 19/")
-    assert out.counter.is_none()
+    assert out.counters.is_empty()
     capture_bytes(mut out,"28\nProgress invalid 8/0\nProgress mapping 45/42\n")
-    let .Some(c) = out.counter.take() else { assert false; return }
+    let .Some(c) = out.counters.try_remove(0) else { assert false; return }
     assert c.name == "match" && c.done == 19 && c.total == 28 && out.section.starts_with("Solving section-2")
     capture_bytes(mut out,"Prepared 19/42 positions\nMissing images\n{}\n")
-    let .Some(p) = out.counter.take() else { assert false; return }
+    let .Some(p) = out.counters.try_remove(0) else { assert false; return }
     assert p.name == "images" && p.done == 19 && p.total == 42 && out.message == "Missing images" && out.report == "{}"
+    capture_bytes(mut out,"Progress masks 2/8\nProgress features 4/4\nPrepared 3/8 positions\nProgress match 3/6\n")
+    assert out.counters.len() == 2 && out.counters[0].name == "images" && out.counters[0].done == 3
+    assert out.counters[1].name == "match" && out.counters[1].done == 3
+    capture_bytes(mut out,"Progress masks 4/8\n")
+    assert out.counters.len() == 2 && out.counters[0].name == "match" && out.counters[1].name == "masks"
 }

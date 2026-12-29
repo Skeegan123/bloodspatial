@@ -42,45 +42,64 @@ priv fn track_blocks(t: TrackSet, poses: [spatial.geometry.Pose]) -> TrackBlocks
     move result
 }
 
-priv fn track_bucket(k: u64, probes: [u64], features: [f32], b: TrackBlocks, labels: [TrackWord])
-    -> Option<Vec<TrackWinner>> needs { blas.cblas.Sys } {
-    let members: Vec<u64> = []
-    for i in probes { if labels[i].first == k { members.push(i) } }
-    if members.is_empty() { return .Some([]) }
-    if members.len() > 512 {
-        // Match the reference gallery's floating stride and fixed endpoints.
-        let step = (members.len()-1).to_f64()/511.0
-        let selected = [members[(i.to_f64()*step).floor().to_u64()] for i in 0..511u64]
-        selected.push(members[members.len()-1])
-        members = move selected
+// A crowded cell needs one common gallery. Match the reference's
+// floating stride and final member without allocating all primary IDs.
+priv fn track_gallery(k: u64, probes: [u64], labels: [TrackWord]) -> Vec<u64> {
+    let members = Vec.with_capacity<u64>(std.num.min(probes.len,512u64))
+    let count = 0u64
+    for i in probes {
+        if labels[i].first != k { continue }
+        if count < 512 { members.push(i) }
+        count += 1
     }
-    let target = track_gather(features,members)
-    let rows = Vec.with_capacity<TrackWinner>(probes.len())
-    let j = 0u64
-    while j < probes.len() {
-        let end = std.num.min(j+1024,probes.len())
-        let source = track_gather(features,probes[j..end])
-        let scores = Vec.filled((end-j)*members.len(),0.0f32)
-        if !track_scores(source,target,mut scores) { return .None }
-        for i in j..end {
-            let id = probes[i]
-            let block = b.block[id]
-            let hit = TrackWinner {}
-            for m in 0..members.len() {
-                let other = members[m]
-                if track_gap(block,b.block[other]) > 3 {
-                    track_score(mut hit,other,scores[(i-j)*members.len()+m])
-                }
-            }
-            rows.push(hit)
+    if count <= 512 { return move members }
+    members.clear()
+    let step = (count-1).to_f64()/511.0
+    let rank = 0u64
+    let next = 0u64
+    for i in probes {
+        if labels[i].first != k { continue }
+        if rank == next {
+            members.push(i)
+            next = if members.len() == 511 { count-1 } else { (members.len().to_f64()*step).floor().to_u64() }
         }
-        j = end
+        rank += 1
+    }
+    move members
+}
+
+priv fn track_bucket(probes: [u64], members: [u64], features: [f32], b: TrackBlocks)
+    -> Option<Vec<TrackWinner>> needs { blas.cblas.Sys } {
+    // Both lists follow increasing block IDs. Skip entirely local pages
+    // while preserving the original SGEMM shape of every other page.
+    if members.is_empty() || (b.block[members[0]]+3 >= b.block[probes[probes.len-1]] &&
+       b.block[members[members.len-1]] <= b.block[probes[0]]+3) { return .Some([]) }
+    let target = track_gather(features,members)
+    let rows = Vec.with_capacity<TrackWinner>(probes.len)
+    let source = track_gather(features,probes)
+    let scores = Vec.filled(probes.len*members.len,0.0f32)
+    if !track_scores(source,target,mut scores) { return .None }
+    // Increasing block IDs put the excluded neighborhood in one interval.
+    let left = 0u64
+    let right = 0u64
+    for i in 0..probes.len {
+        let block = b.block[probes[i]]
+        while left < members.len && b.block[members[left]]+3 < block { left += 1 }
+        while right < members.len && b.block[members[right]] <= block+3 { right += 1 }
+        let row = scores[i*members.len..(i+1)*members.len]
+        let hit = TrackWinner {}
+        for m in 0..left { track_score(mut hit,members[m],row[m]) }
+        for m in right..members.len { track_score(mut hit,members[m],row[m]) }
+        rows.push(hit)
     }
     .Some(move rows)
 }
 
-// A descriptor is a probe in its two closest cells, but a gallery
-// member only in the first. Local neighbors cannot vote for a return.
+@derive(Copy)
+priv struct TrackVotePage { cell: u64, first: u64, end: u64 }
+
+// A descriptor probes its two closest cells but belongs to its first
+// gallery only. Merge in cell order so a tied earlier winner stays first.
 priv fn track_winners(features: [f32], b: TrackBlocks, labels: [TrackWord], count: u64) -> Vec<TrackWinner>
     needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
     let buckets: Vec<Vec<u64>> = [[] for _ in 0..count]
@@ -89,25 +108,46 @@ priv fn track_winners(features: [f32], b: TrackBlocks, labels: [TrackWord], coun
         buckets[labels[i].second].push(i)
     }
     let results = Vec.filled(labels.len,TrackWinner {})
-    // A probe votes in two buckets. Resolve the two best within each
-    // independently, then merge in the original bucket order. Score ties
-    // keep earlier indices. Bound temporary results to a batch of buckets.
-    let first = 0u64
-    while first < buckets.len() {
-        let ids = [i for i in first..std.num.min(first+128,buckets.len())]
-        let batches = std.tasks.par_map_dynamic(ids,1) { k =>
-            track_bucket(k,buckets[k],features,b,labels)
+    // Split even a single crowded cell across workers. Bound retained
+    // gallery IDs to 128*512 and deferred winners to 128*1024.
+    let galleries: Vec<Vec<u64>> = [[] for _ in 0..count]
+    let cell = 0u64
+    let start = 0u64
+    while cell < count {
+        let pages = Vec.with_capacity<TrackVotePage>(128)
+        while cell < count && pages.len() < 128 {
+            let n = buckets[cell].len()
+            if n == 0 { cell += 1; continue }
+            if start == 0 && n > 1024 {
+                galleries[cell] = track_gallery(cell,buckets[cell],labels)
+                if galleries[cell].is_empty() { cell += 1; continue }
+            }
+            let end = std.num.min(start+1024,n)
+            pages.push(TrackVotePage { cell,first:start,end })
+            if end == n { cell += 1; start = 0 } else { start = end }
         }
+        if pages.is_empty() { break }
+        let batches = std.tasks.par_map_dynamic(pages,1) { p =>
+            let k = p.cell
+            if galleries[k].is_empty() {
+                track_bucket(buckets[k],track_gallery(k,buckets[k],labels),features,b)
+            } else {
+                track_bucket(buckets[k][p.first..p.end],galleries[k],features,b)
+            }
+        }
+        let j = 0u64
         for batch in move batches {
             let .Some(rows) = move batch else { fail Invalid { message:"Invalid visual index dimensions" } }
-            let probes = buckets[first]
+            let p = pages[j]
+            let probes = buckets[p.cell][p.first..p.end]
             for i in 0..rows.len() {
                 let hit = rows[i]
                 let id = probes[i]
                 track_score(mut results[id],hit.index,hit.best)
                 track_score(mut results[id],hit.runner,hit.next)
             }
-            first += 1
+            if p.end == buckets[p.cell].len() { galleries[p.cell] = [] }
+            j += 1
         }
     }
     move results
@@ -136,6 +176,10 @@ priv fn track_pair_id(i: u64, j: u64) -> u64 {
     (std.num.min(i,j)<<32) | std.num.max(i,j)
 }
 
+priv const TRACK_SPATIAL_REACH: u64 = 96
+priv const TRACK_SPLIT_EXTRAS: u64 = 4
+priv const TRACK_SHORTLIST: u64 = TRACK_SPATIAL_REACH+TRACK_SPLIT_EXTRAS
+
 // Splitting a busy exposure across matrix batches gives several blocks
 // the same camera center. Finish the exposure at a quota boundary without
 // counting unrelated stops at the same location. Bound the extra pairs.
@@ -144,16 +188,16 @@ priv fn track_spatial_pairs(b: TrackBlocks, i: u64, ids: [u64], mut pairs: Set<u
     let distant = 0u64
     let extra = 0u64
     let last = std.u64.MAX
-    for k in 0..std.num.min(100u64,ids.len()) {
+    for k in 0..std.num.min(TRACK_SHORTLIST,ids.len()) {
         let j = ids[k]
         let frame = b.frames[b.starts[j]+b.sizes[j]/2]
-        if k >= 96 && frame != last { break }
+        if k >= TRACK_SPATIAL_REACH && frame != last { break }
         let gap = track_gap(i,j)
         if gap <= 3 { continue }
-        if k < 96 && (added < 16 || (gap > 24 && distant < 12)) {
+        if k < TRACK_SPATIAL_REACH && (added < 16 || (gap > 24 && distant < 12)) {
             added += 1
             if gap > 24 { distant += 1 }
-        } else if frame == last && extra < 4 {
+        } else if frame == last && extra < TRACK_SPLIT_EXTRAS {
             extra += 1
         } else { continue }
         let _ = pairs.insert(track_pair_id(i,j))
@@ -161,7 +205,28 @@ priv fn track_spatial_pairs(b: TrackBlocks, i: u64, ids: [u64], mut pairs: Set<u
     }
 }
 
-priv fn track_schedule(features: [f32], b: TrackBlocks, mut stats: TrackSearchStats) -> Vec<u64>
+// Both descriptor orientations use the same camera centers. Keep only
+// the proposed pairs after each bounded neighborhood has been consumed.
+priv fn track_spatial_schedule(b: TrackBlocks) -> Vec<u64> {
+    if b.sizes.len() <= 24 { return [] } // Already exhaustive.
+    let index = track_center_index(b.centers)
+    let pairs = Set.new<u64>()
+    let ids = Vec.new<u64>()
+    let last = b.centers[0]
+    for i in 0..b.centers.len() {
+        // Consecutive blocks of one exposure have identical distance
+        // order, but sequence gaps and pair quotas still belong to i.
+        let p = b.centers[i]
+        if i == 0 || p.x != last.x || p.y != last.y || p.z != last.z {
+            ids = track_center_ids(index,p)
+            last = p
+        }
+        track_spatial_pairs(b,i,ids,mut pairs)
+    }
+    [key for key in pairs.items_view()]
+}
+
+priv fn track_schedule(features: [f32], b: TrackBlocks, spatial_pairs: [u64], mut stats: TrackSearchStats) -> Vec<u64>
     needs { std.tasks.Tasks, blas.cblas.Sys } fails { Invalid } {
     let n = b.sizes.len()
     let pairs = Set.new<u64>()
@@ -197,12 +262,7 @@ priv fn track_schedule(features: [f32], b: TrackBlocks, mut stats: TrackSearchSt
     }
     stats.visual_pairs_added = pairs.len()-stats.sequence_pairs
     // Spatial proposals may add work but never reject an appearance match.
-    for i in 0..n {
-        let ids = [j for j in 0..n]
-        let distance = [b.centers[i].sub(c).norm() for c in b.centers]
-        ids.sort_by { j,k => distance[j].cmp(distance[k]) }
-        track_spatial_pairs(b,i,ids,mut pairs)
-    }
+    for key in spatial_pairs { let _ = pairs.insert(key) }
     stats.block_pairs = pairs.len()
     let sorted = [k for k in pairs.items_view()]
     sorted.sort_u64()

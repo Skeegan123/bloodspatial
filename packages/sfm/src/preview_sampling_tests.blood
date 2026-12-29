@@ -1,0 +1,199 @@
+namespace spatial.sfm
+
+test "a disputed baseline keeps the measured optical direction and needs depth in both lenses" {
+    let a = slam_fixture(0.0,0.0)
+    let r = yaw_turn(-0.12)
+    let b = slam_fixture(1.0,0.12)
+    let twist = slam_fixture(0.0,0.12)
+    let pair = slam_links(0,1)
+    let t = r.apply(spatial.geometry.v(-1.0,0.0,0.0))
+    for index in [0u64,1] {
+        let source = pair.links[index]
+        let offset = b[index].origin.sub(r.apply(a[index].origin))
+        let d = t.sub(offset)
+        let seed = spatial.geometry.Pose { r,t:offset.add(d.scale(0.006)) }
+        let .Some(p) = bootstrap_direction(a,b,pair.links,seed,source,0.08,0.004) else { assert false; return }
+        assert p.t.sub(offset).sub(d.scale(1.0/d.norm())).norm() < 1e-9
+        assert bootstrap_direction(a,twist,pair.links,seed,source,0.08,0.004).is_none()
+        let one = [pair.links[i*2+index] for i in 0..pair.links.len()/2]
+        assert bootstrap_direction(a,b,one,seed,source,0.08,0.004).is_none()
+    }
+}
+
+test "a rejected pair leaves a clean new origin without tentative poses or landmark ids" {
+    let a = slam_fixture(0.0,0.0)
+    let b = slam_fixture(1.0,0.12)
+    let r = yaw_turn(-0.12)
+    let pose = spatial.geometry.Pose { r,t:r.apply(spatial.geometry.v(-1.0,0.0,0.0)) }
+    let origin = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    // Ten rays in each lens have depth. Others only confirm rotation.
+    for i in 20..30u64 { b[i].direction = r.apply(a[i].direction) }
+    let key = SlamKey { index:4,pose:origin,rays:move b,points:Vec.filled(a.len(),Option<Mapped>.None) }
+    let matches = slam_links(0,key.index)
+    let count = bootstrap_landmarks(mut key,a,matches.links[..30],pose,7,0.004)
+    assert count > 0 && count <= 20
+    assert key.pose.center().norm() == 0.0 && gyro_distance(key.pose.r,origin.r) == 0.0
+    for point in key.points { assert point.is_none() }
+    let accepted = bootstrap_landmarks(mut key,a,matches.links,pose,7,0.004)
+    assert accepted > count && key.pose.center().norm() > 0.9
+    let ids = Set.new<u64>()
+    for point in key.points {
+        if point is .Some(p) { assert p.id >= 7 && p.id < 7+accepted && ids.insert(p.id) }
+    }
+    assert ids.len() == accepted
+}
+
+// A translated and rotated rig with a mix of outliers and bearings near
+// the angular gate. Interleave matches from both contiguous lens rows.
+priv fn preview_measurements() -> (Vec<spatial.geometry.Ray>,Vec<spatial.geometry.Ray>,spatial.geometry.M3,RigPair) {
+    let a = slam_fixture(0.0,0.0)
+    let b = slam_fixture(0.45,0.11)
+    let rng = std.rand.seeded(5023)
+    let pair = slam_links(1,2)
+    for i in 0..b.len() {
+        let d = b[i].direction.add(spatial.geometry.v(rng.normal(),rng.normal(),rng.normal()).scale(0.0023))
+        b[i].direction = d.scale(1.0/d.norm())
+        if i%12 < 2 { pair.links[i].b = (i+12)%b.len() }
+    }
+    let n = a.len()/2
+    let first = [a[2*(i%n)+i/n] for i in 0..a.len()]
+    let second = [b[2*(i%n)+i/n] for i in 0..b.len()]
+    for l in mut pair.links {
+        l.a = (l.a%2)*n+l.a/2
+        l.b = (l.b%2)*n+l.b/2
+    }
+    (move first,move second,yaw_turn(-0.11),move pair)
+}
+
+test "preview sampling preserves the held rotation and baseline under stream reindexing" {
+    let (a,b,turn,pair) = preview_measurements()
+    let .Some(reference) = preview_baseline(a,b,b.len()/2,pair,0.005) else { assert false; return }
+    assert gyro_distance(reference.turn.r,turn) < 0.025
+    for (left,right) in [(0u64,1u64),(17,124)] {
+        pair.a = left
+        pair.b = right
+        let .Some(result) = preview_baseline(a,b,b.len()/2,pair,0.005) else { assert false; return }
+        assert result.turn.confirmed == reference.turn.confirmed && result.turn.fitted == reference.turn.fitted
+        assert result.turn.front == reference.turn.front && result.turn.rear == reference.turn.rear
+        assert gyro_distance(result.turn.r,reference.turn.r) == 0.0
+        assert result.direction.sub(reference.direction).norm() == 0.0
+        assert result.origin_a.sub(reference.origin_a).norm() == 0.0 && result.origin_b.sub(reference.origin_b).norm() == 0.0
+    }
+}
+
+test "preview sampling preserves the bootstrap pose and created landmarks across clip starts" {
+    provide { std.tasks.PoolTasks } {
+        let (a,b,turn,pair) = sampling_fixture(false)
+        let reference = SlamMap.preview(pair.a)
+        let _ = reference.observe(a.clone(),[],0.0035)
+        let .Some(before) = reference.observe(b.clone(),[pair.clone()],0.0035) else { assert false; return }
+        assert before.state == "bootstrap"
+        let .Some(pose) = before.pose else { assert false; return }
+        assert gyro_distance(pose.r,turn) < 0.025
+        for start in [0u64,57] {
+            pair.a = start
+            pair.b = start+1
+            let map = SlamMap.preview(start)
+            let _ = map.observe(a.clone(),[],0.0035)
+            let .Some(step) = map.observe(b.clone(),[pair.clone()],0.0035) else { assert false; return }
+            assert step.state == before.state && step.added == before.added && step.units == before.units
+            assert step.index == start+1 && step.reference == .Some(start)
+            let .Some(q) = step.pose else { assert false; return }
+            assert gyro_distance(q.r,pose.r) == 0.0 && q.t.sub(pose.t).norm() == 0.0
+            for i in 0..b.len() {
+                let point = reference.keys[1].points[i]
+                assert point.is_some() == map.keys[1].points[i].is_some()
+                if point is .Some(x) {
+                    let .Some(y) = map.keys[1].points[i] else { assert false; return }
+                    assert x.id == y.id && x.xyz.sub(y.xyz).norm() == 0.0
+                }
+            }
+        }
+    }
+}
+
+test "preview sampling preserves the independent relocalization fit when a half turn needs an essential seed" {
+    let (a,b,turn,pair) = preview_measurements()
+    let p = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let key = SlamKey { index:pair.a,pose:p,rays:move a,points:[] }
+    let half = yaw_turn(std.f64.PI)
+    let frame = SlamKey { index:pair.b,pose:p,rays:move b,points:[] }
+    let other_pose = spatial.geometry.Pose { r:p.r,t:spatial.geometry.v(-0.25,0.0,0.0) }
+    let extra = slam_fixture(0.25,0.0)
+    let n = key.rays.len()/2
+    for i in 0..key.rays.len() {
+        let ray = key.rays[i]
+        let j = 2*(i%n)+i/n
+        let other = world_ray(other_pose,extra[j])
+        let .Some(xyz) = spatial.geometry.triangulate(ray,other) else { assert false; return }
+        key.points.push(.Some(Mapped { id:i,xyz,other }))
+        frame.rays[i].direction = half.apply(frame.rays[i].direction)
+        frame.rays[i].origin = half.apply(frame.rays[i].origin)
+    }
+    let train = slam_training(key,pair)
+    assert refine_rig_pose(p,slam_ties(key,frame,train),0.005).is_none()
+    let (initial,before) = slam_propose(key,frame,pair,p,true,0.005)
+    let .Some(reference) = initial else { assert false; return }
+    assert gyro_distance(reference.r,half.mul(turn)) < 0.025
+    for start in [0u64,57] {
+        pair.a = start
+        pair.b = start+1
+        key.index = pair.a
+        frame.index = pair.b
+        let (trial,after) = slam_propose(key,frame,pair,p,true,0.005)
+        let .Some(result) = trial else { assert false; return }
+        assert after.key == start && after.inliers == before.inliers
+        assert gyro_distance(result.r,reference.r) == 0.0 && result.t.sub(reference.t).norm() == 0.0
+    }
+}
+
+// Two translations have equally many training landmarks. Only one also
+// agrees with the independent quarter. Reindexing cannot select a winner.
+priv fn repeated_shift(start: u64, swap_held: bool = false) -> SecondTrial needs { std.tasks.Tasks } {
+    let map = SlamMap.preview(start)
+    let r = spatial.geometry.identity()
+    let a = spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,0.0) }
+    let b = spatial.geometry.Pose { r,t:spatial.geometry.v(-0.25,0.0,0.0) }
+    let first = SlamKey { index:start,pose:a,rays:slam_fixture(0.0,0.0),points:[] }
+    let next = SlamKey { index:start+1,pose:b,rays:slam_fixture(0.25,0.0),points:[] }
+    let rays = slam_fixture(0.7,0.0)
+    let replica = slam_fixture(-0.3,0.0)
+    for i in 0..rays.len() {
+        let x = world_ray(a,first.rays[i])
+        let y = world_ray(b,next.rays[i])
+        let .Some(xyz) = spatial.geometry.triangulate(x,y) else { assert false; continue }
+        first.points.push(.Some(Mapped { id:i,xyz,other:y }))
+        next.points.push(.Some(Mapped { id:i,xyz,other:x }))
+        let held = i%4 == (i/4)%4
+        if (held && swap_held) || (!held && i < rays.len()/2) { rays[i] = replica[i] }
+    }
+    map.keys = [move first,move next]
+    let frame = SlamKey { index:start+2,pose:b,rays:move rays,points:[] }
+    let pairs = [slam_links(start,start+2),slam_links(start+1,start+2)]
+    let data = second_ties(map,frame,pairs)
+    let step = SlamStep { index:start+2,state:"",reason:"" }
+    for p in pairs { step.tests.push(SlamTest { key:p.a,candidates:p.links.len(),reason:"" }) }
+    let trial = SecondTrial { source_reason:"test",source_error_deg:0.0,source_inliers:0 }
+    let fit = second_pose(map,frame,data,r,b,0.005,mut trial,mut step)
+    assert fit.is_some() == trial.accepted
+    let x = if swap_held { -0.3 } else { 0.7 }
+    if fit is .Some(p) { assert p.center().sub(spatial.geometry.v(x,0.0,0.0)).norm() < 1e-6 }
+    move trial
+}
+
+test "preview sampling keeps a competing second pose and its held checks independent of stream offset" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let reference = repeated_shift(0)
+        assert reference.accepted || reference.reason == "withheld bearings disagree"
+        // Moving only the held landmarks to the competing translation
+        // must flip acceptance without changing what training selected.
+        let swapped = repeated_shift(0,true)
+        assert reference.accepted != swapped.accepted && reference.trained == swapped.trained
+        assert reference.confirmed+swapped.confirmed == reference.held
+        for start in [1u64,437] {
+            let result = repeated_shift(start)
+            assert result.trained == reference.trained && result.confirmed == reference.confirmed
+            assert result.reason == reference.reason && result.accepted == reference.accepted
+        }
+    }
+}

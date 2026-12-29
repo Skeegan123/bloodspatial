@@ -1,0 +1,101 @@
+namespace spatial.sfm
+
+priv struct GrowthCase {
+    fit: RigSolution, seeds: Vec<u64> = [], adjustments: Vec<u64> = []
+}
+
+// Calibrated world-to-rig motion along X in metres. The overlap array
+// controls which identities survive between each adjacent pair.
+priv fn growth_case(path: [f64], overlap: [u64], padding: u64, last_offset: u64 = 0)
+    -> GrowthCase needs { std.tasks.Tasks } {
+    let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+    let edges = Vec.new<Edge>()
+    for i in 0..path.len {
+        let x = path[i]
+        rays.push(slam_fixture(x,0.13*x))
+        if i == 0 || overlap[i-1] == 0 { continue }
+        let dx = x-path[i-1]
+        let r = yaw_turn(-0.13*dx)
+        let t = yaw_turn(-0.13*x).apply(spatial.geometry.v(-dx,0.0,0.0))
+        let offset = if i+1 == path.len { last_offset } else { 0u64 }
+        let angles = [r.apply(rays[i-1][j].direction).cross(rays[i][j].direction).norm() for j in offset..(offset+overlap[i-1])]
+        std.perf.stats.sort_f64(mut angles)
+        let links = [spatial.vision.Link { a:j,b:j } for j in offset..(offset+overlap[i-1])]
+        edges.push(Edge { a:i-1,b:i,pose:spatial.geometry.Pose { r,t },links:move links,
+                          parallax:std.perf.stats.median_sorted(angles) })
+    }
+    for _ in 0..padding { rays.push([]) }
+    let events = std.sync.Channel.unbounded<RigEvent>()
+    let fit = map_rig(rays,move edges,0.004) { event => let _ = events.try_send(event) }
+    let result = GrowthCase { fit:move fit }
+    for event in std.sync.Channel.into_vec(move events) {
+        match event {
+            .Seed { a, b, links, parallax } => result.seeds.push(a),
+            .Adjustment { free, points, step, damping, cost, trial } => {
+                if step == 0 { result.adjustments.push(free+1) }
+            },
+            _ => {},
+        }
+    }
+    move result
+}
+
+test "rig growth starts from the well conditioned pair and never retries a complete component" {
+    provide { std.tasks.PoolTasks } {
+        let path = [0.0f64,0.06,0.66,1.26]
+        for padding in [0u64,87] {
+            let run = growth_case(path,[96,48,36],padding)
+            assert run.seeds == [1u64] && run.fit.preview_anchor() == .Some(1)
+            assert run.fit.tracks.len() == 96
+            for i in 0..run.fit.frames.len() { assert run.fit.frames[i].registered == (i < path.len()) }
+            let delta = run.fit.frames[3].pose.center().sub(run.fit.frames[0].pose.center())
+            assert (delta.norm()-path[3]).abs() < 1e-7
+        }
+    }
+}
+
+test "rig growth retries an isolated seed without joining unrelated gauges" {
+    provide { std.tasks.PoolTasks } {
+        for padding in [0u64,87] {
+            let run = growth_case([0.0,0.6,1.2,1.8,2.4],[96,0,40,40],padding)
+            assert run.seeds == [0u64,2] && run.fit.preview_anchor() == .Some(2)
+            for i in 0..run.fit.frames.len() { assert run.fit.frames[i].registered == (i >= 2 && i < 5) }
+            assert run.fit.tracks.len() == 40
+            for track in run.fit.tracks { for obs in track.obs { assert obs.a >= 2 && obs.a < 5 } }
+            assert (run.fit.frames[4].pose.center().norm()-1.2).abs() < 1e-7
+        }
+    }
+}
+
+test "rig growth adjusts progressively on measured support and skips a stalled frontier" {
+    provide { std.tasks.PoolTasks } {
+        let path = [0.13*i.to_f64() for i in 0..15u64]
+        let overlap = [if i == 1 { 96u64 } else { 32u64 } for i in 1..path.len()]
+        let base = growth_case(path,overlap,0)
+        let padded = growth_case(path,overlap,87)
+        assert base.seeds.len() == 1 && base.seeds == padded.seeds
+        assert base.adjustments.len() > 1 && base.adjustments == padded.adjustments
+        assert (base.fit.frames[path.len()-1].pose.center().norm()-path[path.len()-1]).abs() < 1e-7
+        for i in 0..path.len() {
+            assert base.fit.frames[i].registered && padded.fit.frames[i].registered
+            assert base.fit.frames[i].pose.center().sub(padded.fit.frames[i].pose.center()).norm() < 1e-8
+        }
+        // Truncate at an observed checkpoint, leaving no links beyond it.
+        // The only adjustment there should be the final fit.
+        let stop = base.adjustments[0]
+        let stalled = growth_case(path[0..stop],overlap[0..(stop-1)],87)
+        assert stalled.adjustments == [stop] && stalled.seeds.len() == 1
+        // A verified pair offers 32 observations, but just four already
+        // have two registered views. Others cannot help place this camera.
+        let weak = growth_case(path[0..(stop+1)],overlap[0..stop],0,28)
+        assert weak.adjustments == [stop] && !weak.fit.frames[stop].registered
+    }
+}
+
+test "rig growth cannot turn coincident bearings into a translated component" {
+    provide { std.tasks.PoolTasks } {
+        let run = growth_case([0.0,0.0,0.0],[96,96],0)
+        assert run.fit.tracks.is_empty() && run.fit.preview_anchor().is_none()
+        assert run.seeds.is_empty() && run.adjustments.is_empty()
+    }
+}

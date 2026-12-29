@@ -43,6 +43,9 @@ priv fn visit_status(text: str, fused: [VisitSummary]) -> str fails { std.json.B
     let w = std.json.Writer.new()
     w.begin_object()
     walk_fields(mut w,log,["attempts"])?
+    let retained = 0u64
+    for v in fused { if v.accepted { retained += 1 } }
+    w.field("fused_visits",retained)
     w.key("attempts")
     w.begin_array()
     let rows = log.field("attempts")?
@@ -64,40 +67,68 @@ priv fn visit_status(text: str, fused: [VisitSummary]) -> str fails { std.json.B
     w.finish()
 }
 
-priv fn walk_publish(mut r: Walk, input: FusionInput) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+// Only a geometric veto can trigger a return-free retry. An I/O error,
+// a changed input, an inconsistent archive or a publication failure must
+// propagate to the caller without a second attempt to publish.
+priv struct UnsupportedFusion { message: str }
+priv struct CheckedFusion {
+    header: str = "", rejected: str = "", measured: Option<spatial.storage.MeasuredSection> = .None
+}
+
+// The local optimizer has already triangulated these exact camera poses.
+// Any pose change, extra correspondence or recovery needs the full refit.
+priv fn unchanged_section(input: FusionInput, report: RigReport) -> bool {
+    if input.sections.len() != 1 || !input.visits.is_empty() || !input.links.is_empty() ||
+       !input.extensions.is_empty() || input.recheck.is_some() || input.detection_section.is_some() ||
+       !input.index_images.is_empty() || report.recovered_tail > 0 || report.raw_tracks ||
+       report.suspect_scale || input.poses.len() != report.views.len() ||
+       report.registered != report.views.len() { return false }
+    let part = input.sections[0]
+    if part.start != 0 || part.scale != 1.0 || part.r != rows(spatial.geometry.identity()) ||
+       part.t != [0.0,0.0,0.0] { return false }
+    for i in 0..input.poses.len() {
+        let v = report.views[i]
+        if !v.registered || input.poses[i].r != v.r || input.poses[i].t != v.t { return false }
+    }
+    true
+}
+
+priv fn trial_fusion(mut r: Walk, input: FusionInput, name: str) -> CheckedFusion
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
     let started = std.perf.now_ns()
-    let result = "${r.work}/fused"
-    errdefer {
-        if r.evidence.fusion_seconds == 0.0 { r.evidence.fusion_seconds = seconds(started) }
+    let result = "${r.work}/$name"
+    let measured: Option<spatial.storage.MeasuredSection> = .None
+    if r.local.len() == 1 && unchanged_section(input,r.reports[0]) {
+        let path = r.local[0].path
+        measured = .Some(spatial.storage.MeasuredSection { path:path.clone(),stamp:std.sys.Fs.lstat(path)? })
     }
-    let ok = fuse_walk(r,input,"fused")?
-    r.evidence.fusion_seconds = seconds(started)
-    r.evidence.failed_fusion = true
-    if !ok {
-        r.evidence.candidate_poses = input.poses.clone()
-        if r.all_sections { weak_sections(mut r,100)? }
-        fail spatial.storage.Invalid { message:"Native section fusion rejected" }
-    }
-    let text = x5_read("$result/summary.json")?
+    let ok = measured.is_some() || fuse_walk(r,input,name)?
+    r.evidence.fusion_seconds += seconds(started)
+    if !ok { return CheckedFusion { rejected:"Native section fusion rejected" } }
+    let text = if measured.is_some() { std.json.encode(FusionSummary { measured_section:true }) }
+               else { x5_read("$result/summary.json")? }
     let summary = std.json.decode<FusionSummary>(text)?
     r.evidence.fusion = move text
     x5_require(summary.joins.len()+1 == r.local.len() && input.visits.len() == summary.visits.len(),
                "Missing fusion diagnostics")?
-    for j in summary.joins { x5_require(j.support >= 20,"Inadequate three-view join support")? }
+    for j in summary.joins {
+        if j.support < 20 { return CheckedFusion { rejected:"Inadequate three-view join support" } }
+    }
     let loops = visit_status(r.evidence.loops,summary.visits)?
     r.evidence.loops = move loops
     let pairs = current_pairs(mut r)
-    let header = fused_header(mut r,result,summary,input.poses,mut pairs) catch {
-        spatial.storage.Invalid { message } => {
-            r.evidence.candidate_poses = input.poses.clone()
-            if r.all_sections && r.evidence.weak_fused.is_empty() { weak_sections(mut r,100)? }
-            fail spatial.storage.Invalid { message }
-        },
+    let header = fused_header(mut r,result,summary,input.poses,mut pairs,measured) catch {
+        UnsupportedFusion { message } => return CheckedFusion { rejected:move message },
         _ => ?,
     }
-    r.evidence.failed_fusion = false
+    CheckedFusion { header:move header,measured:move measured }
+}
+
+priv fn walk_publish(r: Walk, name: str, move trial: CheckedFusion) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let result = "${r.work}/$name"
     if r.original is .Some(original) {
         x5_require(std.sys.Fs.lstat(r.recording)? == original,"Source recording changed during solve")?
     }
@@ -105,14 +136,17 @@ priv fn walk_publish(mut r: Walk, input: FusionInput) -> str
     let poses = if r.route.is_empty() { "" } else { std.json.encode(r.route) }
     let data = new_guidance(r,poses)?
     let key = if data.is_empty() { r.guidance.clone() } else { spatial.storage.digest(data) }
-    spatial.storage.save_fusion(r.job,move header,result,r.local.len(),walk_lineage(r,key,poses),r.original,data)?
+    spatial.storage.save_fusion(r.job,move trial.header,result,r.local.len(),walk_lineage(r,key,poses),r.original,data,trial.measured)?
 }
 
 priv fn walk_reconstruct(mut r: Walk) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher }
+    needs { std.sys.Fs, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
     if !local_sections(mut r)? {
         if r.all_sections { weak_sections(mut r,20)? }
+        for s in r.evidence.sections {
+            if turn_conflict(s.turns) { fail spatial.storage.Invalid { message:s.reason.clone() } }
+        }
         fail spatial.storage.Invalid { message:"Incomplete registration after local retries" }
     }
     let live = std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") == .Some("1")
@@ -121,39 +155,46 @@ priv fn walk_reconstruct(mut r: Walk) -> str
         if r.all_sections { weak_sections(mut r,20)? }
         fail spatial.storage.Invalid { message:"Inconsistent section overlap after retries" }
     }
+    let records = [h.cut_support.clone() for h in r.reports]
+    r.evidence.local_gaps = section_gaps(r.indices.len(),r.history.windows,r.evidence.sections,records)
     if live { std.sys.Stdio.eprintln("Progress align 0/1") }
     backbone(mut r)?
     let graph = spatial.walk.align(r.local,r.anchors,r.bridges,.None,r.motion)?
     r.evidence.graph = graph.evidence.clone()
     let sample: Option<spatial.walk.InertialSample> = .None
-    let accepted = false
     if r.motion is .Some(m) {
         let s = spatial.walk.inertial_sample(r.local,r.scene)?
         let inertial = spatial.walk.inertial(graph.poses,s,m,[])
         r.evidence.bundle = move inertial.evidence
-        accepted = inertial.accepted
         r.evidence.sensor_scale = inertial.metres_per_unit
         graph.poses = move inertial.poses
         sample = .Some(move s)
     }
+    let baseline: Option<FusionBaseline> = if r.loops { .Some(FusionBaseline {
+        graph:graph.clone(),scale:r.evidence.sensor_scale
+    }) } else { .None }
     if live && r.loops { std.sys.Stdio.eprintln("Progress loops 0/1") }
-    let visits = if r.loops { walk_visits(mut r,mut graph,sample)? } else { [] }
-    if accepted { graph.transforms = seed_sections(r.local,graph.poses)? }
+    let clock = if r.motion is .Some(m) { visit_clock(graph.poses.len(),m.times,r.times) }
+                else { visit_clock(graph.poses.len(),[],r.times) }
+    let visits = if r.loops { walk_visits(mut r,mut graph,sample,clock)? } else { [] }
+    // A later joint adjustment can succeed after the initial sensor fit
+    // failed. The selected poses and transforms must describe that fit.
+    if r.evidence.sensor_scale.is_some() { graph.transforms = seed_sections(r.local,graph.poses)? }
     let input = fusion_request(r,graph.poses,graph.transforms,visits)?
     let scale = r.evidence.sensor_scale
     let before: Vec<spatial.geometry.V3> = if scale.is_some() { [p.center() for p in graph.poses] } else { [] }
-    if r.loops && accepted { walk_graph(mut r,mut graph,mut input)? }
+    if r.loops { walk_graph(mut r,mut graph,mut input,clock)? }
     if sample is .Some(rows) && r.motion is .Some(motion) {
         r.evidence.units = spatial.walk.scene_units(rows,before,graph.poses,scale,motion)
     }
     r.evidence.transforms = move graph.transforms
     input.include_recovered = r.rig.walk_patch_retry
     if live { std.sys.Stdio.eprintln("Progress fusion 0/1") }
-    walk_publish(mut r,input)?
+    finish_fusion(mut r,move input,move baseline,sample)?
 }
 
 priv fn solve_walk(mut r: Walk) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher }
+    needs { std.sys.Fs, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     defer { if r.job.budget > 0 { let _: Option<u64> = try spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive) } }
     walk_reconstruct(mut r) catch {

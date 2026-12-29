@@ -1,9 +1,20 @@
 namespace bsfm
 
+@derive(std.Json)
+priv struct ArchiveRecovery {
+    attempts: u64 = 0, keys: u64 = 0, recovered: u64 = 0
+    rejected: Map<str,u64> = Map.new<str,u64>()
+}
+
 // One low-resolution paired observation. Source numbers, including
 // references, are display indices, never indices into a filtered array.
 @derive(std.Json)
 priv struct Preview {
+    rotation_only: bool = false
+    @std.Json(omit_empty)
+    joint_center: Option<str> = .None
+    @std.Json(omit_empty)
+    direct_check: Option<DirectCheck> = .None
     bridge: Option<FlowBridge> = .None, second: Option<spatial.sfm.SecondTrial> = .None
     gyro_error_deg: Option<f64> = .None, gyro_used: bool = false, reconditioned: bool = false, map_units: Option<f64> = .None
     visual_r: Vec<f64> = [], visual_t: Vec<f64> = []
@@ -29,6 +40,18 @@ priv struct DirectTurn {
 priv struct RoutePose {
     frame: u64, r: Vec<f64>, span: Option<u64> = .None, direct: Option<DirectTurn> = .None
     metric_t: Vec<f64> = []
+    @std.Json(omit_empty)
+    relative_t: Vec<f64> = []
+    @std.Json(omit_empty)
+    position_r: Vec<f64> = []
+    // The orientation graph follows the visual span. A separately scaled
+    // interval has its own position origin inside that span.
+    @std.Json(omit_empty)
+    position_origin: Option<u64> = .None
+    // A redundant candidate proved both-lens overlap between its two
+    // retained neighbors. This schedules work, never a rotation prior.
+    @std.Json(omit_empty)
+    overlap_from: Option<u64> = .None
     check_rotation: Vec<f64> = []
 }
 
@@ -44,10 +67,18 @@ priv struct MetricPose { r: Vec<f64>, t: Vec<f64> }
 @derive(std.Json)
 priv struct MetricSpan {
     first: u64, last: u64, poses: Vec<MetricPose>, ramps: Vec<spatial.adjust.ScaleRamp>
+    @std.Json(omit_empty)
+    gravity: Vec<f64> = []
+    @std.Json(omit_empty)
+    return_corrected_poses: Option<u64> = .None
 }
 
 @derive(std.Json)
 priv struct PreviewSubmap {
+    // Applies only to the main poses displayed for this map. Corrections
+    // inside a separate metric span leave the visual map untouched.
+    @std.Json(omit_empty)
+    return_corrected_poses: Option<u64> = .None
     metric_spans: Vec<MetricSpan> = []
     min_scale: Option<f64> = .None, max_scale: Option<f64> = .None, largest_scale_change: Option<f64> = .None
     ramps: Vec<spatial.adjust.ScaleRamp> = []
@@ -64,6 +95,11 @@ priv struct FlowCheck {
 
 @derive(std.Json)
 priv struct Selection {
+    @std.Json(omit_empty)
+    motion_gaps: Vec<spatial.x5.MotionGap> = []
+    gyro_center_checks: Map<str,u64> = Map.new<str,u64>()
+    archive: ArchiveRecovery = ArchiveRecovery {}
+    direct_checks: u64 = 0, conflicting_turns: u64 = 0
     prefetch: Option<PrefetchReport> = .None
     track_overlap: Option<f64> = .None, supplement: Vec<u64> = []
     post_bootstrap_missing: u64 = 0, longest_flow_update_run: u64 = 0, peak_gyro_error_deg: Option<f64> = .None
@@ -75,6 +111,7 @@ priv struct Selection {
     flow_poses: u64 = 0, losses: u64 = 0, recoveries: u64 = 0, flow_updates: u64 = 0
     spans: u64 = 0, continuous: bool = false
     direct_pairs: u64 = 0, poses: u64 = 0, reliable_poses: u64 = 0, submaps: Vec<PreviewSubmap> = []
+    rotation_only_poses: u64 = 0
     tracking: str = "insufficient visual support", guidance: str = "not solved"
     version: u64 = 2, status: str = "preview", source: str = "", binary_sha256: str = ""
     step: u64 = 0, side: u64 = 0, backend: str = "", decoder: str = "", calibration_sha256: str = ""
@@ -92,13 +129,18 @@ priv struct Selection {
 @derive(std.Json)
 priv struct RouteAttempt {
     frames: Vec<u64>, status: str = "incomplete", unguided_sections: u64 = 0, sections: Vec<RouteUse> = []
+    @std.Json(omit_empty)
+    exposures: Option<RouteExposures> = .None
 }
 
 @derive(std.Json)
 priv struct RouteUse {
     sha256: str, frames: Vec<u64>, attempted: u64 = 0, seeded: Vec<u64> = []
+    positions: u64 = 0, position_only: u64 = 0, orientations: u64 = 0, calibrated: u64 = 0
     pairs: u64 = 0, direct: Vec<u64> = []
     initialization: spatial.sfm.RouteInitialization = spatial.sfm.RouteInitialization {}
+    @std.Json(omit_empty)
+    exposures: Option<RouteExposures> = .None
 }
 
 // Even if every pair used ordinary verification, the mapper can still
@@ -118,70 +160,104 @@ priv fn reliable_preview(v: Preview) -> bool {
         v.common >= 28 && v.inliers*8 >= v.features
 }
 
-// Omit only with direct, two-hemisphere 3D support between the views
-// either side of the candidate. Modest rotation costs little on a sphere.
-// Protect the shoulders of uncertain intervals. Never skip two consecutive
-// candidates, even if an entire interval looks stationary.
+// Require sustained tracking for thinning and metric initialization.
+// Until the fifth arrives, the preceding four may still gain guidance.
+priv const PREVIEW_RUN: u64 = 5
+priv const PREVIEW_TAIL: u64 = PREVIEW_RUN-1
+priv const BRIDGE_SINE: f64 = 0.085
+priv const TURN_BUDGET_DEG: f64 = 20.0
+
+// Append candidates starting at first. Decode boundaries carry no geometric
+// evidence. Revisit only the provisional tail of the previous selection.
 priv fn choose_frames(mut plan: Selection, first: u64) {
     let n = plan.views.len()
     plan.candidates = n
+    let begin = first.saturating_sub(PREVIEW_TAIL)
+    if begin == 0 { plan.fallback = "insufficient visual support" }
+    if n == 0 { return }
     let confident = 0u64
-    for i in first..n {
+    for i in begin..n {
         let v = plan.views[i]
-        let ok = reliable_preview(v)
-        let angle: Option<f64> = if i > 0 && v.span.is_some() && v.span == plan.views[i-1].span && plan.views[i-1].r.len() == 9 && v.r.len() == 9 {
+        let same = i > 0 && v.span.is_some() && v.span == plan.views[i-1].span && v.submap == plan.views[i-1].submap
+        let angle: Option<f64> = if same && plan.views[i-1].r.len() == 9 && v.r.len() == 9 {
             .Some(preview_angle(plan.views[i-1].r,v.r))
         } else { Option<f64>.None }
-        plan.views[i].reliable = ok
-        if ok { confident += 1 }
+        if !same { confident = 0 }
+        confident = if reliable_preview(v) { confident+1 } else { 0 }
+        if i < first { continue }
         plan.views[i].turn_deg = angle
+        plan.views[i].reliable = confident >= PREVIEW_RUN
+        if confident == PREVIEW_RUN {
+            plan.fallback = ""
+            for j in i-PREVIEW_TAIL..i { plan.views[j].reliable = true }
+        }
     }
-    let weak = confident < 5 || confident*2 < n-first
-    if weak {
-        if first == 0 { plan.fallback = "insufficient visual support" }
-        for j in first..n { plan.views[j].reliable = false }
-    } else { plan.fallback = "" }
-    // Reset accumulated motion at each retained adjacent pair. Keep a short
-    // baseline before accumulated rotation exceeds 24 degrees or after four
-    // nominal steps, even in a straight, highly textured corridor.
-    let last_dense = plan.views[first].frame
+
+    // Recover the last adjacent retained pair and its subsequent motion.
+    // The spacing gate below bounds the search by four nominal steps.
+    let retained = lower_frame(plan.selected,plan.views[begin].frame)
+    plan.selected.truncate(retained)
+    let anchor = begin.saturating_sub(1)
+    while anchor > 0 && (!plan.views[anchor].keep || !plan.views[anchor-1].keep) { anchor -= 1 }
+    let last_dense = plan.views[anchor].frame
     let turn = 0.0
-    for i in first..n {
+    for i in anchor+1..begin { turn += plan.views[i].turn_deg ?? 0.0 }
+    // Omission additionally needs direct two-hemisphere support between
+    // the retained neighbors. Never skip consecutive candidates.
+    for i in begin..n {
         let v = plan.views[i]
+        // An individually supported attitude can propose a rotation to
+        // the full-resolution verifier even when its neighbors are weak.
+        // It cannot establish scale or authorize dropping a frame.
+        let rotation_only = !v.reliable && reliable_preview(v)
         turn += v.turn_deg ?? 0.0
         let bridge = v.bridge_front+v.bridge_rear
         let decision = if i == 0 || i+1 == n { "endpoint" }
-            else if weak { "full grid" }
-            else if i < first+3 || i+3 >= n { "boundary" }
-            else if v.span != plan.views[i-1].span || v.span != plan.views[i+1].span { "transition" }
-            else if !v.reliable || !plan.views[i-1].reliable || !plan.views[i+1].reliable { "uncertain" }
+            else if i < 3 || i+3 >= n { "boundary" }
+            else if v.span != plan.views[i-1].span || v.span != plan.views[i+1].span ||
+                    v.submap != plan.views[i-1].submap || v.submap != plan.views[i+1].submap { "transition" }
+            else if !v.reliable { "full grid" }
+            else if !plan.views[i-1].reliable || !plan.views[i+1].reliable { "uncertain" }
             else if v.revisit || plan.views[i-1].revisit || plan.views[i+1].revisit { "return" }
-            else if (v.turn_deg ?? 180.0)+(plan.views[i+1].turn_deg ?? 180.0) > 20.0 { "turn" }
+            else if (v.turn_deg ?? 180.0)+(plan.views[i+1].turn_deg ?? 180.0) > TURN_BUDGET_DEG { "turn" }
             else if bridge < 90 || bridge*10 < v.features || v.bridge_front < 20 || v.bridge_rear < 20 { "overlap" }
-            else if v.bridge_parallax > 0.085 { "baseline" }
+            else if v.bridge_parallax > BRIDGE_SINE { "baseline" }
             else if plan.views[i+1].frame-plan.views[i-1].frame > 2*plan.step { "spacing" }
             else if !plan.views[i-1].keep { "coverage" }
             else if turn+(plan.views[i+1].turn_deg ?? 180.0) > 24.0 || v.frame-last_dense >= 4*plan.step { "short baseline" }
             else { "redundant" }
-        if decision == "redundant" {
-            plan.views[i].keep = false
-        } else {
-            if i == first || plan.views[i-1].keep { last_dense = v.frame; turn = 0.0 }
+        if decision != "redundant" {
+            if i == 0 || plan.views[i-1].keep { last_dense = v.frame; turn = 0.0 }
             plan.selected.push(v.frame)
         }
+        plan.views[i].rotation_only = rotation_only
+        plan.views[i].keep = decision != "redundant"
         plan.views[i].decision = decision
     }
 }
 
 // Retries may contain new exposures. Associate only exact frame numbers.
 // The unguided solver handles inserted positions and uncertain poses.
-priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
-    if !plan.fallback.is_empty() && plan.direct_pairs == 0 { return [] }
-    // A metric start needs a single calibrated solve. Independently
-    // adjusted windows can disagree in scale even with good reprojection.
-    let metric = ids.len <= 256 && plan.continuous && plan.spans == 1 && plan.post_bootstrap_missing == 0 &&
-        plan.submaps.len() == 1 && plan.submaps[0].scale_source == "visual-inertial" &&
-        plan.submaps[0].calibration_units_per_unit == .Some(1.0) && plan.calibration_units_per_unit == .Some(1.0)
+// Deciding whether an exposure can be omitted and nominating its pose
+// for full-resolution resection are different decisions. A flow update,
+// an isolated good frame or an inserted shutter can still be useful.
+priv fn preview_position(v: Preview) -> bool {
+    (v.state == "tracked" || v.state == "bootstrap" || v.state == "recovered") &&
+        v.span.is_some() && v.submap.is_some() && fusion_pose(v.r,v.t).is_some()
+}
+
+priv fn route_for(plan: Selection, ids: [u64], calibrated_fit: bool = false) -> Vec<RoutePose> {
+    if !plan.fallback.is_empty() && plan.direct_pairs == 0 {
+        let supported = for v in plan.views { if v.rotation_only || preview_position(v) { break true } } else { false }
+        if !supported { return [] }
+    }
+    let metric = Vec.new<RevisitRange>()
+    if calibrated_fit {
+        let gaps = Vec.new<RevisitGap>()
+        if metric_regions(plan,mut gaps) is .Some(ranges) { metric = move ranges }
+    }
+    let interval = 0u64
+    let previous = 0u64
     let rows: Vec<RoutePose> = []
     let i = 0u64
     for id in ids {
@@ -189,13 +265,42 @@ priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
         let row = RoutePose { frame:id,r:[] }
         if i < plan.views.len() && plan.views[i].frame == id {
             let v = plan.views[i]
+            // Keep raw turns through a force gap, but split the unscaled
+            // suffix even when selection skipped every row in the gap.
+            while interval < metric.len() && metric[interval].last < id { interval += 1 }
+            let measured = interval < metric.len() && metric[interval].first <= id
             row.span = v.span
-            if v.reliable {
+            if v.reliable || v.rotation_only {
                 row.r = v.r.clone()
-                if metric && v.submap == .Some(plan.submaps[0].anchor) && v.t.len() == 3 { row.metric_t = v.t.clone() }
+                if v.reliable && measured && metric[interval].local.is_none() { row.metric_t = v.t.clone() }
             }
+            if preview_position(v) {
+                if measured && metric[interval].local is .Some(k) {
+                    let range = metric[interval]
+                    let p = plan.submaps[range.map].metric_spans[k].poses[id-range.first]
+                    row.position_origin = .Some(range.first)
+                    row.position_r = p.r.clone()
+                    row.relative_t = p.t.clone()
+                } else {
+                    if !measured && interval > 0 && v.span is .Some(first) && metric[interval-1].last >= first {
+                        row.position_origin = .Some(metric[interval-1].last+1)
+                    }
+                    row.relative_t = v.t.clone()
+                    if row.r.is_empty() { row.position_r = v.r.clone() }
+                }
+            }
+            if !rows.is_empty() && plan.views[previous].frame == rows[rows.len()-1].frame &&
+               omitted_overlap(plan.views,previous,i) {
+                row.overlap_from = .Some(plan.views[previous].frame)
+            }
+            previous = i
             if v.direct is .Some(d) {
-                if !rows.is_empty() && rows[rows.len()-1].frame == d.from { row.direct = .Some(d.clone()) }
+                // A contradicted shortcut returns this pair to ordinary
+                // full-resolution verification, including its gyro retry.
+                if !conflicting_turn(v) && !rows.is_empty() && rows[rows.len()-1].frame == d.from &&
+                   (rows[rows.len()-1].span == row.span || rows[rows.len()-1].span.is_none()) {
+                    row.direct = .Some(d.clone())
+                }
             }
         }
         rows.push(move row)
@@ -203,19 +308,40 @@ priv fn route_for(plan: Selection, ids: [u64]) -> Vec<RoutePose> {
     move rows
 }
 
+// A skipped row may contain overlap measured on the candidate grid,
+// which can be sparser than the stored camera history. Do not transfer
+// this evidence to newly inserted, omitted or otherwise different ends.
+priv fn omitted_overlap(views: [Preview], a: u64, b: u64) -> bool {
+    if b <= a+1 || !views[a].candidate || !views[b].candidate || !views[a].reliable ||
+       !views[b].reliable || views[a].span.is_none() || views[a].span != views[b].span ||
+       views[a].submap != views[b].submap { return false }
+    let middle = false
+    for i in a+1..b {
+        let v = views[i]
+        if !v.candidate { continue }
+        if middle || v.keep || !v.reliable || v.span != views[b].span || v.submap != views[b].submap ||
+           v.decision != "redundant" ||
+           v.bridge_front == 0 || v.bridge_rear == 0 { return false }
+        middle = true
+    }
+    middle
+}
+
 // A section can start in the middle of a preview span. Drop the incoming
 // edge and any edge spanning an inserted, omitted or nonconsecutive row.
-priv fn section_route(route: [RoutePose], slots: [u64]) -> str {
+priv fn section_route(route: [RoutePose], slots: [u64], measured: bool = true) -> str {
     let rows = Vec.new<RoutePose>()
     let evidence = false
     let seen = Set.new<u64>()
     for i in slots {
         let row = route[i].clone()
+        row.overlap_from = .None
+        if !measured { row.metric_t.clear() }
         if row.direct is .Some(d) {
             if rows.is_empty() || rows[rows.len()-1].frame != d.from { row.direct = .None }
             else { evidence = true }
         }
-        if !row.r.is_empty() && row.span is .Some(span) {
+        if (!row.r.is_empty() || !row.position_r.is_empty()) && row.span is .Some(span) {
             if !seen.insert(span) { evidence = true }
         }
         rows.push(move row)
@@ -227,11 +353,19 @@ priv fn route_status(mut run: WalkRun, status: str) needs { std.sys.Fs } fails {
     if !run.report.keyframes || run.selection.views.is_empty() { return }
     run.selection.status = status.clone()
     if status == "accepted" {
-        let attempt = run.selection.attempts[run.selection.attempts.len()-1]
+        let index = run.selection.attempts.len()-1
+        let totals = route_union(run.selection.attempts[index])
+        run.selection.attempts[index].exposures = move totals
+        let attempt = run.selection.attempts[index]
+        if attempt.exposures is .Some(ids) { run.report.route_exposures = .Some(route_counts(ids)) }
         if attempt.sections.is_empty() { run.selection.solver_input = "none" }
         let initialized = false
         for section in attempt.sections {
-            if section.initialization.offered > 0 { run.selection.solver_input = "relative rotations and metric poses" }
+            if section.initialization.relative.offered > 0 {
+                run.selection.solver_input = "relative rotations and free-scale poses"
+            } else if section.initialization.offered > 0 && run.selection.solver_input == "relative rotation only" {
+                run.selection.solver_input = "relative rotations and metric poses"
+            }
             if !applied_route(section) { continue }
             run.report.seeded_pairs += section.seeded.len()
             run.report.direct_pairs += section.direct.len()
@@ -259,18 +393,8 @@ priv fn route_usage(mut plan: Selection, i: u64, header: str) fails { std.json.B
     else { plan.attempts[i].unguided_sections += 1 }
 }
 
-// A short solve does not use the walker's bundle factors. Carry the
-// synchronized IMU sample only for vetoing a position initialization.
-priv fn short_checks(mut route: Vec<RoutePose>, motion: Option<spatial.adjust.Motion>) {
-    if motion is .Some(m) {
-        if m.rotations.len() == route.len() {
-            for i in 0..route.len() { route[i].check_rotation = rows(m.rotations[i]) }
-            return
-        }
-    }
-    for row in mut route { row.metric_t.clear(); row.check_rotation.clear() }
-}
-
+// Earlier route records could carry their own rotation check. Current
+// walk requests derive rotations from the recording in section_config.
 priv fn checked_turns(route: [RoutePose]) -> Option<Vec<spatial.geometry.M3>> {
     let checks: Vec<spatial.geometry.M3> = []
     for row in route {
@@ -286,6 +410,12 @@ priv fn route_name(name: str, frame: u64) -> bool {
     frame < 100000000 && name == spatial.storage.video_name(frame)
 }
 
+priv fn valid_position_origin(row: RoutePose) -> bool {
+    let .Some(origin) = row.position_origin else { return row.position_r.is_empty() || row.r.is_empty() }
+    let .Some(start) = row.span else { return false }
+    start <= origin && origin <= row.frame && row.metric_t.is_empty() && !row.relative_t.is_empty()
+}
+
 priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
                      mut priors: Vec<spatial.sfm.RoutePrior>, mut log: RouteUse) -> bool {
     if rows.len() != frames.len || rows.len() > 256 { return false }
@@ -293,7 +423,8 @@ priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
         let row = rows[i]
         if (i > 0 && row.frame <= rows[i-1].frame) || !route_name(frames[i].name,row.frame) { return false }
         if row.span is .Some(id) { if id > row.frame { return false } }
-        let prior = spatial.sfm.RoutePrior { span:row.span }
+        if !valid_position_origin(row) { return false }
+        let prior = spatial.sfm.RoutePrior { span:row.span,position_origin:row.position_origin }
         if row.direct is .Some(d) {
             if i == 0 || rows[i-1].frame != d.from || row.span.is_none() ||
                (rows[i-1].span != row.span && (rows[i-1].span.is_some() || row.span != .Some(row.frame))) ||
@@ -314,6 +445,20 @@ priv fn route_inputs(rows: Vec<RoutePose>, frames: [Capture],
             let .Some(pose) = fusion_pose(row.r,row.metric_t) else { return false }
             prior.metric_t = .Some(pose.t)
         }
+        if !row.position_r.is_empty() {
+            if row.span.is_none() || row.relative_t.is_empty() { return false }
+            let .Some(pose) = fusion_pose(row.position_r,row.relative_t) else { return false }
+            prior.position_r = .Some(pose.r)
+            prior.relative_t = .Some(pose.t)
+        } else if !row.relative_t.is_empty() {
+            if !row.metric_t.is_empty() && row.relative_t != row.metric_t { return false }
+            let .Some(pose) = fusion_pose(row.r,row.relative_t) else { return false }
+            prior.relative_t = .Some(pose.t)
+        }
+        if prior.relative_t.is_some() { log.positions += 1 }
+        if prior.position_r.is_some() && prior.r.is_none() { log.position_only += 1 }
+        if prior.r.is_some() { log.orientations += 1 }
+        if prior.metric_t.is_some() { log.calibrated += 1 }
         priors.push(move prior)
         log.frames.push(row.frame)
     }

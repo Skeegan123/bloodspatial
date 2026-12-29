@@ -9,6 +9,7 @@ bin/bsfm walk VIDEO.insv PREVIEW --slam --keyframes --preview-only --step 19 --t
 bin/bsfm walk VIDEO.insv SEGMENT --slam --keyframes --preview-only --start 1200 --limit 800
 bin/bsfm walk VIDEO.insv OUT --slam --keyframes --step 8 --imu off
 bin/bsfm walk VIDEO.insv DENSE --slam --step 8 --imu off
+bin/bsfm walk VIDEO.insv REGULAR --fixed-interval --step 12 --imu auto --live --loops
 bin/bsfm slam PREPARED/rig.json PREPARED/frames REPLAY --track-only
 bin/bsfm slam PREPARED/rig.json PREPARED/frames SOLVED
 bin/bsfm spatial verify SOLVED/project
@@ -16,6 +17,22 @@ bin/bsfm spatial export OUT/project report.json
 ~~~
 
 Use `--imu off` to disable inertial assistance throughout the video workflow. Prepared replay respects order, masks and available clocks, with no frame insertion. A full replay saves the project and, for up to 256 positions, `run.json`. Tracking alone saves an import and a trajectory without a solved revision.
+
+For the same initial exposure IDs with and without motion assistance, use
+`--fixed-interval` and change only `--imu auto` to `--imu off`. This samples
+display frames 0, N, 2N and so on, where N is the step. It skips preview
+tracking. The automatic setting can use recorded motion during mapping.
+Use `--imu require` when loading the motion record is mandatory. Geometric
+checks can still reject that evidence. A repair can add positions or omit
+an unsupported one. Compare the initial and accepted lists separately.
+
+Studio shows preparation and early mapping together when their times
+overlap. The path label identifies live estimates, stabilized tracking
+and local section coordinates. An estimated vertical uses measured
+specific force. The reference grid passes through the camera anchor and
+does not locate the floor. Open the saved project for the accepted poses.
+
+For a paired experiment, [replay a walk and compare the evidence](walk-replay.md).
 
 ## Check a return on an X5 walk
 
@@ -33,15 +50,17 @@ jq '{probes, seconds, verdict}' "$out/revisits.json"
 
 The report examples use `jq`. For a control, choose a second fresh directory and omit only `--revisits`. Keep the same matcher for both runs, either the CPU default or `--backend metal` on a supported Mac. Leave `--reuse` off for cold comparisons. To check tracking alone, add `--preview-only` and skip the project commands.
 
-The tracker samples paired detections on a quarter-second grid. A correction needs one continuous metric span, observations at least a minute apart and at least three distinct supported passages. The search skips previews shorter than 60 seconds, those lasting 2,048 seconds or more, and those exceeding 131,072 exposures. Allow up to 1 GiB for temporary descriptors. Disabled IMU, weak evidence or exhausted budgets leave the original route in place.
+The tracker samples paired detections on a quarter-second grid. A correction needs one continuous metric span, observations at least a minute apart and at least three distinct supported passages. When the full grid would exceed the 1 GiB descriptor budget, the tracker samples two-second intervals distributed across the shutter clock, including both ends. Each interval can contribute both training and withheld observations. The fit checks every measured step, including those between sampled images.
 
-After a successful command, read `verdict.accepted` and `verdict.status`. The fit checks separate exposures and repeats the fit with each passage withheld. Compare `original` and `withheld` in each `verdict.passages` entry. Repeated rooms can fool matching, and a better pooled score can hide a poor return. Check endpoint drift and image support against the control.
+In `revisits.json`, compare `available` and `captured` for descriptor coverage. `probe_limited` and `witness_limited` count sampled positions where the allotted comparisons or observations limited the search. All spans share one descriptor archive, probe budget, witness budget and time limit. Unused work carries forward. The search stays within each continuous metric interval and uses the original shutter clock. It never aligns independent map origins. See `unsupported` for unposed or unscaled displays and `spans` for the decision on each measured interval.
 
-Acceptance updates the metric `r` and `t` in `keyframes.json`. The original metric poses are in `revisits-before.json`, starting at `first_pose` from `revisits.json`. The selected frames, local visual poses and direct image rotations stay unchanged. The full solver checks the corrected poses against image measurements before using them as a starting point. Check the saved reconstruction separately.
+After a successful command, a true `verdict.accepted` means at least one span passed. Read `spans[].verdict` for individual decisions. The fit checks separate exposures and repeats the fit with each passage withheld. Compare `original` and `withheld` in each span's `verdict.passages` entries. Repeated rooms can fool matching, and a better pooled score can hide a poor return. Check endpoint drift and image support against the control. Disabled IMU, a span shorter than a minute, insufficient support or a timeout leaves the affected span unchanged.
+
+Acceptance updates metric `r` and `t` in `keyframes.json`. For a fully scaled map these are the view poses. For a locally scaled interval they are in `submaps[range.map].metric_spans[range.local].poses`. In `revisits-before.json` each accepted span's original poses start at `before_index` and cover source frames `range.first` through `range.last`, inclusive. Selected frames, raw visual poses and direct image rotations stay unchanged. A complete, calibrated map can offer metric starts. Inside a separately measured interval, the mapper can use its corrected shape with unknown scale. The final solve tests both kinds of proposals against image measurements.
 
 ### Interpret solved distances
 
-For solves over 256 positions, look for `scene_units` in `spatial poses` or `walk.scene_units` in a native export. When its `status` is `estimated`, multiply the distance between two registered rig centers by `estimated_metres_per_scene_unit` for approximate metres. For world-to-rig poses the center is `-Rᵀt`. If the diagnostic is missing, `unavailable` or `uncertain`, there is no conversion.
+On a solved walk, look for `scene_units` in `spatial poses` or `walk.scene_units` in a native export. When its `status` is `estimated`, multiply the distance between two registered rig centers by `estimated_metres_per_scene_unit` for approximate metres. For world-to-rig poses the center is `-Rᵀt`. If the diagnostic is missing, `unavailable` or `uncertain`, there is no conversion.
 
 **The estimate applies only to distances between rig centers.** It reuses the same IMU and sampled image measurements, leaves all coordinates unchanged and carries no guarantee of survey accuracy. Never apply it to points, lens offsets or IMU calibration.
 
@@ -66,7 +85,9 @@ A local mapping proposal needs at least 24 verified landmarks before and after p
 
 With `--adaptive-track`, the tracker can request an extra mapping measurement halfway through a four-frame interval. Use `--slam --keyframes --track-step 4` and leave the gyro enabled. Two consecutive flow fits against the same key must each differ from the predicted turn by more than 0.3 degrees. Each fit must agree with at least eight withheld bearings and at least three quarters of all withheld bearings. The extra fit uses the usual visual checks. The regular mapping schedule and extraction grid stay in place. The resulting poses can affect which candidates the tracker keeps.
 
-The extra measurement must independently localize in the active map and agree with the verified flow rotation within 0.012 radians. If it fails, the tracker keeps the previously measured flow pose and leaves the map unchanged. Scheduled updates still use the ordinary rejection and recovery rules. Checks stop after the first tracking loss. If gyro data is unavailable in automatic mode, the regular tracker continues.
+The extra measurement must independently localize in the active map and agree with the verified flow rotation within 0.012 radians. If it fails, the tracker keeps the previously measured flow pose and leaves the map unchanged. Scheduled updates still use the ordinary rejection and recovery rules. Checks may resume after recovery when consecutive measured flow poses use the same reference in the new span. If gyro data is unavailable in automatic mode, the regular tracker continues.
+
+If local tracking and a measured flow retry both fail, the tracker can check older keys of the active map at that same exposure. It defers even a previously queried alternative until flow finishes. It requires a separately verified fit, agreement with competing visual support and agreement with any measured turn. A recovery starts a separate span. In `keyframes.json`, `archive` counts attempts, additional key searches, recoveries and refusals. A `rotation_only` view can propose a relative attitude for full-resolution verification. It cannot authorize omission or supply a metric position.
 
 Inspect `flow_checks` in `keyframes.json` for each attempt's source and reference frames, angular differences, withheld support, decision and reason. Read the resulting pose on the corresponding view.
 
@@ -78,6 +99,14 @@ The tracker estimates local metres per visual unit and gravity from measured acc
 
 ### Read the trajectory
 
+During tracking, the camera path is provisional. When accepted force windows cover a continuous active map, the live writer integrates scaled camera displacements and aligns measured up to the first supported vertical. It transforms active landmarks around the current camera with the same local scale and rotation. The short detailed history and the compact trail share a coordinate system. A loss of support invalidates the cached metric trail. The final publication includes the validated scale timing and the last verified image pair when available.
+
+If a force gap prevents one conversion for the whole map, `metric_spans` retains eligible intervals in separate local metric coordinates. Each starts at its own origin and ends within the measured windows. These estimates supply no translation across the gap. Main poses on that map stay in their common visual coordinates. The tracker always uses its original measured poses.
+
+The last preview can include `local_intervals`. In Studio, the submap and the start of the local interval together identify the origin. When a camera is outside a measured interval, it belongs to the visual map. Compare coordinates only within the same origin. The final preview can update both history and recent cameras after selection. If `selection_source` names `keyframes.json`, use that file for the exact selected displays. The live history samples the walk and can omit selected rows.
+
+A full solve can verify image pairs between visits that live tracking could not connect. Check whether tracks in the accepted model contain observations from both visits, counting distinct exposures on each side. A retry, a proposed return or a pair of nearby displayed endpoints alone gives no such evidence. Even a verified pair can be filtered out later. The final model may connect separate preview maps without ever measuring the motion during a gap.
+
 Version 2 of `keyframes.json` contains one `views` record per source frame. Read `lenses` for both clocks, `mapping` for a mapping attempt, `key` for insertion into the tracker, `candidate` for membership in the extraction grid and `keep` for final selection. Check `inliers`, `checks`, `held` and `confirmed` alongside `state` and `reason`. The `continuous` flag requires one unbroken span after bootstrap through the last frame. It measures coverage only. Check `longest_span`, `post_bootstrap_missing`, `losses`, `recoveries`, `scale_windows` and trajectory error independently. The missing count includes every unposed exposure after the first measured pose. No pose is interpolated across a gap.
 
 For a flow-assisted mapping update, `bridge` records the original descriptor reason, verified support, gyro disagreement in degrees, source key, measured track count, held-out checks and final retained support. `longest_flow_update_run` counts consecutive such updates on the mapping clock. Intermediate frames do not break the run. `peak_gyro_error_deg` is the largest recorded difference at a mapping exposure before any single-key attitude adjustment. Inspect rejected descriptor differences separately in `bridge.source_gyro_error_deg`.
@@ -86,7 +115,7 @@ For a second pose trial, inspect `views[].second` in `keyframes.json`. Compare `
 
 When overlap falls below 80 common landmarks or one eighth of the new rays, a successfully localized preview immediately triangulates fresh correspondences. After loss, the preview retains the origin map and the most recently suspended map, in addition to the active map. Recovery checks held-out bearings on the suspended maps before a new bootstrap. Ambiguous matches remain unposed. Without recovery the tracker can form a new local baseline and replaces an unsuccessful seed after four mapping intervals.
 
-Read `submap` as the display number of the local origin and `span` as the start of a continuous block of poses. Each independent map has its own world-to-rig poses and scale. A recovery can resume an earlier map but starts a new span. Waiting and lost exposures have no pose. The top-level anchor and scale describe the first map only. Each entry in `submaps` gives its own anchor, first baseline endpoint, pose count and scale when observable. The `solver_input` field describes the pose information offered to the solver. Long walks use selected frames and relative rotations. A [single solve of up to 256 positions](#check-which-camera-positions-were-reused) can also start from verified metric positions in one continuous map. Those positions remain free to move. The solver never imports a transform between maps.
+Read `submap` as the display number of the local origin and `span` as the start of a continuous block of poses. Each independent map has its own world-to-rig poses and scale. A recovery can resume an earlier map but starts a new span. Waiting and lost exposures have no pose. The top-level anchor and scale describe the first map only. Each entry in `submaps` gives its own anchor, first baseline endpoint, pose count and scale when observable. The `solver_input` field describes the pose information offered to the solver. On short and long walks a section can also [start from checked camera positions](#check-which-camera-positions-were-reused). Those positions remain free to move. The solver never imports a transform between maps.
 
 For world point X, the rig coordinates are R X + t. The camera center is −Rᵀt. With adequate force coverage over a single span, `scale_source` is `visual-inertial`, `r` and `t` give the corrected trajectory in metres and `visual_r` and `visual_t` preserve the original local fit. This fit can already include gyro assistance and can accumulate substantial scale drift. Three-window medians limit isolated scale and gravity outliers. A large transition can be shortened if both surrounding plateaus have measured support and the proposed timing reduces acceleration error on both fitting and validation samples. The search uses single-frame increments and integrates each measured displacement with the same scale used in the corrected trajectory. Every fourth force triplet fits the timing. Validation uses triplets offset by two, with one unused row between them so the acceleration intervals do not overlap. The two sets still share boundary poses and the visual map. The `ramps` entries report the original and chosen intervals in frames from the start of the span, plus the ratios of new to original error. The correction scales center increments using interpolated log scale and aligns the measured gravity to the initial vertical. Heading remains visual with local gyro assistance. Inadequate support leaves the map in local units. The diagnostic `map_units` field describes the internal lens conversion and gives no guarantee of metric trajectory accuracy.
 
@@ -96,15 +125,39 @@ For repeated preview checks, `--spool DIR` accepts trusted grayscale copies of a
 
 ## Select before extraction
 
-A drop needs direct map correspondences between the two surviving neighbors, with at least 20 on each hemisphere, low parallax and a modest turn. The selector protects endpoints, uncertain intervals, recoveries, returns and fast turns. It preserves short baselines as rotation or travel accumulates and never skips consecutive candidates. Retained gaps can reach twice the nominal step. A weak batch keeps every candidate. Inspect `keyframes.json` for absolute frame numbers, lens clocks, poses, common landmarks, flanking support (`bridge_front`, `bridge_rear`), parallax as the sine of the measured angle and each decision. An absent scale factor means the trajectory has arbitrary units.
+An omission requires a run of at least five consecutive reliable candidates in one continuous map. The last four candidates remain provisional across decode boundaries. The two surviving neighbors must also have direct map correspondences, with at least 20 on each hemisphere, low parallax and a modest turn. The selector protects endpoints, uncertain intervals, recoveries, returns and fast turns. It preserves short baselines as rotation or travel accumulates and never skips consecutive candidates. Retained gaps can reach twice the nominal step. Inspect `keyframes.json` for absolute frame numbers, lens clocks, poses, common landmarks, flanking support (`bridge_front`, `bridge_rear`), parallax as the sine of the measured angle and each decision. An absent scale factor means the trajectory has arbitrary units.
 
 The temporal tracker decodes up to 384 grayscale pairs per batch. On a fresh full run with at most half the source exposures on the candidate grid, the same decode can stage candidate color PNGs. The tracker checks both lens clocks before publishing each complete batch. Only the selected pairs reach the initial project. VideoToolbox can run two batches concurrently on inputs of at least 768 frames. During parallel preparation the tracker can hold one verified batch while the next two decode. Allow up to 324 MiB for those grayscale pairs in addition to the candidate PNGs. Lens order and display order stay fixed.
 
 For denser grids or `--reuse`, the temporal tracker leaves color preparation until after selection. If a combined decode fails with `--track-overlap`, the tracker retries that batch once with both grayscale and color. A second failure stops the run because coverage needs full-resolution matches. Without coverage selection, the tracker can continue with verified grayscale pairs and retry color extraction separately. Check `single_decode` and `decode_fallback` in `keyframes.json`. Unresolved grayscale clock errors stop the run.
 
-With both intervals set to one, IMU off and no segment or spool, a different path can produce grayscale and Lanczos RGB streams in private batches of up to 96 pairs. At 1,024 pixels per lens this uses up to 603 MiB of temporary raw data. The input clock logs for both streams and the retained encoder indices must match. The first retained PNG per lens and batch must match a direct encode byte for byte, including color tags.
+With both intervals set to one, IMU off and no segment or spool, a different path can produce grayscale and Lanczos RGB streams in private batches of up to 96 pairs. At 1,024 pixels per lens this uses up to 603 MiB of temporary raw data. The input clock logs for both streams and the staged encoder indices must match. The first PNG per lens and batch must match a direct encode byte for byte, including color tags. This verification pair and the provisional tail stay in scratch unless selected for reconstruction.
 
 ### Inspect coverage before mapping
+
+Before adding tracked exposures for a full solve, the CLI checks free
+space on the output volume. A combined decode can reuse its staged grid.
+A separate color pass also needs space for original selections that still
+need decoding or copying. Local hard links can save image storage. Leave
+room for import and solving even if every frame can be linked.
+
+If the estimate exceeds available space or capacity is unknown, automatic
+turn coverage keeps the original selection. Check `selection_fallback`
+in `measurements.json` and `fallback` in `keyframes.json`. Explicit
+`--track-turns` and `--track-overlap` requests stop if the proposed
+additions cannot fit. A capacity estimate cannot guarantee enough space
+for the entire job or protect against concurrent writers.
+
+For a diagnostic pass on an adaptive walk, add `--track-turns` to
+`--slam --keyframes`. The tracker looks for weak turns and sustained
+stretches where few landmarks survive across three candidate images.
+The latter need measured parallax on both adjacent triples, observations
+in both lenses, and a break in direct pair support within one continuous map.
+The selector chooses at most two additional tracked displays per original
+interval, using their presentation timestamps. It does this once, before
+mapping. Shorter steps can increase decode, extraction and matching time.
+Check `supplement` and the per-display `decision` in `keyframes.json`.
+The full-resolution solve still has to register and verify these positions.
 
 Add `--track-overlap 0.8` to a full solve to check feature coverage before mapping. This is an experimental selection rule. The number sets a target for the fraction of active quadrants with persistent tracks. It does not measure literal field-of-view overlap or reproduce a specific third-party selector.
 
@@ -166,19 +219,23 @@ The full solver verifies the selected full-resolution measurements. It tries the
 
 ### Check which camera positions were reused
 
-Only a single solve of at most 256 selected positions can start from metric positions. On longer walks the global track checks found that small differences in individual section scale could move the final route even when every section passed its own checks. These walks use the measured rotations and shared feature work. See the [handoff measurements](slam-handoff.md).
+For an ordinary dual-fisheye walk with three or more exposures, the same checks apply whether the mapper uses one section or several. Each section uses its own image measurements. Good preview coverage does not guarantee that a proposed start will survive. The [original handoff measurements](slam-handoff.md) show why a translation must be checked before it influences the result.
 
-A single continuous visual-inertial map at the scale of the calibrated rig can supply starting positions. Each prior must identify the exact source exposure and its continuous span. Only reliable previews can seed a camera. A gap, a second map or a local scale estimate rules out reusing those translations.
+A reliable pose in a fully calibrated map can offer a metric start. A separate trial can use relative shape, including when metric scale is unobservable. This trial can use a tracked pose whose rotation is suitable only for placing its own camera. It cannot turn that rotation into an independent constraint on other cameras. With calibrated motion, a local interval contributes its corrected rotation and translation together. The starting poses on opposite sides of a gap have independent origins, even if the selected frames skip the gap entirely.
 
-Within a section the mapper compares relative motions with measured image pairs. At least three quarters of the tested motions must agree. A single connected component must cover at least twelve cameras and three quarters of the section. The mapper checks scale using turns and the physical separation of the lenses. A majority of those estimates and at least three must agree with the median within a factor of 1.25. The mapper places any remaining cameras from the full-resolution correspondences, triangulates the tracks and adjusts the poses and points together.
+The mapper checks the proposed motion against full-resolution image pairs and places remaining cameras from image correspondences. It tests calibrated scale against the physical separation of the lenses where the geometry allows it. A free-scale trial must also support the connections between groups of cameras. The mapper can compare that trial with an ordinary reconstruction using measurements withheld from the fit. Missing evidence can leave the ordinary solution in place.
 
-Each camera and each cut through the ordered path needs at least 60 supporting tracks with three or more views. After adjustment the cut needs at least 90, leaving margin for filtering weak tracks. The automatic short solve requires synchronized gyro rotations for this start. Each adjusted rotation step must agree with the measured step within one degree. The mapper also checks the adjusted step lengths against one another and the calibrated scale estimate. A failed check discards this initialization. The ordinary mapper can still use the verified pairs. Every preview position remains free to move.
+Inspect `initialization.relative.status` for the free-scale trial, including any reason for rejection. When it succeeds, `relative.metric_status` preserves the earlier metric decision. Check which camera positions actually contributed, then examine the weakest connections after adjustment. A successful relative start does not assign metres to the final model.
 
-In `keyframes.json`, find the accepted entry in `attempts` and read `sections[].initialization`. `offered` counts possible starts. Only `status == "accepted"` with a nonempty `seeded` array means the section actually started from SLAM camera positions. Each index identifies an exposure in that section's `frames`. Deduplicate the source numbers before counting cameras across sections. A rotation-only section can still reuse feature matches.
+The relative trial records the common change in distance between starting cameras at each completed fit. Read `core_scale` for the initial subset, `training_scale` before withheld measurements enter, and `adjusted_scale` after they join. Each value compares that stage directly with the same starting positions. A fit can still fail the geometry checks. When a displacement fails, `failed_step.a` and `b` identify the section indices. Compare `initial` with `normalized`, the fitted distance divided by that stage's scale. Both distances and the tolerance reference use the starting scene's units. Older records may report an earlier scale in `adjusted_scale` on failure.
+
+In `keyframes.json`, find the accepted entry in `attempts` and read `sections[].initialization`. `offered` counts positions supplied to the metric trial. If the free-scale trial runs, `relative.offered` counts positions supplied to that trial. The same exposure can appear in both counts. Never add them. Only `status == "accepted"` with a nonempty `seeded` array means the section actually started from SLAM camera positions. Each index identifies an exposure in that section's `frames`. A rotation-only section can still reuse feature matches.
+
+For a count across overlapping sections, read the accepted attempt's `exposures`. Its sets use source display numbers. `position_inputs` combines metric and relative inputs, counting each exposure once. `metric_inputs` is the metric subset. `initialized` is the union of accepted starts. Distinguish verified pair endpoints from `retained_endpoints` that survived the rotation checks. `used` combines registered starts with the endpoints of retained pairs whose cameras both registered. The counts in `measurements.json` under `route_exposures` use the same union. Earlier records can lack these fields.
 
 If a short solve discards its first result, the project revision can retain `settings.discarded_slam_route` for diagnosis. Compare its `sha256` with `settings.slam_route_sha256` and read `initialization.status` there. A true `settings.route_fallback` means the published solution used none of those route hints. A true `settings.roll_retry` records an additional search for camera roll.
 
-An `accepted` status describes the reconstruction. Read `tracking` separately and check `guidance` for the actual contribution to the accepted solve. A dense fallback with zero guided pairs is an ordinary reconstruction. `seeded_pairs` and `direct_seeded_pairs` count uses in the final sections, including their overlaps. `reliable_poses` applies the selection confidence and batch gates. A weak batch can retain every view and still provide independently checked adjacent rotations.
+An `accepted` status describes the reconstruction. Read `tracking` separately and check `guidance` for the actual contribution to the accepted solve. A dense fallback with zero guided pairs is an ordinary reconstruction. `seeded_pairs` and `direct_seeded_pairs` count uses in the final sections, including their overlaps. `reliable_poses` counts candidates in supported runs. A shorter run can retain every view and still provide independently checked adjacent rotations.
 
 Use the accepted attempt's `frames` for final source indices. Section `seeded` entries and their `direct` subset encode local pairs as `256*a+b`. Look up the source numbers in the section's `frames`. `attempted` includes rejected seeds. `unguided_sections` counts accepted sections using ordinary search throughout. A failed attempt cannot supply completed section results. `preview_s` includes overlapped processing, so do not sum its component times. Compare `measurements.json` through save and total elapsed.
 
