@@ -17,6 +17,14 @@ tracking and the camera and point solves. Cached pairs and pairs without
 enough features need no GPU work. The CPU path uses the same search extent,
 second-neighbor ratio, mutual check and tie order as the GPU paths.
 
+On Apple silicon with macOS 15 or newer, large walk graph searches with
+`--backend metal` or `auto` can also use [track.metal](track.metal).
+The shader proposes two indices per row using single-precision products.
+[Blood](../../../packages/walk/src/track_device.blood) repeats uncertain
+rankings, computes reciprocal scores and resolves all ties. Small workloads,
+unsupported devices and unsuccessful proposals use the complete CPU search.
+This optional step runs after the ordinary descriptor matcher.
+
 ## Build
 
 From the workspace root, with the pinned Blood toolchain and a native compiler
