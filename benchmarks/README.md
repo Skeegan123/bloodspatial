@@ -121,14 +121,16 @@ angular errors as well as the initialization decision.
 
 ### Probe a rejected relative start
 
-This opt-in X5 experiment requires a development solver with relative
-position priors and joint diagnostics. The public metric-only solver cannot
-run it. Use a new study directory containing the global result. Set `solver`
-to that binary, `source` to the original recording, and `size` to the original
-lens width. Keep calibration, masks, feature settings and decoder fixed.
+Use the current `bin/bsfm` for this opt-in experiment. Older metric-only
+solvers lack relative position priors and joint diagnostics. Use the study
+directory from the global replay with fresh output paths. Set `source` to
+the original X5 recording, `size` to its prepared lens width and `masks` to
+the matching project masks directory. Keep calibration, masks, feature
+settings and decoder fixed.
 
 ~~~sh
 set -e
+solver=bin/bsfm
 solve_section() {
   output=$3
   "$solver" rig "$@" --window 5 --backend cpu --project-masks "$masks" --cache "$study/cache" || {
