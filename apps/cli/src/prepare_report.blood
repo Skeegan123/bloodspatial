@@ -1,11 +1,19 @@
 namespace bsfm
 
-priv fn mask_report(p: X5Pipeline) -> str {
+priv fn mask_report(p: X5Pipeline, sam: SamFiles) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("mode",p.job.mode)
     w.field("padding_px",p.job.padding)
     w.field("workers",p.workers)
+    if spatial.masking.sam(p.job.mode) {
+        w.field("recipe",spatial.masking.SAM_REVISION)
+        w.field("sources",sam.sources)
+        w.field("inference_threads",sam.threads)
+        w.field("rotated_detections",p.vision.sam.turned)
+        w.field("encoded_images",p.vision.sam.encoded)
+        w.field("person_boxes",p.vision.sam.boxes)
+    }
     w.field("frames",p.masked)
     w.field("images",2*p.masked)
     w.field_f64("elapsed_s",p.mask_ms/1000.0)
@@ -82,7 +90,7 @@ priv fn check_supplement(staged: PreparedPrefix, indices: [u64]) needs { std.sys
 }
 
 priv fn finish_supplement(mut p: X5Pipeline, plan: X5Plan, extra: Map<str,str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, SamVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     // A partial pin set would reject the unprefetched original frames.
     // In that case check the new bytes immediately after the combined pass.
@@ -105,7 +113,7 @@ priv fn finish_supplement(mut p: X5Pipeline, plan: X5Plan, extra: Map<str,str>)
 // the ordered finish step will apply the selected policy to all frames.
 priv fn prepare_supplement(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64])
     -> Map<str,str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, SamVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let extra = plan.clone()
     extra.indices = [id for id in ids]
@@ -126,7 +134,7 @@ priv fn prepare_supplement(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids
 }
 
 priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, SamVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, spatial.x5.Invalid, std.json.Bad } {
     let unused = PreparedProof {}
     prepare_staged(opts,root,original,PreparedPrefix {},mut unused)?
@@ -134,7 +142,7 @@ priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat) -> str
 
 priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, staged: PreparedPrefix,
                        mut proof: PreparedProof, stop: Option<std.tasks.CancelToken> = .None) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, SamVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid, spatial.x5.Invalid, std.json.Bad } {
     let started = std.perf.now_ns()
     let plan = x5_plan(opts)?
@@ -163,6 +171,13 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
         job:MaskJob { dir:dir.clone(), mode:opts.mode.clone(), side:opts.size, padding:opts.padding },
         sensors:std.json.decode<Vec<SensorSpec>>(plan.sensors)?, cache:move cache
     }
+    let session = spatial.masking.sam(opts.mode) && p.cache.masks.len() < plan.indices.len()
+    if session {
+        let start = std.perf.now_ns()
+        sam_open(opts.sam)?
+        p.mask_ms += elapsed(start)
+    }
+    defer { if session { let _ = sam_close(opts.sam) } }
     x5_active(p)?
     let frames = x5_frames(plan.indices,masked)
     let spec = x5_rig(opts,plan.sensors,frames,"separate")?
@@ -187,7 +202,7 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
                 if p.staged_masks { std.sys.Fs.rename("${staged.dir}/masks/$leaf","$dir/masks/$leaf")? }
             }
         }
-        p.mask_ms = staged.mask_ms
+        p.mask_ms += staged.mask_ms
         p.workers = staged.workers
         p.batches = staged.batches
         if p.staged_masks { p.masked = plan.indices.len() }
@@ -206,7 +221,12 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
     } else {
         x5_batches(mut p,opts,plan)?
     }
-    if masked { std.sys.Fs.write_atomic("$root/masking.json",mask_report(p))? }
+    if session {
+        x5_require(sam_close(opts.sam),"SAM runtime did not close")?
+        session = false
+    }
+    sam_check(opts.sam)?
+    if masked { std.sys.Fs.write_atomic("$root/masking.json",mask_report(p,opts.sam))? }
     for leaf in p.stamps.keys_view() {
         let path = "$dir/$leaf"
         x5_require(p.stamps.lookup(leaf) == .Some(std.sys.Fs.lstat(path)?),"PNG changed during preparation at $leaf")?

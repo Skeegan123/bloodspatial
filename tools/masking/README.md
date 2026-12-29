@@ -14,15 +14,14 @@ side and requires a new output directory. It copies the exact image bytes,
 replaces every mask reference in the new manifest, writes 8-bit grayscale
 PNGs in `frames/masks/`, preserves a matching `source-frames.json` when present
 and publishes `rig.json` last. Original and manually
-edited masks remain in the source run. Reapply any manual edits you want
-on the new revision. `masking.json` records mode, requested radius, worker
+edited masks remain in the source run. Vision regenerates masks from scratch. `masking.json` records mode, requested radius, worker
 count and masking time, including helper setup and verification but excluding
 the input copies. A directory without `rig.json` is incomplete. Above 256 positions, use
 `bsfm spatial init` and `bsfm spatial solve` for a sectioned reconstruction.
 
 To mask during extraction, add `--mask-mode x5 --mask-padding 14` to
 [the X5 importer](../../docs/phase-6n2.md). Either option enables person masking.
-`--mask-people` alone retains the original accurate mode and automatic margin.
+`--mask-people` preserves accurate Vision on macOS and selects an installed SAM model elsewhere. It uses an automatic margin.
 
 | Mode | What runs locally |
 | --- | --- |
@@ -30,7 +29,9 @@ To mask during extraction, add `--mask-mode x5 --mask-padding 14` to
 | `balanced` | Lower-cost Vision pass. Check partially visible people at the rim. |
 | `fast` | Preview only. It missed much of the operator in the X5 test. |
 | `x5` | Balanced Vision on both lenses and two additional views spanning the seams. Requires the factory MEI calibrations. |
-| `sam` | User-installed Spirula CLI running Grounding DINO Base and SAM 2.1 Base+. Slower, useful for checking difficult frames. |
+| `sam-tiny` | Local YOLOX-S person detection and SAM 2.1 Tiny. |
+| `sam` | The same detector with SAM 2.1 Base+. |
+| `semantic` | Optional PP-MobileSeg people and sky layers on prepared rigs. |
 
 **These masks exclude feature centers. They do not redact images.**
 Black excludes a center and white permits it. Studio still displays the
@@ -60,39 +61,85 @@ On macOS, the [Vision adapter](../../apps/cli/native/vision.m) returns a foregro
 plane for each image. Blood builds the seam maps for each batch and runs the
 first pair before starting concurrent inference. The number of workers drops
 with image size, with at most four pairs in flight. Each image has its own
-Vision request. Use existing masks or the external SAM backend on other hosts.
+Vision request.
 
-## Optional SAM backend
+## Native SAM 2.1
 
-Install FFmpeg with the `morpho` filter and a Spirula CLI supporting
-`sam track --mask-mode image`. Set `BSFM_SPIRULA` to the executable path
-if it is neither on PATH nor in the standard macOS app location. Supply the
-following local files in `~/.cache/spirula-studio/models` or set
-`BSFM_SAM_MODELS` to the directory containing all three.
+The Studio welcome screen and `bsfm walk --mask auto` choose X5 seam recovery on
+macOS. On other systems they prefer installed Tiny, then Base+. With no walk
+model Studio offers Off and setup guidance. The CLI rejects an unavailable
+requested model, including `auto` when no model is installed. Omitting `--mask`
+on the walk CLI keeps its previous platform default (X5 on Mac, off elsewhere).
+`mask-all` defaults to `auto`. It prefers accurate Vision on Mac and can also
+use the optional PP-MobileSeg model on prepared rigs.
+Use `bsfm mask-all --models` to see the available choices for each job and
+the required file names, sizes and SHA-256 values. Discovery checks paths and
+sizes. The selected job verifies the weights before starting inference.
 
-- `sam2.1_hiera_base_plus_f16.ggml`
-- `grounding-dino-base.safetensors`
-- `bert-base-uncased-vocab.txt`
+On Windows, build the release CLI and Studio, then run this once in an x64
+developer PowerShell with Clang on PATH. The [setup script](setup-sam.ps1)
+downloads verified SDKs and Tiny weights, builds an optional DirectML adapter
+in `bin/sam` and sets variables for the current shell. Add `-BasePlus` for
+both sizes, `-Models ABSOLUTE_DIRECTORY` for another model location or
+`-Cpu` to use CPU inference.
 
-The adapter passes file paths and the `person` prompt to the external
-program. It runs each lens independently in manifest order without video
-tracking and checks output counts, names, resolution and grayscale format.
-The tested CLI was Spirula Studio 2026.11.12 on Apple Silicon. No model,
-third-party application or automatic model download is included here.
+~~~powershell
+.\tools\masking\setup-sam.ps1 -BasePlus
+.\bin\bsfm.exe mask-all --models
+.\bin\studio.exe
+~~~
 
-[Spirula Studio](https://github.com/harry7557558/spirula-studio) uses GPL-3.0.
-The [SAM 2 checkpoint terms](https://github.com/facebookresearch/sam2#license)
-and [Grounding DINO Base model card](https://huggingface.co/IDEA-Research/grounding-dino-base)
-identify Apache-2.0 for the upstream models. Check the provenance of any
-converted checkpoint you install.
+For later sessions set `BSFM_SAM_LIBRARY` to the absolute path of the built
+library and `BSFM_SAM2_MODELS` to the absolute weights directory (default
+`~/BloodSpatial/Models`). `BSFM_SAM_DEVICE` defaults to `cpu`. Use `directml` on
+Windows with the DirectML build. Keep the accompanying runtime DLLs beside
+`sam.dll`. The solver's backend is independent.
 
-The separate [Spirula Vision Models](https://github.com/harry7557558/spirula-vision-models)
-release lists Apache-2.0 for the weights, and the
-[2026.12.15 masks-small pack](https://github.com/harry7557558/spirula-vision-models/releases/tag/v2026.12.15)
-identifies the same license in its metadata. The matching official macOS
-CLI produced empty masks on visible people and an 83% exclusion on another
-image in a 16-image M4 Pro check. That combination is omitted pending a
-reliable local result. This observation does not isolate the cause.
+For Linux use the ONNX Runtime 1.22.1 C SDK and set `ORT` to its absolute
+directory. On macOS use `-dynamiclib` and a `.dylib` output instead.
+
+~~~sh
+cc -std=c11 -O3 -shared -fPIC -I"$ORT/include" apps/cli/native/onnx/sam.c \
+  -L"$ORT/lib" -Wl,-rpath,"$ORT/lib" -lonnxruntime -o bin/sam.so
+export BSFM_SAM_LIBRARY="$PWD/bin/sam.so"
+bin/bsfm mask-all --models
+~~~
+
+Place [YOLOX-S](https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0)
+at `yolox_s.onnx` in the model root. From the `onnx` directory of
+[Tiny](https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/tree/b9034919d2d898944252ac8984061e0efa48ed21/onnx)
+or [Base+](https://huggingface.co/onnx-community/sam2.1-hiera-base-plus-ONNX/tree/d5b7de42af8e81934c516f391925cc7aad95f507/onnx),
+put `vision_encoder.onnx`, `prompt_encoder_mask_decoder.onnx` and their
+two `.onnx_data` files under `tiny/` or `base-plus/` respectively.
+Only the selected set is required. The application does no downloads.
+The independent Python reference still uses `BSFM_SAM_MODELS` for its
+legacy GGML and Grounding DINO files. Keep those separate from these graphs.
+Studio uses the people layer from PP-MobileSeg. To use the separate sky
+layer, pass the generated `geometry-masks` directory to the solver's
+`--geometry-masks` option.
+
+Blood processes one unrotated lens at a time, filters person detections,
+retries weak fisheye detections once at 90 degrees, encodes a lens once
+for all its boxes and combines the highest-scoring
+foreground masks before padding. Empty detections skip SAM entirely. The
+[adapter](../../apps/cli/native/onnx/sam.c) keeps sessions open within the
+job and shares a bounded thread pool. It runs without Spirula or Python.
+Preparing video still uses FFmpeg. There is no temporal tracking or seam
+reprojection in SAM mode. Check the operator at the rim, small people and
+reflections. The detector differs from older SAM runs. A lens with more than
+64 distinct person prompts stops the job and identifies the image for review.
+
+~~~sh
+bin/bsfm mask-all runs/walk/rig.json runs/walk/frames runs/tiny --mode sam-tiny
+bin/bsfm x5 prepare video.insv runs/base --mask-mode sam --mask-padding 14
+bin/bsfm walk video.insv runs/auto --mask auto --loops
+~~~
+
+`masking.json` records the resolved recipe, model and adapter hashes, device,
+encoded image count and prompt count. Changing models invalidates cached
+masks. Compatible photographs can still be reused with `--reuse`. For a
+clean comparison of two models run each from the same original unmasked
+rig. SAM and semantic jobs keep existing exclusions when given prior masks.
 
 ## Check a result
 
