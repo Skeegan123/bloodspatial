@@ -4,7 +4,37 @@ namespace studio
 // the current operation (which can restart for each section or retry).
 priv struct WalkActivity {
     step:u64 = 0, title:str, detail:str = "", done:u64 = 0, total:u64 = 0
-    failed:bool = false, complete:bool = false
+    failed:bool = false, complete:bool = false, overlap:bool = false
+}
+
+priv fn stage_running(a:WalkActivity,i:u64) -> bool {
+    !a.complete && !a.failed && (i==a.step || (i==2 && a.overlap))
+}
+
+priv fn section_counter(name:str) -> bool {
+    match name {
+        "prepare" | "features" | "match" | "verify" | "mapping" | "refine" | "repair" | "export" => true,
+        _ => false,
+    }
+}
+
+priv fn photo_activity(w:Follow) -> WalkActivity {
+    let c=w.preparation
+    let a=WalkActivity {step:2,title:w.stage.clone(),detail:"photo pairs"}
+    if w.owned && c.name=="import" {a.title="Importing checked images";return move a}
+    if w.media {return move a}
+    if w.fixed && (if w.owned {c.name=="photos" && c.total==w.picks} else {w.decoding}) {
+        a.title="Decoding photo pairs"
+        a.done=if w.owned {c.done} else {w.decoded}
+        a.total=w.picks
+    } else if w.masks_done>0 && w.masks_done<=w.picks {
+        a.title=if w.masks_done==w.picks {"Checking prepared photos"} else {"Masking people"}
+        a.done=w.masks_done;a.total=w.picks
+    } else if w.owned && (c.name=="images" || c.name=="masks") && c.total==w.preparation_total {
+        a.title=if c.name=="masks" {"Masking people"} else {"Preparing lens images"}
+        a.done=c.done;a.total=c.total
+    }
+    move a
 }
 
 priv fn walk_activity(w:Follow) -> WalkActivity {
@@ -23,7 +53,8 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
         a.failed=true
         return move a
     }
-    if a.step==4 || w.stage=="Preparing retry" {return move a}
+    if a.step==4 {return move a}
+    if w.stage=="Preparing retry" {a.step=2;return move a}
     if path && w.stage=="Tracking" {
         let p=w.plan[0]
         let v=p.frames[p.frames.len()-1]
@@ -38,16 +69,16 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
         if w.owned && c.name=="batch" {a.detail="frames tracked"}
         return move a
     }
-    if w.fixed && !w.media && a.step==2 && (if w.owned {c.name=="photos" && c.total==w.picks} else {w.decoding}) {
-        a.title="Decoding photo pairs"
-        a.done=if w.owned {c.done} else {w.decoded}
-        a.total=w.picks;a.detail="photo pairs"
-        return move a
-    }
-    if w.masks_done>0 && !w.media && a.step==2 && w.masks_done<=w.picks {
-        a.title=if w.masks_done==w.picks {"Checking prepared photos"} else {"Masking people"}
-        a.done=w.masks_done;a.total=w.picks;a.detail="photo pairs"
-        return move a
+    let preparing=if path {w.plan[0].attempts==0 && (w.plan[0].status=="selected" || w.stage=="Preparing images")}
+        else {w.owned && !w.preparation.name.is_empty()}
+    if preparing {
+        // The early worker is joined before the receipt and import. Its
+        // last section can still be inspected, but is no longer running.
+        if w.media || w.preparation.name=="import" {return photo_activity(w)}
+        let solving=!w.solving.is_empty() || (w.owned && section_counter(c.name))
+        if !solving {return photo_activity(w)}
+        a.step=3
+        a.overlap=true
     }
     if !w.solving.is_empty() && a.step==3 && (c.name=="mapping" || c.name=="refine" || c.name=="prepare" ||
        c.name.is_empty() || (c.done==c.total && (c.name=="features" || c.name=="match" || c.name=="verify"))) {
@@ -64,7 +95,6 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
     if !w.owned {return move a}
     let step=match c.name {
         "recording" | "clocks" | "lenses" | "decode" => 0u64,
-        "images" | "masks" | "import" => 2,
         _ => 3,
     }
     if step<a.step || c.name.is_empty() {return move a}
@@ -73,9 +103,6 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
         "clocks" => "Checking timestamps and motion",
         "lenses" => "Opening both lenses",
         "decode" => "Decoding first batch",
-        "images" => "Preparing lens images",
-        "masks" => "Masking people",
-        "import" => "Importing checked images",
         "prepare" => "Reading camera calibration",
         "features" => "Finding image features",
         "match" => "Matching features",
@@ -98,7 +125,6 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
         a.detail=match c.name {
             "match" | "verify" => "pairs",
             "mapping" => "cameras",
-            "images" => "positions",
             _ => "frames",
         }
     }
@@ -135,16 +161,24 @@ priv fn notice_for(w:Follow,a:WalkActivity) -> str {
         if w.poses==0 {return "Looking for features seen from different positions to start the path."}
         if !w.plan.is_empty() && w.plan[0].status=="preview only" {return "Tracking preview complete. No reconstruction was requested."}
         if w.multiple_maps {return "Tracking restarted. Select a position in the timeline to inspect its local map."}
-        return "The line follows the camera. Each dot is a detail tracked across frames."
+        if w.framed {return "The view zooms to fit new positions. Drag or zoom to keep your own view."}
+        return "The view stays fixed as the path grows. Select Fit to follow it again."
     }
     if a.step==2 {
-        if w.fixed && !w.media && (w.counter.name=="photos" || w.decoding || (w.masks_done==0 && w.counter.name=="images")) {
+        if w.stage=="Preparing retry" {return "Preparing photos for the next reconstruction attempt."}
+        if w.preparation.name=="import" {return "Checking the prepared pairs before starting the full reconstruction."}
+        if w.fixed && !w.media && (w.preparation.name=="photos" || w.decoding || (w.masks_done==0 && w.preparation.name=="images")) {
             return if w.auto_mask {"Reading paired photos at fixed intervals. Each batch is masked after decoding."}
                    else {"Reading paired photos at fixed intervals. People masking is off."}
         }
         if !w.auto_mask {return "Preparing full-color photos for reconstruction. People masking is off."}
         if w.media || w.masks_done>0 {return "Inspect both photos. The red overlay marks pixels excluded from matching."}
         return "Preparing both lenses and detecting people. The first mask will appear here."
+    }
+    if a.overlap {
+        let prep=photo_activity(w)
+        let count=if prep.total>0 {" · ${number(prep.done)} / ${number(prep.total)} pairs"} else {""}
+        return "${prep.title}$count. Early sections use the pairs already prepared."
     }
     if a.step==4 {return "Saving the result and checking the project before opening it."}
     if !w.section.is_empty() {return w.section.clone()}
@@ -209,10 +243,13 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     let accent=if a.failed {GOLD} else if a.complete {GREEN} else {0xffff7081u32}
     let step=if w.fixed && a.step>0 {a.step} else {a.step+1}
     let count_steps=if w.fixed {4u64} else {5u64}
-    let heading=if a.complete {"COMPLETE"} else if w.started>0 {"STEP $step OF $count_steps"} else {"WALK PREVIEW"}
+    let heading=if a.complete {"COMPLETE"} else if a.overlap {"PHOTOS + RECONSTRUCTION"}
+        else if w.stage=="Preparing retry" {"RETRY"} else if a.step==2 && w.preparation.name=="import" {"PHOTO IMPORT"}
+        else if w.started>0 {"STEP $step OF $count_steps"} else {"WALK PREVIEW"}
     label(heading,20.0,131.0,room,11.5,accent,34)
     label(a.title,20.0,158.0,room,if rail<300.0 {15.0} else {16.5},INK,2)
     let done=if a.total>0 {"${number(a.done)} / ${number(a.total)} ${a.detail}"} else if a.complete {"Ready to inspect"}
+        else if a.step==2 && !a.failed && w.picks==0 && w.preparation_total>0 {"${number(w.preparation_total)} pairs selected"}
         else if w.owned && !a.failed {"In progress"} else if w.picks>0 {"${number(w.picks)} selected positions"} else {""}
     label(done,20.0,184.0,room-50.0,12.5,DIM)
     if a.total>0 {
@@ -228,11 +265,11 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     for i in 0..5u64 {
         if i==1 && w.fixed {continue}
         let number=if w.fixed && i>0 {i} else {i+1}
-        let on=i==a.step && !a.complete
-        let complete=i<a.step || a.complete
+        let on=stage_running(a,i)
+        let complete=(i<a.step && !on) || a.complete
         let enabled=if i==0 {!w.movie.info.is_empty() || w.pair.side>0}
                     else if i==1 {!w.plan.is_empty()} else if i==2 {a.step>=2 && !w.plan.is_empty()}
-                    else if i==3 {a.step>=3 && !w.plan.is_empty()} else {false}
+                    else if i==3 {(a.step>=3 || current==3 || w.reconstruction_seen) && !w.plan.is_empty()} else {false}
         let z=box(10.0,y,rail-20.0,dy-4.0)
         let mid=y+z.h/2.0
         let c=if complete {GREEN} else if on {accent} else {MUTED}
@@ -247,7 +284,7 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
         } else {label("0$number",17.0,mid,22.0,11.5,c,36)}
         label(steps[i],49.0,mid,rail-127.0,13.0,if current==i || on {INK} else if complete {0xffccccd1u32} else {MUTED},if on {2} else {1})
         let took=stage_seconds(w,i)
-        if (on || complete) && took>0.0 {label(duration_label(took),rail-82.0,mid,56.0,11.5,DIM,40)}
+        if (on || complete || (i==3 && enabled)) && took>0.0 {label(duration_label(took),rail-82.0,mid,56.0,11.5,DIM,40)}
         if enabled && !on {icon("chevron.right",rail-18.0,mid,10.0,DIM)}
         y+=dy
     }
@@ -262,7 +299,7 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
         if w.fixed {metric("Frame selection","Fixed interval",y+14.0,rail)}
         else {metric("Positions tracked",number(poses),y+14.0,rail)}
         if w.picks>0 {metric("Photo pairs selected",number(w.picks),y+40.0,rail)}
-        else if p.processed>0 && stage_seconds(w,1)>0.3 {
+        else if a.step==1 && p.processed>0 && stage_seconds(w,1)>0.3 {
             let fps=p.processed.to_f64()/stage_seconds(w,1)
             metric("Tracking speed","${dec(fps,1)} fps",y+40.0,rail)
         }

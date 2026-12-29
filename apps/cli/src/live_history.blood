@@ -1,0 +1,80 @@
+namespace bsfm
+
+// The camera list is append-only while tracking. Keep only what the
+// packed trail and the rolling detailed window can still display. Visual
+// coordinates remain in the tracker even after a measured map ends.
+@derive(Copy)
+priv struct PastCamera { index: u64, anchor: u64, pose: spatial.geometry.Pose }
+
+priv struct PastMaps {
+    maps: Vec<LiveMap> = [], rows: Vec<PastCamera> = [], stride: u64 = 1, compacted: u64 = 0
+}
+
+priv fn past_pose(past: PastMaps, i: u64) -> Option<spatial.geometry.Pose> {
+    let high = past.rows.len()
+    if high == 0 || past.rows[high-1].index < i { return .None }
+    let low = 0u64
+    while low < high {
+        let mid = low+(high-low)/2
+        let row = past.rows[mid]
+        if row.index == i { return .Some(row.pose) }
+        if row.index < i { low = mid+1 } else { high = mid }
+    }
+    .None
+}
+
+priv fn display_pose(fit: LiveFit, past: PastMaps, i: u64) -> Option<spatial.geometry.Pose> {
+    if i >= fit.first && i-fit.first < fit.poses.len() { .Some(fit.poses[i-fit.first]) }
+    else { past_pose(past,i) }
+}
+
+// Finish a previously published live profile at its last actual shutter.
+// Refit once at the transition, since the last confirmed sample may have
+// changed the endpoint. Never carry an estimate into a second origin.
+priv fn finish_live_map(mut past: PastMaps, plan: Selection, old: ScaleCheckpoint, published: u64,
+                        prefix: u64, stride: u64) {
+    let end = published
+    if end == 0 || end > plan.views.len() || plan.views[end-1].span != .Some(old.origin) { return }
+    while end < plan.views.len() && plan.views[end].span == .Some(old.origin) { end += 1 }
+    if end == plan.views.len() { return }
+    let done = live_interval(plan,end,.None,0)
+    if done.maps.len() != 1 || done.anchor != old.anchor || done.first+done.poses.len() != end { return }
+    past.maps.push(done.maps[0].clone())
+    for i in done.first..end {
+        if i >= prefix || i%stride == 0 {
+            past.rows.push(PastCamera { index:i,anchor:old.anchor,pose:done.poses[i-done.first] })
+        }
+    }
+}
+
+priv fn remember_maps(mut out: TrackingPreview, plan: Selection, prefix: u64, stride: u64) {
+    if !plan.submaps.is_empty() {
+        if !out.past.maps.is_empty() { out.trail = "" }
+        out.past = PastMaps {}
+        return
+    }
+    if out.checkpoint is .Some(old) {
+        finish_live_map(mut out.past,plan,old,out.published,prefix,stride)
+    }
+    if out.past.maps.is_empty() { return }
+    // Relocalization can re-use a visual map after a gap. Its separate
+    // spans have no common metric translation. Withdraw that map's
+    // estimate and rebuild only once when it reappears.
+    let returned = Set.new<u64>()
+    for i in out.published..plan.views.len() {
+        if out.checkpoint is .Some(old) && plan.views[i].span == .Some(old.origin) { continue }
+        if plan.views[i].submap is .Some(id) { let _ = returned.insert(id) }
+    }
+    let revoke = for m in out.past.maps { if returned.contains(m.anchor) { break true } } else { false }
+    if revoke {
+        out.past.maps = [m.clone() for m in out.past.maps if !returned.contains(m.anchor)]
+        out.trail = ""
+    }
+    if revoke || stride != out.past.stride ||
+       (stride > 1 && prefix.saturating_sub(out.past.compacted) >= TRACKING_PREVIEW_ROWS) {
+        out.past.rows = [v for v in out.past.rows if (v.index >= prefix || v.index%stride == 0) &&
+                         (!revoke || !returned.contains(v.anchor))]
+        out.past.stride = stride
+        out.past.compacted = prefix
+    }
+}

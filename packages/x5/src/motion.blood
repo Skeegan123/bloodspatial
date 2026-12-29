@@ -31,7 +31,7 @@ priv fn motion_clock(m: Metadata) -> MotionClock fails { Invalid } {
 
 // Keep shutter ticks integral until the origin is subtracted. Extra timestamps
 // may precede or follow the display interval, but the entire clock must advance.
-priv fn exposure_times(data: [u8], clock: MotionClock, count: u64, display: [Stream])
+priv fn exposure_times(data: [u8], clock: MotionClock, count: u64, display: [Stream], partial: bool = false)
 -> (Vec<Exposure>, Option<ClockDrift>) fails { Invalid } {
     let exposures = Vec.with_capacity<Exposure>(count)
     let drift: Option<ClockDrift> = .None
@@ -40,16 +40,32 @@ priv fn exposure_times(data: [u8], clock: MotionClock, count: u64, display: [Str
     }
     let previous: i64 = -1
     let fps = clock.fps.to_f64()
+    let aligned = true
     for i in 0..data.len()/16 {
         let tick = std.bytes.load_i64_le(data,16*i)
         require(tick > previous, "Non-monotone X5 exposure clock")?
-        if tick >= clock.first_us && exposures.len() < count {
+        if aligned && tick >= clock.first_us && exposures.len() < count {
             if exposures.is_empty() {
                 require(tick == clock.first_us, "Unaligned X5 exposure clock")?
             } else {
-                require(((tick-previous).to_f64()*1e-6*fps-1.0).abs() < 0.02, "Invalid X5 frame spacing")?
+                let periods = (tick-previous).to_f64()*1e-6*fps
+                // At least two shortest admissible periods. The number of
+                // missing rows is unknown. Preserve only the proven prefix.
+                if partial && periods >= 2.0*(1.0-0.02) {
+                    aligned = false
+                    previous = tick
+                    continue
+                }
+                require((periods-1.0).abs() < 0.02, "Invalid X5 frame spacing")?
             }
             let shutter = std.f64.from_bits(std.bytes.load_u64_le(data,16*i+8))
+            // An unavailable duration on an otherwise identified clock
+            // loses just this exposure. Never integrate a guessed center.
+            if partial && (shutter == 0.0 || !shutter.is_finite()) {
+                exposures.push(Exposure { time:std.f64.NAN })
+                previous = tick
+                continue
+            }
             require(shutter > 0.0 && shutter*fps <= 1.02, "Invalid X5 shutter duration")?
             let elapsed_us = tick-clock.first_us
             if drift is .Some(d) { drift = compare_shutter(d,display[0],exposures.len(),elapsed_us) }
@@ -58,7 +74,7 @@ priv fn exposure_times(data: [u8], clock: MotionClock, count: u64, display: [Str
         }
         previous = tick
     }
-    require(exposures.len() == count, "Unaligned X5 exposure clock")?
+    require(exposures.len() == count || (partial && !exposures.is_empty()), "Unaligned X5 exposure clock")?
     (move exposures,drift)
 }
 
@@ -109,6 +125,11 @@ pub fn read_motion(path: str, count: u64) -> Motion needs { std.sys.Fs } fails {
     read_motion_with_clock(path,count,[])?
 }
 
+priv fn check_motion_source(path: str, fd: std.os.Fd, info: std.sys.Stat)
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    require(std.sys.Fs.stat_fd(fd)? == info && std.sys.Fs.stat(path)? == info, "X5 recording changed during motion import")?
+}
+
 /// Inspection may supply the display streams to compare the first lens's PTS.
 pub fn read_motion_with_clock(path: str, count: u64, display: [Stream]) -> Motion
 needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
@@ -126,6 +147,6 @@ needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
             "X5 exposure count differs from video")?
     let (exposures,drift) = exposure_times(std.sys.Fs.read_exact_at(fd,shutter.offset,shutter.size)?,clock,count,display)?
     integrate_record(fd,imu,clock,mut exposures)?
-    require(std.sys.Fs.stat_fd(fd)? == info && std.sys.Fs.stat(path)? == info, "X5 recording changed during motion import")?
+    check_motion_source(path,fd,info)?
     Motion { exposures:move exposures, samples:imu.size/20, fps:clock.fps, delay_s:clock.delay_s, drift }
 }

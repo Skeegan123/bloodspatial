@@ -47,28 +47,74 @@ priv struct PreparedPrefix {
 
 priv struct PreparedProof {
     rig_sha256: str = "", lenses: str = "", hashes: Map<str,str> = Map.new<str,str>()
-    clocks_sha256: str = ""
+    pin_clocks: bool = false, clocks_sha256: str = ""
 }
 
-// The preview worker pins only the original grid. Decode and mask the
-// extra subset into the same directory, then verify the combined receipt
-// in exposure order at both preparation and import.
+priv fn prefetch_pins(staged: PreparedPrefix, plan: X5Plan, recipe: X5Recipe) -> Map<str,str>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid, std.json.Bad } {
+    let path = "${staged.dir}/prefetch"
+    let data = x5_bytes("$path/hashes.json")?
+    x5_require(recipe.masks.is_some() == (staged.batches != 0) && spatial.storage.digest(data.view_of()) == staged.receipt,
+               "Staged PNG or mask receipt changed")?
+    let pins = std.json.decode_bytes<Map<str,str>>(data)?
+    x5_require(!pins.is_empty(),"Missing staged PNG identities")?
+    check_prefetch_request(path,staged.request_sha256,plan,recipe,staged.supplement,pins)?
+    move pins
+}
+
+priv fn check_supplement(staged: PreparedPrefix, indices: [u64]) needs { std.sys.Fs }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    for i in 0..staged.supplement.len() {
+        let id = staged.supplement[i]
+        let k = lower_frame(indices,id)
+        x5_require(k < indices.len && indices[k] == id && (i == 0 || staged.supplement[i-1] < id),
+                   "Unordered or unselected supplemental exposure")?
+        // Without a worker receipt the staged files are the only evidence
+        // that an ID has already been decoded. Do not replace either lens.
+        if staged.receipt.is_empty() {
+            let name = spatial.storage.video_name(id)
+            for lens in 0..2u64 {
+                x5_require(!std.sys.Fs.exists("${staged.dir}/$name-$lens.png")?,
+                           "Supplemental exposure already staged at $id")?
+            }
+        }
+    }
+}
+
+priv fn finish_supplement(mut p: X5Pipeline, plan: X5Plan, extra: Map<str,str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    // A partial pin set would reject the unprefetched original frames.
+    // In that case check the new bytes immediately after the combined pass.
+    if !p.pins.is_empty() {
+        for key in extra.keys_view() {
+            x5_require(!p.pins.contains(key),"Unexpected supplemental image on candidate grid")?
+            let .Some(hash) = extra.lookup(key) else {
+                fail spatial.storage.Invalid { message:"Missing supplemental image" }
+            }
+            p.pins.insert(key.clone(),move hash)
+        }
+    }
+    x5_finish(mut p,plan,plan.indices.len())?
+    for key in extra.keys_view() {
+        x5_require(p.hashes.get_view(key) == extra.get_view(key),"Supplement changed at $key")?
+    }
+}
+
+// Only mask this subset when its neighbors already have masks. Otherwise
+// the ordered finish step will apply the selected policy to all frames.
 priv fn prepare_supplement(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids: [u64])
+    -> Map<str,str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, PersonVision, std.tasks.Tasks }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let extra = plan.clone()
     extra.indices = [id for id in ids]
     let fill = X5Pipeline { stop:p.stop,graph_flag:p.graph_flag.clone(),job:p.job.clone(),
                             sensors:p.sensors.clone(),cache:X5Cache {} }
+    if !p.staged_masks { fill.job.mode = ""; fill.job.padding = .None }
     x5_batches(mut fill,opts,extra)?
-    x5_require(fill.masked == ids.len && fill.hashes.len() == 4*ids.len,"Incomplete supplemental masks")?
-    for key in fill.hashes.keys_view() {
-        x5_require(!p.pins.contains(key),"Unexpected supplemental image on candidate grid")?
-        let .Some(hash) = fill.hashes.lookup(key) else {
-            fail spatial.storage.Invalid { message:"Missing supplemental image" }
-        }
-        p.pins.insert(key.clone(),move hash)
-    }
+    x5_require(fill.masked == (if p.staged_masks { ids.len } else { 0u64 }),"Incomplete supplemental masks")?
+    prefetch_files(ids,fill.hashes,p.staged_masks)?
     p.mask_ms += fill.mask_ms
     p.decode_ms += fill.decode_ms
     p.hash_ms += fill.hash_ms
@@ -76,6 +122,7 @@ priv fn prepare_supplement(mut p: X5Pipeline, opts: X5Options, plan: X5Plan, ids
     p.retries += fill.retries
     p.batches += fill.batches
     p.workers = std.num.max(p.workers,fill.workers)
+    move fill.hashes
 }
 
 priv fn prepare_video(opts: X5Options, root: str, original: std.sys.Stat) -> str
@@ -93,14 +140,21 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
     let plan = x5_plan(opts)?
     if plan.motion == "null" { std.sys.Stdio.eprintln("Preparing visual frames only. IMU: ${plan.imu_status}") }
     let (recipe,graph_flag) = x5_recipe(opts,original)?
-    if !staged.receipt.is_empty() {
+    let masked = !opts.mode.is_empty()
+    let pins = Map.new<str,str>()
+    if !staged.receipt.is_empty() || !staged.supplement.is_empty() {
         x5_require(!staged.dir.is_empty() && opts.reuse.is_empty() && std.sys.Fs.stat(opts.source)? == original,
                    "Unexpected or replaced staged source")?
-        check_prefetch_request("${staged.dir}/prefetch",staged.request_sha256,plan,recipe)?
+    }
+    if !staged.receipt.is_empty() {
+        pins = prefetch_pins(staged,plan,recipe)?
+    }
+    if !staged.supplement.is_empty() {
+        x5_require(opts.early.is_none(),"Supplemental exposures require ordered preparation")?
+        check_supplement(staged,plan.indices)?
     }
     let dir = "$root/frames"
     spatial.storage.ensure_dir(dir)?
-    let masked = !opts.mode.is_empty()
     if masked { spatial.storage.ensure_dir("$dir/masks")? }
     let cache = x5_previous(opts,plan,recipe,dir)?
     let p = X5Pipeline {
@@ -122,13 +176,7 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
         // Only move retained exposures. A background worker may also have
         // masked them. Validate its complete receipt before trusting any pair.
         p.staged_masks = masked && staged.batches != 0
-        if !staged.receipt.is_empty() {
-            let data = x5_bytes("${staged.dir}/prefetch/hashes.json")?
-            x5_require(p.staged_masks && spatial.storage.digest(data.view_of()) == staged.receipt,
-                       "Staged mask receipt changed")?
-            p.pins = std.json.decode_bytes<Map<str,str>>(data)?
-            x5_require(p.pins.len()+4*staged.supplement.len() >= 4*plan.indices.len(),"Incomplete staged mask receipt")?
-        }
+        p.pins = move pins
         let next = 0u64
         for id in plan.indices {
             if next < staged.supplement.len() && id == staged.supplement[next] { next += 1; continue }
@@ -144,11 +192,10 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
         p.batches = staged.batches
         if p.staged_masks { p.masked = plan.indices.len() }
         if !staged.supplement.is_empty() {
-            x5_require(next == staged.supplement.len() && !p.pins.is_empty() && opts.early.is_none(),
-                       "Unexpected supplemental exposures")?
-            prepare_supplement(mut p,opts,plan,staged.supplement)?
-        }
-        if opts.early is .Some(job) {
+            x5_require(next == staged.supplement.len(),"Unexpected supplemental exposures")?
+            let extra = prepare_supplement(mut p,opts,plan,staged.supplement)?
+            finish_supplement(mut p,plan,extra)?
+        } else if opts.early is .Some(job) {
             x5_require(!job.route.is_empty() && !p.staged_masks && opts.mode == "x5" && plan.indices.len() > 256,
                        "Expected unmasked temporal images for early guidance")?
             early_batches(mut p,opts,plan,spec,motion,job)?
@@ -169,11 +216,16 @@ priv fn prepare_staged(opts: X5Options, root: str, original: std.sys.Stat, stage
     std.sys.Fs.write_atomic("$root/png-manifest.json",table)?
     std.sys.Fs.write_atomic("$root/rig.json",spec)?
     proof.rig_sha256 = spatial.storage.digest(spec)
-    if opts.pair_stream is .Some(stream) && stream.fixed {
-        // Pin the clocks generated from the original recording, before
-        // a separate observer opens the prepared sidecar on disk.
+    if proof.pin_clocks {
+        // Bind the original interval grid to its generated lens clocks,
+        // including non-live and reused preparations.
         proof.clocks_sha256 = spatial.storage.digest(plan.samples.sidecar)
     }
+    // The cache tracks image provenance. Only locally linked bytes are
+    // shared storage, even when preparation needed no new decoding.
+    x5_require(p.cache.copied_bytes <= p.shared_bytes,"Inconsistent reused image sizes")?
+    p.shared_bytes -= p.cache.copied_bytes
+    p.new_bytes += p.cache.copied_bytes
     let report = preparation_report(opts,plan,p,table,started)
     std.sys.Fs.write_atomic("$root/preparation.json",report)?
     // An ordinary decode and every retry need the same import proof

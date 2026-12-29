@@ -39,9 +39,12 @@ priv fn visit_measure(scene: Scene, visit: Control, pending: PendingVisit, owner
     let pairs = visit_pairs(pending,owners,sections)
     evidence.sections = [pending.a,pending.b]
     evidence.pairs = pairs.len()
-    if pairs.len() < 20 { return }
-    let a = visit_arm(visit,sections[pending.a],0)?
-    let b = visit_arm(visit,sections[pending.b],visit.slots.len()/2)?
+    if pairs.len() < 20 { evidence.reason = "Too few unambiguous section pairs"; return }
+    let (a,b) = try {
+        (visit_arm(visit,sections[pending.a],0)?,visit_arm(visit,sections[pending.b],visit.slots.len()/2)?)
+    } catch {
+        Invalid { message } => { evidence.reason = message.clone(); return },
+    }
     let to_a = a.fit.compose(b.fit.inverse())
     let to_b = b.fit.compose(a.fit.inverse())
     let x = Vec.new<spatial.geometry.V3>()
@@ -62,36 +65,76 @@ priv fn visit_measure(scene: Scene, visit: Control, pending: PendingVisit, owner
             if check.outside { evidence.outside += 1 }
         }
     }
-    if evidence.support >= 20 && evidence.outside >= 10 {
-        let l = visit_spread(x,a.centers)?
-        let r = visit_spread(y,b.centers)?
-        evidence.bearing_spread = [l,r]
-        evidence.accepted = l >= 0.10 && r >= 0.10
+    if evidence.support < 20 { evidence.reason = "Too few consistent section pairs"; return }
+    if evidence.outside < 10 { evidence.reason = "Too few witnesses outside the visit"; return }
+    let (l,r) = try {
+        (visit_spread(x,a.centers)?,visit_spread(y,b.centers)?)
+    } catch {
+        Invalid { message } => { evidence.reason = message.clone(); return },
     }
+    evidence.bearing_spread = [l,r]
+    evidence.accepted = l >= 0.10 && r >= 0.10
+    if !evidence.accepted { evidence.reason = "Concentrated section bearings" }
+}
+
+// A chain can verify the camera cycle, but its separate local gauges
+// cannot serve as a single cloud in the two-way landmark test. Validate
+// the observations and the chain before declining only this candidate.
+priv fn visit_seam(scene: Scene, v: Control, local: [Section], parts: [Option<u64>],
+                   mut evidence: SectionSupport) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let n = v.slots.len()
+    let report = std.json.decode<VisitReport>(section_header(v.path)?)?
+    require(report.views.len() == n && report.registered == n && !report.suspect_scale && !report.raw_tracks,
+            "Incomplete or unreliable loop solve")?
+    let check = Verification {}
+    let _ = visit_tracks(scene,v,report,mut check)?
+    for arm in 0..2u64 {
+        let start = arm*(n/2)
+        let end = start+n/2
+        if parts[arm] is .Some(i) { visit_overlap(v,report,local[i],start,end)? }
+        else { visit_chain(v,report,local,start,end)? }
+    }
+    for i in 0..local.len() {
+        let part = local[i]
+        for k in v.slots {
+            if k >= part.start && k-part.start < part.views.len() { evidence.sections.push(i); break }
+        }
+    }
+    evidence.reason = "Section support requires one local section per visit arm"
 }
 
 /// Only forward inconclusive camera splits with no contradictory evidence.
 /// Read each involved local section once and retain only requested owners.
+/// A connected arm spanning sections reports the touched section indices
+/// with zero pairs. Arms sharing a single owner keep the empty index list.
 pub fn section_support(scene: Scene, visits: [Control], sections: [Section]) -> Vec<SectionSupport>
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    if visits.is_empty() { return [] }
+    for part in sections {
+        require(part.start <= std.u64.MAX-part.views.len() && section_valid(part.views),"Invalid section poses")?
+    }
     let owners = Vec.filled(sections.len(),VisitOwners {})
     let pending = Vec.new<PendingVisit>()
     let results = Vec.filled(visits.len(),SectionSupport {})
     for i in 0..visits.len() {
         let v = visits[i]
         let half = v.slots.len()/2
-        require(half >= 2 && v.slots.len() == 2*half && v.views.len() == v.slots.len(),"Invalid visit arms")?
-        let a = visit_section(v.slots[0..half],sections)?
-        let b = visit_section(v.slots[half..],sections)?
-        if a == b { continue }
-        let links = visit_links(v,a,b,mut owners)?
-        pending.push(PendingVisit { index:i,a,b,links:move links })
+        require(half >= 2 && v.slots.len() == 2*half && v.views.len() == v.slots.len() &&
+                section_valid(v.views),"Invalid visit arms")?
+        for j in 1..v.slots.len() { require(v.slots[j-1] < v.slots[j],"Invalid visit positions")? }
+        let left: Option<u64> = try visit_section(v.slots[0..half],sections)
+        let right: Option<u64> = try visit_section(v.slots[half..],sections)
+        if left is .Some(a) && right is .Some(b) {
+            if a == b { results[i].reason = "Both visit arms share one local section"; continue }
+            let links = visit_links(v,a,b,mut owners)?
+            pending.push(PendingVisit { index:i,a,b,links:move links })
+        } else {
+            visit_seam(scene,v,sections,[left,right],mut results[i])?
+        }
     }
     for i in 0..sections.len() { visit_collect(sections[i],mut owners[i])? }
     for p in pending {
-        try { visit_measure(scene,visits[p.index],p,owners,sections,mut results[p.index])? } catch {
-            Invalid { message } => { results[p.index].reason = message.clone() },
-        }
+        visit_measure(scene,visits[p.index],p,owners,sections,mut results[p.index])?
     }
     move results
 }

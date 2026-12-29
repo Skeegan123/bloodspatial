@@ -13,14 +13,37 @@ priv struct ForceCheck {
     a: spatial.geometry.V3, b: spatial.geometry.V3, target: spatial.geometry.V3
 }
 
+// The preview measures scale over 32 anchors eight exposures apart.
+priv const SCALE_RADIUS: u64 = (32-1)*8/2
+
+// Check the entire support of both plateaus. The corrected path integrates
+// every displacement, including the shutter intervals between force keys.
+priv fn ramp_support(motion: Motion, left: u64, right: u64) -> bool {
+    for i in (left+1)..(right+1) {
+        let dt = motion.times[i]-motion.times[i-1]
+        if !(dt > 0.0 && dt < 1.0) { return false }
+    }
+    let keys = motion.keyframes
+    let first = keys.view_of().partition_point({ k => k < left })
+    let end = keys.view_of().partition_point({ k => k <= right })
+    if end-first < 3 { return false }
+    for j in (first+1)..end {
+        let dt = motion.times[keys[j]]-motion.times[keys[j-1]]
+        if !(dt > 0.0 && dt < 1.0) || (j+1 < end && !motion.key_forces[j-1].finite()) { return false }
+    }
+    true
+}
+
 // C'' = 2 (v_next - v_previous) / (dt_previous + dt_next).
 // The accelerometer is displaced from the rig center by the rotated lever.
 priv fn force_rows(poses: [spatial.geometry.Pose], start: u64, motion: Motion, a: ScaleSample, b: ScaleSample)
     -> Vec<ForceCheck> {
     let rows = Vec.new<ForceCheck>()
     let keys = motion.keyframes
-    for n in 1..(keys.len()-1) {
-        if keys[n-1] < start+a.index || keys[n+1] > start+b.index { continue }
+    let first = keys.view_of().partition_point({ k => k < start+a.index })
+    let end = keys.view_of().partition_point({ k => k <= start+b.index })
+    if end-first < 3 { return [] }
+    for n in (first+1)..(end-1) {
         let i = keys[n-1]-start
         let j = keys[n]-start
         let k = keys[n+1]-start
@@ -103,21 +126,32 @@ pub fn scale_ramps(poses: [spatial.geometry.Pose], samples: [ScaleSample], start
     for i in 0..motion.keyframes.len() {
         if motion.keyframes[i] >= n || (i > 0 && motion.keyframes[i] <= motion.keyframes[i-1]) { return [] }
     }
+    for part in scale_support(poses.len,samples) {
+        supported_ramps(poses,samples[part.first..part.end],start,motion,mut out)
+    }
+    move out
+}
+
+priv fn supported_ramps(poses: [spatial.geometry.Pose], samples: [ScaleSample], start: u64, motion: Motion,
+                        mut out: Vec<ScaleRamp>) {
     let profile = smooth_profile(samples,poses.len)
-    if profile.len() < 4 { return [] }
+    if profile.len() < 4 { return }
     for j in 1..profile.len() {
         let a = profile[j-1]
         let b = profile[j]
         let low = a.scale.ln()
         let delta = b.scale.ln()-low
         let gap = b.index-a.index
-        if delta.abs() < 0.40 || delta.abs() > 3.0 || gap > 1024 || gap < 96 { continue }
+        if delta.abs() < 0.40 || delta.abs() > 3.0 || gap > SCALE_GAP || gap < 96 { continue }
         // Require a second measured window on each plateau. Those
         // windows must end before and begin after the proposed ramp.
         if j < 2 || j+1 >= samples.len { continue }
         let left = samples[j-2]
         let right = samples[j+1]
         if (left.scale/a.scale).ln().abs() > 0.22 || (right.scale/b.scale).ln().abs() > 0.22 { continue }
+        let first = left.index.saturating_sub(SCALE_RADIUS)
+        let last = right.index+std.num.min(SCALE_RADIUS,poses.len-1-right.index)
+        if !ramp_support(motion,start+first,start+last) { continue }
         let rows = force_rows(poses,start,motion,a,b)
         if rows.len() < 15 { continue }
         let control = force_cost(poses,rows,a.index,b.index,low,delta,0)
@@ -137,10 +171,9 @@ pub fn scale_ramps(poses: [spatial.geometry.Pose], samples: [ScaleSample], start
         }
         if best > 0.85*control { continue }
         let check = force_cost(poses,rows,begin,end,low,delta,2)
-        if !(check < 0.9*baseline) || begin-left.index < 124 || right.index-end < 124 ||
+        if !(check < 0.9*baseline) || begin-left.index < SCALE_RADIUS || right.index-end < SCALE_RADIUS ||
            !supported_sides(rows,begin,end,a.scale,b.scale) { continue }
         out.push(ScaleRamp { first:a.index,last:b.index,begin,end,training:(rows.len()+3)/4,held:(rows.len()+1)/4,
                              fit_ratio:best/control,check_ratio:check/baseline })
     }
-    move out
 }

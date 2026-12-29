@@ -1,0 +1,128 @@
+namespace bsfm
+
+// Two measured traversals use unrelated map origins. The second one has
+// only span-local metres. The four intervening exposures have no pose.
+priv fn separate_returns() -> (Selection,Vec<spatial.adjust.ReturnLine>) fails { spatial.storage.Invalid } {
+    let (plan,lines) = measured_revisit()?
+    let rec = spatial.storage.Recording { source:plan.source.clone(),count:423,streams:[
+        spatial.x5.Stream { index:0,width:3840,height:3840,num:1,den:1,ticks:[i.to_i64() for i in 0..423u64] }
+    ] }
+    let stamps = spatial.storage.exposure_rows(rec,[i for i in 215..423u64])?
+    for i in 215..219u64 { plan.views.push(Preview { frame:i,lenses:std.mem.take(mut stamps[i-215]) }) }
+    let local = Vec.new<MetricPose>()
+    for i in 0..204u64 {
+        let v = plan.views[i+1].clone()
+        v.frame = i+219
+        v.lenses = std.mem.take(mut stamps[i+4])
+        v.submap = .Some(219)
+        v.span = .Some(219)
+        local.push(MetricPose { r:std.mem.take(mut v.visual_r),t:v.t.clone() })
+        v.visual_t = []
+        v.t[0] += 70.0
+        plan.views.push(move v)
+    }
+    plan.submaps.push(PreviewSubmap { anchor:219,bootstrap:219,poses:204,scale_source:"span-local",
+        metric_spans:[MetricSpan { first:219,last:422,poses:move local,ramps:[] }] })
+    plan.continuous = false
+    plan.poses = 408
+    plan.spans = 2
+    plan.post_bootstrap_missing = 4
+    for first in [11u64,219] {
+        plan.scale_windows.push(MotionScale { first,last:first+80,submap:first,metres_per_unit:1.0,sigma:0.01,
+              gravity:[0.0,1.0,0.0],excitation:1.0,median_error:0.0,gyro_p95_deg:0.0 })
+    }
+    (move plan,move lines)
+}
+
+test "independent return fits preserve unposed displays, raw maps, clocks and the rejected interval" {
+    provide { std.sys.MemFs } {
+        for accepted in [1u64,2] {
+            let (plan,lines) = separate_returns()?
+            let log = revisit_fixture()
+            let .Some(ranges) = revisit_regions(plan,mut log) else { assert false; return }
+            assert ranges.len() == 2 && ranges[0].local.is_none() && ranges[1].local == .Some(0)
+            assert log.unsupported.len() == 2 && log.unsupported[1].first == 215 && log.unsupported[1].last == 218
+            let budget = RevisitBudget { max_fit_ns:log.verdict.max_fit_ns,max_refits:log.verdict.max_refits }
+            let pieces = Vec.new<RevisitPiece>()
+            for j in 0..ranges.len() {
+                let r = ranges[j]
+                let .Some(up) = revisit_axis(plan,r) else { assert false; return }
+                let report = RevisitSpan { range:r,anchor:r.first }
+                let support = if j+accepted < 2 { 0u64 } else { lines.len() }
+                if revisit_piece(plan,11.0,r,up,lines[0..support],mut budget,mut report.verdict) is .Some(model) {
+                    pieces.push(RevisitPiece { span:j,range:r,model:move model })
+                }
+                log.spans.push(move report)
+            }
+            assert pieces.len() == accepted && budget.refits <= log.verdict.max_refits
+            revisit_summary(mut log,pieces.len())
+            let result: Option<RevisitCorrection> = .Some(RevisitCorrection {
+                pieces:move pieces,zero:11.0,input:revisit_input(plan) })
+            let original = plan.clone()
+            let dest = "/span-$accepted"
+            std.sys.Fs.create_dir(dest)?
+            plan.submaps[1].metric_spans[0].poses[19].t[2] += 1.0
+            let stale: Option<()> = try revisit_commit(dest,mut plan,mut log,result)
+            assert stale.is_none() && !std.sys.Fs.exists("$dest/revisits-before.json")?
+            plan = original.clone()
+            revisit_commit(dest,mut plan,mut log,result)?
+            assert (plan.submaps[0].return_corrected_poses == .Some(plan.submaps[0].poses)) == (accepted == 2)
+            assert plan.submaps[1].return_corrected_poses.is_none()
+            assert log.corrected_poses == accepted*204 && log.spans[1].before_index == .Some((accepted-1)*204)
+            let bytes = spatial.storage.read_file("$dest/revisits-before.json",1048576)?
+            let before = std.json.decode_bytes<Vec<MetricPose>>(bytes.view_of())?
+            assert before.len() == log.corrected_poses && spatial.storage.digest(bytes.view_of()) == log.before_sha256
+            assert (plan.views[121].r != original.views[121].r) == (accepted == 2)
+            for i in 205..plan.views.len() { assert std.json.encode(plan.views[i]) == std.json.encode(original.views[i]) }
+            assert plan.submaps[1].metric_spans[0].poses[120].r != original.submaps[1].metric_spans[0].poses[120].r
+            assert before[(accepted-1)*204+120].t == original.submaps[1].metric_spans[0].poses[120].t
+        }
+    }
+}
+
+test "return search rejects crossing origins and keeps a measured interval when the other has no gravity" {
+    let (plan,_) = separate_returns()?
+    let log = revisit_fixture()
+    let .Some(ranges) = revisit_regions(plan,mut log) else { assert false; return }
+    plan.scale_windows[1].excitation = 0.0
+    assert revisit_axis(plan,ranges[0]).is_some() && revisit_axis(plan,ranges[1]).is_none()
+    let path = revisit_path(plan,ranges[1],[219,240,422],11.0)
+    assert path.times == [208.0,229.0,411.0] && path.arc[0] == 0.0
+    assert path.poses[0].center().norm() < 1e-8 && path.arc[2] > 50.0
+    plan.submaps[1].metric_spans[0].first = 214
+    assert revisit_regions(plan,mut log).is_none()
+}
+
+test "disconnected metric maps share the descriptor archive and release probes to late returns" {
+    provide { std.sys.MemFs, NativeMatcher } {
+        let (plan,_) = separate_returns()?
+        let cap = revisit_calendar(plan.start,plan.views.len(),REVISIT_BYTES,{ i =>
+            let t = (plan.start+i).to_f64()
+            (t,t)
+        })
+        cap.dir = "/returns"
+        std.sys.Fs.create_dir(cap.dir)?
+        for i in 0..plan.views.len() {
+            let image = return_image(i,[0,1,2],[4,5,6])?
+            revisit_capture(mut cap,i,plan.views[i].frame,PreviewPair { image:move image,rays:[],split:0 })?
+        }
+        let up = spatial.geometry.v(0.0,1.0,0.0)
+        let sensors = [spatial.camera.Sensor {
+            width:PREVIEW_SIDE,height:PREVIEW_SIDE,lens:.Equidistant { f:100.0,cx:192.0,cy:192.0,max_angle:1.5 },
+            sensor_from_rig:spatial.geometry.Pose { r:spatial.geometry.exp_rotation(up.scale(i.to_f64()*std.f64.PI)),
+                                                   t:spatial.geometry.v(0.0,0.0,-0.04) }
+        } for i in 0..2u64]
+        let log = revisit_fixture()
+        log.max_probes = 14
+        assert revisit_fit(cap,sensors,plan,0,mut log)?.is_none()
+        assert log.spans.len() == 2 && !log.verdict.accepted && log.verified_bytes == cap.bytes
+        assert log.spans[0].probes > 0 && log.spans[1].probes > 0 && log.probes <= log.max_probes
+        assert log.probes == log.spans[0].probes+log.spans[1].probes && log.sparse == log.probes
+        assert log.witnesses.is_empty() && log.probe_limited > 0
+        // Even unused rows on a gap are part of the captured identities.
+        std.sys.write_text("/returns/218-0.bin","changed")?
+        let changed = revisit_fixture()
+        let refused: Option<Option<RevisitCorrection>> = try revisit_fit(cap,sensors,plan,0,mut changed)
+        assert refused.is_none() && changed.probes == 0
+    }
+}
