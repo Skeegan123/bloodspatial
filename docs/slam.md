@@ -34,9 +34,19 @@ does not locate the floor. Open the saved project for the accepted poses.
 
 For a paired experiment, [replay a walk and compare the evidence](walk-replay.md).
 
-## Check a return on an X5 walk
+## Check the global route before mapping
 
-Use an original X5 `.insv` with synchronized dual-fisheye streams, factory calibration and usable IMU data. The experimental `--revisits` option checks whether seeing the same place again can correct drift in the **preview**. It is off by default and requires all three flags `--slam --keyframes --track-step 4`, even when the default interval would be four. The separate `--loops` option searches for returns during the full solve.
+Studio's tracked walk and `bsfm walk --slam --keyframes` check for drift after preparing the selected X5 lens images. This step needs measured scale, gravity and gyro timing. The preview-only and fixed-interval workflows skip it. The solver reads both lenses with the original calibration, shutter identities and masks. Its CPU detector uses half-integer pixel centers and up to 650 descriptors per lens. For longer inputs, the sample stride spreads the search over the walk within a budget of 1,024 exposure pairs of lenses.
+
+The global pass measures each feature’s dominant gradient direction and rotates its descriptor into that frame. Retrieval, adjacent depth matching and return verification use these rows on every image. Pixel coordinates and calibrated rays stay in the original lens frame. This is separate from the local section solver’s roll search.
+
+Appearance retrieval considers either lens order and favors detours after keeping the closest appearance match. A local depth needs parallax from an adjacent selected image in the same measured interval. The two visits must use disjoint depth neighborhoods. The solver rejects inconsistent similarities and checks a proposed change of origin on camera pairs excluded from that fit. It optimizes position, rotation about the measured vertical and log scale together. Each connected component has a fixed first knot. Smoothness stops at a tracking break.
+
+Read `global.json` for the decision, tested lens pairs, used exposure IDs and the reserved-pair costs. Several lens pairs can describe the same return. The solver keeps the original guidance for components with inadequate support or a failed reserved-pair check. The log counts the camera pairs tested, including any rejected components. An accepted fit saves the original measured intervals in `global-before.json`, in span order starting at each zero-based `before_index`. The span transform `scale * q * X + d` takes a corrected local point into the indicated common origin. The mapper receives corrected poses in their original interval coordinates. A shared origin never supplies an unmeasured pose or authorizes a rotation across a tracking break.
+
+### Check a return on an X5 walk
+
+Use an original X5 `.insv` with synchronized dual-fisheye streams, factory calibration and usable IMU data. The experimental `--revisits` option checks whether seeing the same place again can correct drift in the **preview**. It is off by default and requires all three flags `--slam --keyframes --track-step 4`, even when the default interval would be four. On a mapping run an explicitly requested preview correction takes precedence when verified. If it declines, the global fit still checks the prepared images. Only one correction can change the route. The separate `--loops` option searches for returns during the full solve.
 
 ~~~sh
 video="/path/to/walk.insv"
@@ -205,7 +215,7 @@ On a long guided walk, keep space for a private measurement cache across attempt
 
 The global graph checks each full section while indexing. When the same executable supplies the index and matching code, each detector pass checks the section digest, loads the owning frame’s detector rows and consumes them in bounded batches. The index is still written once. `walk.track_graph.streamed_frames` counts repeat visits during a second pass too. `detector_seconds` counts loading or recovering the detector rows. `detector_peak_bytes` describes the separate detector files, so it is zero on this path. A custom solver executable still supplies its own detector files.
 
-On other eligible VideoToolbox runs with staged color and more than 256 selected positions, the solver can start complete sections while later frames are being masked. Import checks the exact route, exposure order, file hashes and section records. The last section waits for preparation to finish.
+On eligible VideoToolbox runs with staged color, more than 256 selected positions and no pending route adjustment, the solver can start complete sections while later frames are being masked. Import checks the exact route, exposure order, file hashes and section records. The last section waits for preparation to finish.
 
 Read `prefetch` in `measurements.json` for speculative masks, frames, pairs, bytes and the wait after tracking. In `attempts[].native_reuse`, `matches` counts upright lens match hits. `roll_requests` and `roll_reused` count extra searches for a rolled camera and hits for those searches. A pair contributes to `pairs` only if all required lists came from cache. `overlap.requests` and `overlap.positions` count early section solves. These can be zero even if the worker matched the entire grid. Plain `--slam` tracks the entire prepared selection first. For the final source indices, check the accepted attempt.
 
@@ -216,6 +226,14 @@ At handoff, `prefetch.color_bytes` is included in `feature_bytes`. The `color_re
 Reliable poses can guide a pair only within the same continuous span. When one pose lacks that support, `direct` can supply a separately measured adjacent rotation, including a bootstrap from its own seed. Each such record gives the earlier display number, rotation from that rig into the current rig, parallax, fitted and held-out support and both lens counts. It requires at least 64 one-to-one correspondences, 32 fitted inliers, 12 confirmed on a withheld quarter, at least half of each group and 12 per lens overall. Stationary views and pure turns cannot establish a baseline. An inserted or omitted frame that breaks adjacency invalidates this hint. Direct rotation evidence alone never authorizes a drop.
 
 The full solver verifies the selected full-resolution measurements. It tries the measured relative rotation first and refines the pair on full-resolution bearings. Skipping unrestricted search requires at least 40 inliers, at least half the candidate links and sufficient parallax. Weak or missing hints use ordinary verification. A sparse, well-tracked section with few direct adjacent checks can start with a wider search. A bad join can still try the original narrow window. If a guided section fails registration or disagrees with a neighbor, the scheduler can retry it without guidance. Cached guided sections include the exact route bytes in their identity. The detector stays adaptive when the original candidate count exceeds 64. No second tracker runs. Earlier project revisions and later ordinary solves do not depend on the preview.
+
+### Check the first start and any targeted retry
+
+Guided sections offering positions allow the matcher to try rotated descriptors on weak nearby lens pairs from the first pass. These are proposals. The same visual, scale and gyro checks decide whether the start succeeds.
+
+With retries available, a rejected first start can request one follow-up. The planner picks one gap per contiguous stretch of weak cuts, preferring the weakest adjusted depth. At a registration break it also tries the approach and departure. A disputed boundary can defer the outer camera to visual resection while retaining its rotation. An inserted exposure receives no pose prior. These decisions use source display numbers.
+
+Inspect `attempts[].start_probes` in `measurements.json`. The trial stays in scratch until it verifies the requested starts, original cameras in the affected sections and previously supported joins. A previously accepted pilot also requires agreement of the camera paths, at least 95% of its three-view tracks and no more than a 5% rise in p95 angular error. Rejected trials leave ordinary repair available. An accepted trial consumes one retry. Use `--retries 0` to skip added-exposure retries.
 
 ### Check which camera positions were reused
 
