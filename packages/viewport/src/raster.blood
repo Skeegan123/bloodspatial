@@ -1,6 +1,6 @@
 namespace spatial.viewport
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub enum Color { Original, Tracks, Error }
 
 /// Optional budget for the single-threaded embedded viewer.
@@ -15,7 +15,8 @@ pub const AMBER: u32 = 0xff63bdff
 pub const CREAM: u32 = 0xff82d0ff
 
 /// Width and height are raster pixels, with `ratio` of them per logical unit.
-/// Change `revision` whenever the points change, so a motion sample is rebuilt.
+/// Change `revision` whenever the points change, including order and attributes,
+/// so motion samples and reusable cloud pixels are rebuilt.
 @derive(Copy)
 pub struct Options {
     pub width: u64, pub height: u64, pub ratio: f64 = 1.0
@@ -30,21 +31,63 @@ pub struct Options {
 pub fn Options.view_width(o: Options) -> f64 { o.width.to_f64()/o.ratio }
 pub fn Options.view_height(o: Options) -> f64 { o.height.to_f64()/o.ratio }
 
-@derive(Copy)
-struct Subset { points: u64, limit: u64, revision: u64, filter: spatial.inspection.Filter }
+// Motion samples and full cloud redraws must agree on point identity.
+@derive(Copy, std.Eq)
+struct PointKey { count: u64, revision: u64, minimum: u64, strict: bool, cut: Option<u64> }
+
+fn PointKey.new(count: u64, o: Options) -> PointKey {
+    PointKey { count, revision:o.revision, minimum:o.filter.minimum, strict:o.filter.strict, cut:o.filter.cut }
+}
+
+@derive(Copy, std.Eq)
+struct Subset { points: PointKey, limit: u64 }
 
 const EMPTY: u64 = 0xffffffffffffffff
+
+// Save only the pixels overwritten by overlays. Cap the log independently
+// of display area and camera count (at most 2 MiB of pixel records).
+const MAX_UNDERLAY: u64 = 262144
+@derive(Copy)
+struct Underlay { index: u32, rgba: u32 }
+
+// Cache the projection used to draw the cloud. Zoom also affects the
+// footprint of each point, even when the projection stays the same.
+@derive(std.Eq)
+struct CloudKey {
+    right: [f64;3], down: [f64;3], forward: [f64;3], pivot: [f64;3]
+    x: f64, y: f64, near_clip: f64, zoom: f64
+    grid: bool, origin: [f64;3], across: [f64;3], along: [f64;3], span: f64, grounded: bool
+    width: u64, height: u64, ratio: f64, points: PointKey, color: Color, pixel_errors: bool
+}
+
+fn components(v: spatial.geometry.V3) -> [f64;3] { [v.x,v.y,v.z] }
+
+fn CloudKey.new(view: View, a: Orbit, points: u64, o: Options) -> CloudKey {
+    CloudKey {
+        right:components(view.right), down:components(view.down), forward:components(view.forward),
+        pivot:components(view.pivot), x:view.x, y:view.y, near_clip:view.near_clip, zoom:a.zoom,
+        grid:o.grid, origin:components(a.grid), across:components(a.basis.x), along:components(a.basis.z),
+        span:a.span, grounded:a.grounded, width:o.width, height:o.height, ratio:o.ratio,
+        points:PointKey.new(points,o), color:o.color, pixel_errors:o.pixel_errors
+    }
+}
+
+fn Raster.matches_cloud(r: Raster, key: CloudKey) -> bool {
+    let .Some(saved) = r.cloud else { return false }
+    saved.view() == key
+}
 
 /// Rows run from the top. Keep one Raster per view so redraws reuse its buffers.
 pub struct Raster {
     pub width: u64, pub height: u64, pub pixels: Vec<u32>
     // Ordered depth above the point index. One integer comparison tests depth
     // and settles ties, and the winner remains available for picking.
-    cells: Vec<u64>
+    cells: Vec<u64>, pickable: bool = false
     ink: Ink
     bands: Vec<Bins>
     subset: Vec<u32>, key: Option<Subset>
     ratio: f64
+    cloud: Option<Box<CloudKey>> = .None, underlay: Vec<Underlay> = []
 }
 
 pub fn Raster.new() -> Raster {
@@ -52,7 +95,19 @@ pub fn Raster.new() -> Raster {
              bands:[], subset:[], key:.None, ratio:1.0 }
 }
 
+/// Retire the old point IDs immediately, even if repainting is deferred.
+/// Keep the raster allocations for the replacement scene.
+pub fn Raster.invalidate_points(mut r: Raster) {
+    r.pickable = false
+    r.key = .None
+    r.cloud = .None
+    r.underlay.clear()
+}
+
 fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64, clear_depth: bool = true) {
+    r.cloud = .None
+    r.underlay.clear()
+    r.pickable = true
     r.ratio = ratio
     if r.width != width || r.height != height {
         r.width = width
@@ -66,18 +121,11 @@ fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64, clear_depth:
     if clear_depth { std.buf.fill(mut r.cells.items,EMPTY) }
 }
 
-fn same_filter(a: spatial.inspection.Filter, b: spatial.inspection.Filter) -> bool {
-    if a.minimum != b.minimum || a.strict != b.strict { return false }
-    if a.cut is .Some(i) { return if b.cut is .Some(j) { i == j } else { false } }
-    b.cut.is_none()
-}
-
 // Sample after filtering so a sparse cut keeps all its landmarks. The choice does
 // not depend on the view, so points stay stable during a gesture.
 fn Raster.choose(mut r: Raster, pts: [spatial.inspection.Point], limit: u64, o: Options) {
-    if r.key is .Some(k) {
-        if k.points == pts.len() && k.limit == limit && k.revision == o.revision && same_filter(k.filter,o.filter) { return }
-    }
+    let key = Subset { points:PointKey.new(pts.len(),o), limit }
+    if r.key == .Some(key) { return }
     let n: u64 = 0
     for i in 0..pts.len() { if spatial.inspection.visible(pts[i],o.filter) { n += 1 } }
     let cap = std.num.max(limit,1)
@@ -90,7 +138,7 @@ fn Raster.choose(mut r: Raster, pts: [spatial.inspection.Point], limit: u64, o: 
         if wait == 0 { r.subset.push(i.to_u32()); wait = step }
         wait -= 1
     }
-    r.key = .Some(Subset { points:pts.len(), limit, revision:o.revision, filter:o.filter })
+    r.key = .Some(key)
 }
 
 // Reorder IEEE bits so unsigned comparison agrees with numeric comparison.
@@ -221,7 +269,29 @@ fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom
     }
 }
 
-fn Raster.stroke(mut r: Raster, color: u32) { r.ink.flush(mut r.pixels.view_of_mut(),color) }
+fn Raster.stroke(mut r: Raster, color: u32) {
+    if r.cloud.is_some() {
+        if r.ink.touched.len() > MAX_UNDERLAY-r.underlay.len() {
+            // A partial log cannot undo this frame. Finish painting normally.
+            r.cloud = .None
+            r.underlay.clear()
+        } else {
+            for index in r.ink.touched {
+                r.underlay.push(Underlay { index, rgba:r.pixels[index.to_u64()] })
+            }
+        }
+    }
+    r.ink.flush(mut r.pixels.view_of_mut(),color)
+}
+
+fn Raster.remove_overlay(mut r: Raster) {
+    // A pixel may have been blended by several overlapping strokes.
+    for i in 0..r.underlay.len() {
+        let p = r.underlay[r.underlay.len()-1-i]
+        r.pixels[p.index.to_u64()] = p.rgba
+    }
+    r.underlay.clear()
+}
 
 fn Raster.floor(mut r: Raster, orbit: Orbit, view: View, ratio: f64) {
     let u = orbit.basis.x.scale(orbit.span/10.0)
@@ -418,7 +488,7 @@ pub fn render(orbit: Orbit, pts: [spatial.inspection.Point], cams: [spatial.insp
 /// Point owning the closest drawn pixel in logical units. Equal distances
 /// prefer the nearer point. Hidden and filtered points cannot be selected.
 pub fn Raster.pick(r: Raster, x: f64, y: f64, radius: f64) -> Option<u64> {
-    if !(x.is_finite() && y.is_finite() && radius > 0.0 && radius.is_finite()) { return .None }
+    if !r.pickable || !(x.is_finite() && y.is_finite() && radius > 0.0 && radius.is_finite()) { return .None }
     let cx = x*r.ratio
     let cy = y*r.ratio
     let reach = radius*r.ratio
