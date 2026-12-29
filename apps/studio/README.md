@@ -29,7 +29,7 @@ publishes anything or replaces an installed app.
 
 ## Native desktop app
 
-Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.26 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. The command-line tools and the test suite have no GTK dependency.
+Build the [solver](../../docs/workflows.md#build) and Studio with Blood 0.0.26 from the repository root. On x86-64 Linux, also install the GTK 3 development files and pkg-config. On Ubuntu, run `sudo apt-get install libgtk-3-dev pkg-config`. Studio’s offscreen rendering tests use the same GTK headers. The command-line tools build without GTK.
 
 ~~~sh
 blood pkg fetch
@@ -52,7 +52,7 @@ STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-clang" \
 ~~~
 
 On x64 Windows, first follow the [Windows build steps](../../docs/workflows.md#windows-x86-64)
-to prepare the compiler, `bin/bsfm.exe` and OpenBLAS. In that developer shell
+to prepare the compiler and `bin/bsfm.exe`. In that developer shell
 build the Win32 host with the system GDI+ library.
 
 ~~~powershell
@@ -97,7 +97,7 @@ version history.
    the nearest whole source-frame spacing. The displayed count is the initial
    selection. A solve retry can add or omit positions. Neither mode truncates
    the walk at a preset frame count.
-3. Choose photo detail and whether to mask people on macOS. **Maximum** uses
+3. Choose photo detail and a people model, or switch masking off. Studio prefers built-in X5 seam recovery on macOS and installed SAM 2.1 Tiny then Base+ elsewhere. **Maximum** uses
    up to 3,840 pixels per lens and stops at the original resolution.
 4. Start reconstruction. The header and left sidebar follow the current
    operation and its local counter. A counter can restart for each batch,
@@ -265,7 +265,7 @@ assumption is needed.
 - **Inspect.** Select a camera or thumbnail, enter a frame number or drag the support plot. Hover over a thumbnail for its source name and saved clock when available. Click the photo to enlarge it. Use the lens button to switch sensors. The top menu also opens **Source frames**.
 - **Follow a track.** Press **P** or use **Display → Inspect a point**, then pick a visible landmark or marked observation. Step through supporting photos on the point card. The filter options include **3+ views**, the low-error filter and tracks crossing a selected cut. Strict rig points need three views, 2–178° first-to-last parallax and angular errors no greater than 0.15° throughout. The chart retains the original counts.
 - **Review.** **Quality** lists missing registrations and known omitted source positions. **Review** ranks three interior cuts by 3+ support, separate from the minimum including endpoints. Select a cut to isolate tracks or prepare a repair. Compare saved results on the same frame set with the reference path and center-difference chart. A similarity fit removes translation, rotation and uniform scale. Differences measure agreement between runs. **Timing** separates SLAM time from selection and shows when SLAM was off. Section sums can include reused work. Open **Match map** to zoom into the matrix, select a pair and compare its paired photos or locate both cameras in 3D.
-- **Change masks.** Choose the brush beside the photo, then **Exclude** or **Restore**. Use the radius controls and drag to paint. Right or Shift drag moves an enlarged image. Undo restores up to 16 recent strokes. Discard drops the pending edits. **Save mask** publishes one revision for the selected frame, including all changed lenses. **Run settings → Choose input** switches inputs independently of the visible solution. Reconstruct to see the effect. For compatible separate dual PNG legacy rigs, **Mask all frames** creates a new input using Apple Vision, X5 seam recovery or the optional local Spirula SAM workflow. SAM also needs the model files and FFmpeg. Automatic masks replace earlier corrections in the new input.
+- **Change masks.** Choose the brush beside the photo, then **Exclude** or **Restore**. Use the radius controls and drag to paint. Right or Shift drag moves an enlarged image. Undo restores up to 16 recent strokes. Discard drops the pending edits. **Save mask** publishes one revision for the selected frame, including all changed lenses. **Run settings → Choose input** switches inputs independently of the visible solution. Reconstruct to see the effect. For compatible separate dual PNG legacy rigs, **Mask all frames** creates a new input using an installed [masking model](../../tools/masking/README.md#native-sam-21). Vision replaces earlier corrections in the new input. SAM and PP-MobileSeg preserve existing exclusions.
 - **Solve or repair.** In **Run settings**, choose the operation, threads, detector, backend and match window. **Repair gap** requires a legacy rig with refined tracks. Use one-based inclusive endpoints or Shift-click the last thumbnail. Leave 3–31 positions on each side. The range plus both overlaps must fit in 64 positions. **Reuse matching sections** checks prior inputs. A changed section is rebuilt. Disable reuse to compute both sides. **Progress** shows live counters where the solver supplies them. You can inspect the earlier result during a job. Use **Log → Output** for the latest console messages and **History** to review settings, failures or completed results. A failed join cannot replace your last solution. Closing the window during a job asks before cancelling it.
 - **Export.** Choose **Export** and a new filename ending in `.ply`. The binary PLY contains the current filtered points and their saved colors. World coordinates are the default. A saved or estimated floor enables a separate aligned export. Neither operation changes the project or establishes metric scale.
 

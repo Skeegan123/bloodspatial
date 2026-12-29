@@ -11,17 +11,15 @@ priv fn new_preview(i: u64) -> PreviewTrack {
     PreviewTrack { tracker:spatial.sfm.SlamMap.preview(i) }
 }
 
-priv fn preview_step(mut map: spatial.sfm.SlamMap, keys: [SlamImage], current: SlamImage, rays: [spatial.geometry.Ray],
-                     adjacent: spatial.sfm.RigPair, backend: u32, mut stats: MatchStats, turn: Option<spatial.geometry.M3>,
-                     protect: bool = false) -> (spatial.sfm.SlamStep,Option<spatial.sfm.SlamMap>)
-    needs { std.sys.Fs,NativeMatcher,std.tasks.Tasks } fails { spatial.storage.Invalid } {
+priv fn preview_matches(keys: [SlamImage], current: SlamImage, refs: [u64], adjacent: spatial.sfm.RigPair,
+                        backend: u32, mut stats: MatchStats) -> Vec<spatial.sfm.RigPair>
+    needs { NativeMatcher, std.sys.Fs } {
     let i = current.key.index
-    let refs = map.references()
     // Temporal mapping only needs the previous image when it is a retained
     // reference. Include it in the same search as all the other keys.
     let reuse = i > 0 && adjacent.b == i && adjacent.a == i-1
     let batch = if backend == 1 { preview_search(keys,current,refs,reuse) } else { Option<PreviewSearch>.None }
-    let matches = if batch is .Some(search) {
+    if batch is .Some(search) {
         search_preview(keys,current,adjacent,search,mut stats)
     } else {
         let pairs = Vec.new<spatial.sfm.RigPair>()
@@ -33,6 +31,13 @@ priv fn preview_step(mut map: spatial.sfm.SlamMap, keys: [SlamImage], current: S
         }
         move pairs
     }
+}
+
+priv fn preview_step(mut map: spatial.sfm.SlamMap, keys: [SlamImage], current: SlamImage, rays: [spatial.geometry.Ray],
+                     adjacent: spatial.sfm.RigPair, backend: u32, mut stats: MatchStats, turn: Option<spatial.geometry.M3>,
+                     protect: bool = false) -> (spatial.sfm.SlamStep,Option<spatial.sfm.SlamMap>)
+    needs { std.sys.Fs, NativeMatcher, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let matches = preview_matches(keys,current,map.references(),adjacent,backend,mut stats)
     let .Some(step) = map.observe_with_flow(rays.to_vec(),matches,0.012,turn,protect) else {
         fail spatial.storage.Invalid { message:"Invalid preview correspondences" }
     }
@@ -105,6 +110,22 @@ priv fn preview_advance(mut tracking: PreviewMap, mut current: SlamImage, mut ra
     let loss: Option<spatial.sfm.SlamStep> = .None
     if tracking.live.map_id.is_some() {
         let step = preview_active(mut tracking,mut current,mut rays,mut split,adjacent,history,move pending)?
+        // The ordinary map and measured flow have both had their chance.
+        // The offer names only keys omitted for this exposure, on this map.
+        if step.pose.is_none() && step.archive_ready() {
+            let extra = step.archive_keys()
+            let pairs = if extra.is_empty() { Vec.new<spatial.sfm.RigPair>() } else {
+                preview_matches(tracking.live.keys,current,extra,adjacent,tracking.backend,mut tracking.stats)
+            }
+            x5_require(pairs.len() == extra.len(),"Missing retained key during visual recovery")?
+            tracking.archive.attempts += 1
+            tracking.archive.keys += extra.len()
+            if tracking.live.tracker.recover_archive(mut step,pairs) { tracking.archive.recovered += 1 }
+            else {
+                let n = tracking.archive.rejected.lookup(step.reason) ?? 0
+                tracking.archive.rejected.insert(step.reason.clone(),n+1)
+            }
+        }
         if step.pose.is_some() {
             preview_keys(mut tracking.live,step,current)
             return move step

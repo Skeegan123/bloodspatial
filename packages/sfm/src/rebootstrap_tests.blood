@@ -1,0 +1,198 @@
+namespace spatial.sfm
+
+// A static scene seen by both lenses. Partial overlap keeps recent
+// mapping keys while the first two remain useful independent references.
+priv fn returning_walk() -> SlamMap needs { std.tasks.Tasks } {
+    let map = SlamMap.preview(0)
+    let _ = map.observe(slam_fixture(0.0,0.0),[],0.004)
+    let .Some(seed) = map.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004) else { assert false; return move map }
+    assert seed.state == "bootstrap"
+    for i in 2..5u64 {
+        let pair = slam_links(i-1,i)
+        pair.links.truncate(52)
+        let x = 0.45+0.08*(i-1).to_f64()
+        let .Some(next) = map.observe(slam_fixture(x,x*0.2),[move pair],0.004) else { assert false; return move map }
+        assert next.state == "tracked" && next.keyframe
+    }
+    move map
+}
+
+test "rebootstrap evidence checks the same weak recent and strong archived correspondences under recovery gates" {
+    provide { std.tasks.PoolTasks } {
+        let map = returning_walk()
+        let rays = slam_fixture(0.55,0.11)
+        let recent = slam_links(4,5)
+        recent.links.truncate(16)
+        let pairs: Vec<RigPair> = [move recent,slam_links(1,5)]
+        for k in map.keys_in_use() { if k != 1 && k != 4 { pairs.push(RigPair { a:k,b:5,links:[] }) } }
+        let .Some((back,.Some(retry))) = map.observe_with_flow(move rays,pairs,0.004,.None,true)
+            else { assert false; return }
+        assert back.pose.is_none() && back.archive_ready() && back.archive_keys().is_empty()
+        assert back.reason == "insufficient verified landmarks" && back.allows_flow()
+        assert map.recover_archive(mut back,[])
+        let .Some(p) = back.pose else { assert false; return }
+        assert back.index == 5 && back.state == "recovered" && back.reference == .Some(1)
+        assert back.reason == "verified archive recovery" && back.held > 0 && back.confirmed == back.held
+        assert back.tests[1].inliers > back.tests[0].inliers && back.archive_keys().is_empty()
+        assert map.next == 6 && retry.next == 5 && !retry.lost
+        assert p.center().sub(spatial.geometry.v(0.55,0.0,0.0)).norm() < 0.01
+    }
+}
+
+test "rebootstrap evidence checks unqueried archive keys before consuming a failed slot" {
+    provide { std.tasks.PoolTasks } {
+        let map = returning_walk()
+        let active = map.references()
+        let .Some(old) = (for i in map.keys_in_use() {
+            if !active.contains(i) { break Option<u64>.Some(i) }
+        } else { Option<u64>.None }) else { assert false; return }
+        let rays = slam_fixture(0.08,0.015)
+        let pairs = [RigPair { a:i,b:5,links:[] } for i in active]
+        let .Some((lost,.Some(retry))) = map.observe_with_flow(rays.clone(),pairs,0.004,.None,true)
+            else { assert false; return }
+        assert lost.state == "lost" && !map.resume(5) && map.references().contains(old)
+        assert lost.archive_keys() == [old] && !retry.lost
+        assert map.recover_archive(mut lost,[slam_links(old,5)])
+        let .Some(p) = lost.pose else { assert false; return }
+        assert lost.state == "recovered" && lost.reference == .Some(old)
+        assert lost.reason == "verified archive recovery" && lost.confirmed == lost.held && lost.held > 0
+        assert map.next == 6 && lost.archive_keys().is_empty() && !map.lost
+        assert !map.recover_archive(mut lost,[slam_links(old,5)])
+        assert p.center().sub(spatial.geometry.v(0.08,0.0,0.0)).norm() < 0.01
+    }
+}
+
+test "rebootstrap evidence cannot select a repeated place against any previously fitted key" {
+    provide { std.tasks.PoolTasks } {
+        let original = returning_walk()
+        for deferred in [false,true] {
+            let map = original.clone()
+            let rays = slam_fixture(0.55,0.11)
+            // Same heading, displaced replica. Each archived correspondence
+            // group fits on its own, including its withheld half.
+            let replica = slam_fixture(0.04,0.11)
+            let ambiguous = slam_links(0,5)
+            for l in mut ambiguous.links { l.b += rays.len() }
+            rays.append_move(move replica)
+            let recent = slam_links(4,5)
+            recent.links.truncate(16)
+            let pairs: Vec<RigPair> = [move recent]
+            if deferred {
+                for id in map.references() {
+                    if id != 4 { pairs.push(RigPair { a:id,b:5,links:[] }) }
+                }
+            } else {
+                pairs.push(slam_links(1,5))
+                pairs.push(ambiguous.clone())
+                for k in map.keys_in_use() { if k != 0 && k != 1 && k != 4 { pairs.push(RigPair { a:k,b:5,links:[] }) } }
+            }
+            let .Some((step,.Some(retry))) = map.observe_with_flow(move rays,pairs,0.004,.None,true)
+                else { assert false; return }
+            assert step.reason == "insufficient verified landmarks" && step.allows_flow()
+            assert step.archive_ready() && retry.next == 5 && !retry.lost
+            // A real measured bridge on the original map can still win.
+            let .Some(good) = retry.observe(slam_fixture(0.55,0.11),[slam_links(4,5)],0.004)
+                else { assert false; return }
+            assert good.state == "tracked" && good.pose.is_some() && !good.archive_ready()
+            if deferred {
+                assert step.archive_keys() == [0u64]
+                let replay = step.clone()
+                assert !map.recover_archive(mut step,[move ambiguous])
+                assert !map.recover_archive(mut replay,[slam_links(0,5)])
+            } else {
+                assert step.archive_keys().is_empty() && !map.recover_archive(mut step,[])
+            }
+            assert step.state == "lost" && step.reason == "ambiguous map locations"
+            assert step.pose.is_none() && step.archive_keys().is_empty() && !step.allows_flow()
+            assert map.lost && map.keys_in_use() == original.keys_in_use()
+        }
+    }
+}
+
+test "rebootstrap evidence retains the shutter gyro veto and the independent archive holdout" {
+    provide { std.tasks.PoolTasks } {
+        let original = returning_walk()
+        for conflict in [false,true] {
+            let map = original.clone()
+            let pairs = [RigPair { a:id,b:5,links:[] } for id in map.references()]
+            let gyro = if conflict { yaw_turn(0.3) } else { yaw_turn(0.028) }
+            let .Some(step) = map.observe_turn(slam_fixture(0.55,0.11),pairs,0.004,.Some(gyro))
+                else { assert false; return }
+            let extra = slam_links(0,5)
+            if !conflict {
+                // Only the fit half sees the static scene.
+                for l in mut extra.links { if l.a%2 == 1 { l.b = (l.a+12)%96 } }
+            }
+            assert step.archive_keys() == [0u64] && !map.recover_archive(mut step,[move extra])
+            assert step.state == "lost" && step.pose.is_none() && map.lost
+            if conflict {
+                assert step.reason == "turn disagrees with visual pose" && !step.allows_flow()
+            } else { assert step.tests[step.tests.len()-1].reason == "inconsistent map bearings" }
+        }
+    }
+}
+
+test "rebootstrap evidence cannot reuse a stale or malformed offer or a motionless unsupported image" {
+    provide { std.tasks.PoolTasks } {
+        let map = returning_walk()
+        let pairs = [RigPair { a:id,b:5,links:[] } for id in map.references()]
+        let rays = slam_fixture(0.69,0.138)
+        let .Some(lost) = map.observe_turn(rays.clone(),pairs,0.004,.Some(spatial.geometry.identity()))
+            else { assert false; return }
+        assert lost.archive_keys() == [0u64]
+        let changed = map.clone()
+        assert changed.resume(7)
+        let stale = lost.clone()
+        assert !changed.recover_archive(mut stale,[slam_links(0,5)])
+        let duplicate = slam_links(0,5)
+        duplicate.links[1] = duplicate.links[0]
+        for bad in [slam_links(1,5),slam_links(0,6),move duplicate,RigPair { a:0,b:5,links:[] }] {
+            let trial = lost.clone()
+            let attempt = map.clone()
+            assert !attempt.recover_archive(mut trial,[bad.clone()])
+            assert trial.archive_keys().is_empty() && !attempt.recover_archive(mut trial,[slam_links(0,5)])
+            assert attempt.lost && trial.pose.is_none() && attempt.next == 6
+        }
+        let idle = SlamMap.preview(5)
+        let _ = idle.observe(rays.clone(),[],0.004)
+        let .Some(wait) = idle.observe(move rays,[slam_links(5,6)],0.004) else { assert false; return }
+        assert wait.state == "waiting" && wait.pose.is_none() && wait.archive_keys().is_empty()
+    }
+}
+
+test "rebootstrap evidence keeps late measurements in independent gauges after an unsupported interval" {
+    provide { std.tasks.PoolTasks } {
+        let old = SlamMap.preview(0)
+        let _ = old.observe(slam_fixture(0.0,0.0),[],0.004)
+        let .Some(seed) = old.observe(slam_fixture(0.45,0.1),[slam_links(0,1)],0.004) else { assert false; return }
+        assert seed.state == "bootstrap"
+        let fresh = SlamMap.preview(2)
+        let first = slam_fixture(0.52,0.10)
+        let .Some(loss) = old.observe(first.clone(),[],0.004) else { assert false; return }
+        let .Some(wait) = fresh.observe(move first,[],0.004) else { assert false; return }
+        assert loss.state == "lost" && wait.state == "waiting" && loss.pose.is_none() && wait.pose.is_none()
+        // The first pair has no usable parallax. The next creates a
+        // baseline, but neither exposure re-observes older landmarks.
+        for i in [3u64,4] {
+            let dx = if i == 3 { 0.001 } else { 0.45 }
+            let rays = slam_fixture(0.52+dx,0.10+0.2*dx)
+            let probe = old.clone()
+            assert probe.resume(i)
+            let .Some(missing) = probe.observe(rays.clone(),[],0.004) else { assert false; return }
+            assert missing.state == "lost" && missing.pose.is_none()
+            let .Some(next) = fresh.observe(move rays,[slam_links(2,i)],0.004) else { assert false; return }
+            if i == 3 { assert next.pose.is_none() } else { assert next.state == "bootstrap" }
+        }
+        // Both maps can now explain the very same exposure independently.
+        let rays = slam_fixture(1.04,0.21)
+        let .Some(local) = fresh.observe(rays.clone(),[slam_links(4,5)],0.004) else { assert false; return }
+        assert old.resume(5)
+        let .Some(back) = old.observe(move rays,[slam_links(1,5)],0.004) else { assert false; return }
+        assert local.state == "tracked" && back.state == "recovered"
+        let .Some(p) = local.pose else { assert false; return }
+        let .Some(q) = back.pose else { assert false; return }
+        assert q.center().sub(spatial.geometry.v(1.04,0.0,0.0)).norm() < 0.01
+        let physical = yaw_turn(0.10).apply(p.center()).add(spatial.geometry.v(0.52,0.0,0.0))
+        assert physical.sub(q.center()).norm() < 0.01 && q.center().sub(p.center()).norm() > 0.4
+    }
+}

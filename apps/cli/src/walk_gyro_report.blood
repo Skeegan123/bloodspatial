@@ -1,0 +1,68 @@
+namespace bsfm
+
+// Worker steps are relative to the requested slots, including sparse
+// controls. Keep the original source IDs with the worst local residual.
+@derive(std.Json)
+priv struct LocalGyro {
+    reasons: Map<str,u64> = Map.new<str,u64>(), applied: u64 = 0
+    worst_frames: Vec<u64> = [], worst: Option<spatial.sfm.GyroStep> = .None
+}
+
+priv fn local_gyro(checks: [spatial.sfm.GyroStep], slots: [u64], ids: [u64])
+    -> Option<LocalGyro> fails { spatial.storage.Invalid } {
+    if checks.is_empty() { return .None }
+    let result = LocalGyro {}
+    let worst = -1.0f64
+    for check in checks {
+        x5_require(check.a < check.b && check.b < slots.len && slots[check.a] < ids.len &&
+                   slots[check.b] < ids.len,"Invalid local gyro check")?
+        let n = result.reasons.lookup(check.reason) ?? 0
+        result.reasons.insert(check.reason.clone(),n+1)
+        if check.applied { result.applied += 1 }
+        if check.after_deg is .Some(error) && error > worst {
+            worst = error
+            result.worst_frames = [ids[slots[check.a]],ids[slots[check.b]]]
+            result.worst = .Some(check.clone())
+        }
+    }
+    .Some(move result)
+}
+
+// A single missed turn can move the entire suffix and be invisible at
+// p95. Compare actual final world-to-rig rotations, once per adjacent
+// exposure, including steps which had no usable factor during polish.
+@derive(std.Json)
+priv struct GyroInterval {
+    frame_a: u64, frame_b: u64, residual_deg: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct FinalGyro {
+    steps: Vec<GyroInterval> = [], unavailable: u64 = 0, p95_deg: Option<f64> = .None
+    worst_frames: Vec<u64> = [], worst_deg: Option<f64> = .None
+}
+
+priv fn final_gyro(poses: [FusionPose], ids: [u64], motion: Option<spatial.adjust.Motion>, runs: [WalkMotionRun])
+    -> FinalGyro fails { spatial.storage.Invalid } {
+    x5_require(poses.len == ids.len,"Missing final gyro poses")?
+    let result = FinalGyro {}
+    let angles = Vec.new<f64>()
+    for i in 1..poses.len {
+        let turn = if motion.is_some() { measured_turn(motion,[],ids,i-1,i) }
+                   else { walk_run_turn(runs,ids,i-1,i) }
+        let .Some(g) = turn else { result.unavailable += 1; continue }
+        let .Some(a) = fusion_pose(poses[i-1].r,poses[i-1].t) else { fail spatial.storage.Invalid { message:"Invalid final gyro pose" } }
+        let .Some(b) = fusion_pose(poses[i].r,poses[i].t) else { fail spatial.storage.Invalid { message:"Invalid final gyro pose" } }
+        let v = spatial.sfm.gyro_error_deg(g.mul(a.r),b.r)
+        let error = v.norm()
+        x5_require(error.is_finite(),"Invalid final gyro residual")?
+        result.steps.push(GyroInterval { frame_a:ids[i-1],frame_b:ids[i],residual_deg:coords(v) })
+        angles.push(error)
+        if error > (result.worst_deg ?? -1.0) {
+            result.worst_deg = .Some(error)
+            result.worst_frames = [ids[i-1],ids[i]]
+        }
+    }
+    if !angles.is_empty() { result.p95_deg = .Some(spatial.adjust.percentile(angles,0.95)) }
+    move result
+}
