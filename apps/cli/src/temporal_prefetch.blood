@@ -10,6 +10,8 @@ priv struct PrefetchInput {
 
 @derive(std.Json)
 priv struct PrefetchReport {
+    @std.Json(omit_empty)
+    cache_limit: Option<u64> = .None
     request_sha256: str = ""
     windows: u64 = 0, weak: Vec<TrackCoverage> = [], coverage_hash: str = ""
     frames: u64 = 0, masked: u64 = 0, batches: u64 = 0, workers: u64 = 0
@@ -22,9 +24,13 @@ priv struct PrefetchReport {
     receipt: str = "", discarded: str = ""
 }
 
+priv fn masked_cache_bytes(n: u64) -> u64 {
+    std.num.min(PREFETCH_SCRATCH,n*2*PREFETCH_LENS+PREFETCH_RANKS)
+}
+
 // On sparse long walks a wide section uses up to twelve neighbors. Dense
 // preview grids can discard many candidates and use different offsets.
-priv fn prefetch_enabled(run: WalkRun, rec: spatial.storage.Recording) -> bool needs { std.sys.Process } {
+priv fn prefetch_enabled(run: WalkRun, rec: spatial.storage.Recording) -> bool needs { ScratchVolume } {
     let n = run.report.selected.len()
     if n <= 256 || n > 8192 || run.opts.mode != "x5" || run.opts.size != 1024 || run.opts.padding != .Some(14) ||
        run.report.options.threads < 4 || run.report.options.step < 8 { return false }
@@ -34,7 +40,7 @@ priv fn prefetch_enabled(run: WalkRun, rec: spatial.storage.Recording) -> bool n
     // both full-resolution PNG streams, masks, the bounded cache and
     // two decoding batches alongside the one being tracked.
     let per_lens = run.opts.size*run.opts.size*4+65536
-    let scratch = std.num.min(PREFETCH_SCRATCH,n*2*PREFETCH_LENS+PREFETCH_RANKS)
+    let scratch = masked_cache_bytes(n)
     let gray = 3*TEMPORAL_BATCH*2*PREVIEW_SIDE*PREVIEW_SIDE
     span > 0.2*(n-1).to_f64() && graph_can_overlap(run.dest,scratch+n*per_lens+gray)
 }
@@ -50,7 +56,8 @@ priv fn prefetch_source(rec: spatial.storage.Recording, grid: [u64], recipe: X5R
     spatial.storage.digest("x5-prefetch/1/${rec.count}/$times/$calibration/$settings")
 }
 
-priv fn check_prefetch_request(dir: str, expected: str, plan: X5Plan, recipe: X5Recipe)
+priv fn check_prefetch_request(dir: str, expected: str, plan: X5Plan, recipe: X5Recipe,
+                              supplement: Vec<u64> = [], pins: Map<str,str> = Map.new<str,str>())
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let data = x5_bytes("$dir/input.json")?
     x5_require(spatial.storage.digest(data.view_of()) == expected,"Changed full-resolution preview request")?
@@ -59,11 +66,17 @@ priv fn check_prefetch_request(dir: str, expected: str, plan: X5Plan, recipe: X5
                x5_read("$dir/ready")? == "${input.grid.len()}","Incomplete preview handoff")?
     x5_require(input.source_sha256 == prefetch_source(plan.rec,input.grid,recipe,plan.sensors)?,
                "Source, clocks, calibration or recipe changed after preview")?
+    let padding: Option<u64> = if recipe.masks is .Some(settings) { settings.padding } else { .None }
+    x5_require(input.side == recipe.decode.side && input.padding == padding && input.sensors.len() == 2 &&
+               std.json.encode(input.sensors) == std.json.encode(std.json.decode<Vec<SensorSpec>>(plan.sensors)?),
+               "Preview camera or mask settings disagree with preparation")?
+    prefetch_selection(input.grid,plan.indices,supplement)?
+    if !pins.is_empty() { prefetch_files(input.grid,pins,recipe.masks.is_some())? }
 }
 
 priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                        run: WalkRun, recipe: X5Recipe, flag: str, all: [u64], stage: str, scratch: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+    needs { std.sys.Clock, std.sys.Fs, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let dir = "$stage/prefetch"
     let sensors = spatial.x5.calibration(run.source,run.opts.size)?
@@ -107,16 +120,32 @@ priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     }
 }
 
-priv fn prefetch_accept(mut plan: Selection, move result: PrefetchReport, count: u64, expected: str)
+priv fn prefetch_accept(mut plan: Selection, move result: PrefetchReport, count: u64, expected: str, masked: bool = true)
     fails { spatial.storage.Invalid } {
     x5_require(result.request_sha256 == expected,"Changed full-resolution preview request")?
     if !result.discarded.is_empty() {
-        x5_require(result.receipt.is_empty(),"Unexpected discarded receipt")?
+        x5_require(masked && result.receipt.is_empty(),"Unexpected discarded receipt")?
     } else {
-        x5_require(result.masked == count && result.batches > 0 && result.batches <= count &&
-                   result.frames <= result.masked && result.pairs <= result.frames*PREFETCH_REACH &&
+        if masked {
+            x5_require(result.masked == count && (result.cache_limit ?? 0) <= masked_cache_bytes(count) &&
+                       result.batches > 0 && result.batches <= count &&
+                       result.frames <= result.masked,"Incomplete full-resolution preview")?
+        } else {
+            // Only long grids with an explicit scratch reservation can
+            // supply transient unmasked samples. Legacy receipts have none.
+            let colors = if count > 256 { result.cache_limit ?? 0 } else { 0u64 }
+            x5_require(count >= 5 && (result.cache_limit ?? 0) <= staged_cache_bytes(count) &&
+                       result.frames == count && result.pairs == count-1 &&
+                       result.windows == count-4 && spatial.storage.valid_key(result.coverage_hash) &&
+                       result.masked == 0 && result.workers == 0 && result.batches == 0 && result.mask_s == 0.0 &&
+                       result.color_bytes <= colors && result.color_reclaimed_bytes <= colors-result.color_bytes,
+                       "Incomplete unmasked coverage")?
+        }
+        x5_require(result.pairs <= result.frames*PREFETCH_REACH &&
                    result.color_bytes <= result.feature_bytes && result.link_bytes <= PREFETCH_RANKS &&
                    result.feature_bytes <= PREFETCH_SCRATCH-result.link_bytes &&
+                   (result.cache_limit ?? 0) <= PREFETCH_SCRATCH &&
+                   result.feature_bytes+result.link_bytes <= prefetch_cache_limit(result) &&
                    result.feature_bytes-result.color_bytes <= PREFETCH_SCRATCH-PREFETCH_RANKS &&
                    result.color_bytes <= count*(COLOR_MAX+32) &&
                    result.color_reclaimed_bytes <= count*(COLOR_MAX+32)-result.color_bytes &&
@@ -158,6 +187,25 @@ priv fn prefetch_active(dir: str, stop: std.tasks.CancelToken) -> bool needs { s
     !stop.is_cancelled() && !std.sys.Fs.exists("$dir/stop")? && early_alive(dir)?
 }
 
+priv fn prefetch_window(stage: str, request: PrefetchInput, backend: u32, masked: bool) -> PrefetchWindow
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let sensors: Vec<spatial.camera.Sensor> = []
+    for spec in request.sensors {
+        let .Some(camera) = rig_camera(spec,request.side,request.side) else {
+            fail spatial.storage.Invalid { message:"Invalid prefetch calibration" }
+        }
+        sensors.push(move camera)
+    }
+    let cache = "$stage/prefetch/cache"
+    std.sys.Fs.create_dir_mode(cache,0o700)?
+    // The short handoff removes samples before solving. Only a long
+    // candidate grid can supply colors to the private section cache.
+    PrefetchWindow { cache:move cache,sensors:move sensors,backend,side:request.side,target:request.target,
+        adjacent_only:!masked,skip_colors:request.grid.len() <= 256,
+        media:RigMedia { images:stage.clone(),masks:if masked { "$stage/masks" } else { "" } },
+        domain:rig_domain(request.side,request.side,true,false,request.sensors) }
+}
+
 priv fn prefetch_worker(stage: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
             PersonVision, BackendSetup, NativeMatcher }
@@ -174,25 +222,15 @@ priv fn prefetch_worker(stage: str)
     x5_require(spatial.storage.valid_key(request.source_sha256) && request.target >= 0.0 && request.target <= 1.0 &&
                n > 256 && n <= 8192 && request.side == 1024 && request.sensors.len() == 2 &&
                request.padding == .Some(14),"Unexpected full-resolution preview plan")?
+    report.cache_limit = .Some(masked_cache_bytes(n))
     for i in 1..n { x5_require(request.grid[i-1] < request.grid[i],"Unordered candidate exposures")? }
     let .Some(backend) = select_backend(request.backend) else {
         prefetch_decline(dir,move report,"Unavailable prefetch matcher")?
         return
     }
-    let sensors: Vec<spatial.camera.Sensor> = []
-    for spec in request.sensors {
-        let .Some(camera) = rig_camera(spec,request.side,request.side) else {
-            fail spatial.storage.Invalid { message:"Invalid prefetch calibration" }
-        }
-        sensors.push(move camera)
-    }
+    let state = prefetch_window(stage,request,backend,true)?
     let job = MaskJob { dir:stage.clone(),side:request.side,mode:"x5",padding:request.padding }
     let p = X5Pipeline { graph_flag:"",job:move job,sensors:request.sensors.clone(),cache:X5Cache {} }
-    let cache = "$dir/cache"
-    std.sys.Fs.create_dir_mode(cache,0o700)?
-    let state = PrefetchWindow { cache:move cache,sensors:move sensors,backend,side:request.side,target:request.target,
-        media:RigMedia { images:stage.clone(),masks:"$stage/masks" },
-        domain:rig_domain(request.side,request.side,true,false,request.sensors) }
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
     let batch = prefetch_batch(mut p,dir,request,0,stop.token())?
@@ -260,7 +298,7 @@ priv struct PrefetchBatch {
 }
 
 priv fn prefetch_batch(mut p: X5Pipeline, dir: str, request: PrefetchInput, first: u64, stop: std.tasks.CancelToken)
-    -> PrefetchBatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, PersonVision }
+    -> PrefetchBatch needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, PersonVision }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     if first == request.grid.len() { return PrefetchBatch {end:first} }
     let end = prefetch_ready(dir,first,request.grid.len(),stop)?
@@ -278,7 +316,7 @@ priv fn prefetch_batch(mut p: X5Pipeline, dir: str, request: PrefetchInput, firs
         }
         if !prefetch_active(dir,stop)? { return PrefetchBatch {end:first} }
         x5_digest_batch(mut p,images)?
-        mask_batch(p.job,p.sensors,x5_frames(ids,false),mut p.vision) catch {
+        vision_only(p.job,p.sensors,x5_frames(ids,false),mut p.vision) catch {
             spatial.storage.Invalid { message } => {
                 return PrefetchBatch {end,declined:move message}
             },
