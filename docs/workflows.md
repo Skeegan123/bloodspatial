@@ -184,6 +184,8 @@ To keep a walk, [localize and verify the project](project-storage.md) inside the
 
 The walk uses CPU matching by default. Add `--backend metal` on supported Macs, or choose `auto` or `vulkan` with the appropriate driver. Use `bin/bsfm --devices` to check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
 
+Use `bin/bsfm mask-all --models` to inspect local [masking models and setup](../tools/masking/README.md#native-sam-21). Use `--mask auto`, `--mask sam-tiny`, `--mask sam` or `--mask none` for a walk. `x5 prepare` takes `--mask-mode` and `mask-all` takes `--mode`. Both resolve `auto` before saving the recipe. Changing the model allows matching photos to be reused and regenerates the masks.
+
 To try another solve on the same recording, reuse the first walk’s prepared images and masks. The command verifies the original recording and checks the preparation recipe, lens clocks and image hashes. Keep prepared PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
 
 When the source and destination report the same device, reuse requires hard links between them. Some mount boundaries can prevent this even on one device. For a different device, preparation writes verified copies and needs room for them on the destination. Check `reused_frames`, `shared_png_bytes` and `new_png_bytes` in `preparation.json`. A reused image copied across volumes counts toward new bytes.
