@@ -42,11 +42,14 @@ if __name__ == '__main__':
         parser.add_argument(name, type=Path)
     parser.add_argument('start', type=int)
     parser.add_argument('stop', type=int)
+    parser.add_argument('--roll', action='store_true', help='Try rotated descriptors on weak pairs')
     parser.add_argument('--relative', action='store_true', help='For solvers accepting relative_t')
     args = parser.parse_args()
     files = section(json.loads((args.prepared/'rig.json').read_text()),
                     json.loads(args.keyframes.read_text()), json.loads(args.result.read_text()),
                     args.start, args.stop, args.relative)
+    if args.roll:
+        files['rig']['walk_roll'] = True
     args.output.mkdir()
     for name, data in files.items():
         (args.output/(name+'.json')).write_text(json.dumps(data, allow_nan=False))

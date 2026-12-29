@@ -119,6 +119,61 @@ Inspect `slam_route.initialization` in each `run.json`. A mapper can register
 every view after declining the proposed start. Compare rejected tracks and
 angular errors as well as the initialization decision.
 
+### Probe a rejected relative start
+
+This opt-in X5 experiment requires a development solver with relative
+position priors and joint diagnostics. The public metric-only solver cannot
+run it. Use a new study directory containing the global result. Set `solver`
+to that binary, `source` to the original recording, and `size` to the original
+lens width. Keep calibration, masks, feature settings and decoder fixed.
+
+~~~sh
+set -e
+solve_section() {
+  output=$3
+  "$solver" rig "$@" --window 5 --backend cpu --project-masks "$masks" --cache "$study/cache" || {
+    status=$?
+    [ "$status" = 3 ] && [ -f "$output/run.json" ] || exit "$status"
+    echo "Partial registration in $output" >&2
+  }
+}
+python3 benchmarks/global_section.py "$walk/prepared" "$walk/keyframes.json" \
+  "$study/global.json" "$study/pilot" 10 74 --relative --roll
+solve_section "$study/pilot/rig.json" "$walk/prepared/frames" "$study/first" \
+  --slam-route "$study/pilot/corrected.json"
+python3 benchmarks/global_start.py "$study/pilot" "$study/first/run.json" "$study/retry"
+if [ -f "$study/retry/indices.json" ]; then
+  "$solver" x5 prepare "$source" "$study/images" --indices "$study/retry/indices.json" \
+    --size "$size" --decoder cpu --reuse "$walk/prepared"
+  for route in control candidate; do
+    solve_section "$study/retry/rig.json" "$study/images/frames" "$study/$route" \
+      --slam-route "$study/retry/$route.json"
+  done
+fi
+~~~
+
+The pilot lets the native matcher try rotated descriptors on weak nearby
+pairs. The planner uses the pilot's source IDs, route digest, camera models
+and image names to check correspondence. Use the matching pilot report and
+original media. A rejected pilot must show a rotated matching attempt.
+The report alone cannot prove the image contents or settings.
+A successful start or a rejection without an actionable diagnostic produces
+no retry directory.
+
+The plan records source frame numbers in `decision.json`. For each contiguous
+group of weak cuts, request one real midpoint at the weakest depth cut if
+possible, otherwise in the widest available gap. If the start fails before
+adjustment on weak geometry, probe the weakest training cut instead.
+When that gap separates registered and missing cameras, also probe the
+neighboring gap on each side to support both ends of the bridge. Check mask
+coverage for new frames. A disputed outer pivot can defer the endpoint's position to
+landmark resection. All original images remain, along with their supplied
+orientations. The control drops all position priors. Neither run invents
+poses for new images or changes solver acceptance criteria. Inspect
+`slam_route.initialization.seeded` against the new frame order and compare
+final geometry on the original exposures. Include preparation and the pilot
+in retry costs. A shared warm cache cannot measure cold speedups.
+
 ## Measure a full walk
 
 `measure_walk.py` times `bsfm walk` from launch through exit, including failed
