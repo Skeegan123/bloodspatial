@@ -58,6 +58,27 @@ blood --db "$work/store" check
 if [ "${1:-}" = --focused ]; then
     shift
     test "$#" -gt 0
+    if [ "${BS_CI_INSTALL_DEPS:-}" = 1 ]; then
+        # Shared code can reach Studio. Skip APT only for a complete, nonempty
+        # selection outside Studio. With no matches we run the full suite below.
+        if command -v clang && command -v ld.lld && command -v pkg-config &&
+            run_tests --all-reaching --list --json "$@" > "$work/selection" &&
+            jq -es '
+                length == 1 and (.[0] |
+                    .route == "query-v2" and .scope == "Reaching" and .listing == true and
+                    .ok == true and .exit_code == 0 and
+                    .refused == 0 and .omitted == 0 and .listed == .picked and
+                    .listed > 0 and .listed == (.choices | length) and
+                    (.choices | type == "array") and all(.choices[]; .path |
+                        test("^(apps|packages)/[a-zA-Z0-9_-]+/src/[a-zA-Z0-9_-]+[.]blood\\z") and
+                        (startswith("apps/studio/") | not)))
+            ' "$work/selection" > /dev/null; then
+            echo 'No Studio tests selected. Using the installed build tools.'
+        else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld libgtk-3-dev pkg-config
+        fi
+    fi
     status=0
     run_tests --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
     cat "$work/tests"
