@@ -1,6 +1,6 @@
 namespace spatial.viewport
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub enum Color { Original, Tracks, Error }
 
 /// Optional budget for the single-threaded embedded viewer.
@@ -15,7 +15,8 @@ pub const AMBER: u32 = 0xff63bdff
 pub const CREAM: u32 = 0xff82d0ff
 
 /// Width and height are raster pixels, with `ratio` of them per logical unit.
-/// Change `revision` whenever the points change, so a motion sample is rebuilt.
+/// Change `revision` whenever the points change, including order and attributes,
+/// so motion samples and reusable cloud pixels are rebuilt.
 @derive(Copy)
 pub struct Options {
     pub width: u64, pub height: u64, pub ratio: f64 = 1.0
@@ -35,6 +36,37 @@ struct Subset { points: u64, limit: u64, revision: u64, filter: spatial.inspecti
 
 const EMPTY: u64 = 0xffffffffffffffff
 
+// Save only the pixels overwritten by overlays. Cap the log independently
+// of display area and camera count (at most 2 MiB of pixel records).
+const MAX_UNDERLAY: u64 = 262144
+@derive(Copy)
+struct Underlay { index: u32, rgba: u32 }
+
+struct CloudKey {
+    orbit: Orbit, points: u64, revision: u64, filter: spatial.inspection.Filter
+    grid: bool, color: Color, pixel_errors: bool
+}
+
+fn same_vector(a: spatial.geometry.V3, b: spatial.geometry.V3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+// Inputs to Orbit.view, Splat.new and Raster.floor. All other marks are
+// repainted, including paths, camera breaks, compass and observation rays.
+fn Raster.matches_cloud(r: Raster, b: Orbit, count: u64, o: Options) -> bool {
+    let .Some(key) = r.cloud else { return false }
+    let k = key.view()
+    let a = k.orbit
+    r.width == o.width && r.height == o.height && r.ratio == o.ratio &&
+        k.points == count && k.revision == o.revision && same_filter(k.filter,o.filter) &&
+        k.color == o.color && k.pixel_errors == o.pixel_errors && k.grid == o.grid &&
+        a.yaw == b.yaw && a.pitch == b.pitch && a.pan_x == b.pan_x && a.pan_y == b.pan_y &&
+        a.zoom == b.zoom && a.flying == b.flying && a.wide == b.wide && a.high == b.high &&
+        same_vector(a.pivot,b.pivot) && same_vector(a.basis.x,b.basis.x) &&
+        same_vector(a.basis.y,b.basis.y) && same_vector(a.basis.z,b.basis.z) &&
+        a.span == b.span && a.grounded == b.grounded && same_vector(a.grid,b.grid)
+}
+
 /// Rows run from the top. Keep one Raster per view so redraws reuse its buffers.
 pub struct Raster {
     pub width: u64, pub height: u64, pub pixels: Vec<u32>
@@ -45,6 +77,7 @@ pub struct Raster {
     bands: Vec<Bins>
     subset: Vec<u32>, key: Option<Subset>
     ratio: f64
+    cloud: Option<Box<CloudKey>> = .None, underlay: Vec<Underlay> = []
 }
 
 pub fn Raster.new() -> Raster {
@@ -53,6 +86,8 @@ pub fn Raster.new() -> Raster {
 }
 
 fn Raster.reset(mut r: Raster, width: u64, height: u64, ratio: f64, clear_depth: bool = true) {
+    r.cloud = .None
+    r.underlay.clear()
     r.ratio = ratio
     if r.width != width || r.height != height {
         r.width = width
@@ -221,7 +256,29 @@ fn Raster.splat(mut r: Raster, view: View, pts: [spatial.inspection.Point], zoom
     }
 }
 
-fn Raster.stroke(mut r: Raster, color: u32) { r.ink.flush(mut r.pixels.view_of_mut(),color) }
+fn Raster.stroke(mut r: Raster, color: u32) {
+    if r.cloud.is_some() {
+        if r.ink.touched.len() > MAX_UNDERLAY-r.underlay.len() {
+            // A partial log cannot undo this frame. Finish painting normally.
+            r.cloud = .None
+            r.underlay.clear()
+        } else {
+            for index in r.ink.touched {
+                r.underlay.push(Underlay { index, rgba:r.pixels[index.to_u64()] })
+            }
+        }
+    }
+    r.ink.flush(mut r.pixels.view_of_mut(),color)
+}
+
+fn Raster.remove_overlay(mut r: Raster) {
+    // A pixel may have been blended by several overlapping strokes.
+    for i in 0..r.underlay.len() {
+        let p = r.underlay[r.underlay.len()-1-i]
+        r.pixels[p.index.to_u64()] = p.rgba
+    }
+    r.underlay.clear()
+}
 
 fn Raster.floor(mut r: Raster, orbit: Orbit, view: View, ratio: f64) {
     let u = orbit.basis.x.scale(orbit.span/10.0)
