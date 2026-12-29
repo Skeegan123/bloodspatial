@@ -1,0 +1,211 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct GlobalSpan {
+    range: RevisitRange, before_index: Option<u64>, origin: u64, scale: f64, q: Vec<f64>, d: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct GlobalReport {
+    status: str = "requires measured gravity and scale", selected: u64 = 0, measured: u64 = 0
+    before_sha256: str = "", rig_sha256: str = "", samples: u64 = 0, probes: u64 = 0, verified: u64 = 0
+    used_pairs: Vec<Vec<u64>> = [], spans: Vec<GlobalSpan> = []
+    check: spatial.adjust.GlobalCheck = spatial.adjust.GlobalCheck {}
+    extraction_s: f64 = 0.0, matching_s: f64 = 0.0, seconds: f64 = 0.0
+}
+
+priv fn global_input(plan: Selection) -> Option<GlobalInput> {
+    let gaps = Vec.new<RevisitGap>()
+    let ranges = metric_regions(plan,mut gaps)?
+    let input = GlobalInput {}
+    let total = 0.0
+    for r in ranges {
+        let .Some(up) = revisit_axis(plan,r) else { continue }
+        let first = lower_frame(plan.selected,r.first)
+        let end = lower_frame(plan.selected,r.last+1)
+        if first == end { continue }
+        let span = input.ranges.len()
+        input.ranges.push(r)
+        for k in first..end {
+            let p = revisit_pose(plan,r,plan.selected[k]-r.first)
+            if k > first { total += p.center().sub(input.poses[input.poses.len()-1].center()).norm() }
+            input.arc.push(total)
+            input.slots.push(k)
+            input.poses.push(p)
+            input.views.push(spatial.adjust.RouteView { span,center:p.center(),vertical:up.scale(1.0/up.norm()) })
+        }
+    }
+    if input.slots.is_empty() { return .None }
+    .Some(move input)
+}
+
+priv fn global_sensors(rig: RigInput, plan: Selection, proof: PreparedProof) -> Vec<spatial.camera.Sensor>
+    fails { std.json.Bad,spatial.storage.Invalid } {
+    let clocks = std.json.decode<Vec<Vec<spatial.storage.LensSample>>>(proof.lenses)?
+    x5_require(rig.layout == "separate" && rig.sensors.len() == 2 && rig.width == rig.height &&
+               rig.frames.len() == plan.selected.len() && clocks.len() == rig.frames.len(),"Unexpected global rig")?
+    let sensors = Vec.new<spatial.camera.Sensor>()
+    for spec in rig.sensors {
+        let .Some(sensor) = rig_camera(spec,rig.width,rig.height) else {
+            fail spatial.storage.Invalid { message:"Invalid global sensor" }
+        }
+        x5_require(spec.model == "mei","Expected calibrated X5 lenses")?
+        sensors.push(move sensor)
+    }
+    for i in 0..rig.frames.len() {
+        let f = rig.frames[i]
+        let id = plan.selected[i]
+        let name = spatial.storage.video_name(id)
+        x5_require(id >= plan.start && id-plan.start < plan.views.len() && (i == 0 || id > plan.selected[i-1]) &&
+                   f.name == name && f.images == ["$name-0.png","$name-1.png"] &&
+                   (f.masks.is_empty() || f.masks == f.images) && clocks[i].len() == 2 &&
+                   clocks[i] == plan.views[id-plan.start].lenses,"Global exposure or shutter clock changed")?
+    }
+    move sensors
+}
+
+priv fn global_observations(dir: str, proof: PreparedProof, rig: RigInput, sensors: [spatial.camera.Sensor],
+                            input: GlobalInput, mut log: GlobalReport) -> Vec<spatial.adjust.RouteLink>
+    needs { std.sys.Fs,std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let start = std.perf.now_ns()
+    let n = input.views.len()
+    // Limit the descriptor bank and quadratic signature search by spreading
+    // samples across the entire sequence, retaining both depth neighbors.
+    let stride = std.num.max(1u64,(n+1023)/1024)
+    let samples = Vec.new<u64>()
+    let load = Vec.filled(n,false)
+    for i in 0..n {
+        if i%stride != 0 { continue }
+        samples.push(2*i)
+        samples.push(2*i+1)
+        for j in i.saturating_sub(1)..std.num.min(n,i+2) { load[j] = true }
+    }
+    let tables = spatial.vision.descriptor_tables()
+    let images = Vec.new<GlobalImage>()
+    let empty = GlobalImage { features:tables.extract_prefix([],0,0,[],0),rays:[] }
+    let clouds = Vec.new<Vec<GlobalDepth>>()
+    let batch = std.num.min(8u64,std.num.max(1u64,128*1024*1024/(rig.width*rig.width*8)))
+    let first = 0u64
+    while first < 2*n {
+        x5_require(!std.tasks.scope_cancelled(),"Global matching cancelled")?
+        let keys = [i for i in first..std.num.min(first+batch,2*n)]
+        let group = std.tasks.par_map(keys) { key =>
+            if load[key/2] { global_image(dir,proof,rig,sensors,input,key,tables) }
+            else { Option<GlobalImage>.Some(empty.clone()) }
+        }
+        for item in move group {
+            let .Some(im) = move item else { fail spatial.storage.Invalid { message:"Changed global lens image or mask" } }
+            let size = if images.len()/2%stride == 0 { im.rays.len() } else { 0u64 }
+            clouds.push(Vec.filled(size,GlobalDepth {}))
+            images.push(move im)
+        }
+        global_depths(mut images,input.views,keys,stride,mut clouds,empty)
+        first += batch
+    }
+    log.samples = samples.len()/2
+    log.extraction_s = seconds(start)
+    let matching = std.perf.now_ns()
+    let pairs = global_pairs(input,images,samples)
+    log.probes = pairs.len()
+    let trials = std.tasks.par_map_dynamic(pairs,1) { p => global_verify(images,samples,clouds,input.views,p) }
+    let edges = Vec.new<spatial.adjust.RouteLink>()
+    // A good lens match also nominates its immediate neighbors and the
+    // other lens order. Every proposal still needs two independent depths.
+    let seen = Set.new<u64>()
+    for p in pairs { let _ = seen.insert(p.a*samples.len()+p.b) }
+    let extra = Vec.new<GlobalPair>()
+    for i in 0..trials.len() {
+        if trials[i].is_none() { continue }
+        let p = pairs[i]
+        let a = p.a/2
+        let b = p.b/2
+        for j in a.saturating_sub(1)..a+2 {
+            for k in b-1..std.num.min(b+2,samples.len()/2) {
+                if j >= k || (input.views[samples[j*2]/2].span == input.views[samples[k*2]/2].span &&
+                              samples[k*2]-samples[j*2] <= 4) { continue }
+                for lens in 0..2u64 {
+                    let x = 2*j+lens
+                    let y = 2*k+(lens ^ (p.a%2) ^ (p.b%2))
+                    if seen.insert(x*samples.len()+y) { extra.push(GlobalPair { a:x,b:y,score:0.0 }) }
+                }
+            }
+        }
+    }
+    let more = std.tasks.par_map_dynamic(extra,1) { p => global_verify(images,samples,clouds,input.views,p) }
+    log.probes += extra.len()
+    for trial in move trials { if move trial is .Some(link) { edges.push(move link) } }
+    for trial in move more { if move trial is .Some(link) { edges.push(move link) } }
+    log.verified = edges.len()
+    log.matching_s = seconds(matching)
+    move edges
+}
+
+// Interpolate for every tracked shutter, including later retry requests.
+// No interpolated pose is ever created in a gap or another metric frame.
+priv fn global_apply(mut plan: Selection, input: GlobalInput, fit: spatial.adjust.RouteSolution, log: GlobalReport) {
+    let i = 0u64
+    for span in log.spans {
+        let r = span.range
+        if span.before_index.is_none() { continue }
+        while plan.selected[input.slots[i]] < r.first { i += 1 }
+        for frame in r.first..r.last+1 {
+            while i+1 < input.slots.len() && plan.selected[input.slots[i+1]] <= frame { i += 1 }
+            let j = if i+1 < input.slots.len() && input.views[i+1].span == input.views[i].span { i+1 } else { i }
+            let a = plan.selected[input.slots[i]]
+            let b = plan.selected[input.slots[j]]
+            let t = if b == a || frame <= a { 0.0 } else { (frame-a).to_f64()/(b-a).to_f64() }
+            let p = fit.correct(i,j,t,revisit_pose(plan,r,frame-r.first))
+            if r.local is .Some(k) {
+                plan.submaps[r.map].metric_spans[k].poses[frame-r.first] = MetricPose { r:rows(p.r),t:coords(p.t) }
+            } else {
+                plan.views[frame-plan.start].r = rows(p.r)
+                plan.views[frame-plan.start].t = coords(p.t)
+            }
+        }
+        if r.local is .Some(k) {
+            plan.submaps[r.map].metric_spans[k].return_corrected_poses = .Some(r.last-r.first+1)
+        } else { plan.submaps[r.map].return_corrected_poses = .Some(r.last-r.first+1) }
+    }
+}
+
+priv fn global_pass(dest: str, dir: str, proof: PreparedProof, mut plan: Selection, mut log: GlobalReport) -> bool
+    needs { std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    log.selected = plan.selected.len()
+    if has_correction(plan) { log.status = "route already corrected"; return false }
+    if !plan.gyro_prediction { return false }
+    let .Some(input) = global_input(plan) else { return false }
+    log.measured = input.slots.len()
+    let spec = x5_read("$dir/rig.json")?
+    x5_require(spatial.storage.digest(spec) == proof.rig_sha256,"Global calibration changed")?
+    log.rig_sha256 = proof.rig_sha256.clone()
+    let rig = std.json.decode<RigInput>(spec)?
+    let sensors = global_sensors(rig,plan,proof)?
+    let edges = global_observations("$dir/frames",proof,rig,sensors,input,mut log)?
+    let solution = spatial.adjust.global_route(input.views,edges,mut log.check)
+    log.status = log.check.status.clone()
+    let .Some(fit) = move solution else { return false }
+    let active = Vec.filled(input.ranges.len(),false)
+    for i in fit.used {
+        let e = edges[i]
+        active[input.views[e.a].span] = true
+        active[input.views[e.b].span] = true
+        log.used_pairs.push([plan.selected[input.slots[e.a]],plan.selected[input.slots[e.b]],e.ties.len()])
+    }
+    let offset = 0u64
+    let backup = Vec.new<RevisitSpan>()
+    for i in 0..input.ranges.len() {
+        let r = input.ranges[i]
+        let slot = lower_frame(input.slots,lower_frame(plan.selected,r.first))
+        let f = fit.registration(slot)
+        let span = RevisitSpan { range:r,anchor:plan.submaps[r.map].anchor }
+        span.verdict.accepted = active[i]
+        if active[i] { span.before_index = .Some(offset); offset += r.last-r.first+1 }
+        log.spans.push(GlobalSpan { range:r,before_index:span.before_index,origin:input.ranges[fit.group(slot)].first,
+                                  scale:f.scale,q:rows(f.q),d:coords(f.d) })
+        backup.push(move span)
+    }
+    log.before_sha256 = revisit_backup("$dest/global-before.json",plan,backup)?
+    x5_require(!std.tasks.scope_cancelled(),"Global publication cancelled")?
+    global_apply(mut plan,input,fit,log)
+    true
+}
