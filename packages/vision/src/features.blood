@@ -44,10 +44,17 @@ pub fn DescriptorTables.extract_prefix(tables: DescriptorTables, gray: [u8], wid
     extract_pyramid(gray,width,height,mask,64.0,false,limit,tables)
 }
 
+/// Extract one rotation-normalized row per detection, keeping pixel centers
+/// and row order identical to extract_prefix for calibrated ray lookup.
+pub fn DescriptorTables.extract_oriented(tables: DescriptorTables, gray: [u8], width: u64, height: u64,
+                                         mask: [u8], limit: u64) -> Features {
+    extract_pyramid(gray,width,height,mask,64.0,false,limit,tables,true)
+}
+
 priv const FINE_LIMIT: u64 = 11400
 
 priv fn extract_pyramid(gray: [u8], width: u64, height: u64, mask: [u8], minimum: f64, adaptive: bool,
-                        limit: u64, tables: DescriptorTables) -> Features {
+                        limit: u64, tables: DescriptorTables, oriented: bool = false) -> Features {
     let out = Features { pixels: [], descriptors: [], norm2: [], width, height }
     if limit == 0 || width < 32 || height < 32 || gray.len() / width != height || gray.len() % width != 0 {
         return move out
@@ -57,7 +64,7 @@ priv fn extract_pyramid(gray: [u8], width: u64, height: u64, mask: [u8], minimum
     // Favor precise full-resolution centers. Keep a second octave for
     // features that remain distinctive across changes in scale.
     let reserve = detect(mut out, smooth, width, height, mask, width, 1, std.num.min(limit,FINE_LIMIT),
-                         minimum, adaptive,tables)
+                         minimum, adaptive,tables,oriented)
     let fine = out.pixels.len()
     if fine < limit && width >= 64 && height >= 64 {
         let half: Vec<u8> = Vec.with_capacity((width / 2) * (height / 2))
@@ -71,7 +78,7 @@ priv fn extract_pyramid(gray: [u8], width: u64, height: u64, mask: [u8], minimum
         }
         let coarse = blur(half, width / 2, height / 2)
         let _ = detect(mut out, coarse, width / 2, height / 2, mask, width, 2,
-                       std.num.min(900u64,limit-fine), minimum, false,tables)
+                       std.num.min(900u64,limit-fine), minimum, false,tables,oriented)
     }
     if !reserve.is_empty() && fine < FINE_LIMIT { fill_sparse(mut out, smooth, fine, move reserve,tables) }
     move out
@@ -185,7 +192,7 @@ priv fn suppress(mut blocked: [u8], w: u64, i: u64) {
 }
 
 priv fn detect(mut out: Features, image: [u8], w: u64, h: u64, mask: [u8], stride: u64,
-               scale: u64, limit: u64, minimum: f64, adaptive: bool, tables: DescriptorTables) -> Vec<Peak> {
+               scale: u64, limit: u64, minimum: f64, adaptive: bool, tables: DescriptorTables, oriented: bool = false) -> Vec<Peak> {
     let reserve: Vec<Peak> = []
     let peaks = corner_peaks(image,w,h,mask,stride,scale,minimum,adaptive,mut reserve)
     peaks.sort_by { a, b => b.strength.cmp(a.strength) }
@@ -211,7 +218,8 @@ priv fn detect(mut out: Features, image: [u8], w: u64, h: u64, mask: [u8], strid
         if counts[tile] >= 56 { continue }
         let p = peak.pixel
         if !mask.is_empty() && mask[p.y.to_u64()*stride + p.x.to_u64()] == 0 { continue }
-        describe(mut out, image, w, i, tables)
+        if oriented { describe_oriented(mut out,image,w,i,tables) }
+        else { describe(mut out, image, w, i, tables) }
         out.pixels.push(p)
         if out.pixels.len() - start >= limit { break }
         counts[tile] += 1
@@ -319,6 +327,15 @@ priv fn vote(mut cells: [f64], g: Gradient, t: Footprint) {
     std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(cells,q+6)+w1*h1,mut cells,q+6)
 }
 
+@inline(always)
+priv fn pixel_gradient(image: [u8], w: u64, i: u64, tables: DescriptorTables) -> Gradient {
+    let dx = image[i+1].to_i32()-image[i-1].to_i32()
+    let dy = image[i+w].to_i32()-image[i-w].to_i32()
+    if dx >= -64 && dx <= 64 && dy >= -64 && dy <= 64 {
+        tables.gradients[((dy+64)*129+(dx+64)).to_u64()]
+    } else { gradient(dx.to_f64(),dy.to_f64()) }
+}
+
 // Interpolate upright gradients into four cells and two orientation bins.
 // A one-cell border absorbs votes outside the window. Only the interior
 // 4 x 4 cells contribute to L1 normalization and the 128 descriptor bytes.
@@ -329,15 +346,15 @@ priv fn describe(mut out: Features, image: [u8], w: u64, center: u64, tables: De
         let start = center - 12*w - 12 + y*w
         for x in 0..24u64 {
             let i = start+x
-            let dx = image[i+1].to_i32()-image[i-1].to_i32()
-            let dy = image[i+w].to_i32()-image[i-w].to_i32()
-            let g = if dx >= -64 && dx <= 64 && dy >= -64 && dy <= 64 {
-                tables.gradients[((dy+64)*129+(dx+64)).to_u64()]
-            } else { gradient(dx.to_f64(),dy.to_f64()) }
+            let g = pixel_gradient(image,w,i,tables)
             let t = tables.cells[y*24+x]
             vote(mut hist[t.base..t.base+260],g,t)
         }
     }
+    quantize(mut out,hist)
+}
+
+priv fn quantize(mut out: Features, hist: [f64]) {
     // Read in cell-major order to keep normalization and byte rounding
     // independent of the layout used to accumulate the votes.
     let sum: f64 = 0.0

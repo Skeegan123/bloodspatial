@@ -55,7 +55,7 @@ inspect the saved runs before starting another.
 
 ## Replay a global SLAM correction
 
-This is an offline experiment for separate X5 lens PNGs. It reads a prepared
+This independent Python reference uses separate X5 lens PNGs. For the automatic native route and its decision log, see [the walk guide](../docs/slam.md#check-the-global-route-before-mapping). It reads a prepared
 selection and its matching tracking log. Use a copy with the original tracking
 poses, before any return correction. A saved reconstruction is unnecessary.
 The Python experiment requires OpenCV with SIFT, NumPy and SciPy. It does

@@ -1,0 +1,177 @@
+namespace spatial.adjust
+
+/// Selected camera in a measured interval. The center, depths and lens
+/// offsets are in metres. The vertical is a unit vector in the same world.
+@derive(Copy)
+pub struct RouteView {
+    pub span: u64, pub center: spatial.geometry.V3, pub vertical: spatial.geometry.V3
+}
+
+/// Independent triangulations of one feature in the two local worlds.
+@derive(Copy)
+pub struct RouteTie { pub x: spatial.geometry.V3, pub y: spatial.geometry.V3, priv width: f64 = 0.0 }
+pub fn route_tie(x: spatial.geometry.V3, y: spatial.geometry.V3) -> RouteTie { RouteTie { x,y } }
+
+pub struct RouteLink {
+    pub a: u64, pub b: u64, pub ties: Vec<RouteTie>
+    priv fit: Similarity
+}
+
+/// World rays with positive depths, at least three degrees of parallax
+/// and a closest-point gap below 1.2% of the nearer depth.
+pub fn route_depth(a: spatial.geometry.Ray, b: spatial.geometry.Ray) -> Option<(spatial.geometry.V3,f64)> {
+    let z = a.direction.dot(b.direction)
+    let det = 1.0-z*z
+    if !(det > 0.00273905231586333) { return .None }
+    let baseline = b.origin.sub(a.origin)
+    let u = a.direction.dot(baseline)
+    let v = b.direction.dot(baseline)
+    let s = (u-z*v)/det
+    let t = (z*u-v)/det
+    let p = a.origin.add(a.direction.scale(s))
+    let q = b.origin.add(b.direction.scale(t))
+    if !(p.sub(q).norm() < 0.012*std.num.min(s,t)) { return .None }
+    .Some((p.add(q).scale(0.5),det))
+}
+
+priv fn route_fit(rows: [RouteTie]) -> Option<Similarity> {
+    let f = spatial.geometry.fit_centers([p.y for p in rows],[p.x for p in rows])?
+    if !(f.scale > 0.5 && f.scale < 2.0) { return .None }
+    .Some(Similarity { q:f.r,d:f.t,scale:f.scale })
+}
+
+priv fn route_agrees(p: RouteTie, fit: Similarity, limit: f64) -> bool {
+    fit.apply(p.y).sub(p.x).norm() < limit*p.width
+}
+
+priv fn route_draw(mut state: u64, n: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state%n
+}
+
+/// Verify a right-to-left similarity without using the tracked relative pose.
+pub fn route_link(views: [RouteView], a: u64, b: u64, move rows: Vec<RouteTie>) -> Option<RouteLink> {
+    if rows.len() < 8 || b >= views.len || a >= b { return .None }
+    rows = [p for p in rows if p.x.sub(views[a].center).norm() > 1e-6 && p.y.sub(views[b].center).norm() > 1e-6]
+    let n = rows.len()
+    if n < 8 { return .None }
+    for p in mut rows {
+        let depth = std.num.min(p.x.sub(views[a].center).norm(),p.y.sub(views[b].center).norm())
+        p.width = std.num.max(0.06f64,std.num.min(0.45f64,0.055*depth))
+    }
+    let state = 9u64
+    let best = Vec.new<RouteTie>()
+    for _ in 0..48u64 {
+        let i = route_draw(mut state,n)
+        let j = route_draw(mut state,n-1)
+        if j >= i { j += 1 }
+        let k = route_draw(mut state,n-2)
+        if k >= std.num.min(i,j) { k += 1 }
+        if k >= std.num.max(i,j) { k += 1 }
+        let .Some(f) = route_fit([rows[i],rows[j],rows[k]]) else { continue }
+        let inliers = [p for p in rows if route_agrees(p,f,1.0)]
+        if inliers.len() > best.len() { best = move inliers }
+        if best.len() == n { break }
+    }
+    if best.len() < 6 || 100*best.len() < 45*n { return .None }
+    let fit = route_fit(best)?
+    let ties = [p for p in rows if route_agrees(p,fit,1.0)]
+    if ties.len() < 6 || 100*ties.len() < 45*n { return .None }
+    .Some(RouteLink { a,b,fit,ties:move ties })
+}
+
+priv fn route_support(e: RouteLink, f: Similarity) -> bool {
+    let n = 0u64
+    for p in e.ties { if route_agrees(p,f,1.5) { n += 1 } }
+    2*n > e.ties.len()
+}
+
+priv fn distributed_links(edges: [RouteLink], ids: [u64]) -> bool {
+    let left = Set.new<u64>()
+    let right = Set.new<u64>()
+    for i in ids {
+        let _ = left.insert(edges[i].a)
+        let _ = right.insert(edges[i].b)
+    }
+    left.len() >= 3 && right.len() >= 3
+}
+
+// Both endpoints of the check pair are absent from the fit, including
+// repeated observations through the opposite lens.
+priv fn route_bridge(edges: [RouteLink], ids: [u64]) -> Option<Similarity> {
+    if !distributed_links(edges,ids) { return .None }
+    let best = Vec.new<u64>()
+    let count = std.num.min(64u64,ids.len)
+    for h in 0..count {
+        let i = ids[h*ids.len/count]
+        let votes = [j for j in ids if route_support(edges[j],edges[i].fit)]
+        if votes.len() > best.len() { best = move votes }
+        if best.len() == ids.len { break }
+    }
+    if 2*best.len() <= ids.len || !distributed_links(edges,best) { return .None }
+    let checks = std.num.min(64u64,best.len())
+    for h in 0..checks {
+        let k = best[h*best.len()/checks]
+        let rows = Vec.new<RouteTie>()
+        for j in best {
+            if edges[k].a == edges[j].a || edges[k].b == edges[j].b { continue }
+            for p in edges[j].ties { rows.push(p) }
+        }
+        let .Some(f) = route_fit(rows) else { continue }
+        if !route_support(edges[k],f) { continue }
+        let votes = [j for j in ids if route_support(edges[j],f)]
+        if 2*votes.len() > ids.len && distributed_links(edges,votes) { return .Some(f) }
+    }
+    .None
+}
+
+priv struct RoutePool { left: u64, right: u64, ids: Vec<u64> = [] }
+
+priv fn route_identity() -> Similarity {
+    Similarity { q:spatial.geometry.identity(),d:spatial.geometry.v(0.0,0.0,0.0),scale:1.0 }
+}
+
+priv struct RouteOrigin { group: u64, offset: Similarity = route_identity() }
+
+// Maximum-support forest in acquisition order. The earliest world in
+// each component stays fixed, even if a later bridge joins two trees.
+priv fn route_origins(views: [RouteView], edges: [RouteLink]) -> Vec<RouteOrigin> {
+    let n = views[views.len-1].span+1
+    let origins = [RouteOrigin { group:i } for i in 0..n]
+    let pools = Vec.new<RoutePool>()
+    let index = Map.new<u64,u64>()
+    // A second lens on the same two shutters is not a second vote.
+    let pairs = Map.new<u64,u64>()
+    for i in 0..edges.len {
+        let left = views[edges[i].a].span
+        let right = views[edges[i].b].span
+        if left == right { continue }
+        let slot = index.ensure(left*n+right,pools.len())
+        if slot == pools.len() { pools.push(RoutePool { left,right }) }
+        let j = pairs.ensure(edges[i].a*views.len+edges[i].b,pools[slot].ids.len())
+        if j == pools[slot].ids.len() { pools[slot].ids.push(i) }
+        else if edges[i].ties.len() > edges[pools[slot].ids[j]].ties.len() { pools[slot].ids[j] = i }
+    }
+    pools.sort_by { a,b => b.ids.len().cmp(a.ids.len()) }
+    for pool in pools {
+        let a = pool.left
+        let b = pool.right
+        let left = origins[a].group
+        let right = origins[b].group
+        if left == right { continue }
+        let .Some(fit) = route_bridge(edges,pool.ids) else { continue }
+        let e = edges[pool.ids[0]]
+        if fit.q.apply(views[e.b].vertical).sub(views[e.a].vertical).norm() > 0.05 { continue }
+        let transfer = origins[a].offset.compose(fit).compose(origins[b].offset.inverse())
+        if left > right { transfer = transfer.inverse() }
+        for o in mut origins {
+            if o.group == std.num.max(left,right) {
+                o.offset = transfer.compose(o.offset)
+                o.group = std.num.min(left,right)
+            }
+        }
+    }
+    move origins
+}
