@@ -1,0 +1,143 @@
+namespace spatial.sfm
+
+test "two-view and distant landmarks retain their observations without moving the measured trajectory" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (m,rays) = gyro_test_walk(false)
+        // Use the first overlapping group, observed by all four cameras.
+        m.frames.truncate(4)
+        rays.truncate(4)
+        m.tracks.truncate(16)
+        let more = m.clone()
+        let last = m.frames.len()-1
+        for distant in [false,true] {
+            let p = spatial.geometry.v(0.3,0.2,if distant { 210.0 } else { 3.0 })
+            let track = RigTrack { xyz:p.add(spatial.geometry.v(0.001,0.0,0.0)),obs:[] }
+            for i in 0..m.frames.len() {
+                if !distant && i != 0 && i != last { continue }
+                let origin = rays[i][0].origin
+                let u = m.frames[i].pose.apply(p).sub(origin)
+                track.obs.push(spatial.vision.Link { a:i,b:rays[i].len() })
+                rays[i].push(spatial.geometry.Ray { origin,direction:u.scale(1.0/u.norm()) })
+            }
+            more.tracks.push(move track)
+        }
+        m.frames[2].pose.t.y += 0.002
+        more.frames[2].pose.t.y += 0.002
+        let a = refine_relative(mut m,rays,0.006,quiet,skip_preview)
+        let b = refine_relative(mut more,rays,0.006,quiet,skip_preview)
+        assert a.accepted && b.accepted && a.active == b.active
+        assert b.offered == b.active+b.short+b.shallow && b.short == 1 && b.shallow == 1
+        assert more.tracks.len() == m.tracks.len()+2
+        let y = more.tracks[m.tracks.len()]
+        let x = more.tracks[m.tracks.len()+1]
+        assert x.obs.len() == m.frames.len() && y.obs.len() == 2
+        assert y.obs[0].a == 0 && y.obs[1].a == last
+        more.tracks.truncate(m.tracks.len())
+        assert start_unchanged(m,more)
+    }
+}
+
+priv fn check_close_landmark(kind: u64, shift_x: f64, depth: f64) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (m,rays) = gyro_test_walk(false)
+        m.frames.truncate(4)
+        rays.truncate(4)
+        m.tracks.truncate(16)
+        // A feature seen along the direction of travel. The last camera
+        // and its nearby point initially underestimate the same advance.
+        let p = spatial.geometry.v(depth,0.002,0.001)
+        let shift = spatial.geometry.v(shift_x,0.0,0.0)
+        let old = p.sub(shift)
+        let track = RigTrack { xyz:old,obs:[] }
+        for i in 0..m.frames.len() {
+            let origin = rays[i][0].origin
+            let u = m.frames[i].pose.apply(p).sub(origin)
+            track.obs.push(spatial.vision.Link { a:i,b:rays[i].len() })
+            rays[i].push(spatial.geometry.Ray { origin,direction:u.scale(1.0/u.norm()) })
+        }
+        let ideal = world_ray(m.frames[3].pose,rays[3][track.obs[3].b])
+        let crosses = ideal.direction.dot(old.sub(ideal.origin)) < 0.0
+        m.frames[3].pose.t = m.frames[3].pose.t.add(shift)
+        let index = m.tracks.len()
+        m.tracks.push(move track)
+        if kind == 0 {
+            let fit = refine_relative(mut m,rays,0.006,quiet,skip_preview)
+            assert fit.accepted && fit.active == m.tracks.len()
+        } else {
+            let fit = if kind == 1 { polish_rig(mut m,rays,0.006,[]) }
+                      else { refine_measurements(mut m,rays,[],0.006,[],quiet) }
+            assert fit.tracks > 0
+        }
+        let close = m.tracks[index]
+        assert close.obs.len() == m.frames.len()
+        for l in close.obs {
+            let ray = world_ray(m.frames[l.a].pose,rays[l.a][l.b])
+            if l.a == 3 { assert (ray.direction.dot(old.sub(ray.origin)) < 0.0) == crosses }
+            let v = close.xyz.sub(ray.origin)
+            assert v.dot(ray.direction) > 0.0 && v.cross(ray.direction).norm() < 0.001*v.norm()
+        }
+    }
+}
+
+test "a joint fit keeps a close landmark in front when a camera passes its old estimate" {
+    check_close_landmark(0,0.015,0.368)
+}
+
+test "a fixed-pose refit after polish sees the point in the accepted camera frame" {
+    check_close_landmark(1,0.015,0.390)
+    check_close_landmark(1,0.015,0.368)
+}
+
+test "a measured point survives a camera moving past its old estimate" {
+    check_close_landmark(2,0.003,0.368)
+    check_close_landmark(2,0.015,0.368)
+}
+
+test "a shared camera without a crossing depth cannot carry relative scale" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (m,rays) = gyro_test_walk(false)
+        let copy = m.clone()
+        let fit = refine_relative(mut m,rays,0.006,quiet,skip_preview)
+        let .Some(depth) = fit.support.depth else { assert false; return }
+        assert fit.support.min_crossing > 0 && depth.min_through == 0
+        assert !fit.attempted && !fit.accepted && start_unchanged(copy,m)
+    }
+}
+
+test "a moving fit can reacquire bearings lost to a curved starting path within one adjustment budget" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let keep = Vec.filled(d.edges.len(),true)
+        let groups = rig_groups(d.rays,d.edges,keep)
+        let ids = [i for i in 0..d.centers.len()]
+        let training = [groups[i].clone() for i in 0..groups.len() if i%5 != 0]
+        let held = [groups[i].clone() for i in 0..groups.len() if i%5 == 0]
+        for bend in [-0.11f64,0.17] {
+            let frames = Vec.new<Frame>()
+            for i in ids {
+                let x = i.to_f64()/(ids.len()-1).to_f64()
+                let r = d.turns[i]
+                let c = d.centers[i].add(spatial.geometry.v(0.0,bend*x*x,0.0))
+                frames.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) } })
+            }
+            let tracks = collect_tracks(training,d.rays,frames,0.006)
+            let work = BearingEffort {}
+            assert refine_counted(mut frames,d.rays,mut tracks,0,1,0.006,ROUTE_STEPS-POLISH_STEPS,
+                                  [],[],[],1e-5,quiet,skip_preview,mut work,ROUTE_STEPS-MAX_ROUTE_FIT)
+            let fresh = refresh_training(mut tracks,training,d.rays,frames,0.006)
+            assert fresh.retained+fresh.lost == fresh.original && fresh.gained > fresh.lost
+            let seen: u64 = 0
+            for t in tracks { if t.obs.len() >= 3 { seen += t.obs.len() } }
+            assert fresh.retained+fresh.gained == seen
+            let check = collect_tracks(held,d.rays,frames,0.006)
+            let reserved = route_profile(d.rays,frames,check,0.006)
+            assert reserved.tracks3 == held.len() && (reserved.rms_deg ?? 180.0) < 0.03
+            let model = RigSolution { tracks:collect_tracks(groups,d.rays,frames,0.006),frames:move frames,
+                                      anchor:0,second:1 }
+            let fit = refine_relative(mut model,d.rays,0.006,quiet,skip_preview,route_remainder(work))
+            assert fit.accepted && work.accepted > 0 && work.accepted <= work.attempted
+            assert work.attempted+fit.effort.attempted <= ROUTE_STEPS
+            assert start_geometry(d,model,ids)
+        }
+    }
+}

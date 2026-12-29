@@ -1,0 +1,85 @@
+namespace studio
+
+test "fixed walks switch to preparation only between a failed attempt and its retry" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        std.sys.Fs.create_dir("/walk")?
+        let source=spatial.storage.digest("recording")
+        let solver=spatial.storage.digest("solver")
+        let rig=spatial.storage.digest("rig")
+        let grid=spatial.storage.IntervalGrid {source:source.clone(),calibration_sha256:rig.clone(),length:11,step:5}
+        let report=WalkReport {status:"incomplete",binary_sha256:solver.clone(),source_frames:11,interval:.Some(move grid),
+            selected:[0,5,10],initial:3,measured:3,preparation:.Some(WalkPreparation {preparation_version:2}),
+            attempts:[WalkAttempt {positions:3,error:""}]}
+        let w=Follow {screen:Screen {},raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
+        std.sys.write_text("/walk/measurements.json",std.json.encode(report))?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert w.fixed && w.media && walk_page(w)==3 && w.stage=="Mapping started"
+        let section=spatial.inspection.SolvingPreview {source:move source,binary_sha256:move solver,calibration_sha256:move rig,
+            section:"section-0",stage:"mapping",attempt:0,anchor:0,registered:2,total:2,landmarks:0,frames:[0,5],
+            cameras:[preview_camera(0.0,0.0),preview_camera(1.0,0.0)],points:[],selected:.Some(5)}
+        assert preview_matches(w.plan[0],section)
+        accept_section(mut w,section.clone())
+        report.attempts[0].error="Insufficient overlap"
+        std.sys.write_text("/walk/measurements.json",std.json.encode(report))?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert !w.media && walk_page(w)==2 && w.stage=="Preparing retry"
+        assert stage_running(walk_activity(w),2) && !stage_running(walk_activity(w),3)
+        assert w.solving.is_empty() && w.solve_orbit.is_none() && !preview_matches(w.plan[0],section)
+        report.selected=[0,2,5,10]
+        report.measured=4
+        report.attempts.push(WalkAttempt {positions:4,error:""})
+        std.sys.write_text("/walk/measurements.json",std.json.encode(report))?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert walk_page(w)==3 && w.stage=="Mapping retry" && !w.media && !preview_matches(w.plan[0],section)
+        report.attempts[1].error="No further repair"
+        report.status="rejected"
+        std.sys.write_text("/walk/measurements.json",std.json.encode(report))?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert w.stage=="Reconstruction rejected" && walk_activity(w).failed && !w.media
+    }
+}
+
+test "a mixed live preview keeps the pinned interval but drops its points on handoff to saved keyframes" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        std.sys.Fs.create_dir("/walk")?
+        let source=spatial.storage.digest("recording")
+        let solver=spatial.storage.digest("solver")
+        let rig=spatial.storage.digest("rig")
+        let identity="[1,0,0,0,1,0,0,0,1]"
+        let pose="'submap':0,'span':0,'state':'tracked','key':true,'inliers':40,'reliable':true,'decision':'tracked','r':$identity"
+        let rows=std.text.join(["{'frame':$i,$pose,'t':[-${i*10},0,0]}" for i in 0..3u64],",")
+        let ids="'source':'$source','binary_sha256':'$solver','calibration_sha256':'$rig'"
+        let live="'tracking':'Tracking','status':'tracking','total':3,'processed':3,'posed':3,'selected':[]"
+        let raw="{'version':2,$ids,$live,'views':[$rows]}".replace("'","\"")
+        let w=Follow {screen:Screen {},raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
+        std.sys.write_text("/walk/tracking-preview.json",raw)?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert w.local.is_none() && w.cameras[2].pose.center().x==20.0
+        let local=rows.replace("[-10,0,0]","[0,0,0]").replace("[-20,0,0]","[-2,0,0]")
+        let interval="'first':1,'last':2,'gravity':[0,-1,0],'return_corrected_poses':2"
+        let points=std.enc.base64_str(Vec.filled(12,0u8),.Standard)
+        let tagged="'local_intervals':[{'anchor':0,$interval}],'point_origin':0,'landmarks_v1':'$points'"
+        let mixed="{'version':3,$ids,$live,'views':[$local],$tagged}".replace("'","\"")
+        std.sys.write_text("/walk/tracking-preview.json",mixed)?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert w.local==.Some(1) && !w.cameras[0].registered && w.cameras[2].pose.center().x==2.0
+        assert live_points_visible(w) && reference_label(w).contains("Corrected") && w.picks==0
+        review_stage(mut w,.Some(1))
+        walk_move(mut w,spatial.viewport.pan(w.orbit,11.0,0.0))
+        let poses="[{'r':$identity,'t':[0,0,0]},{'r':$identity,'t':[-2,0,0]}]"
+        let map="{'anchor':0,'poses':3,'scale_source':'span-local','metric_spans':[{$interval,'poses':$poses}]}"
+        let picks="'tracking':'continuous','status':'selected','selected':[0,2]"
+        let saved="{'version':2,$ids,$picks,'views':[$rows],'submaps':[$map]}".replace("'","\"")
+        std.sys.write_text("/walk/keyframes.json",saved)?
+        apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+        assert w.picks==2 && !w.live && walk_page(w)==1 && selected_exposure(w)==2
+        assert w.local==.Some(1) && w.cameras[2].pose.center().x==2.0 && !w.cameras[0].registered
+        assert !live_points_visible(w) && !w.media && !w.framed && w.orbit.pan_x==11.0
+        review_stage(mut w,.None)
+        assert walk_page(w)==2 && walk_request(w,w.files).is_none()
+        for bad in [raw,saved] {
+            let invalid:Option<spatial.inspection.WalkPreview>=try spatial.inspection.walk_preview(bad.replace(r#""version":2"#,r#""version":3"#))
+            assert invalid.is_none()
+        }
+    }
+}

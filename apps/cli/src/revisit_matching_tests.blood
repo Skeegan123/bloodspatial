@@ -187,6 +187,31 @@ test "cached returns preserve retrieval order and retry only a malformed lens ac
     }
 }
 
+test "repeated corridor bays need a real detour before a late return can be proposed" {
+    // An open straight corridor, with repeated features at two-metre
+    // intervals. Pause often enough to pass the time and distance gates.
+    let path = RevisitPath {}
+    let used = Vec.filled(52,false)
+    for i in 0..51u64 {
+        let d = 2.0*i.to_f64()
+        path.poses.push(spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-d,0.0,0.0) })
+        path.times.push(64.0*i.to_f64())
+        path.arc.push(d)
+        assert revisit_near(path,i,used).is_empty()
+    }
+    // A separate measured trip back near the first bay is eligible only
+    // in the same fold, and a used exposure cannot support another line.
+    path.poses.push(spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-0.3,0.0,0.0) })
+    path.times.push(3601.0)
+    path.arc.push(199.7)
+    assert revisit_near(path,51,used).is_empty()
+    path.times[51] = 3602.0
+    let near = revisit_near(path,51,used)
+    assert near.len() == 3 && near[0].slot == 0
+    used[0] = true
+    assert revisit_near(path,51,used)[0].slot == 1
+}
+
 test "a sparse query warms the return cache but only the first passing pair occupies each exposure" {
     provide { std.sys.MemFs, NativeMatcher } {
         std.sys.Fs.create_dir("/returns")?
@@ -200,8 +225,10 @@ test "a sparse query warms the return cache but only the first passing pair occu
         let poses = Vec.filled(1001,origin)
         poses[32].t = v.scale(10.0)
         let r = spatial.geometry.exp_rotation(v.scale(-0.1))
-        let cap = RevisitCapture { dir:"/returns",seconds:[i.to_f64()/16.0 for i in 0..1001u64] }
-        for i in [0u64,4,8,12,992,996,1000] {
+        let ids = [0u64,4,8,12,992,996,1000]
+        let cap = RevisitCapture { dir:"/returns",first:100,exposures:1001,slots:[100+i for i in ids] }
+        let path = RevisitPath {}
+        for i in ids {
             // World to rig, in metres. Project exact correspondences onto
             // opposite fisheyes after a 45 cm translation and a small turn.
             if i > 992 { poses[i] = spatial.geometry.Pose { r,t:r.apply(spatial.geometry.v(-0.45,0.0,0.0)) } }
@@ -218,32 +245,55 @@ test "a sparse query warms the return cache but only the first passing pair occu
                 }
             }
             revisit_capture(mut cap,i,100+i,PreviewPair { image:move image,rays:[],split:0 })?
+            path.poses.push(poses[i])
+            path.times.push(i.to_f64()/16.0)
+            let length = 0.0
+            for k in 1..(i+1) { length += poses[k].center().sub(poses[k-1].center()).norm() }
+            path.arc.push(length)
         }
         let cpu = revisit_fixture()
         let samples = revisit_samples(cap.dir,cap,100,mut cpu)?
         assert samples.len() == 7 && cpu.verified_bytes == cap.bytes
-        let a = revisit_matches(samples,sensors,poses,cap.seconds,100,v,0,mut cpu)?
+        let a = revisit_matches(samples,sensors,path,100,v,0,mut cpu)?
         assert a.len() == 2 && cpu.probes == 6 && cpu.sparse == 4 && cpu.original == 2
         assert a[0].a == 0 && a[0].b == 996 && a[1].a == 4 && a[1].b == 1000
         assert cpu.gpu_pairs == 0 && cpu.gpu_fallbacks == 0
         let metal = revisit_fixture()
-        let b = revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut metal)?
+        let b = revisit_matches(samples,sensors,path,100,v,1,mut metal)?
         assert b.len() == 2 && std.json.encode(metal.witnesses) == std.json.encode(cpu.witnesses)
         assert metal.probes == cpu.probes && metal.sparse == cpu.sparse && metal.original == cpu.original
         // Four cold probes, then four and three cached pairs. The two
         // accepted queries each consume only the first result.
         assert metal.gpu_pairs+metal.gpu_fallbacks == 44 && !metal.exhausted
         let limited = revisit_fixture()
-        limited.probes = REVISIT_PROBES-5
-        let prefix = revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut limited)?
-        assert prefix.len() == 1 && limited.exhausted && limited.probes == REVISIT_PROBES
+        limited.max_probes = 5
+        let fair = revisit_matches(samples,sensors,path,100,v,1,mut limited)?
+        assert fair.len() == 2 && !limited.exhausted && limited.probes == 5 && limited.probe_limited > 0
+        assert fair[1].b == 1000
         assert limited.gpu_pairs+limited.gpu_fallbacks == 20
+        let one = revisit_fixture()
+        one.max_lines = 1
+        let late = revisit_matches(samples,sensors,path,100,v,0,mut one)?
+        assert late.len() == 1 && late[0].b == 1000 && one.witness_limited > 0
+        let interrupted = revisit_fixture()
+        interrupted.max_match_ns = 0
+        assert revisit_matches(samples,sensors,path,100,v,0,mut interrupted)?.is_empty() && interrupted.exhausted
+        // Replay the same persuasive image pairs as an open walk down a
+        // corridor with repeated bays and no physical return.
+        let open = RevisitPath { times:path.times.clone() }
+        for i in 0..ids.len() {
+            let x = 0.7*i.to_f64()
+            open.poses.push(spatial.geometry.Pose { r:origin.r,t:spatial.geometry.v(-x,0.0,0.0) })
+            open.arc.push(x)
+        }
+        let corridor = revisit_fixture()
+        assert revisit_matches(samples,sensors,open,100,v,0,mut corridor)?.is_empty() && corridor.probes == 0
         let invalid = return_lens([1,2,3],0)?
         invalid.features.pixels[0].x = PREVIEW_SIDE.to_f64()
         let bytes = spatial.vision.encode_features(invalid.features)
         std.sys.Fs.write_atomic("/returns/104-0.bin",bytes)?
         let stale = revisit_fixture()
-        let bad: Option<Vec<spatial.adjust.ReturnLine>> = try revisit_matches(samples,sensors,poses,cap.seconds,100,v,1,mut stale)
+        let bad: Option<Vec<spatial.adjust.ReturnLine>> = try revisit_matches(samples,sensors,path,100,v,1,mut stale)
         assert bad.is_none() && stale.probes == 1
         // Even with a matching digest and no eligible samples the archive
         // pass must reject a pixel at the exclusive right edge.

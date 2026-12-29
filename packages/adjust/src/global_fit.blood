@@ -1,0 +1,343 @@
+namespace spatial.adjust
+
+@derive(Copy)
+priv struct RouteMix { lo: u64, hi: u64, w: f64 = 0.0 }
+
+@derive(Copy)
+priv struct RouteKnot {
+    center: spatial.geometry.V3, up: spatial.geometry.V3, fixed: bool
+    shift: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    yaw: f64 = 0.0, gain: f64 = 0.0
+    linear: spatial.geometry.M3 = spatial.geometry.identity()
+}
+
+priv struct RouteTerm {
+    a: RouteMix, b: RouteMix, x: spatial.geometry.V3, y: spatial.geometry.V3
+    precision: spatial.geometry.M3, smooth: bool = false, reserved: bool = false
+}
+
+priv fn route_warp(k: RouteKnot, p: spatial.geometry.V3) -> spatial.geometry.V3 {
+    k.center.add(k.shift).add(k.linear.apply(p.sub(k.center)))
+}
+
+priv fn route_blend(knots: [RouteKnot], m: RouteMix, p: spatial.geometry.V3) -> spatial.geometry.V3 {
+    route_warp(knots[m.lo],p).scale(1.0-m.w).add(route_warp(knots[m.hi],p).scale(m.w))
+}
+
+priv fn route_yaw(knots: [RouteKnot], m: RouteMix) -> f64 {
+    (1.0-m.w)*knots[m.lo].yaw+m.w*knots[m.hi].yaw
+}
+
+@derive(Copy)
+priv struct RouteColumn { id: u64, d: spatial.geometry.V3 }
+
+// Shared knots contribute to both sides of a residual. Combine their
+// columns before forming the lower triangle of Jᵀ W J.
+priv fn route_columns(mut cols: Vec<RouteColumn>, knots: [RouteKnot], mix: RouteMix,
+                      p: spatial.geometry.V3, sign: f64) {
+    for side in 0..2u64 {
+        let j = if side == 0 { mix.lo } else { mix.hi }
+        let weight = sign*(if side == 0 { 1.0-mix.w } else { mix.w })
+        let k = knots[j]
+        if k.fixed || weight == 0.0 { continue }
+        let v = k.linear.apply(p.sub(k.center))
+        let d = spatial.geometry.identity()
+        let start = 0u64
+        while start < cols.len() && cols[start].id != j*5 { start += 5 }
+        let i = start
+        for axis in [d.x,d.y,d.z,k.up.cross(v),v] {
+            let delta = axis.scale(weight)
+            if i < cols.len() { cols[i].d = cols[i].d.add(delta) }
+            else { cols.push(RouteColumn { id:j*5+i-start,d:delta }) }
+            i += 1
+        }
+    }
+}
+
+priv fn route_prior(mut normal: RigNormal, a: u64, b: u64, delta: f64, sigma: f64) -> f64 {
+    let w = 1.0/(sigma*sigma)
+    if !normal.rhs.is_empty() {
+        normal.rhs[a] -= delta*w
+        add_entry(mut normal,a,a,w)
+        if b != a {
+            normal.rhs[b] += delta*w
+            add_entry(mut normal,b,b,w)
+            add_entry(mut normal,a,b,-w)
+        }
+    }
+    w*delta*delta
+}
+
+priv fn route_cost(knots: [RouteKnot], terms: [RouteTerm], mut normal: RigNormal, validation: bool) -> f64 {
+    let cost = 0.0
+    let cols = Vec.with_capacity<RouteColumn>(20)
+    for t in terms {
+        if validation != t.reserved { continue }
+        let r = route_blend(knots,t.a,t.x).sub(route_blend(knots,t.b,t.y))
+        let squared = r.dot(t.precision.apply(r))
+        let u = if t.smooth { 0.0 } else { squared.sqrt()/3.0 }
+        cost += squared/(1.0+u)
+        if !normal.rhs.is_empty() {
+            let w = (1.0+0.5*u)/((1.0+u)*(1.0+u))
+            cols.clear()
+            route_columns(mut cols,knots,t.a,t.x,1.0)
+            route_columns(mut cols,knots,t.b,t.y,-1.0)
+            for i in 0..cols.len() {
+                let d = t.precision.apply(cols[i].d).scale(w)
+                normal.rhs[cols[i].id] -= d.dot(r)
+                for j in 0..i+1 { add_entry(mut normal,cols[i].id,cols[j].id,d.dot(cols[j].d)) }
+            }
+        }
+        if t.smooth {
+            let a = t.a.lo
+            let b = t.b.lo
+            let i = if knots[a].fixed { 5*b } else { 5*a }
+            // With a fixed left endpoint only the right derivative remains.
+            let sign = if knots[a].fixed { -1.0 } else { 1.0 }
+            cost += route_prior(mut normal,i+3,5*b+3,sign*(knots[a].yaw-knots[b].yaw),0.002)
+            cost += route_prior(mut normal,i+4,5*b+4,sign*(knots[a].gain-knots[b].gain),0.006)
+        }
+    }
+    if !validation {
+        for i in 0..knots.len {
+            if !knots[i].fixed { cost += route_prior(mut normal,i*5+4,i*5+4,knots[i].gain,0.012) }
+        }
+    }
+    cost
+}
+
+priv fn route_step(k: RouteKnot, dx: [f64], i: u64, alpha: f64) -> RouteKnot {
+    if k.fixed { return k }
+    let next = k
+    next.shift = k.shift.add(spatial.geometry.v(dx[i],dx[i+1],dx[i+2]).scale(alpha))
+    next.yaw += alpha*dx[i+3]
+    next.gain += alpha*dx[i+4]
+    next.linear = spatial.geometry.exp_rotation(k.up.scale(next.yaw)).scale(next.gain.exp())
+    next
+}
+
+priv fn route_adjust(mut knots: Vec<RouteKnot>, terms: [RouteTerm]) -> bool {
+    let empty = rig_normal(0)
+    for _ in 0..35u64 {
+        let n = 5*knots.len()
+        let normal = rig_normal(n)
+        let before = route_cost(knots,terms,mut normal,false)
+        if !before.is_finite() { return false }
+        for i in 0..n { add_entry(mut normal,i,i,1e-6) }
+        let (matrix,rhs) = finish_normal(move normal)
+        let .Some(step) = spatial.sparse.solve(matrix,rhs) else { return false }
+        let improved = false
+        for alpha in [1.0f64,0.5,0.25,0.125,0.0625] {
+            let trial = [route_step(knots[i],step.x,5*i,alpha) for i in 0..knots.len()]
+            let after = route_cost(trial,terms,mut empty,false)
+            if !(after <= before) { continue }
+            knots = move trial
+            if before-after <= 1e-5*before { return true }
+            improved = true
+            break
+        }
+        if !improved { return false }
+    }
+    false
+}
+
+priv fn route_knots(views: [RouteView], origins: [RouteOrigin], mut knots: Vec<RouteKnot>,
+                    mut terms: Vec<RouteTerm>) -> Vec<RouteMix> {
+    let mixes = Vec.new<RouteMix>()
+    let start = 0u64
+    while start < views.len {
+        let s = views[start].span
+        let o = origins[s]
+        let up = o.offset.q.apply(views[start].vertical)
+        let end = start+1
+        while end < views.len && views[end].span == s { end += 1 }
+        let n = end-start-1
+        let intervals = (n+23)/24
+        let base = knots.len()
+        for j in 0..intervals+1 {
+            let i = start+(j*n+intervals/2)/std.num.max(intervals,1u64)
+            let center = o.offset.apply(views[i].center)
+            knots.push(RouteKnot { center,up,fixed:j == 0 && o.group == s })
+            if j == 0 { continue }
+            let k = base+j
+            let mid = center.add(knots[k-1].center).scale(0.5)
+            terms.push(RouteTerm { a:RouteMix { lo:k-1,hi:k-1 },b:RouteMix { lo:k,hi:k },x:mid,y:mid,
+                precision:spatial.geometry.identity().scale(1.0/(0.012*0.012)),smooth:true })
+        }
+        for i in 0..n+1 {
+            let t = i*intervals
+            let lo = base+t/std.num.max(n,1u64)
+            let w = (t%std.num.max(n,1u64)).to_f64()/std.num.max(n,1u64).to_f64()
+            mixes.push(RouteMix { lo,hi:std.num.min(lo+1,base+intervals),w })
+        }
+        start = end
+    }
+    move mixes
+}
+
+/// The common origin is used only to optimize the ties. Publish corrections
+/// back in each original metric frame, preserving gravity and calibration.
+pub struct RouteSolution {
+    priv knots: Vec<RouteKnot>, priv mixes: Vec<RouteMix>, priv origins: Vec<RouteOrigin>
+    priv spans: Vec<u64>, pub used: Vec<u64>
+}
+
+pub fn RouteSolution.group(f: RouteSolution, i: u64) -> u64 { f.origins[f.spans[i]].group }
+
+/// Map corrected local coordinates to the earliest connected world.
+pub fn RouteSolution.registration(f: RouteSolution, i: u64) -> Similarity { f.origins[f.spans[i]].offset.clone() }
+
+pub fn RouteSolution.correct(f: RouteSolution, i: u64, j: u64, t: f64,
+                             p: spatial.geometry.Pose) -> spatial.geometry.Pose {
+    let o = f.origins[f.spans[i]].offset
+    let x = o.apply(p.center())
+    let a = f.mixes[i]
+    let b = f.mixes[j]
+    let left = route_blend(f.knots,a,x)
+    let right = route_blend(f.knots,b,x)
+    let c = o.inverse().apply(left.scale(1.0-t).add(right.scale(t)))
+    let yaw = (1.0-t)*route_yaw(f.knots,a)+t*route_yaw(f.knots,b)
+    let up = o.q.transpose().apply(f.knots[a.lo].up)
+    let r = p.r.mul(spatial.geometry.exp_rotation(up.scale(-yaw)))
+    spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) }
+}
+
+@derive(std.Json)
+pub struct GlobalCheck {
+    pub status: str = "insufficient independent camera pairs", pub used: u64 = 0, pub bridges: u64 = 0
+    pub rejected_turn: u64 = 0, pub rejected_shift: u64 = 0, pub rejected_components: u64 = 0
+    pub reserved: u64 = 0, pub before: f64 = 0.0, pub after: f64 = 0.0
+}
+
+// Depth is less precise along either observing ray. Use the inverse
+// covariance directly in the normal equations, without factoring it.
+priv fn route_precision(x: spatial.geometry.V3, y: spatial.geometry.V3, width: f64) -> Option<spatial.geometry.M3> {
+    if !(x.dot(x) > 0.0 && y.dot(y) > 0.0) { return .None }
+    let a = spatial.geometry.outer(x,x).scale(1.0/x.dot(x))
+    let b = spatial.geometry.outer(y,y).scale(1.0/y.dot(y))
+    let cov = spatial.geometry.identity().scale(0.12).add(a).add(b)
+    .Some(cov.inverse()?.scale(1.0/(width*width)))
+}
+
+@derive(Copy)
+priv struct RouteValidation { group: u64, first: u64, end: u64, joined: bool, before: f64 = 0.0 }
+
+/// Fit on distinct camera pairs, check the withheld pairs and then refit
+/// with all observations. Span numbers must be dense and in source order.
+pub fn global_route(views: [RouteView], edges: [RouteLink], mut log: GlobalCheck) -> Option<RouteSolution> {
+    log = GlobalCheck {}
+    if views.is_empty() || views[0].span != 0 { return .None }
+    for i in 0..views.len {
+        let v = views[i]
+        if !v.center.finite() || !((v.vertical.norm()-1.0).abs() < 1e-5) ||
+           (i > 0 && (views[i-1].span > v.span || v.span > views[i-1].span+1)) { return .None }
+    }
+    for e in edges { if e.b >= views.len || e.a >= e.b { return .None } }
+    let arc = Vec.filled(views.len,0.0f64)
+    for i in 1..views.len {
+        if views[i-1].span == views[i].span {
+            arc[i] = arc[i-1]+views[i].center.sub(views[i-1].center).norm()
+        }
+    }
+    let origins = route_origins(views,edges)
+    for i in 0..origins.len() { if origins[i].group != i { log.bridges += 1 } }
+    let knots = Vec.new<RouteKnot>()
+    let terms = Vec.new<RouteTerm>()
+    let mixes = route_knots(views,origins,mut knots,mut terms)
+    let pools = [Vec.new<u64>() for _ in 0..origins.len()]
+    for i in 0..edges.len {
+        let e = edges[i]
+        let a = views[e.a].span
+        let b = views[e.b].span
+        if origins[a].group != origins[b].group { continue }
+        // Repeated texture can pass a free similarity while requiring
+        // an impossible local turn or translation. Allow accumulated
+        // drift plus the uncertainty of each independent depth pair.
+        if a == b {
+            let path = arc[e.b]-arc[e.a]
+            if e.fit.q.apply(views[e.b].vertical).sub(views[e.a].vertical).norm() > 0.05 ||
+               spatial.geometry.log_rotation(e.fit.q).norm() > 0.2+0.005*path {
+                log.rejected_turn += 1
+                continue
+            }
+            // Evaluate the displacement at the camera, not at distant landmarks.
+            let shift = e.fit.apply(views[e.b].center).sub(views[e.b].center).norm()
+            let drift = 0.05*path
+            let votes = 0u64
+            for p in e.ties { if shift < drift+1.5*p.width { votes += 1 } }
+            if 2*votes <= e.ties.len() { log.rejected_shift += 1; continue }
+        }
+        if a != b && !route_support(e,origins[a].offset.inverse().compose(origins[b].offset)) { continue }
+        pools[origins[a].group].push(i)
+    }
+    let used = Vec.new<u64>()
+    let checks = Vec.new<RouteValidation>()
+    let joined = Vec.filled(origins.len(),false)
+    for i in 0..origins.len() { if origins[i].group != i { joined[origins[i].group] = true } }
+    for group in 0..pools.len() {
+        let ids = pools[group]
+        if !distributed_links(edges,ids) { continue }
+        let pairs = Map.new<u64,u64>()
+        for i in ids {
+            let e = edges[i]
+            let count = pairs.len()
+            let _ = pairs.ensure(e.a*views.len+e.b,count)
+        }
+        let reserved = (pairs.len()+2)/5
+        if !joined[group] && reserved < 2 { continue }
+        let first = terms.len()
+        for i in ids {
+            let e = edges[i]
+            let a = origins[views[e.a].span].offset
+            let b = origins[views[e.b].span].offset
+            let index = pairs.lookup(e.a*views.len+e.b)?
+            for p in e.ties {
+                let x = a.apply(p.x)
+                let y = b.apply(p.y)
+                let width = p.width*a.scale*(e.ties.len().to_f64()/10.0).sqrt()
+                let precision = route_precision(x.sub(a.apply(views[e.a].center)),y.sub(b.apply(views[e.b].center)),width)?
+                terms.push(RouteTerm { a:mixes[e.a],b:mixes[e.b],x,y,precision,reserved:index%5 == 2 })
+            }
+            used.push(i)
+        }
+        checks.push(RouteValidation { group,first,end:terms.len(),joined:joined[group] })
+        log.used += pairs.len()
+        log.reserved += reserved
+    }
+    if used.is_empty() { return .None }
+    log.status = "global adjustment failed"
+    let empty = rig_normal(0)
+    for c in mut checks {
+        c.before = route_cost(knots,terms[c.first..c.end],mut empty,true)
+        log.before += c.before
+    }
+    let initial = knots.clone()
+    if !route_adjust(mut knots,terms) { return .None }
+    let keep = Vec.filled(origins.len(),false)
+    for c in checks {
+        let after = route_cost(knots,terms[c.first..c.end],mut empty,true)
+        log.after += after
+        keep[c.group] = after < c.before || (c.joined && after <= c.before+1e-10)
+        if !keep[c.group] { log.rejected_components += 1 }
+        for j in c.first..c.end { terms[j].reserved = !keep[c.group] }
+    }
+    if log.rejected_components > 0 {
+        used = [i for i in used if keep[origins[views[edges[i].a].span].group]]
+        if used.is_empty() { log.status = "conflicting reserved camera pairs"; return .None }
+        for i in 0..views.len {
+            if keep[origins[views[i].span].group] { continue }
+            let m = mixes[i]
+            knots[m.lo] = initial[m.lo]
+            knots[m.hi] = initial[m.hi]
+        }
+    }
+    if !route_adjust(mut knots,terms) { return .None }
+    for k in knots {
+        if !k.shift.finite() || !k.yaw.is_finite() || !(k.gain.abs() < 0.1) {
+            log.status = "unstable route correction"
+            return .None
+        }
+    }
+    log.status = "accepted"
+    .Some(RouteSolution { knots:move knots,mixes:move mixes,origins:move origins,spans:[v.span for v in views],used:move used })
+}
