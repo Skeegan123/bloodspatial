@@ -55,10 +55,11 @@ run `--unit` on Ubuntu. This runs all Blood tests, builds development versions
 of `bsfm` and `bsplat`, probes both with `--devices` without a plugin and
 runs the independent Python unit tests.
 
-Changes to Studio, native adapters, project storage, platform bindings, package manifests,
-the lockfile or CI also build both CLIs on
-[Windows](docs/workflows.md#windows-x86-64) in parallel with Linux. Windows
-runs the storage tests and probes both CLIs without requiring a GPU.
+Changes to Studio, native adapters, project storage, platform bindings, package
+manifests, the lockfile or CI also run three [Windows](docs/workflows.md#windows-x86-64)
+jobs in parallel with Linux. One runs the storage tests and then runs the
+tracking tests in release mode. The other two each build one CLI (`bsfm` or
+`bsplat`) and probe it with `--devices` without requiring a GPU.
 The existing required check named `macOS arm64` runs on Ubuntu and reports
 the combined result of the selected jobs.
 
