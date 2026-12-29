@@ -30,7 +30,7 @@ pub struct StartArm {
 /// it once across both sets of proposals, in a common, deterministic order.
 @derive(std.Json)
 pub struct StartComparison {
-    pub status: str = "no crossing proposals"
+    pub status: StartStatus = .NoCrossingProposals
     pub decision: str = "", pub applied: bool = false
     @std.Json(omit_empty)
     pub local: Option<PairedDepth> = .None
@@ -166,12 +166,21 @@ priv fn transfer_side(a: RigSolution, b: RigSolution, rays: [Vec<spatial.geometr
 pub fn compare_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<spatial.geometry.Ray>],
                         pairs: [RigPair], cut: u64, weak: [u64] = []) -> StartComparison {
     let check = StartComparison { cut }
+    let _ = assess_returns(ordinary,relative,rays,pairs,weak,mut check)
+    move check
+}
+
+// A failed comparison still has diagnostic evidence. Return the guard
+// verdict separately so the solver never has to interpret the report.
+priv fn assess_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<spatial.geometry.Ray>],
+                       pairs: [RigPair], weak: [u64], mut check: StartComparison) -> bool {
+    let cut = check.cut
     let n = rays.len
-    if n < 2 || cut == 0 || cut >= n { check.status = "invalid cut"; return move check }
+    if n < 2 || cut == 0 || cut >= n { check.status = .InvalidCut; return false }
     let needed = Vec.filled(n,0u64)
     needed[cut] = cut
     for k in weak {
-        if k == 0 || k >= n { check.status = "invalid cut"; return move check }
+        if k == 0 || k >= n { check.status = .InvalidCut; return false }
         needed[k] = k
     }
     for k in 1..n { if needed[k] == 0 { needed[k] = needed[k-1] } }
@@ -185,12 +194,12 @@ pub fn compare_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<
             check.descriptors += p.links.len()
         }
     }
-    if check.proposed == 0 { return move check }
-    check.status = "no matched descriptors"
-    if check.descriptors == 0 { return move check }
-    check.status = "unavailable model"
-    let .Some(a) = transfer_owners(ordinary.frames,ordinary.tracks,rays,requested) else { return move check }
-    let .Some(b) = transfer_owners(relative.frames,relative.tracks,rays,requested) else { return move check }
+    if check.proposed == 0 { return false }
+    check.status = .NoMatchedDescriptors
+    if check.descriptors == 0 { return false }
+    check.status = .UnavailableModel
+    let .Some(a) = transfer_owners(ordinary.frames,ordinary.tracks,rays,requested) else { return false }
+    let .Some(b) = transfer_owners(relative.frames,relative.tracks,rays,requested) else { return false }
     let rows = Vec.new<TransferBand>()
     for t in 0..pairs.len {
         let p = pairs[t]
@@ -223,49 +232,56 @@ pub fn compare_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<
         }
     }
     verify_cuts(rows,pairs,rays,ordinary,relative,needed,mut check)
-    move check
 }
 
 // Ordinary mapping already has a complete solution. For a marginal
 // alternative, require a verified return with actual spread on the same
 // pair and a clear advantage among distinct landmarks across all pairs.
-priv fn vote_refusal(check: StartComparison) -> str {
-    if check.status != "measured" { return check.status.clone() }
+priv fn vote_refusal(check: StartComparison) -> Option<str> {
+    match check.status {
+        .NoCrossingProposals => return .Some("no crossing proposals"),
+        .InvalidCut => return .Some("invalid cut"),
+        .NoMatchedDescriptors => return .Some("no matched descriptors"),
+        .UnavailableModel => return .Some("unavailable model"),
+        .NoSharedDepthEvidence => return .Some("no shared depth evidence"),
+        .Measured => {},
+    }
     let a = check.ordinary
     let b = check.relative
-    if b.strongest.is_none() { return "no distributed return" }
-    if a.strongest.is_some() { return "conflicting returns" }
+    if b.strongest.is_none() { return .Some("no distributed return") }
+    if a.strongest.is_some() { return .Some("conflicting returns") }
     if b.winning < 12 || b.winning <= 2*a.winning || b.verified <= a.verified ||
-       b.paired_wins <= a.paired_wins { return "ambiguous transfer" }
-    ""
+       b.paired_wins <= a.paired_wins { return .Some("ambiguous transfer") }
+    .None
 }
 
-priv fn start_refusal(check: StartComparison, log: RouteInitialization, adjusted: RouteSupport, minimum: u64) -> str {
+priv fn start_refusal(check: StartComparison, log: RouteInitialization, adjusted: RouteSupport, minimum: u64,
+                      confirmed: bool) -> Option<str> {
     let refusal = vote_refusal(check)
-    if !refusal.is_empty() { return move refusal }
-    for g in check.guards { if !g.refusal.is_empty() { return "unconfirmed weak cut" } }
-    let .Some(ordinary) = log.ordinary else { return "missing reference" }
-    if ordinary.depth.is_none() || ordinary.views != adjusted.views { return "missing reference depth" }
-    let .Some(second) = adjusted.depth else { return "missing adjusted depth" }
-    if !supported_joints(log.relative.joints,adjusted.views) { return "unverified joint scale" }
-    let .Some(split) = log.relative.split else { return "missing disjoint depth" }
-    if !supported_split(split) { return "unsupported split" }
-    let .Some(paired) = check.local else { return "missing shared bearings" }
-    if second.min_view < 60 || paired.conflict.is_some() { return "weaker local depth" }
+    if refusal.is_some() { return move refusal }
+    if !confirmed { return .Some("unconfirmed weak cut") }
+    let .Some(ordinary) = log.ordinary else { return .Some("missing reference") }
+    if ordinary.depth.is_none() || ordinary.views != adjusted.views { return .Some("missing reference depth") }
+    let .Some(second) = adjusted.depth else { return .Some("missing adjusted depth") }
+    if !supported_joints(log.relative.joints,adjusted.views) { return .Some("unverified joint scale") }
+    let .Some(split) = log.relative.split else { return .Some("missing disjoint depth") }
+    if !supported_split(split) { return .Some("unsupported split") }
+    let .Some(paired) = check.local else { return .Some("missing shared bearings") }
+    if second.min_view < 60 || paired.conflict.is_some() { return .Some("weaker local depth") }
     // A verified return can distinguish two otherwise supported starts.
     // At a thin cut, actual local landmarks common to both solutions must
     // still cover the final floor after the usual one-third loss allowance.
     // None of the return links is counted as a local measurement.
     if second.min_crossing < 60 || split.min_combined < 60 {
         let common = std.num.min(split.min_combined,paired.weakest_shared.shared)
-        if minimum == 0 || minimum > 2*common/3 { return "insufficient shared depth" }
+        if minimum == 0 || minimum > 2*common/3 { return .Some("insufficient shared depth") }
     }
     // The neighboring-step check has already passed. Chords also detect
     // a sustained stretch, or a hinge preserving those step lengths.
-    let .Some(shape) = log.relative.adjusted_chords else { return "unobserved chords" }
-    if shape.uncovered.is_some() { return "unobserved chords" }
-    if shape.contradicted.is_some() || !(shape.smallest >= 0.8 && shape.largest <= 1.25) { return "inconsistent chords" }
-    ""
+    let .Some(shape) = log.relative.adjusted_chords else { return .Some("unobserved chords") }
+    if shape.uncovered.is_some() { return .Some("unobserved chords") }
+    if shape.contradicted.is_some() || !(shape.smallest >= 0.8 && shape.largest <= 1.25) { return .Some("inconsistent chords") }
+    .None
 }
 
 /// Choose a complete chart before patch alignment. The decision never
@@ -273,15 +289,18 @@ priv fn start_refusal(check: StartComparison, log: RouteInitialization, adjusted
 pub fn select_start(mut model: RigSolution, move candidate: RigSolution, move seeds: Vec<u64>,
                     rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], cut: u64, extra: u64,
                     mut log: RouteInitialization, width: f64, minimum: u64) -> bool {
-    let check = compare_returns(model,candidate,rays,pairs,cut,log.relative.weak_cuts)
+    let check = StartComparison { cut }
+    let confirmed = assess_returns(model,candidate,rays,pairs,log.relative.weak_cuts,mut check)
     check.extra_pairs = extra
     let .Some(adjusted) = log.relative.adjusted else { return false }
-    if check.status == "measured" && check.relative.strongest.is_some() {
+    if check.status == .Measured && check.relative.strongest.is_some() {
         check.local = start_depth(model,candidate,rays,width)
     }
-    check.decision = start_refusal(check,log,adjusted,minimum)
-    let use_trial = check.decision.is_empty()
-    if use_trial {
+    let refusal = start_refusal(check,log,adjusted,minimum,confirmed)
+    let use_trial = refusal.is_none()
+    if move refusal is .Some(reason) {
+        check.decision = move reason
+    } else {
         check.applied = true
         check.decision = "supported return"
         model = move candidate
