@@ -1,0 +1,177 @@
+namespace spatial.sfm
+
+/// Opaque, single-use evidence held only by a failed preview step. The
+/// live map retains no additional images or correspondences.
+pub struct ArchiveOffer {
+    priv slot: u64, serial: u64, last: spatial.geometry.Pose, keys: Vec<u64>, omitted: Vec<u64>
+    priv rays: Vec<spatial.geometry.Ray>, known: Vec<RigPair>, tests: Vec<SlamTest>
+    priv proposals: Vec<Option<spatial.geometry.Pose>>
+    priv width: f64, turn: Option<spatial.geometry.M3>
+}
+
+priv fn valid_slam_matches(s: SlamMap, slot: u64, count: u64, matches: [RigPair]) -> bool {
+    if matches.len() > s.keys.len() { return false }
+    let seen = Set.new<u64>()
+    for pair in matches {
+        let .Some(k) = slam_slot(s,pair.a) else { return false }
+        if !seen.insert(pair.a) || pair.b != slot || pair.links.len() > count { return false }
+        let left = Vec.filled(s.keys[k].rays.len(),false)
+        let right = Vec.filled(count,false)
+        for l in pair.links {
+            if l.a >= left.len() || l.b >= right.len() || left[l.a] || right[l.b] { return false }
+            left[l.a] = true
+            right[l.b] = true
+        }
+    }
+    true
+}
+
+priv fn archive_loss(step: SlamStep) -> bool {
+    step.state == .Lost && step.second.is_none() &&
+        (step.reason == .NoConsistentSupport || step.reason == .InsufficientLandmarks ||
+         step.reason == .HoldoutRejected)
+}
+
+priv fn offer_archive(s: SlamMap, move frame: SlamKey, matches: [RigPair],
+                      move proposals: Vec<Option<spatial.geometry.Pose>>, width: f64,
+                      turn: Option<spatial.geometry.M3>, mut step: SlamStep) {
+    if !s.preview || s.lost || !archive_loss(step) || frame.rays.len() < 24 { return }
+    let .Some(last) = s.last else { return }
+    let offered = [p.a for p in matches]
+    for id in s.references() { if !offered.contains(id) { return } }
+    let omitted = [k.index for k in s.keys if !offered.contains(k.index)]
+    if omitted.is_empty() {
+        let known_fit = for j in 0..matches.len() {
+            if proposals[j].is_some() && step.tests[j].remote_held > 0 { break true }
+        } else { false }
+        if !known_fit { return }
+    }
+    let known = Vec.new<RigPair>()
+    for j in 0..matches.len() {
+        let p = matches[j]
+        if step.tests[j].reason == .PoseSupport { known.push(p.clone()) }
+        else { known.push(RigPair { a:p.a,b:p.b,links:[] }) }
+    }
+    step.archive.push(ArchiveOffer { slot:frame.index,serial:s.serial,last,keys:s.keys_in_use(),
+        omitted:move omitted,rays:move frame.rays,known:move known,tests:step.tests.clone(),
+        proposals:move proposals,width,turn })
+}
+
+/// A deferred recovery can reuse a held-out fit from a queried key even
+/// if no additional descriptor searches are needed.
+pub fn SlamStep.archive_ready(step: SlamStep) -> bool { step.archive.len() == 1 }
+
+/// Unqueried descriptors on the same active map, in required match order.
+/// Empty on a normal step, contradictory evidence, or a suspended map.
+pub fn SlamStep.archive_keys(step: SlamStep) -> Vec<u64> {
+    if step.archive.len() != 1 { [] } else { step.archive[0].omitted.clone() }
+}
+
+// A recent fit can win on locality then fail the preview's visual gate.
+// Even that weaker hypothesis must agree with an archived replacement.
+priv fn archive_agrees(s: SlamMap, frame: SlamKey, matches: [RigPair], tests: [SlamTest],
+                       pose: spatial.geometry.Pose, width: f64) -> bool {
+    for j in 0..matches.len() {
+        if tests[j].reason != .PoseSupport { continue }
+        let .Some(k) = slam_slot(s,matches[j].a) else { return false }
+        let ties = slam_ties(s.keys[k],frame,matches[j])
+        if 4*slam_inliers(pose,ties,width) < 3*tests[j].inliers { return false }
+    }
+    true
+}
+
+priv fn archive_fit(s: SlamMap, frame: SlamKey, matches: [RigPair],
+                    proposals: [Option<spatial.geometry.Pose>], width: f64,
+                    turn: Option<spatial.geometry.M3>, mut step: SlamStep)
+    -> Option<spatial.geometry.Pose> needs { std.tasks.Tasks } {
+    let best = 0u64
+    let chosen = 0u64
+    for j in 0..matches.len() {
+        let t = step.tests[j]
+        if proposals[j].is_some() && t.remote_held > 0 && t.inliers > best {
+            chosen = j
+            best = t.inliers
+        }
+    }
+    if best == 0 { return .None }
+    let seed = proposals[chosen]?
+    if !archive_agrees(s,frame,matches,step.tests,seed,width) {
+        step.reason = .AmbiguousLocations
+        return .None
+    }
+    let source = step.tests[chosen]
+    let candidate = SlamStep { index:frame.index,state:.Recovered,reason:.ArchiveRecovery,
+        reference:.Some(source.key),inliers:best,held:source.remote_held,confirmed:source.remote_confirmed,
+        tests:step.tests.clone() }
+    // Do not feed a rejected local hypothesis back into the depth fit.
+    for t in mut candidate.tests {
+        if t.reason == .PoseSupport && t.remote_held == 0 { t.reason = .ArchiveConsistency }
+    }
+    let pose = slam_refine(s,frame,matches,width,seed,mut candidate)
+    if !archive_agrees(s,frame,matches,step.tests,pose,width) {
+        step.reason = .AmbiguousLocations
+        return .None
+    }
+    let k = slam_slot(s,source.key)?
+    let ties = slam_ties(s.keys[k],frame,matches[chosen])
+    let held = [ties[i].clone() for i in 0..ties.len() if i%2 == 1]
+    candidate.confirmed = std.num.min(candidate.confirmed,slam_inliers(pose,held,width))
+    candidate.visual_support = std.num.min(best,slam_inliers(pose,ties,width))
+    if candidate.confirmed < 10 || 2*candidate.confirmed < held.len() ||
+       candidate.visual_support < 24 || 2*candidate.visual_support < ties.len() { return .None }
+    candidate.inliers = candidate.visual_support
+    if turn is .Some(g) {
+        let last = s.last?
+        let diff = spatial.geometry.log_rotation(g.mul(last.r).mul(pose.r.transpose())).norm()
+        candidate.gyro_error_deg = .Some(diff*180.0/std.f64.PI)
+        if !(diff <= 0.025) {
+            step.gyro_error_deg = candidate.gyro_error_deg
+            step.reason = .TurnConflict
+            return .None
+        }
+    }
+    step = move candidate
+    .Some(pose)
+}
+
+priv fn commit_archive(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width: f64,
+                       turn: Option<spatial.geometry.M3>, mut step: SlamStep) {
+    s.lost = true
+    commit_slam(mut s,move frame,matches,width,turn,mut step)
+    step.reason = .ArchiveRecovery
+}
+
+/// Try the omitted references once on the map that just produced this
+/// loss, after any measured flow retry. Supply exactly archive_keys() in
+/// order, including empty matches. Never advance the exposure a second
+/// time. A recovered pose starts a new span in the original map gauge.
+pub fn SlamMap.recover_archive(mut s: SlamMap, mut step: SlamStep, extra: [RigPair]) -> bool needs { std.tasks.Tasks } {
+    if step.archive.len() != 1 { return false }
+    let .Some(offer) = step.archive.try_remove(0) else { return false }
+    let .Some(last) = s.last else { return false }
+    if !s.preview || !s.lost || !s.archive_open || !archive_loss(step) || s.next == 0 || s.next-1 != offer.slot ||
+       step.index != offer.slot || s.serial != offer.serial || s.keys_in_use() != offer.keys ||
+       last.t.sub(offer.last.t).norm() != 0.0 || gyro_distance(last.r,offer.last.r) != 0.0 { return false }
+    // Even a cloned step cannot retry after a veto on this map.
+    s.archive_open = false
+    if extra.len() != offer.omitted.len() || !valid_slam_matches(s,offer.slot,offer.rays.len(),extra) { return false }
+    for i in 0..extra.len() { if extra[i].a != offer.omitted[i] { return false } }
+    let proposals = std.mem.take(mut offer.proposals)
+    let points = Vec.filled(offer.rays.len(),Option<Mapped>.None)
+    let frame = SlamKey { index:offer.slot,pose:last,rays:move offer.rays,points:move points }
+    step.tests = move offer.tests
+    for pair in extra {
+        let .Some(k) = slam_slot(s,pair.a) else { return false }
+        let (proposal,trial) = slam_propose(s.keys[k],frame,pair,last,true,offer.width)
+        proposals.push(proposal)
+        step.tests.push(move trial)
+        offer.known.push(pair.clone())
+    }
+    let .Some(p) = archive_fit(s,frame,offer.known,proposals,offer.width,offer.turn,mut step) else { return false }
+    frame.pose = p
+    commit_archive(mut s,move frame,offer.known,offer.width,offer.turn,mut step)
+    s.active = active_landmarks(s)
+    step.active = s.active
+    step.units = s.units
+    true
+}

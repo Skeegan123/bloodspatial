@@ -1,0 +1,409 @@
+namespace spatial.sfm
+
+priv struct StartFixture {
+    points: Vec<spatial.geometry.V3> = [], centers: Vec<spatial.geometry.V3> = []
+    turns: Vec<spatial.geometry.M3> = [], rays: Vec<Vec<spatial.geometry.Ray>> = []
+    labels: Vec<Vec<u64>> = [], edges: Vec<Edge> = []
+}
+
+// World coordinates are metres. Two opposite fisheyes have fixed pupils
+// in the rig. Turning changes which pupil observes a particular landmark.
+// The detector order and missing observations vary independently of pose.
+priv fn start_fixture(fixed_pupil: bool = false) -> StartFixture {
+    let d = StartFixture {}
+    let rng = std.rand.seeded(9713)
+    for _ in 0..168u64 {
+        let v = spatial.geometry.v(rng.normal(),rng.normal(),rng.normal())
+        d.points.push(v.scale(rng.range_f64(2.7,6.5)/v.norm()))
+    }
+    let index = Vec.new<Vec<u64>>()
+    for i in 0..24u64 {
+        let x = i.to_f64()-11.5
+        let center = spatial.geometry.v(0.112*x,0.18*(0.33*x).sin(),0.026*x+0.22*(0.46*x).cos())
+        let turn = if fixed_pupil { spatial.geometry.identity() } else {
+            exp_rotation(spatial.geometry.v(0.046*x,0.058*x+0.04*(0.24*x).sin(),0.028*(0.63*x).sin()))
+        }
+        d.centers.push(center)
+        d.turns.push(turn)
+        let ids = [k for k in 0..d.points.len() if (k+i)%13 != 0]
+        let slot = Vec.filled(d.points.len(),std.u64.MAX)
+        let rays = Vec.new<spatial.geometry.Ray>()
+        for j in 0..ids.len() {
+            ids.swap(j,j+rng.below(ids.len()-j))
+            let id = ids[j]
+            slot[id] = j
+            let p = turn.apply(d.points[id].sub(center))
+            let origin = spatial.geometry.v(0.004,-0.002,0.017).scale(if !fixed_pupil && p.z < 0.0 { -1.0 } else { 1.0 })
+            let v = p.sub(origin)
+            let noise = spatial.geometry.v(rng.normal(),rng.normal(),rng.normal()).scale(0.00003)
+            let u = v.scale(1.0/v.norm()).add(noise)
+            rays.push(spatial.geometry.Ray { origin,direction:u.scale(1.0/u.norm()) })
+        }
+        d.rays.push(move rays)
+        d.labels.push(move ids)
+        index.push(move slot)
+        // Local pair motion maps A to B. Only provide a unit direction,
+        // leaving the calibrated offsets as the source of length information.
+        for a in i.saturating_sub(3)..i {
+            let r = turn.mul(d.turns[a].transpose())
+            let t = turn.apply(d.centers[a].sub(center))
+            let pose = spatial.geometry.Pose { r,t:t.scale(1.0/t.norm()) }
+            let links = Vec.new<spatial.vision.Link>()
+            let angles = Vec.new<f64>()
+            for k in 0..d.points.len() {
+                let u = index[a][k]
+                let v = index[i][k]
+                if u == std.u64.MAX || v == std.u64.MAX { continue }
+                links.push(spatial.vision.Link { a:u,b:v })
+                angles.push(r.apply(d.rays[a][u].direction).cross(d.rays[i][v].direction).norm())
+            }
+            std.perf.stats.sort_f64(mut angles)
+            d.edges.push(Edge { a,b:i,pose,links:move links,parallax:std.perf.stats.median_sorted(angles) })
+        }
+    }
+    move d
+}
+
+// Each span has its own origin, orientation and unit. Within a span
+// X_route = scale * Q^T (X_world - origin). Omit both endpoints and
+// some interior poses. Swap the dense and sparse sections independently.
+priv fn start_priors(d: StartFixture, scale: f64, sparse_first: bool = false) -> Vec<RoutePrior> {
+    let out = Vec.new<RoutePrior>()
+    for i in 0..d.centers.len() {
+        let slot = if sparse_first { d.centers.len()-1-i } else { i }
+        let sparse = slot >= 16
+        let row = RoutePrior { span:.Some(if sparse != sparse_first { 37 } else { 9 }) }
+        if slot+1 == d.centers.len() || (if sparse { (slot-16)%3 == 0 } else { slot%4 == 0 }) {
+            out.push(move row)
+            continue
+        }
+        let origin = if sparse { spatial.geometry.v(-103.0,27.0,84.0) } else { spatial.geometry.v(7.0,2.3,-3.7) }
+        let q = if sparse { spatial.geometry.v(-1.7,0.15,0.7) } else { spatial.geometry.v(0.32,-0.5,0.21) }
+        let x = i.to_f64()
+        let error = spatial.geometry.v(x.cos(),(1.3*x).sin(),(0.4*x).cos())
+        let r = exp_rotation(error.scale(0.0001)).mul(d.turns[i])
+        let c = d.centers[i].add(error.scale(0.0005))
+        row.r = .Some(r.mul(exp_rotation(q)))
+        row.relative_t = .Some(r.apply(origin.sub(c)).scale(if sparse { 0.032 } else { scale }))
+        out.push(move row)
+    }
+    move out
+}
+
+// Fit a single positive similarity from alternate seeded centers.
+// Independently assess all missing poses, the other span, every attitude
+// and the labelled 3D points against the same transform.
+priv fn start_geometry(d: StartFixture, m: RigSolution, seeded: [u64]) -> bool {
+    if d.centers.len() != m.frames.len() { return false }
+    for f in m.frames { if !f.registered { return false } }
+    let source = [m.frames[seeded[2*i]].pose.center() for i in 0..(seeded.len/2)]
+    let truth = [d.centers[seeded[2*i]] for i in 0..(seeded.len/2)]
+    let .Some(fit) = spatial.geometry.fit_centers(source,truth) else { return false }
+    for i in 0..m.frames.len() {
+        let p = m.frames[i].pose
+        let delta = p.r.mul(fit.r.transpose()).mul(d.turns[i].transpose())
+        if !(fit.apply(p.center()).sub(d.centers[i]).norm() < 0.002 &&
+             spatial.geometry.log_rotation(delta).norm() < 0.0005) { return false }
+    }
+    let crossing = Vec.filled(d.centers.len()-1,0u64)
+    let mixed = 0u64
+    for t in m.tracks {
+        if t.obs.len() < 3 { continue }
+        let first = t.obs[0]
+        let id = d.labels[first.a][first.b]
+        if !(fit.apply(t.xyz).sub(d.points[id]).norm() < 0.01) { return false }
+        let pupil = d.rays[first.a][first.b].origin.z
+        let other = false
+        for j in 0..t.obs.len() {
+            let o = t.obs[j]
+            if d.labels[o.a][o.b] != id { return false }
+            let ray = d.rays[o.a][o.b]
+            let v = m.frames[o.a].pose.apply(t.xyz).sub(ray.origin)
+            if !(v.dot(ray.direction) > 0.0) { return false }
+            if ray.origin.z*pupil < 0.0 { other = true }
+            if j > 0 && o.a == t.obs[j-1].a+1 { crossing[o.a-1] += 1 }
+        }
+        if other { mixed += 1 }
+    }
+    for n in crossing { if 3*n < 2*d.points.len() { return false } }
+    mixed > 0
+}
+
+test "partial SLAM starts use one relative gauge and resect the remaining rig cameras" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        for sparse_first in [false,true] {
+            let scale = if sparse_first { 0.16f64 } else { 6.3 }
+            let priors = start_priors(d,scale,sparse_first)
+            let dense = if sparse_first { priors[priors.len()-2].span } else { priors[1].span }
+            let log = RouteInitialization {}
+            let model = map_rig_from_route(d.rays,d.edges.clone(),0.006,priors,[],mut log,quiet)
+            assert log.status == .Accepted && !log.seeded.is_empty()
+            for i in log.seeded {
+                assert priors[i].span == dense && priors[i].relative_t.is_some()
+            }
+            assert log.relative.held > 0 && log.relative.observable
+            let .Some(factor) = log.relative.factor else { assert false; return }
+            assert (factor*scale-1.0).abs() < 0.05
+            assert start_geometry(d,model,log.seeded)
+        }
+    }
+}
+
+priv fn start_unchanged(base: RigSolution, trial: RigSolution) -> bool {
+    if base.frames.len() != trial.frames.len() || base.tracks.len() != trial.tracks.len() ||
+       base.anchor != trial.anchor || base.second != trial.second { return false }
+    for i in 0..base.frames.len() {
+        let f = base.frames[i]
+        let g = trial.frames[i]
+        let delta = f.pose.r.sub(g.pose.r)
+        if f.registered != g.registered || f.pose.t.sub(g.pose.t).norm() != 0.0 ||
+           delta.x.norm() != 0.0 || delta.y.norm() != 0.0 || delta.z.norm() != 0.0 { return false }
+    }
+    for k in 0..base.tracks.len() {
+        let t = base.tracks[k]
+        let u = trial.tracks[k]
+        if t.xyz.sub(u.xyz).norm() != 0.0 || t.obs.len() != u.obs.len() { return false }
+        for j in 0..t.obs.len() {
+            if t.obs[j].a != u.obs[j].a || t.obs[j].b != u.obs[j].b { return false }
+        }
+    }
+    true
+}
+
+test "training baselines convert arbitrary units and never borrow the held observations" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let keep = Vec.filled(d.edges.len(),true)
+        let reserved = Vec.new<Vec<spatial.vision.Link>>()
+        for i in 0..d.rays.len() {
+            let group = [spatial.vision.Link { a:i,b:j } for j in 0..d.rays[i].len()]
+            reserved.push(move group)
+        }
+        for scale in [0.16f64,1.0,6.3] {
+            let frames = [Frame { registered:true,pose:spatial.geometry.Pose {
+                r:d.turns[i],t:d.turns[i].apply(d.centers[i]).scale(-scale)
+            }} for i in 0..d.centers.len()]
+            let log = RelativeInitialization {}
+            let fit = relative_baselines(frames,d.rays,d.edges,keep,[],0.006,mut log)
+            let .Some(ratio) = fit else { assert false; return }
+            assert (ratio*scale-1.0).abs() < 0.01
+            let hidden = RelativeInitialization {}
+            assert relative_baselines(frames,d.rays,d.edges,keep,reserved,0.006,mut hidden).is_none()
+            assert hidden.baselines == 0
+        }
+    }
+}
+
+test "refining a retained submap recovers interior and endpoint poses only from visible ties" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let poses = [spatial.geometry.Pose {
+            r:d.turns[i],t:d.turns[i].apply(d.centers[i]).scale(-1.0)
+        } for i in 0..d.rays.len()]
+        let end = poses.len()-1
+        let mid = end/2
+        for disconnected in [true,false] {
+            let keep = [!disconnected || (e.a != end && e.b != end) for e in d.edges]
+            let groups = rig_groups(d.rays,d.edges,keep)
+            let frames = [Frame { registered:i != mid && i != end,pose:route_motion(poses[0],poses[i]) }
+                          for i in 0..poses.len()]
+            let seeded = [i for i in 0..poses.len() if frames[i].registered]
+            // Make a guessed-pose fallback unambiguously wrong.
+            for i in [mid,end] { frames[i].pose = poses[0] }
+            let before = frames.clone()
+            let log = RelativeInitialization {}
+            let result = complete_start(mut frames,before,d.rays,groups,d.edges,keep,0.006,seeded,0,1,
+                                        mut log,quiet,skip_preview)
+            assert log.deferred == [mid,end]
+            assert frames[mid].registered && frames[mid].pose.t.sub(route_motion(poses[0],poses[mid]).t).norm() < 0.002
+            if disconnected {
+                assert result.is_none() && !frames[end].registered && log.remaining == [end]
+            } else {
+                let .Some(tracks) = move result else { assert false; return }
+                assert log.remaining.is_empty() && log.placed == d.rays.len()
+                assert start_geometry(d,RigSolution { frames:move frames,tracks:move tracks },seeded)
+            }
+        }
+    }
+}
+
+test "partial gyro checks use each block internally and never bridge a reset" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let priors = start_priors(d,0.43)
+        let base = map_rig(d.rays,d.edges.clone(),0.006,quiet)
+        let reset = exp_rotation(spatial.geometry.v(-1.2,0.6,0.05))
+        let n = d.turns.len()
+        for gap in [0u64,3] {
+            let next = n/2+gap
+            let blocks = [GyroBlock { first:0,rotations:[d.turns[i] for i in 0..(n/2)] },
+                          GyroBlock { first:next,rotations:[d.turns[i].mul(reset) for i in next..n] }]
+            let log = RouteInitialization {}
+            let good = map_rig_spans(d.rays,d.edges.clone(),0.006,priors,[],blocks,mut log,quiet,skip_preview)
+            assert log.status == .Accepted && start_geometry(d,good,log.seeded)
+            assert log.gyro_steps == n-gap-2 && log.relative.gyro_steps == log.gyro_steps
+            assert log.failed_gyro_step.is_none()
+            blocks[1].rotations[2] = reset.mul(blocks[1].rotations[2])
+            let rejected = map_rig_spans(d.rays,d.edges.clone(),0.006,priors,[],blocks,mut log,quiet,skip_preview)
+            assert log.relative.failed_gyro_step == .Some(next+2) && log.seeded.is_empty()
+            assert start_unchanged(base,rejected)
+            blocks[1].first = n/2-1
+            let invalid = map_rig_spans(d.rays,d.edges.clone(),0.006,priors,[],blocks,mut log,quiet,skip_preview)
+            assert log.relative.gyro_status == "invalid input" && log.seeded.is_empty()
+            assert start_unchanged(base,invalid)
+        }
+    }
+}
+
+test "directions from a fixed pupil do not turn one arbitrary step into a rig length" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture(true)
+        let base = map_rig(d.rays,d.edges.clone(),0.006,quiet)
+        assert !base.tracks.is_empty()
+        for scale in [0.37f64,7.5] {
+            let log = RouteInitialization {}
+            let result = map_rig_from_route(d.rays,d.edges.clone(),0.006,start_priors(d,scale),[],mut log,quiet)
+            assert log.relative.trusted > 0 && log.relative.factor.is_none()
+            assert log.seeded.is_empty() && start_unchanged(base,result)
+        }
+    }
+}
+
+test "losing local pair directions does not change the best supported tracking span" {
+    let d = start_fixture()
+    let frames = Vec.new<Frame>()
+    let priors = Vec.new<RoutePrior>()
+    let boundary = d.turns.len()*2/3
+    for i in 0..d.turns.len() {
+        let pose = spatial.geometry.Pose { r:d.turns[i],t:d.turns[i].apply(d.centers[i]).scale(-2.4) }
+        frames.push(Frame { registered:true,pose })
+        priors.push(RoutePrior { span:.Some(if i < boundary { 7 } else { 53 }),r:.Some(pose.r),relative_t:.Some(pose.t) })
+    }
+    let keep = Vec.filled(d.edges.len(),true)
+    let uninterrupted = RelativeInitialization {}
+    let .Some((_,before)) = relative_component(frames,priors,d.edges,keep,0.006,mut uninterrupted) else { assert false; return }
+    assert before.len() == boundary
+    // The identical visual run may instead use two position origins. Its
+    // rotation constraints still span the transition, its starts cannot.
+    for p in mut priors { p.position_origin = p.span; p.span = .Some(0) }
+    let distinct = RelativeInitialization {}
+    let .Some((_,local)) = relative_component(frames,priors,d.edges,keep,0.006,mut distinct) else { assert false; return }
+    assert local == before
+    // Preserve the same visual observations and the same continuous tracker
+    // coordinates. Usable pair directions now end at two weak transitions.
+    // Each island alone is smaller than the other, unrelated tracking span.
+    let stride = boundary/3
+    for e in mut d.edges {
+        if (e.a < stride && e.b >= stride) || (e.a < 2*stride && e.b >= 2*stride) { e.parallax = 0.0 }
+    }
+    let interrupted = RelativeInitialization {}
+    let .Some((id,after)) = relative_component(frames,priors,d.edges,keep,0.006,mut interrupted) else { assert false; return }
+    assert before == after && interrupted.components > 1
+    let a = d.edges[id].a
+    let b = d.edges[id].b
+    assert after.contains(a) && after.contains(b)
+    d.edges.reverse()
+    let reverse = RelativeInitialization {}
+    let .Some((other,same)) = relative_component(frames,priors,d.edges,keep,0.006,mut reverse) else { assert false; return }
+    assert same == after && d.edges[other].a == a && d.edges[other].b == b
+}
+
+test "disagreeing bridges cannot pool two islands to outrank a coherent tracking span" {
+    let d = start_fixture()
+    for reversed in [false,true] {
+        let frames = Vec.new<Frame>()
+        let priors = Vec.new<RoutePrior>()
+        let half = (d.rays.len()+4)/4
+        let boundary = 2*half
+        for i in 0..d.rays.len() {
+            let pose = spatial.geometry.Pose { r:d.turns[i],t:d.turns[i].apply(d.centers[i]).scale(-1.7) }
+            frames.push(Frame { registered:true,pose })
+            priors.push(RoutePrior { span:.Some(if i < boundary { 13 } else { 21 }),
+                                     r:.Some(pose.r),relative_t:.Some(pose.t) })
+        }
+        let edges = d.edges.clone()
+        if reversed { edges.reverse() }
+        let keep = Vec.filled(edges.len(),true)
+        // The two bridges with resolved parallax disagree in direction.
+        // Each of their endpoints still has a strong local majority.
+        for e in mut edges {
+            if e.a >= half || e.b < half { continue }
+            if e.a+e.b == 2*half-1 { e.pose.t = e.pose.t.scale(-1.0) }
+            else { e.parallax = 0.0 }
+        }
+        let log = RelativeInitialization {}
+        let .Some((id,seeds)) = relative_component(frames,priors,edges,keep,0.006,mut log) else { assert false;return }
+        assert seeds.len() == d.rays.len()-boundary
+        assert edges[id].a >= boundary
+        for i in seeds { assert i >= boundary }
+    }
+}
+
+test "separated direction estimates need a common gauge and an independently supported visual bridge" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let cut = d.rays.len()/2
+        // Keep observations, but withhold usable pair translation estimates
+        // across one interval. Only multiview tracks can support that join.
+        for e in mut d.edges { if e.a < cut && e.b >= cut { e.parallax = 0.0 } }
+        let log = RouteInitialization {}
+        for shifted in [false,true] {
+            let priors = Vec.new<RoutePrior>()
+            for i in 0..d.rays.len() {
+                let c = if shifted && i >= cut { d.centers[i].add(spatial.geometry.v(1.2,2.9,-0.7)) }
+                        else { d.centers[i] }
+                priors.push(RoutePrior {r:.Some(d.turns[i]),span:.Some(7),relative_t:.Some(d.turns[i].apply(c).scale(-3.2))})
+            }
+            let result = map_rig_from_route(d.rays,d.edges.clone(),0.006,priors,[],mut log,quiet)
+            assert log.relative.components == 2 && log.relative.trusted == d.rays.len()
+            if shifted {
+                let ordinary = map_rig(d.rays,d.edges.clone(),0.006,quiet)
+                assert log.seeded.is_empty() && start_unchanged(ordinary,result)
+            } else {
+                assert log.seeded.len() == d.rays.len() && start_geometry(d,result,log.seeded)
+            }
+        }
+    }
+}
+
+test "refusing inverted depths, false turns or a weak visual cut restores ordinary mapping exactly" {
+    provide { std.tasks.PoolTasks } {
+        let d = start_fixture()
+        let base = map_rig(d.rays,d.edges.clone(),0.006,quiet)
+        assert !base.tracks.is_empty() && base.frames[0].registered && base.frames[d.rays.len()-1].registered
+        let log = RouteInitialization {}
+        for inverted in [true,false] {
+            let bad = start_priors(d,6.3)
+            for i in 0..bad.len() {
+                let .Some(t) = bad[i].relative_t else { continue }
+                let .Some(r) = bad[i].r else { continue }
+                if inverted { bad[i].relative_t = .Some(t.scale(-1.0)) }
+                else {
+                    // Preserve every supplied center, corrupt only attitude.
+                    let error = exp_rotation(spatial.geometry.v(0.0,0.19*i.to_f64(),0.0))
+                    bad[i].r = .Some(error.mul(r))
+                    bad[i].relative_t = .Some(error.apply(t))
+                }
+            }
+            let result = map_rig_from_route(d.rays,d.edges.clone(),0.006,bad,[],mut log,quiet)
+            assert log.status != .Accepted && log.seeded.is_empty()
+            assert start_unchanged(base,result)
+        }
+
+        // Keep every pose and bearing unchanged. Only one in four
+        // landmarks now connects the two otherwise well-observed sides.
+        let cut = d.rays.len()/2
+        for e in mut d.edges {
+            if e.a < cut && e.b >= cut {
+                let ids = d.labels[e.a]
+                e.links.retain { l => ids[l.a]%4 == 0 }
+            }
+        }
+        let ordinary = map_rig(d.rays,d.edges.clone(),0.006,quiet)
+        assert !ordinary.tracks.is_empty() && ordinary.frames[0].registered && ordinary.frames[d.rays.len()-1].registered
+        let result = map_rig_from_route(d.rays,d.edges.clone(),0.006,start_priors(d,6.3),[],mut log,quiet)
+        assert log.status != .Accepted && log.seeded.is_empty() && log.relative.held > 0
+        assert start_unchanged(ordinary,result)
+    }
+}

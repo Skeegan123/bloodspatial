@@ -1,0 +1,182 @@
+namespace bsfm
+
+// The detailed rows are mutable. Store one metric center at the edge of
+// the immutable trail, never a second copy of the entire camera history.
+@derive(Copy)
+priv struct ScaleCheckpoint {
+    origin: u64, anchor: u64, index: u64, center: spatial.geometry.V3
+}
+
+@derive(std.Json)
+priv struct LiveMap {
+    @std.Json(omit_empty)
+    return_corrected_poses: Option<u64> = .None
+    anchor: u64, poses: u64, gravity: Vec<f64>
+    scale_source: str = "visual-inertial", calibration_units_per_unit: f64 = 1.0
+}
+
+priv struct LiveFit {
+    first: u64 = 0, poses: Vec<spatial.geometry.Pose> = []
+    maps: Vec<LiveMap> = [], anchor: u64 = 0
+    local: Vec<spatial.inspection.LiveInterval> = []
+    points: Option<spatial.adjust.Similarity> = .None
+    checkpoint: Option<ScaleCheckpoint> = .None
+}
+
+// The endpoint median repeats the first measured vector twice. Its
+// normalized direction is the world vertical used by stabilize_profile.
+priv fn live_map(anchor: u64, count: u64, samples: [spatial.adjust.ScaleSample]) -> Option<LiveMap> {
+    let support = spatial.adjust.scale_support(count,samples)
+    if support.len() != 1 || !support[0].complete { return .None }
+    for s in samples { if !valid_preview_scale(s) { return .None } }
+    let g = samples[0].vertical
+    .Some(LiveMap { anchor,poses:count,gravity:coords(g.scale(1.0/g.norm())) })
+}
+
+priv struct FinalSpan {
+    return_corrected_poses: Option<u64> = .None
+    anchor: u64, poses: u64, valid: bool
+    origin: u64 = 0, seen: u64 = 0, samples: Vec<spatial.adjust.ScaleSample> = []
+}
+
+// Finalization has already replaced the poses of every complete map,
+// including maps before a loss. Validate their independent headers once.
+// Only the current camera supplies a transform for the active point cloud.
+priv fn finalized_geometry(plan: Selection) -> LiveFit {
+    let slots = Map.new<u64,u64>()
+    let spans = Vec.new<FinalSpan>()
+    for map in plan.submaps {
+        if slots.lookup(map.anchor) is .Some(i) { spans[i].valid = false; continue }
+        slots.insert(map.anchor,spans.len())
+        spans.push(FinalSpan { anchor:map.anchor,poses:map.poses,return_corrected_poses:map.return_corrected_poses,
+                    valid:map.scale_source == "visual-inertial" &&
+                    map.calibration_units_per_unit == .Some(1.0) && map.poses > 0 })
+    }
+    for v in plan.views {
+        let .Some(anchor) = v.submap else { continue }
+        let .Some(i) = slots.lookup(anchor) else { continue }
+        if !spans[i].valid { continue }
+        if spans[i].seen == 0 { spans[i].origin = v.frame }
+        let first = spans[i].origin
+        if v.frame < first || v.frame-first != spans[i].seen || v.span != .Some(first) ||
+           fusion_pose(v.visual_r,v.visual_t).is_none() || fusion_pose(v.r,v.t).is_none() {
+            spans[i].valid = false
+        }
+        spans[i].seen += 1
+    }
+    for w in plan.scale_windows {
+        let .Some(i) = slots.lookup(w.submap) else { continue }
+        if !spans[i].valid || spans[i].seen != spans[i].poses { continue }
+        let first = spans[i].origin
+        if preview_scale_sample(w,first,first+(spans[i].poses-1)) is .Some(s) { spans[i].samples.push(s) }
+    }
+    let fit = LiveFit {}
+    let last = plan.views[plan.views.len()-1]
+    for span in spans {
+        if !span.valid || span.seen != span.poses { continue }
+        let .Some(map) = live_map(span.anchor,span.poses,span.samples) else { continue }
+        if span.return_corrected_poses == .Some(span.poses) { map.return_corrected_poses = span.return_corrected_poses }
+        fit.maps.push(move map)
+        if last.submap != .Some(span.anchor) { continue }
+        let .Some(raw) = fusion_pose(last.visual_r,last.visual_t) else { continue }
+        let .Some(pose) = fusion_pose(last.r,last.t) else { continue }
+        fit.anchor = span.anchor
+        fit.points = .Some(active_similarity(raw,pose,span.samples[span.samples.len()-1].scale))
+    }
+    move fit
+}
+
+// Before finalization, fit only the active continuous span. The tracker's
+// poses and landmarks always remain in visual coordinates.
+priv fn live_fit(plan: Selection, saved: Option<ScaleCheckpoint>, prefix: u64) -> LiveFit {
+    let n = plan.views.len()
+    if n == 0 || plan.scale_windows.is_empty() { return LiveFit {} }
+    if !plan.submaps.is_empty() { return finalized_geometry(plan) }
+    live_interval(plan,n,saved,prefix)
+}
+
+priv fn live_interval(plan: Selection, n: u64, saved: Option<ScaleCheckpoint>, prefix: u64) -> LiveFit {
+    let last = plan.views[n-1]
+    let .Some(anchor) = last.submap else { return LiveFit {} }
+    let .Some(origin) = last.span else { return LiveFit {} }
+    if anchor > origin || origin < plan.start || origin-plan.start >= n || last.frame < plan.start ||
+       last.frame-plan.start != n-1 { return LiveFit {} }
+    let start = origin-plan.start
+    // Do not integrate a single live scale through a sensor outage,
+    // even if every image tracked and the two data intervals touch.
+    for gap in plan.motion_gaps {
+        if gap.first <= last.frame && gap.end > origin { return LiveFit {} }
+    }
+    // A relocalized map can have earlier poses in a different span.
+    // Neither an absolute translation nor a common scale is known there.
+    if plan.poses != n-start {
+        for v in plan.views[anchor.saturating_sub(plan.start)..start] {
+            if v.submap == .Some(anchor) { return LiveFit {} }
+        }
+    }
+    let samples = Vec.new<spatial.adjust.ScaleSample>()
+    for w in plan.scale_windows {
+        if w.submap != anchor { continue }
+        if preview_scale_sample(w,origin,last.frame) is .Some(s) { samples.push(s) }
+    }
+    let .Some(map) = live_map(anchor,n-start,samples) else { return LiveFit {} }
+    let fit = LiveFit { anchor,maps:[move map],first:start }
+    let scale = samples[samples.len()-1].scale
+    let .Some(pose) = fusion_pose(last.r,last.t) else { return LiveFit {} }
+    let seed: Option<spatial.geometry.V3> = .None
+    if saved is .Some(s) && s.anchor == anchor && s.origin == origin &&
+       s.index >= start && s.index <= prefix && s.index-start <= samples[samples.len()-2].index {
+        fit.first = s.index
+        seed = .Some(s.center)
+    }
+    let raw = Vec.with_capacity<spatial.geometry.Pose>(n-fit.first)
+    for i in fit.first..n {
+        let v = plan.views[i]
+        if v.frame != plan.start+i || v.span != .Some(origin) || v.submap != .Some(anchor) { return LiveFit {} }
+        let .Some(p) = fusion_pose(v.r,v.t) else { return LiveFit {} }
+        raw.push(p)
+    }
+    fit.poses = match seed {
+        .Some(center) => spatial.adjust.stabilize_tail(raw,samples,fit.first-start,center),
+        .None => spatial.adjust.stabilize_span(raw,samples),
+    }
+    if fit.poses.len() != raw.len() { return LiveFit {} }
+    let stable = std.num.min(std.num.max(start,prefix),start+samples[samples.len()-2].index)
+    fit.checkpoint = .Some(ScaleCheckpoint { origin,anchor,index:stable,center:fit.poses[stable-fit.first].center() })
+    fit.points = .Some(active_similarity(pose,fit.poses[raw.len()-1],scale))
+    move fit
+}
+
+// X' = C' + s R'ᵀ R (X-C). In the current rig frame every ray is
+// unchanged and distances from its origin use the endpoint conversion.
+priv fn active_similarity(raw: spatial.geometry.Pose, corrected: spatial.geometry.Pose,
+                          scale: f64) -> spatial.adjust.Similarity {
+    let q = corrected.r.transpose().mul(raw.r)
+    spatial.adjust.Similarity { q,scale,d:corrected.center().sub(q.apply(raw.center()).scale(scale)) }
+}
+
+priv fn live_geometry(mut out: TrackingPreview, plan: Selection, prefix: u64) -> LiveFit {
+    let stride = spatial.inspection.trail_stride(prefix)
+    remember_maps(mut out,plan,prefix,stride)
+    if stride != out.stride { out.checkpoint = .None; out.trail = "" }
+    let fit = live_fit(plan,out.checkpoint,prefix)
+    if !plan.submaps.is_empty() { local_geometry(mut fit,mut out.past,plan,prefix,stride) }
+    // Rebuild compact rows on a change of gauge, including the final
+    // validated fit and fallback after a loss of force support.
+    if fit.checkpoint.is_none() || out.checkpoint.is_none() {
+        if out.checkpoint.is_some() || !fit.maps.is_empty() || !fit.local.is_empty() ||
+           (!plan.submaps.is_empty() && !plan.scale_windows.is_empty()) { out.trail = "" }
+    } else if out.checkpoint is .Some(a) && fit.checkpoint is .Some(b) {
+        if a.origin != b.origin || a.anchor != b.anchor { out.trail = "" }
+        else {
+            // A later sample can revise the old endpoint median. Only
+            // keep compact rows strictly before the integration seed.
+            let rows = (fit.first+stride-1)/stride
+            let bytes = rows*std.enc.base64_encoded_len(spatial.inspection.TRAIL_BYTES,.Standard)
+            if bytes < out.trail.len() { out.trail = out.trail[0..bytes].clone() }
+        }
+    }
+    out.checkpoint = fit.checkpoint
+    for m in out.past.maps { fit.maps.push(m.clone()) }
+    move fit
+}
