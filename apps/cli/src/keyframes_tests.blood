@@ -7,7 +7,7 @@ priv fn preview_fixture(n: u64) -> Selection {
         let c = angle.cos()
         let s = angle.sin()
         plan.views.push(Preview { frame:400+i*8,submap:.Some(400),span:.Some(400),r:[c,0.0,s,0.0,1.0,0.0,-s,0.0,c],
-            state:"tracked",common:180,features:900,inliers:200,bridge_front:95,bridge_rear:98,bridge_parallax:0.033 })
+            state:.Tracked,common:180,features:900,inliers:200,bridge_front:95,bridge_rear:98,bridge_parallax:0.033 })
     }
     move plan
 }
@@ -15,9 +15,9 @@ priv fn preview_fixture(n: u64) -> Selection {
 test "video selection keeps both ends, short baselines and weak or turning intervals" {
     let plan = preview_fixture(39)
     plan.views[8].frame -= 2
-    plan.views[9].state = "lost"
+    plan.views[9].state = .Lost
     plan.views[9].r.clear()
-    plan.views[10].state = "recovered"
+    plan.views[10].state = .Recovered
     plan.views[14].bridge_front = 1
     plan.views[17].revisit = true
     plan.views[21].bridge_parallax = 0.19
@@ -56,36 +56,31 @@ priv fn valid_preview_route(route: Vec<RoutePose>) -> bool {
     route_inputs(route,frames,mut priors,mut log)
 }
 
-test "short metric starts require one measured gyro rotation per exact exposure" {
-    let path = [RoutePose { frame:i,r:rows(spatial.geometry.identity()),metric_t:[0.1,0.0,0.0] } for i in 0..3u64]
-    let m = spatial.adjust.Motion { times:[],keyframes:[],key_forces:[],returns:[],lever:spatial.geometry.v(0.0,0.0,0.0),
-                                    rotations:[spatial.geometry.identity() for _ in 0..3u64] }
-    short_checks(mut path,.Some(m))
+test "legacy metric starts require one measured gyro rotation per exact exposure" {
+    let path = [RoutePose { frame:i,r:rows(spatial.geometry.identity()),metric_t:[0.1,0.0,0.0],
+                            check_rotation:rows(spatial.geometry.identity()) } for i in 0..3u64]
     let .Some(turns) = checked_turns(path) else { assert false; return }
     assert turns.len() == 3 && !path[0].metric_t.is_empty()
     path[1].check_rotation[0] = -1.0
     assert checked_turns(path).is_none()
     path[1].check_rotation.clear()
     assert checked_turns(path).is_none()
-    short_checks(mut path,.None)
-    for row in path { assert row.metric_t.is_empty() }
+    for row in mut path { row.check_rotation.clear() }
+    let .Some(none) = checked_turns(path) else { assert false; return }
+    assert none.is_empty()
 }
 
 test "metric route requires a common calibrated span and exact frame identity" {
-    let plan = preview_fixture(12)
-    plan.continuous = true
-    plan.spans = 1
-    plan.calibration_units_per_unit = .Some(1.0)
-    plan.submaps.push(PreviewSubmap { anchor:400,bootstrap:408,scale_source:"visual-inertial",
-                                      calibration_units_per_unit:.Some(1.0) })
-    for v in mut plan.views { v.reliable = true; v.t = [0.1,0.2,0.3] }
+    let plan = scale_preview(720)
+    scale_observations(mut plan,0,4,0.25)
+    stabilize_preview(mut plan,no_ramp_motion())
     plan.views[2].reliable = false
-    let ids = [400u64,403,408,416]
-    let rows = route_for(plan,ids)
-    assert rows[0].metric_t == plan.views[0].t && rows[2].metric_t == plan.views[1].t
-    let split = route_for(plan,[i for i in 400..657u64])
-    assert split[0].metric_t.is_empty() && split[0].r == rows[0].r
-    assert rows[1].metric_t.is_empty() && rows[3].metric_t.is_empty()
+    let ids = [79u64,80,81,82]
+    let rows = route_for(plan,ids,true)
+    assert rows[1].metric_t == plan.views[0].t && rows[2].metric_t == plan.views[1].t
+    let split = route_for(plan,ids,false)
+    assert split[1].metric_t.is_empty() && split[1].r == rows[1].r
+    assert rows[0].metric_t.is_empty() && rows[3].metric_t.is_empty()
     let text = section_route(rows,[0,1,2,3])
     let route = std.json.decode<Vec<RoutePose>>(text)?
     assert valid_preview_route(route)
@@ -100,16 +95,17 @@ test "metric route requires a common calibrated span and exact frame identity" {
     route[3].metric_t = [0.0,0.0,0.0]
     assert !valid_preview_route(route)
     plan.post_bootstrap_missing = 1
-    assert route_for(plan,ids)[0].metric_t.is_empty()
+    assert route_for(plan,ids,true)[1].metric_t.is_empty()
     plan.post_bootstrap_missing = 0
     plan.submaps[0].scale_source = "span-local"
-    assert route_for(plan,ids)[0].metric_t.is_empty()
+    assert route_for(plan,ids,true)[1].metric_t.is_empty()
     let legacy = std.json.decode<Vec<RoutePose>>("[{\"frame\":400,\"r\":[]}]")?
     assert valid_preview_route(legacy) && legacy[0].metric_t.is_empty()
 }
 
 test "direct evidence survives dense selection but never crosses a retry insertion or section boundary" {
     let plan = preview_fixture(4)
+    for v in mut plan.views { v.common = 0 }
     let turn = DirectTurn { from:408,r:rows(spatial.geometry.identity()),candidates:80,fitted:52,
                             held:20,confirmed:16,front:32,rear:36,parallax:0.05 }
     plan.views[2].direct = .Some(turn.clone())
@@ -130,6 +126,34 @@ test "direct evidence survives dense selection but never crosses a retry inserti
     turn.front -= 5
     route[2].direct = .Some(move turn)
     assert !valid_preview_route(route)
+}
+
+test "interleaved weak observations preserve measured rotations without lending scale or thinning" {
+    for period in [2u64,3,4] {
+        let plan = preview_fixture(37)
+        plan.continuous = true
+        plan.spans = 1
+        plan.calibration_units_per_unit = .Some(1.0)
+        plan.submaps.push(PreviewSubmap { anchor:400,bootstrap:408,scale_source:"visual-inertial",
+                                         calibration_units_per_unit:.Some(1.0) })
+        for i in 0..plan.views.len() {
+            if i%period == 0 { plan.views[i].common = 0 }
+            plan.views[i].t = [i.to_f64(),0.0,0.0]
+        }
+        choose_frames(mut plan,0)
+        assert plan.selected.len() == plan.views.len()
+        let path = route_for(plan,plan.selected,true)
+        assert path.len() == plan.views.len() && valid_preview_route(path)
+        for i in 0..path.len() {
+            assert path[i].metric_t.is_empty()
+            assert path[i].r.is_empty() == (i%period == 0)
+            if i%period > 0 { assert path[i].r == plan.views[i].r }
+        }
+        assert !section_route(path,[0,1,2,3]).is_empty()
+        let broken = path.clone()
+        broken[3].span = .Some(broken[3].frame)
+        assert section_route(broken,[1,3]).is_empty()
+    }
 }
 
 // Two visually identical, independently initialized rooms. Either one
@@ -172,11 +196,11 @@ test "an ambiguous return cannot choose between two suspended preview maps" {
             }
             let single = PreviewMap { live:new_preview(50),prior:[track.clone()],sensors:[],backend:0 }
             let .Some(found) = preview_recover(mut single,image,repeated_room(0.1),empty)? else { assert false; return }
-            assert found.state == "recovered" && found.pose.is_some()
+            assert found.state == .Recovered && found.pose.is_some()
             tracking.prior.push(move track)
         }
         let .Some(lost) = preview_recover(mut tracking,image,repeated_room(0.1),empty)? else { assert false; return }
-        assert lost.state == "lost" && lost.pose.is_none() && lost.reference.is_none()
+        assert lost.state == .Lost && lost.pose.is_none() && lost.reference.is_none()
         assert tracking.prior.len() == 2 && tracking.live.map_id.is_none()
     }
 }
@@ -187,13 +211,13 @@ test "only the published attempt can count guidance on a dense fallback" {
         let plan = preview_fixture(4)
         choose_frames(mut plan,0)
         let old = RouteUse { sha256:"",frames:plan.selected.clone(),attempted:1,seeded:[1],direct:[1] }
-        plan.attempts.push(RouteAttempt { frames:plan.selected.clone(),status:"retry",sections:[old] })
+        plan.attempts.push(RouteAttempt { frames:plan.selected.clone(),status:.Retry,sections:[old] })
         plan.attempts.push(RouteAttempt { frames:plan.selected.clone(),unguided_sections:1 })
         let report = Measurements { start:0,options:WalkOptions {},binary_sha256:"",slam:true,keyframes:true }
         let run = WalkRun { source:"",dest:"out",project:"",binary:"",original:std.sys.Fs.stat("out")?,
                             opts:X5Options { source:"" },history:History {},report:move report,selection:move plan }
-        route_status(mut run,"accepted")?
-        assert run.selection.status == "accepted" && run.selection.guidance == "dense fallback"
+        route_status(mut run,.Accepted)?
+        assert run.selection.status == .Accepted && run.selection.guidance == "dense fallback"
         assert run.selection.solver_input == "none"
         assert run.report.guidance == "dense fallback" && run.report.seeded_pairs == 0 && run.report.direct_pairs == 0
     }
@@ -203,7 +227,7 @@ test "a late visual return keeps earlier supported metric spans separate and lea
     let plan = Selection { step:19,submaps:[PreviewSubmap { anchor:0,bootstrap:40,poses:1400 }] }
     let eye = spatial.geometry.identity()
     for i in 0..1401u64 {
-        if i == 700 { plan.views.push(Preview { frame:i+40,state:"lost" }); continue }
+        if i == 700 { plan.views.push(Preview { frame:i+40,state:.Lost }); continue }
         let span = if i < 700 { 40u64 } else { 741u64 }
         plan.views.push(Preview { frame:i+40,span:.Some(span),submap:.Some(0),r:rows(eye),t:[-i.to_f64(),0.0,0.0] })
     }

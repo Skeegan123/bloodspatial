@@ -176,3 +176,166 @@ test "a decoder count is not tracking progress and solver output cannot accept a
     w.stage="Checking saved project"
     assert walk_activity(w).step==4 && !walk_activity(w).complete
 }
+
+priv fn preview_camera(x:f64,z:f64) -> spatial.inspection.Camera {
+    let pose=spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0-x,0.0,0.0-z)}
+    spatial.inspection.Camera {pose,registered:true}
+}
+
+priv fn selected_walk() -> Follow {
+    let w=Follow {owned:true,started:1,screen:Screen {},raster:spatial.viewport.Raster.new(),
+                  orbit:spatial.viewport.frame([],[],.None,false)}
+    let p=spatial.inspection.WalkPreview {frames:[],cameras:[],selected:[0,1,2,3],source:"recording",total:4,
+        calibration_sha256:"rig",binary_sha256:"solver",tracking:"continuous",status:"selected"}
+    for i in 0..4u64 {
+        p.cameras.push(preview_camera(i.to_f64(),0.0))
+        p.frames.push(spatial.inspection.WalkFrame {frame:i,submap:.Some(0),span:.Some(0),key:true,
+            selected:true,state:"tracked",reliable:true,inliers:50,decision:"tracking"})
+    }
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Preparing images"})
+    move w
+}
+
+test "early section progress stays visible while later photos are masked" {
+    let w=selected_walk()
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:2,total:4})
+    assert walk_page(w)==2
+    time_stage(mut w,walk_activity(w),10)
+    follow_counter(mut w,spatial.session.Counter {name:"match",done:3,total:7})
+    assert walk_page(w)==3 && walk_activity(w).done==3
+    follow_counter(mut w,spatial.session.Counter {name:"masks",done:3,total:4})
+    assert walk_page(w)==3 && walk_activity(w).title=="Matching features"
+    let concurrent=walk_activity(w)
+    time_stage(mut w,concurrent,20)
+    assert concurrent.done==3 && concurrent.total==7 && !concurrent.complete
+    assert stage_running(concurrent,2) && stage_running(concurrent,3) && photo_activity(w).total==4
+    assert selected_exposure(w)==1
+    w.masks_done=4
+    assert walk_page(w)==3 && photo_activity(w).done==4 && !w.media
+    follow_counter(mut w,spatial.session.Counter {name:"import",done:0,total:1})
+    assert walk_activity(w).title=="Importing checked images" && !stage_running(walk_activity(w),3)
+    time_stage(mut w,walk_activity(w),30)
+    assert walk_page(w)==3 && !mapping_visible(w) && selected_exposure(w)==1
+    assert w.timer.since[2]==10 && w.timer.since[3]==0 && w.timer.took[3]==10
+    let p=w.plan[0].clone()
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Images prepared",media:true})
+    assert walk_page(w)==3 && walk_activity(w).step==2
+    p.attempts=1;p.status="incomplete"
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Mapping started",media:true})
+    time_stage(mut w,walk_activity(w),40)
+    assert walk_page(w)==3 && w.timer.since[3]==40 && w.timer.since[2]==0 && w.timer.took[2]==30
+    p.attempts=1;p.status="retry"
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Preparing retry"})
+    time_stage(mut w,walk_activity(w),50)
+    assert walk_page(w)==2 && stage_running(walk_activity(w),2) && !walk_activity(w).overlap && w.counter.name.is_empty()
+    assert w.timer.took[3]==20 && w.timer.since[3]==0
+}
+
+test "a pinned photo stays pinned through the early fit and import until returning to live" {
+    let w=selected_walk()
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:3,total:4})
+    pin_source(mut w,2)
+    follow_counter(mut w,spatial.session.Counter {name:"features",done:4,total:4})
+    follow_counter(mut w,spatial.session.Counter {name:"import",done:0,total:1})
+    assert !w.live && walk_page(w)==2 && selected_exposure(w)==2
+    review_stage(mut w,.None)
+    assert w.live && walk_page(w)==3 && !mapping_visible(w) && walk_activity(w).step==2
+    clear_walk_snapshot(mut w)
+    let first=selected_walk()
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:first.plan.clone(),stage:"Images prepared",media:true})
+    assert walk_page(w)==2 && walk_activity(w).step==2
+}
+
+test "removing the section preview drops its cameras while the reconstruction page stays open" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        let w=selected_walk()
+        w.owned=false
+        std.sys.Fs.create_dir("/walk")?
+        std.sys.write_text("/walk/measurements.json","{}")?
+        w.files=walk_stat("/walk")
+        walk_move(mut w,spatial.viewport.pan(w.orbit,24.0,0.0))
+        let s=spatial.inspection.SolvingPreview {source:"recording",calibration_sha256:"rig",binary_sha256:"solver",
+            section:"section-0",stage:"mapping",attempt:0,anchor:0,registered:2,total:2,landmarks:0,frames:[0,1],
+            cameras:[preview_camera(0.0,0.0),preview_camera(42.0,0.0)],points:[],selected:.Some(1)}
+        accept_section(mut w,move s)
+        assert mapping_visible(w) && walk_activity(w).overlap
+        poll_section(mut w,"/walk")
+        assert walk_page(w)==3 && !mapping_visible(w) && w.solving.is_empty() && w.solve_orbit.is_none()
+        assert !w.framed && walk_orbit(w).pan_x==24.0 && w.cameras[1].pose.center().x==1.0
+        assert stage_running(walk_activity(w),2) && !stage_running(walk_activity(w),3)
+        let p=w.plan[0].clone()
+        apply_walk(mut w,WalkUpdate {files:walk_stat("/walk"),plan:[move p],stage:"Images prepared",media:true})
+        assert walk_page(w)==3 && !mapping_visible(w) && walk_orbit(w).pan_x==24.0
+    }
+}
+
+test "live section growth does not turn the view or refit to a distant point" {
+    let w=Follow {screen:Screen {view:box(0.0,0.0,960.0,600.0)},raster:spatial.viewport.Raster.new(),
+                  orbit:spatial.viewport.frame([],[],.None,false)}
+    let s=spatial.inspection.SolvingPreview {source:"recording",calibration_sha256:"rig",binary_sha256:"solver",
+        section:"section-0",stage:"mapping",attempt:0,anchor:0,registered:2,total:4,landmarks:0,frames:[0,1,2,3],
+        cameras:[preview_camera(0.0,0.0),preview_camera(1.0,0.0),preview_camera(1.0,1.0),preview_camera(1.0,2.0)],
+        points:[],selected:.None}
+    s.cameras[2].registered=false;s.cameras[3].registered=false
+    accept_section(mut w,s.clone())
+    let .Some(first)=w.solve_orbit else {assert false;return}
+    s.cameras[2].registered=true;s.cameras[3].registered=true
+    s.registered=4
+    accept_section(mut w,s.clone())
+    let .Some(grown)=w.solve_orbit else {assert false;return}
+    assert first.yaw==grown.yaw && first.pitch==grown.pitch
+    s.points.push(spatial.inspection.Point {x:1000.0,y:1.0,z:1.0,rgba:0,count:2,first:0,last:0,strict:false,rms:0.0})
+    s.landmarks=1
+    accept_section(mut w,s.clone())
+    let .Some(last)=w.solve_orbit else {assert false;return}
+    let at=spatial.geometry.v(1.0,0.0,2.0)
+    assert grown.project(at,960.0,600.0).x==last.project(at,960.0,600.0).x
+    w.solve_orbit=.Some(spatial.viewport.pan(last,43.0,0.0));w.auto_solve=false
+    accept_section(mut w,s.clone())
+    let .Some(pinned)=w.solve_orbit else {assert false;return}
+    assert pinned.pan_x==43.0
+    s.section="section-1"
+    accept_section(mut w,move s)
+    let .Some(next)=w.solve_orbit else {assert false;return}
+    assert next.pan_x==0.0 && w.auto_solve
+}
+
+test "camera axes switch to a supported vertical only for that publication and map" {
+    let w=Follow {screen:Screen {view:box(0.0,0.0,960.0,600.0)},raster:spatial.viewport.Raster.new(),
+                  orbit:spatial.viewport.frame([],[],.None,false)}
+    let p=spatial.inspection.WalkPreview {frames:[],cameras:[],selected:[],source:"recording",total:4,
+        calibration_sha256:"rig",binary_sha256:"solver",tracking:"Tracking",status:"tracking"}
+    for i in 0..4u64 {
+        p.cameras.push(preview_camera(i.to_f64(),0.0))
+        let map=if i<2 {0u64} else {2u64}
+        p.frames.push(spatial.inspection.WalkFrame {frame:i,submap:.Some(map),span:.Some(map),key:true,
+            selected:false,state:"tracked",reliable:true,inliers:50,decision:"tracking"})
+    }
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Tracking"})
+    assert w.origin==.Some(2) && reference_label(w).contains("Arbitrary scale")
+    let up=spatial.geometry.v(0.6,-0.8,0.0)
+    p.estimates.insert(2,spatial.inspection.WalkEstimate {gravity:.Some(up)})
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Tracking"})
+    assert reference_label(w).contains("IMU vertical")
+    let at=w.cameras[3].pose.center()
+    assert at.x==3.0 && !w.cameras[1].registered
+    let o=spatial.viewport.top(w.orbit,[],w.cameras)
+    let base=o.project(at,960.0,600.0)
+    let high=o.project(at.add(up),960.0,600.0)
+    assert (base.x-high.x).abs()<1e-8 && (base.y-high.y).abs()<1e-8 && high.depth<base.depth
+    walk_move(mut w,spatial.viewport.pan(w.orbit,15.0,8.0))
+    assert reference_label(w).contains("Live preview")
+    p.estimates.insert(2,spatial.inspection.WalkEstimate {gravity:.Some(up),return_corrected:true})
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[p.clone()],stage:"Tracking"})
+    assert !w.framed && w.orbit.pan_x==15.0
+    assert reference_label(w).contains("Corrected preview")
+    follow_select(mut w,1)
+    assert w.estimate.is_none() && !w.cameras[2].registered && w.orbit.pan_x==0.0
+    follow_select(mut w,2)
+    p.estimates.clear()
+    p.status="selected";p.selected=[0,2]
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Preparing images"})
+    assert w.estimate.is_none() && reference_label(w).is_empty()
+    review_stage(mut w,.Some(1))
+    assert reference_label(w).contains("Arbitrary scale")
+}

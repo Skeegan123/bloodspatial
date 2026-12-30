@@ -4,32 +4,39 @@ namespace studio
 // measured solver durations when those are present in the accepted receipt.
 @derive(Copy)
 priv struct StageTimer {
-    step:u64=0, since:u64=0, took:[u64;5]=[0u64;5]
+    since:[u64;5]=[0u64;5], took:[u64;5]=[0u64;5]
 }
 
-priv fn time_stage(mut w:Follow,step:u64) {
+priv fn time_stage(mut w:Follow,a:WalkActivity,now:u64=stamp()) {
     if w.started==0 {return}
-    let now=stamp()
-    if w.timer.since==0 {w.timer.since=w.started}
-    if w.timer.step==step {return}
-    w.timer.took[w.timer.step]+=now-w.timer.since
-    w.timer.step=step
-    w.timer.since=now
+    for i in 0..5u64 {
+        let since=w.timer.since[i]
+        if stage_running(a,i) {
+            if since==0 {w.timer.since[i]=now}
+        } else if since!=0 {
+            w.timer.took[i]+=now-since
+            w.timer.since[i]=0
+        }
+    }
 }
 
 priv fn stage_seconds(w:Follow,step:u64) -> f64 {
     if step>4 {return 0.0}
     let t=w.timer
-    let current=if t.step==step && t.since>0 {stamp()-t.since} else {0u64}
+    let current=if t.since[step]>0 {stamp()-t.since[step]} else {0u64}
     (t.took[step]+current).to_f64()*1e-9
 }
 
+// Import joins the early solver. Keep its page available independently
+// of the running timers and the lifetime of any section's camera sample.
 priv fn walk_page(w:Follow) -> u64 {
     if w.reviewing is .Some(i) {return i}
     if w.plan.is_empty() {return 0}
-    if w.checking || w.plan[0].status=="accepted" || !w.solving.is_empty() {return 3}
-    if w.plan[0].status=="tracking" || w.plan[0].status=="preview only" {return 1}
-    if w.plan[0].attempts>0 || walk_activity(w).step>=3 {return 3}
+    let p=w.plan[0]
+    if w.checking || p.status=="accepted" {return 3}
+    if p.status=="tracking" || p.status=="preview only" {return 1}
+    if p.status=="retry" {return 2}
+    if p.attempts>0 || w.reconstruction_seen {return 3}
     2
 }
 
@@ -147,21 +154,26 @@ priv fn preview_matches(p:spatial.inspection.WalkPreview,s:spatial.inspection.So
     true
 }
 
+priv fn section_home(s:spatial.inspection.SolvingPreview) -> spatial.viewport.Orbit {
+    let i=nearest_id(s.frames,s.anchor)
+    spatial.viewport.frame_path(s.cameras,i)
+}
+
 priv fn accept_section(mut w:Follow,move s:spatial.inspection.SolvingPreview) {
     let reset=w.solving.is_empty() || w.solving[0].section!=s.section ||
         w.solving[0].attempt!=s.attempt || w.solving[0].anchor!=s.anchor
-    // Compare growth to the last fit, not the last publication. A section
-    // often adds only a single camera per update. Preserve any manual view.
-    if reset || w.solve_orbit.is_none() || (w.auto_solve &&
-       (s.registered>=2*std.num.max(1u64,w.fitted) || (w.solving[0].points.is_empty() && !s.points.is_empty()))) {
-        w.solve_orbit=.Some(spatial.viewport.frame(s.points,s.cameras,.None,false))
+    // The section anchor fixes this display basis. Growing point samples
+    // and a changing middle camera must not steer or rescale the camera path.
+    if reset || w.solve_orbit.is_none() {
+        w.solve_orbit=.Some(section_home(s))
         w.auto_solve=true
-        w.fitted=s.registered
+    } else if w.auto_solve && w.solve_orbit is .Some(o) {
+        w.solve_orbit=.Some(spatial.viewport.follow_path(o,s.cameras,w.screen.view.w,w.screen.view.h))
     }
     if w.live && s.selected is .Some(frame) {follow_exposure(mut w,frame)}
     w.solving=[move s]
     w.generation+=1
-    w.section_seen=stamp()
+    w.reconstruction_seen=true
     w.path_dirty=true
     w.dirty=true
 }
@@ -174,7 +186,7 @@ priv fn poll_section(mut w:Follow,root:str) needs {std.sys.Fs} {
     w.last_solve=stamp()
     let path="$root/solving-preview.json"
     let state:Option<std.sys.Stat>=try std.sys.Fs.lstat(path)
-    if w.solved_stamp==state {return}
+    if w.solved_stamp==state && (state.is_some() || w.solving.is_empty()) {return}
     w.solved_stamp=state
     let preview:Option<spatial.inspection.SolvingPreview>=try {
         let bytes=spatial.storage.read_file(path,spatial.inspection.SOLVING_PREVIEW_BYTES)?
@@ -183,6 +195,7 @@ priv fn poll_section(mut w:Follow,root:str) needs {std.sys.Fs} {
     if move preview is .Some(s) && !s.run_id.is_empty() && s.run_id==spatial.inspection.preview_owner(root) && preview_matches(w.plan[0],s) {
         accept_section(mut w,move s)
     } else {
+        if !w.solving.is_empty() {w.generation+=1}
         w.solving.clear()
         w.solve_orbit=.None
         w.path_dirty=true
@@ -191,12 +204,24 @@ priv fn poll_section(mut w:Follow,root:str) needs {std.sys.Fs} {
 }
 
 priv fn follow_counter(mut w:Follow,move c:spatial.session.Counter) {
-    w.counter=move c
+    if w.changed || w.checking || w.stage.contains("rejected") {return}
+    let preparing=c.preparing()
+    if preparing {
+        // Only the top-level producer announces images at zero. Later
+        // Prepared lines can describe a smaller supplemental batch.
+        if c.name=="images" && c.done==0 && w.preparation_total==0 {w.preparation_total=c.total}
+        if c.name!="import" && c.total!=w.preparation_total {return}
+        w.preparation=move c
+    } else {
+        if w.owned && section_counter(c.name) {w.reconstruction_seen=true}
+        w.counter=move c
+    }
     w.dirty=true
     if w.plan.is_empty() || !w.live {return}
     let p=w.plan[0]
     if p.selected.is_empty() || p.status=="tracking" {return}
-    let counter=w.counter
+    if preparing && walk_page(w)!=2 {return}
+    let counter=if preparing {w.preparation} else {w.counter}
     if counter.name=="features" || counter.name=="images" || counter.name=="masks" {
         // A section-local counter does not identify a whole-walk frame.
         if counter.total==p.selected.len() && counter.done>0 && counter.done<=counter.total {

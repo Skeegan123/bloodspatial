@@ -1,13 +1,80 @@
 namespace spatial.walk
 
-// Scores are row-major unit descriptor dot products. The native layer
-// checks LP64 shape and stride bounds. No foreign code owns any buffers.
-priv fn track_scores(a: [f32], b: [f32], mut scores: [f32]) -> bool needs {blas.cblas.Sys} {
-    let n = b.len()/128
-    let result = provide { blas.cblas.Live } {
-        try blas.Blas.sgemm(.NoTrans,.Trans,a.len()/128,n,128,1.0,a,128,b,128,0.0,mut scores,n)
+// Pairwise sums of eight independent 16-term FMA chains. Use exactly the
+// same tree for full tiles, short rows and tails so ties stay ties.
+@inline(always)
+priv fn track_reduce(s: simd<f32,8>) -> f32 {
+    let lo = (s.lane(0)+s.lane(1))+(s.lane(2)+s.lane(3))
+    let hi = (s.lane(4)+s.lane(5))+(s.lane(6)+s.lane(7))
+    lo+hi
+}
+
+priv fn track_similarity(x: [f32], y: [f32]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0)
+    for k in 0..16u64 {
+        let a = std.simd.f32x8.load_slice(x,8*k)
+        s = a.fma(std.simd.f32x8.load_slice(y,8*k),s)
     }
-    result.is_ok()
+    track_reduce(s)
+}
+
+// Two query rows by four targets. Keep all eight dot products in registers
+// and reuse each target load without transposing or packing the gallery.
+priv fn track_score_tile(x: [f32], y: [f32], targets: [f32], mut scores: [f32], n: u64) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let a0 = zero
+    let a1 = zero
+    let a2 = zero
+    let a3 = zero
+    let b0 = zero
+    let b1 = zero
+    let b2 = zero
+    let b3 = zero
+    for k in 0..16u64 {
+        let a = std.simd.f32x8.load_slice(x,8*k)
+        let b = std.simd.f32x8.load_slice(y,8*k)
+        let t0 = std.simd.f32x8.load_slice(targets,8*k)
+        let t1 = std.simd.f32x8.load_slice(targets,128+8*k)
+        let t2 = std.simd.f32x8.load_slice(targets,256+8*k)
+        let t3 = std.simd.f32x8.load_slice(targets,384+8*k)
+        a0 = a.fma(t0,a0)
+        a1 = a.fma(t1,a1)
+        a2 = a.fma(t2,a2)
+        a3 = a.fma(t3,a3)
+        b0 = b.fma(t0,b0)
+        b1 = b.fma(t1,b1)
+        b2 = b.fma(t2,b2)
+        b3 = b.fma(t3,b3)
+    }
+    scores[0] = track_reduce(a0)
+    scores[1] = track_reduce(a1)
+    scores[2] = track_reduce(a2)
+    scores[3] = track_reduce(a3)
+    scores[n] = track_reduce(b0)
+    scores[n+1] = track_reduce(b1)
+    scores[n+2] = track_reduce(b2)
+    scores[n+3] = track_reduce(b3)
+}
+
+// Write two row-major score rows. For an odd last query, the missing
+// second row scores below every nonnegative descriptor match.
+priv fn track_scores(x: [f32], y: [f32], targets: [f32], mut scores: [f32])
+    requires x.len == 128 && (y.len == 128 || y.len == 0) &&
+             targets.len%128 == 0 && scores.len >= 2*(targets.len/128) {
+    let n = targets.len()/128
+    let j = 0u64
+    if !y.is_empty() {
+        while j+4 <= n {
+            track_score_tile(x,y,targets[j*128..(j+4)*128],mut scores[j..],n)
+            j += 4
+        }
+    }
+    while j < n {
+        let t = targets[j*128..(j+1)*128]
+        scores[j] = track_similarity(x,t)
+        scores[n+j] = if y.is_empty() { -1.0f32 } else { track_similarity(y,t) }
+        j += 1
+    }
 }
 
 // Preserve four-lane fused reduction order. A one-ulp difference at
