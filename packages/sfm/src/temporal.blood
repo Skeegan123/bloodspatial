@@ -60,9 +60,51 @@ pub fn SlamMap.locate(s: SlamMap, anchor: u64, links: [FlowObservation], initial
                     support,held:withheld,confirmed })
 }
 
+// A one-key attitude fit can inherit a translation bias from its newest
+// two-view depths. Try the jointly adjusted center with exactly the same
+// refined rotation. The original local test has already passed. Reuse its
+// bearings for a cost comparison while retaining the original score.
+priv fn joint_center(s: SlamMap, frame: SlamKey, matches: [RigPair], checked: [RigTie], ties: [RigTie],
+                     fit: spatial.geometry.Pose, width: f64, mut step: SlamStep) -> Option<spatial.geometry.Pose> {
+    if step.adjusted == 0 { step.joint_center = "missing joint adjustment"; return .None }
+    let pose = spatial.geometry.Pose { r:fit.r,t:fit.r.apply(frame.pose.center()).scale(-1.0) }
+    if checked.len == 0 || slam_inliers(pose,checked,width) < step.confirmed {
+        step.joint_center = "weaker checked support"
+        return .None
+    }
+    let loss = width*0.35
+    let before = 0.0
+    let after = 0.0
+    for tie in checked {
+        let a = ray_error(tie.ray,fit.apply(tie.xyz))/loss
+        let b = ray_error(tie.ray,pose.apply(tie.xyz))/loss
+        before += (1.0+a*a).ln()
+        after += (1.0+b*b).ln()
+    }
+    if !before.is_finite() || !(after < before) {
+        step.joint_center = "no bearing cost improvement"
+        return .None
+    }
+    let count = slam_inliers(pose,ties,width)
+    if count < step.inliers { step.joint_center = "weaker reference support"; return .None }
+    for i in 0..matches.len {
+        let pair = matches[i]
+        if step.reference == .Some(pair.a) || step.tests[i].reason != .PoseSupport { continue }
+        let k = slam_slot(s,pair.a)?
+        let other = slam_ties(s.keys[k],frame,pair)
+        if slam_inliers(pose,other,width) < slam_inliers(fit,other,width) {
+            step.joint_center = "weaker reference support"
+            return .None
+        }
+    }
+    step.inliers = count
+    step.joint_center = "accepted"
+    .Some(pose)
+}
+
 // Keep the visual hypothesis if the gyro change is incompatible with
 // its strongest reference. New landmarks are triangulated only afterwards.
-priv fn constrain_attitude(s: SlamMap, frame: SlamKey, matches: [RigPair], target: spatial.geometry.M3,
+priv fn constrain_attitude(s: SlamMap, frame: SlamKey, matches: [RigPair], checked: [RigTie], target: spatial.geometry.M3,
                            width: f64, mut step: SlamStep) -> spatial.geometry.Pose {
     for pair in matches {
         if step.reference != .Some(pair.a) { continue }
@@ -73,7 +115,7 @@ priv fn constrain_attitude(s: SlamMap, frame: SlamKey, matches: [RigPair], targe
         if count < 24 || 10*count < 9*step.inliers { break }
         step.gyro_used = true
         step.inliers = count
-        return p
+        return joint_center(s,frame,matches,checked,ties,p,width,mut step) ?? p
     }
     frame.pose
 }
@@ -133,7 +175,7 @@ priv fn temporal_consensus(s: SlamMap, frame: SlamKey, matches: [RigPair], width
         let .Some(k) = slam_slot(s,pair.a) else { return false }
         let n = slam_inliers(q,slam_ties(s.keys[k],frame,pair),width)
         if n < 16 { continue }
-        step.tests[j].reason = "pose support"
+        step.tests[j].reason = .PoseSupport
         step.tests[j].inliers = n
         verified += 1
         if n > step.inliers { step.inliers = n; step.reference = .Some(pair.a) }
@@ -232,7 +274,7 @@ pub fn SlamMap.flow_support(s: SlamMap, anchor: u64, links: [FlowObservation], p
 // this check exclude the withheld features. Retain the original full fit
 // for mapping only if both poses predict enough withheld measurements.
 priv fn check_local(key: SlamKey, frame: SlamKey, pair: RigPair, last: spatial.geometry.Pose,
-                    selected: spatial.geometry.Pose, width: f64, mut step: SlamStep) -> bool {
+                    selected: spatial.geometry.Pose, width: f64, mut step: SlamStep) -> Option<Vec<RigTie>> {
     let train = RigPair { a:pair.a,b:pair.b,links:[] }
     let held = RigPair { a:pair.a,b:pair.b,links:[] }
     let n = 0u64
@@ -243,9 +285,10 @@ priv fn check_local(key: SlamKey, frame: SlamKey, pair: RigPair, last: spatial.g
     }
     let ties = slam_ties(key,frame,held)
     step.held = ties.len()
-    if step.held < 6 { return false }
+    if step.held < 6 { return .None }
     let (check,_) = slam_propose(key,frame,train,last,false,width)
-    let .Some(pose) = check else { return false }
+    let .Some(pose) = check else { return .None }
     step.confirmed = std.num.min(slam_inliers(pose,ties,width),slam_inliers(selected,ties,width))
-    step.confirmed >= 6 && 3*step.confirmed >= step.held
+    if step.confirmed < 6 || 3*step.confirmed < step.held { return .None }
+    .Some(move ties)
 }

@@ -1,0 +1,155 @@
+namespace spatial.sfm
+
+// Two ambiguous local maps have identical within-arm observations. Only
+// the transfer of a landmark across the break can distinguish translation.
+priv fn shifted_pass(frames: [Frame], tracks: [RigTrack], cut: u64, offset: spatial.geometry.V3) -> RigSolution {
+    let moved = [f for f in frames]
+    let points = [t.clone() for t in tracks]
+    for k in cut..moved.len() {
+        let p = moved[k].pose
+        moved[k].pose.t = p.t.sub(p.r.apply(offset))
+    }
+    for t in mut points {
+        if t.obs[0].a >= cut { t.xyz = t.xyz.add(offset) }
+    }
+    RigSolution { frames:move moved,tracks:move points }
+}
+
+test "a return transfers distinct common landmarks both ways before either map is polished" {
+    for n in [4u64,8] {
+        let frames = Vec.new<Frame>()
+        let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+        let tracks = Vec.new<RigTrack>()
+        let links = Vec.new<spatial.vision.Link>()
+        for k in 0..(2*n) {
+            let u = (k%n).to_f64()
+            let center = spatial.geometry.v(0.17*u,if k < n { 0.0 } else { 0.12 },0.0)
+            let r = exp_rotation(spatial.geometry.v(0.0,if k < n { 0.03*u } else { 3.0-0.03*u },0.0))
+            frames.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) } })
+            rays.push([])
+        }
+        for i in 0..36u64 {
+            let xyz = spatial.geometry.v((i%6).to_f64()-2.5,(i/6).to_f64()-2.5,3.0+0.1*(i%5).to_f64())
+            for start in [0u64,n] {
+                let obs = Vec.new<spatial.vision.Link>()
+                for k in start..(start+n) {
+                    let p = frames[k].pose.apply(xyz)
+                    let origin = spatial.geometry.v(0.001,0.0,if p.z > 0.0 { 0.017 } else { -0.017 })
+                    let v = p.sub(origin)
+                    rays[k].push(spatial.geometry.Ray { origin,direction:v.scale(1.0/v.norm()) })
+                    obs.push(spatial.vision.Link { a:k,b:i })
+                }
+                tracks.push(RigTrack { xyz,obs:move obs })
+            }
+            links.push(spatial.vision.Link { a:i,b:i })
+        }
+        let accurate = shifted_pass(frames,tracks,n,spatial.geometry.v(0.0,0.0,0.0))
+        let drift = shifted_pass(frames,tracks,n,spatial.geometry.v(0.1,0.8,0.0))
+        let a = RigPair { a:0,b:n,links:links.clone() }
+        let b = RigPair { a:n-1,b:2*n-1,links:links.clone() }
+        let result = compare_returns(drift,accurate,rays,[a.clone(),b.clone()],n)
+        assert result.proposed == 2 && result.common == links.len() && result.relative.varied
+        assert result.relative.winning == links.len() && result.relative.regions >= 3
+        assert result.relative.confirmed_pairs == 2 && !result.ordinary.varied
+        assert result.relative.half_deg == links.len() && result.relative.verified == links.len()
+        assert result.relative.paired_wins == links.len() && result.ordinary.verified == 0
+        let swapped = compare_returns(accurate,drift,rays,[b.clone(),a.clone()],n)
+        assert swapped.common == result.common && swapped.ordinary.paired_wins == links.len()
+        assert swapped.ordinary.half_deg == links.len() && swapped.relative.verified == 0
+        let same = compare_returns(accurate,accurate,rays,[a.clone()],n)
+        assert same.relative.paired_wins == 0 && same.ordinary.paired_wins == 0
+        assert !same.relative.varied && !same.ordinary.varied
+        let empty = compare_returns(drift,accurate,rays,[],n)
+        assert empty.proposed == 0 && empty.relative.median_deg.is_none()
+        // The same witnesses cannot repair a chart with no local bridge.
+        let weak = RouteInitialization { ordinary:.Some(RouteSupport { depth:.Some(RouteDepth {}) }) }
+        weak.relative.adjusted = weak.ordinary
+        weak.relative.split = .Some(RouteSplit { training:RouteDepth {},reserved:RouteDepth {},
+                                                  training_runs:0,reserved_runs:0 })
+        assert !select_start(mut drift,move accurate,[],rays,[a.clone()],n,0,mut weak,std.f64.PI/720.0,links.len())
+        assert weak.seeded.is_empty() && !((weak.relative.comparison ?? StartComparison {}).applied)
+        let accurate = shifted_pass(frames,tracks,n,spatial.geometry.v(0.0,0.0,0.0))
+        for t in mut drift.tracks { t.obs.truncate(2) }
+        let missing = compare_returns(drift,accurate,rays,[a.clone()],n)
+        assert missing.proposed == 1 && missing.common == 0 && missing.relative.median_deg.is_none()
+        // Independent long-lived structure crosses the cut. These
+        // observations cannot vote for a return between separate arms.
+        let bridge = Vec.new<RigTrack>()
+        for i in 0..160u64 {
+            let xyz = spatial.geometry.v((i%13).to_f64()*0.16-1.0,(i/13).to_f64()*0.12-0.7,2.5)
+            let obs = Vec.new<spatial.vision.Link>()
+            for k in 0..frames.len() {
+                let p = frames[k].pose.apply(xyz)
+                let origin = spatial.geometry.v(0.0,0.0,if p.z > 0.0 { 0.017 } else { -0.017 })
+                let v = p.sub(origin)
+                obs.push(spatial.vision.Link { a:k,b:rays[k].len() })
+                rays[k].push(spatial.geometry.Ray { origin,direction:v.scale(1.0/v.norm()) })
+            }
+            bridge.push(RigTrack { xyz,obs:move obs })
+        }
+        let limit = std.f64.PI/720.0
+        let split = 3*bridge.len()/4
+        let train = depth_support(rays,frames,bridge[0..split],limit)
+        let held = depth_support(rays,frames,bridge[split..],limit)
+        let log = RouteInitialization {}
+        log.relative.split = .Some(split_rates(train,train,held,held))
+        tracks.append_move(move bridge)
+        let mutating = shifted_pass(frames,tracks,n,spatial.geometry.v(0.1,0.8,0.0))
+        let candidate = shifted_pass(frames,tracks,n,spatial.geometry.v(0.0,0.0,0.0))
+        candidate.anchor = n
+        candidate.second = n+1
+        let seeds = [i for i in 0..frames.len()]
+        log.relative.adjusted_chords = route_chords(frames,candidate.frames,seeds)
+        let profile = route_profile(rays,frames,tracks,limit)
+        profile.depth = .Some(support_minima(depth_support(rays,frames,tracks,limit)))
+        log.relative.adjusted = .Some(profile)
+        log.relative.joints = joint_evidence(rays,frames,tracks,limit)
+        let old = route_profile(rays,mutating.frames,mutating.tracks,limit)
+        old.depth = .Some(support_minima(depth_support(rays,mutating.frames,mutating.tracks,limit)))
+        log.ordinary = .Some(old)
+        // A second shortfall appears one exposure earlier. These same
+        // landmarks already cross it inside the first arm, so they no
+        // longer constitute an independent check of that boundary.
+        let disputed = log.clone()
+        disputed.relative.weak_cuts = [n-1,n]
+        let unchanged = mutating.clone()
+        assert !select_start(mut unchanged,candidate.clone(),seeds.clone(),rays,[b.clone(),a.clone()],n,1,
+                             mut disputed,limit,links.len())
+        assert disputed.seeded.is_empty() && unchanged.frames[n].pose.t.sub(mutating.frames[n].pose.t).norm() == 0.0
+        let .Some(refused) = disputed.relative.comparison else { assert false;return }
+        assert refused.relative.strongest.is_some() && refused.guards.len() == 1
+        assert refused.guards[0].cut == n-1 && refused.guards[0].relative.is_none()
+        assert refused.decision == "unconfirmed weak cut" && refused.guards[0].refusal == "no shared depth evidence"
+        log.relative.weak_cuts = [n]
+        assert select_start(mut mutating,move candidate,move seeds,rays,[b.clone(),a.clone()],n,1,mut log,limit,links.len())
+        assert mutating.anchor == n && mutating.second == n+1
+        assert mutating.frames[n].pose.center().sub(frames[n].pose.center()).norm() < 1e-9
+        assert mutating.tracks[1].xyz.sub(tracks[1].xyz).norm() < 1e-9
+        assert log.seeded.len() == frames.len() && log.status == .Accepted
+        assert (log.relative.comparison ?? StartComparison {}).common == links.len()
+    }
+}
+
+test "a single repeated detail cannot gain spatial support from unrelated or nearly tied bearings" {
+    let hits = StartWitnesses {}
+    let a = spatial.geometry.identity()
+    for i in 0..90u64 {
+        let theta = 0.025*(i.to_f64()*3.0).sin()
+        let p = spatial.geometry.v(theta.sin(),0.0,theta.cos())
+        start_witness(mut hits,p,p.scale(-1.0))
+    }
+    let arm = StartArm {}
+    add_witnesses(mut arm,hits,hits.hits)
+    assert arm.regions == 1 && !arm.varied
+    // One image can resolve the directions while the other still
+    // sees the same tiny patch. Require coverage in both images.
+    for ray in [a.x,a.y,a.x.scale(-1.0),a.y.scale(-1.0)] {
+        start_witness(mut hits,ray,a.z.scale(-1.0))
+    }
+    add_witnesses(mut arm,hits,hits.hits)
+    assert arm.regions == 1 && !arm.varied
+    let good = CrossResidual { at_key:0.015,worst:0.018 }
+    assert !wins_transfer(good,CrossResidual { at_key:0.015001 })
+    assert !wins_transfer(CrossResidual { at_key:0.01,worst:0.3 },CrossResidual { at_key:0.2 })
+    assert wins_transfer(good,CrossResidual { at_key:0.2 })
+}

@@ -1,0 +1,311 @@
+namespace spatial.sfm
+
+/// One section may retain a fully mapped alternative for a two-sided
+/// visual check on returns across its weakest interval.
+pub struct StartTrial {
+    pub requested: bool = false
+    pub model: Option<RigSolution> = .None
+    pub seeds: Vec<u64> = []
+    pub cut: u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct StartReturn {
+    pub a: u64, pub b: u64, pub common: u64, pub verified: u64
+    pub winning: u64, pub regions: u64
+}
+
+@derive(Copy,std.Json)
+pub struct StartArm {
+    pub half_deg: u64 = 0, pub forward: u64 = 0, pub reverse: u64 = 0
+    pub verified: u64 = 0, pub paired_wins: u64 = 0
+    pub winning: u64 = 0, pub regions: u64 = 0, pub varied: bool = false
+    pub supporting_pairs: u64 = 0, pub best_pair: u64 = 0
+    pub confirmed_pairs: u64 = 0
+    pub strongest: Option<StartReturn> = .None
+    pub median_deg: Option<f64> = .None
+}
+
+/// A single landmark may be visible from several sampled shutters. Count
+/// it once across both sets of proposals, in a common, deterministic order.
+@derive(std.Json)
+pub struct StartComparison {
+    pub status: StartStatus = .NoCrossingProposals
+    pub decision: str = "", pub applied: bool = false
+    @std.Json(omit_empty)
+    pub local: Option<PairedDepth> = .None
+    pub cut: u64 = 0, pub proposed: u64 = 0, pub descriptors: u64 = 0
+    pub ambiguous: u64 = 0, pub contradictory: u64 = 0, pub fragments: u64 = 0
+    pub extra_pairs: u64 = 0, pub matched: u64 = 0, pub tested: u64 = 0, pub common: u64 = 0
+    @std.Json(omit_empty)
+    pub guards: Vec<StartGuard> = []
+    pub ordinary: StartArm = StartArm {}, pub relative: StartArm = StartArm {}
+}
+
+// Opposed rays from one local image pair. Within each image, winning
+// measurements with overlapping acceptance cones count as one direction.
+// Keep a bounded set up to the support required for one return.
+@derive(Copy)
+priv struct StartDirections { a: spatial.geometry.V3, b: spatial.geometry.V3 }
+
+priv struct StartWitnesses {
+    hits: u64 = 0, verified: u64 = 0, spread: bool = false, regions: Vec<StartDirections> = []
+}
+
+priv fn start_witness(mut set: StartWitnesses, a: spatial.geometry.V3, b: spatial.geometry.V3) {
+    set.hits += 1
+    let overlapping = 1.0-2.0*0.05*0.05
+    let fresh = true
+    for d in set.regions {
+        let left = d.a.dot(a)
+        let right = d.b.dot(b)
+        if left < 0.94 && right < 0.94 { set.spread = true }
+        if left >= overlapping || right >= overlapping { fresh = false }
+    }
+    if fresh && set.regions.len() < 12 { set.regions.push(StartDirections { a,b }) }
+}
+
+priv fn add_witnesses(mut score: StartArm, set: StartWitnesses, common: u64, a: u64 = 0, b: u64 = 0) {
+    score.best_pair = std.num.max(score.best_pair,set.hits)
+    if set.hits > 0 && 3*set.hits >= common {
+        score.supporting_pairs += 1
+        score.regions = std.num.max(score.regions,set.regions.len())
+        if !set.spread || set.regions.len() < 3 { return }
+        score.varied = true
+        // A single proposal must clear the normal return support floor,
+        // with a distributed subset that distinguishes these two maps.
+        if set.verified < 12 { return }
+        score.confirmed_pairs += 1
+        if score.strongest is .Some(old) {
+            if old.winning > set.hits { return }
+            if old.winning == set.hits {
+                if old.regions > set.regions.len() { return }
+                if old.regions == set.regions.len() && (old.a < a || (old.a == a && old.b <= b)) { return }
+            }
+        }
+        score.strongest = .Some(StartReturn { a,b,common,verified:set.verified,winning:set.hits,regions:set.regions.len() })
+    }
+}
+
+// Use a common observation in both directions. A sub-pixel difference
+// between otherwise identical charts must not choose an initialization.
+priv fn wins_transfer(x: CrossResidual, y: CrossResidual) -> bool {
+    x.at_key < 0.05 && x.worst < 0.1 && x.at_key+(std.f64.PI/720.0).sin() < y.at_key
+}
+
+// Index only descriptors at sampled shutters. Empty rows take no space
+// proportional to the number of raw detections on the walk.
+priv fn transfer_owners(frames: [Frame], tracks: [RigTrack], rays: [Vec<spatial.geometry.Ray>],
+                        needed: [bool]) -> Option<Vec<Vec<u64>>> {
+    if frames.len != rays.len || frames.len != needed.len { return .None }
+    let result = Vec.with_capacity<Vec<u64>>(frames.len)
+    for k in 0..frames.len {
+        if !frames[k].registered { return .None }
+        if needed[k] { result.push(Vec.filled(rays[k].len(),tracks.len)) } else { result.push([]) }
+    }
+    for i in 0..tracks.len {
+        let obs = tracks[i].obs
+        if obs.len() < 3 { continue }
+        for j in 0..obs.len() {
+            let o = obs[j]
+            if o.a >= frames.len || o.b >= rays[o.a].len() || (j > 0 && obs[j-1].a >= o.a) { return .None }
+            if needed[o.a] {
+                if result[o.a][o.b] != tracks.len { return .None }
+                result[o.a][o.b] = i
+            }
+        }
+    }
+    .Some(move result)
+}
+
+@derive(Copy)
+priv struct CrossResidual {
+    at_key: f64 = 0.0, worst: f64 = 0.0
+}
+
+// Only common observations enter the comparison. A timing-neighbor tie
+// or an earlier loop tying the two arms cannot be its own witness.
+priv fn transfer_side(a: RigSolution, b: RigSolution, rays: [Vec<spatial.geometry.Ray>],
+                      x: RigTrack, y: RigTrack, from_a: spatial.geometry.V3, from_b: spatial.geometry.V3,
+                      key: u64) -> Option<(CrossResidual,CrossResidual)> {
+    let first = CrossResidual {}
+    let second = CrossResidual {}
+    let seen = false
+    let j = 0u64
+    let origins_a = Vec.new<spatial.geometry.V3>()
+    let origins_b = Vec.new<spatial.geometry.V3>()
+    let limit = (std.f64.PI/720.0).sin()
+    for o in x.obs {
+        while j < y.obs.len() && y.obs[j].a < o.a { j += 1 }
+        if j == y.obs.len() { break }
+        if y.obs[j].a != o.a || y.obs[j].b != o.b { continue }
+        let ray = rays[o.a][o.b]
+        let p = a.frames[o.a].pose
+        let q = b.frames[o.a].pose
+        if !(ray_error(ray,p.apply(x.xyz)) < limit && ray_error(ray,q.apply(y.xyz)) < limit) { continue }
+        let e = ray_error(ray,p.apply(from_a))
+        let f = ray_error(ray,q.apply(from_b))
+        if !(e >= 0.0 && f >= 0.0) { return .None }
+        first.worst = first.worst.max(e)
+        second.worst = second.worst.max(f)
+        if o.a == key {
+            first.at_key = e
+            second.at_key = f
+            seen = true
+        }
+        origins_a.push(world_ray(p,ray).origin)
+        origins_b.push(world_ray(q,ray).origin)
+    }
+    if !seen || origins_a.len() < 3 || !supported_landmark(x.xyz,origins_a,0.0) ||
+       !supported_landmark(y.xyz,origins_b,0.0) { return .None }
+    .Some((first,second))
+}
+
+/// Test both maps with the same tentative correspondences, before patch
+/// alignment and before any return observations enter bundle adjustment.
+pub fn compare_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<spatial.geometry.Ray>],
+                        pairs: [RigPair], cut: u64, weak: [u64] = []) -> StartComparison {
+    let check = StartComparison { cut }
+    let _ = assess_returns(ordinary,relative,rays,pairs,weak,mut check)
+    move check
+}
+
+// A failed comparison still has diagnostic evidence. Return the guard
+// verdict separately so the solver never has to interpret the report.
+priv fn assess_returns(ordinary: RigSolution, relative: RigSolution, rays: [Vec<spatial.geometry.Ray>],
+                       pairs: [RigPair], weak: [u64], mut check: StartComparison) -> bool {
+    let cut = check.cut
+    let n = rays.len
+    if n < 2 || cut == 0 || cut >= n { check.status = .InvalidCut; return false }
+    let needed = Vec.filled(n,0u64)
+    needed[cut] = cut
+    for k in weak {
+        if k == 0 || k >= n { check.status = .InvalidCut; return false }
+        needed[k] = k
+    }
+    for k in 1..n { if needed[k] == 0 { needed[k] = needed[k-1] } }
+    let requested = Vec.filled(n,false)
+    for p in pairs {
+        if p.b >= n || p.a >= needed[p.b] { continue }
+        requested[p.a] = true
+        requested[p.b] = true
+        if p.a < cut && p.b >= cut {
+            check.proposed += 1
+            check.descriptors += p.links.len()
+        }
+    }
+    if check.proposed == 0 { return false }
+    check.status = .NoMatchedDescriptors
+    if check.descriptors == 0 { return false }
+    check.status = .UnavailableModel
+    let .Some(a) = transfer_owners(ordinary.frames,ordinary.tracks,rays,requested) else { return false }
+    let .Some(b) = transfer_owners(relative.frames,relative.tracks,rays,requested) else { return false }
+    let rows = Vec.new<TransferBand>()
+    for t in 0..pairs.len {
+        let p = pairs[t]
+        if p.b >= n || p.a >= needed[p.b] { continue }
+        for index in 0..p.links.len() {
+            let l = p.links[index]
+            if l.a >= a[p.a].len() || l.b >= a[p.b].len() { continue }
+            let i = a[p.a][l.a]
+            let j = a[p.b][l.b]
+            let k = b[p.a][l.a]
+            let m = b[p.b][l.b]
+            if i >= ordinary.tracks.len() || j >= ordinary.tracks.len() ||
+               k >= relative.tracks.len() || m >= relative.tracks.len() { continue }
+            let x = ordinary.tracks[i]
+            let y = ordinary.tracks[j]
+            let u = relative.tracks[k]
+            let v = relative.tracks[m]
+            let (first,last) = independent_range(x,y,u,v)
+            if needed[last] < first { continue }
+            if first <= cut && cut <= last {
+                check.matched += 1
+                check.tested += 1
+            }
+            let .Some((af,bf)) = transfer_side(ordinary,relative,rays,y,v,x.xyz,u.xyz,p.b) else { continue }
+            let .Some((ar,br)) = transfer_side(ordinary,relative,rays,x,u,y.xyz,v.xyz,p.a) else { continue }
+            let row = TransferRow { i,j,k,m,pair:t,link:index,
+                ordinary:transfer_mark(ordinary,rays,x,y,af,ar,bf,br),
+                relative:transfer_mark(relative,rays,u,v,bf,br,af,ar) }
+            rows.push(TransferBand { first,last,row })
+        }
+    }
+    verify_cuts(rows,pairs,rays,ordinary,relative,needed,mut check)
+}
+
+// Ordinary mapping already has a complete solution. For a marginal
+// alternative, require a verified return with actual spread on the same
+// pair and a clear advantage among distinct landmarks across all pairs.
+priv fn vote_refusal(check: StartComparison) -> Option<str> {
+    match check.status {
+        .NoCrossingProposals => return .Some("no crossing proposals"),
+        .InvalidCut => return .Some("invalid cut"),
+        .NoMatchedDescriptors => return .Some("no matched descriptors"),
+        .UnavailableModel => return .Some("unavailable model"),
+        .NoSharedDepthEvidence => return .Some("no shared depth evidence"),
+        .Measured => {},
+    }
+    let a = check.ordinary
+    let b = check.relative
+    if b.strongest.is_none() { return .Some("no distributed return") }
+    if a.strongest.is_some() { return .Some("conflicting returns") }
+    if b.winning < 12 || b.winning <= 2*a.winning || b.verified <= a.verified ||
+       b.paired_wins <= a.paired_wins { return .Some("ambiguous transfer") }
+    .None
+}
+
+priv fn start_refusal(check: StartComparison, log: RouteInitialization, adjusted: RouteSupport, minimum: u64,
+                      confirmed: bool) -> Option<str> {
+    let refusal = vote_refusal(check)
+    if refusal.is_some() { return move refusal }
+    if !confirmed { return .Some("unconfirmed weak cut") }
+    let .Some(ordinary) = log.ordinary else { return .Some("missing reference") }
+    if ordinary.depth.is_none() || ordinary.views != adjusted.views { return .Some("missing reference depth") }
+    let .Some(second) = adjusted.depth else { return .Some("missing adjusted depth") }
+    if !supported_joints(log.relative.joints,adjusted.views) { return .Some("unverified joint scale") }
+    let .Some(split) = log.relative.split else { return .Some("missing disjoint depth") }
+    if !supported_split(split) { return .Some("unsupported split") }
+    let .Some(paired) = check.local else { return .Some("missing shared bearings") }
+    if second.min_view < 60 || paired.conflict.is_some() { return .Some("weaker local depth") }
+    // A verified return can distinguish two otherwise supported starts.
+    // At a thin cut, actual local landmarks common to both solutions must
+    // still cover the final floor after the usual one-third loss allowance.
+    // None of the return links is counted as a local measurement.
+    if second.min_crossing < 60 || split.min_combined < 60 {
+        let common = std.num.min(split.min_combined,paired.weakest_shared.shared)
+        if minimum == 0 || minimum > 2*common/3 { return .Some("insufficient shared depth") }
+    }
+    // The neighboring-step check has already passed. Chords also detect
+    // a sustained stretch, or a hinge preserving those step lengths.
+    let .Some(shape) = log.relative.adjusted_chords else { return .Some("unobserved chords") }
+    if shape.uncovered.is_some() { return .Some("unobserved chords") }
+    if shape.contradicted.is_some() || !(shape.smallest >= 0.8 && shape.largest <= 1.25) { return .Some("inconsistent chords") }
+    .None
+}
+
+/// Choose a complete chart before patch alignment. The decision never
+/// grants metric units, and the normal post-polish checks still apply.
+pub fn select_start(mut model: RigSolution, move candidate: RigSolution, move seeds: Vec<u64>,
+                    rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], cut: u64, extra: u64,
+                    mut log: RouteInitialization, width: f64, minimum: u64) -> bool {
+    let check = StartComparison { cut }
+    let confirmed = assess_returns(model,candidate,rays,pairs,log.relative.weak_cuts,mut check)
+    check.extra_pairs = extra
+    let .Some(adjusted) = log.relative.adjusted else { return false }
+    if check.status == .Measured && check.relative.strongest.is_some() {
+        check.local = start_depth(model,candidate,rays,width)
+    }
+    let refusal = start_refusal(check,log,adjusted,minimum,confirmed)
+    let use_trial = refusal.is_none()
+    if move refusal is .Some(reason) {
+        check.decision = move reason
+    } else {
+        check.applied = true
+        check.decision = "supported return"
+        model = move candidate
+        accept_relative(mut log,adjusted,move seeds)
+    }
+    log.relative.comparison = .Some(move check)
+    use_trial
+}

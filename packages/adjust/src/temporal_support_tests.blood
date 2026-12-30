@@ -1,0 +1,125 @@
+namespace spatial.adjust
+
+test "invalid scale or gravity isolates independent force windows without declaring a complete map" {
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let side = spatial.geometry.v(0.0,0.0,1.0)
+    let x = spatial.geometry.v(1.0,0.0,0.0)
+    // Each window spans 248 display intervals and advances by 128. The
+    // invalid middle window separates two four-window fits by seven frames.
+    let poses = [spatial.geometry.Pose { r:spatial.geometry.identity(),t:x.scale(-i.to_f64()) }
+                 for i in 0..1273u64]
+    for bad in [ScaleSample { index:636,scale:0.0,vertical:up },
+                ScaleSample { index:636,scale:std.f64.NAN,vertical:up },
+                ScaleSample { index:636,scale:0.2,vertical:up.scale(0.0) }] {
+        let samples = [ScaleSample { index:124+128*i,scale:if i < 4 { 0.2 } else { 0.4 },
+                                     vertical:if i < 4 { up } else { side } } for i in 0..9u64]
+        samples[4] = bad
+        assert stabilize_span(poses,samples).is_empty()
+        let parts = scale_support(poses.len(),samples)
+        assert parts.len() == 2
+        for i in 0..2u64 {
+            let part = parts[i]
+            assert !part.complete && part.first == 5*i && part.end == part.first+4
+            let start = 640*i
+            for j in part.first..part.end { samples[j].index -= start }
+            let fit = stabilize_span(poses[start..start+633],samples[part.first..part.end])
+            assert fit.len() == 633
+            let distance = fit[632].center().sub(fit[0].center()).x
+            assert (distance-632.0*(0.2+0.2*i.to_f64())).abs() < 1e-8
+        }
+    }
+}
+
+// World center x(i) = 0.02 i + 0.045 sin(0.14 i) metres, no rotation.
+// Derive the IMU's triangular force analytically on the 8-frame grid.
+// Only the visual units change during frames 1372..1388.
+priv fn support_ramp() -> (Vec<spatial.geometry.Pose>,Vec<ScaleSample>,Motion) {
+    let up = spatial.geometry.v(0.0,1.0,0.0)
+    let r = spatial.geometry.identity()
+    let poses = Vec.new<spatial.geometry.Pose>()
+    let m = Motion { times:[],keyframes:[],key_forces:[],rotations:[],lever:up.scale(0.0),returns:[] }
+    let h = 8.0f64/30.0
+    let amplitude = 2.0*0.045*((8.0f64*0.14).cos()-1.0)/(h*h)
+    let x = 0.0
+    let previous = 0.0
+    for i in 0..2049u64 {
+        let wave = (0.14*i.to_f64()).sin()
+        let measured = 0.02*i.to_f64()+0.045*wave
+        if i%8 == 0 {
+            m.keyframes.push(i)
+            if i > 0 && i < 2048 { m.key_forces.push(spatial.geometry.v(amplitude*wave,9.80665,0.0)) }
+        }
+        m.times.push(i.to_f64()/30.0)
+        m.rotations.push(r)
+        if i > 0 {
+            let f = std.num.clamp((i.to_f64()-1372.5)/16.0,0.0,1.0)
+            x += (measured-previous)/(0.1*(7.0f64.ln()*f).exp())
+        }
+        previous = measured
+        poses.push(spatial.geometry.Pose { r,t:spatial.geometry.v(-x,0.0,0.0) })
+    }
+    let samples = Vec.new<ScaleSample>()
+    for index in [892u64,1148,1532,1788] {
+        if observe_temporal(index-124,poses[index-124..index+125],m) is .Some(obs) {
+            let scale = if index < 1372 { 0.1 } else { 0.7 }
+            assert (obs.scale-scale).abs() < 1e-8 && obs.gravity.sub(up).norm() < 1e-8
+            samples.push(ScaleSample { index,scale:obs.scale,vertical:obs.gravity })
+        }
+    }
+    assert samples.len() == 4
+    (move poses,move samples,move m)
+}
+
+test "a scale transition cannot borrow its second plateau measurement across a gap" {
+    let (poses,samples,m) = support_ramp()
+    assert scale_ramps(poses,samples,0,m).len() == 1
+    samples[0].index = 0
+    assert scale_ramps(poses,samples,0,m).is_empty()
+}
+
+test "a malformed earlier window leaves a supported late scale transition unchanged" {
+    let (poses,samples,m) = support_ramp()
+    let reference = scale_ramps(poses,samples,0,m)
+    assert reference.len() == 1 && reference[0].begin == 1372 && reference[0].end == 1388
+    let mixed: Vec<ScaleSample> = [ScaleSample { index:256,scale:0.0,vertical:samples[0].vertical }]
+    for s in samples { mixed.push(s) }
+    assert std.json.encode(scale_ramps(poses,mixed,0,m)) == std.json.encode(reference)
+    mixed[0].index = samples[0].index
+    assert scale_support(poses.len(),mixed).is_empty() && scale_ramps(poses,mixed,0,m).is_empty()
+}
+
+test "a missing force invalidates only the transition whose plateau uses that interval" {
+    let (poses,samples,m) = support_ramp()
+    let expected = scale_ramps(poses,samples,0,m)
+    assert expected.len() == 1
+    let missing = spatial.geometry.v(std.f64.NAN,0.0,0.0)
+    m.key_forces[35] = missing
+    m.times[448] = m.times[447]
+    assert std.json.encode(scale_ramps(poses,samples,0,m)) == std.json.encode(expected)
+    // The caller rebases a partial fit to its first measured window.
+    // Compare only displacement within this span, never absolute position
+    // relative to an earlier span in a different metric gauge.
+    let first = 768u64
+    let last = 1912u64
+    let local = [ScaleSample { index:s.index-first,scale:s.scale,vertical:s.vertical } for s in samples]
+    let interval = poses[first..last+1]
+    let ramps = scale_ramps(interval,local,first,m)
+    assert ramps.len() == 1 && ramps[0].begin+first == expected[0].begin && ramps[0].end+first == expected[0].end
+    assert ramps[0].training == expected[0].training && ramps[0].held == expected[0].held
+    let fit = stabilize_profile(interval,local,ramps)
+    assert fit.len() == last-first+1
+    let dx = 0.02*(last-first).to_f64()+0.045*((0.14*last.to_f64()).sin()-(0.14*first.to_f64()).sin())
+    let actual = fit[last-first].center().sub(fit[0].center())
+    assert actual.sub(spatial.geometry.v(dx,0.0,0.0)).norm() < 1e-8
+    // Center 808 belongs to the first measurement window, outside both
+    // force-scoring sets for the transition itself.
+    m.key_forces[100] = missing
+    assert scale_ramps(poses,samples,0,m).is_empty()
+}
+
+test "a repeated shutter inside a force triplet prevents scale timing refinement" {
+    let (poses,samples,m) = support_ramp()
+    assert scale_ramps(poses,samples,0,m).len() == 1
+    m.times[1373] = m.times[1372]
+    assert scale_ramps(poses,samples,0,m).is_empty()
+}

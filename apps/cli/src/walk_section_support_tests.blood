@@ -1,0 +1,206 @@
+namespace bsfm
+
+priv fn section_test_track(mut c: SectionCounter, slots: [u64]) {
+    section_begin(mut c,slots.len)
+    for k in slots { section_sighting(mut c,k) }
+}
+
+priv fn section_test_log(w: Span) -> SectionLog {
+    let count = w.end-w.start
+    SectionLog { start:w.start,count,stride:.Some(1),gaps:[1,3,6],roll:false,wide:false,
+                 accepted:true,cached_section:false,section_key:"",seconds:0.0,reused:Reuse {},
+                 verified_pairs:0,attempted_pairs:0,registered:count,suspect_scale:false,
+                 rejected_quality:0,rejected_projection:0,peak_bytes:0,p95_deg:.None }
+}
+
+priv fn section_test_record(w: Span, dense: u64, remote: u64 = 0) -> Option<SectionSupport> {
+    let n = w.end-w.start
+    let c = section_counter(n,dense+remote+1,0)
+    let all = [i for i in 0..n]
+    for _ in 0..dense { section_test_track(mut c,all) }
+    for _ in 0..remote { section_test_track(mut c,[0,2,n-1]) }
+    section_test_track(mut c,[0,n-1])
+    let slots = [i for i in w.start..w.end]
+    section_record(section_support(c,dense+remote),slots,dense+remote,0)
+}
+
+test "streaming primary landmarks matches final fusion counters at every cut after excluding the recovered tail" {
+    let n = 47u64
+    let rows = Vec.new<Vec<u64>>()
+    for stride in [1u64,3,5,9,14,18,22] {
+        for start in 0..3u64 {
+            rows.push([i for i in start..n if (i-start)%stride == 0])
+        }
+    }
+    rows.push([0,1,31,32,46])
+    rows.push([2,45])
+    let stream = section_counter(n,rows.len()+2,2)
+    let fused = WalkCounts { edits:insertion_spans(n,[]),seen:Vec.filled(n,0u64),
+        counts:[Vec.filled(1,0u64) for _ in 0..n],forward:[Map.new<u64,u64>() for _ in 0..n],
+        crossing:Vec.filled(n,0i64),local:Vec.filled(n,0i64) }
+    let pairs = Vec.new<WalkPair>()
+    for row in rows {
+        section_test_track(mut stream,row)
+        let p = spatial.walk.Landmark { xyz:[0.0,0.0,1.0],rgb:[0,0,0],obs:[
+            spatial.walk.Observation { i,sensor:0,x:0.5,y:0.5,u:0.5,v:0.5,error_deg:0.0 } for i in row] }
+        count_track(mut fused,mut pairs,p)?
+    }
+    section_test_track(mut stream,[i for i in 0..n])
+    section_test_track(mut stream,[0,n-1])
+    let .Some(s) = section_support(stream,fused.tracks3+1) else { assert false; return }
+    assert s.primary3 == fused.tracks3 && s.crossing3.len() == n-1 && s.local3.len() == n-1
+    let total = 0i64
+    let local = 0i64
+    for k in 0..n-1 {
+        total += fused.crossing[k]
+        local += fused.local[k]
+        assert s.crossing3[k] == total.to_u64() && s.local3[k] == local.to_u64()
+    }
+    assert section_support(stream,fused.tracks3).is_none()
+}
+
+test "local holes distinguish a remote-only crossing, a sparse local step and a missing crossing" {
+    let w = Span { start:7,end:31 }
+    for local in [0u64,8] {
+        let .Some(floor) = section_floor(section_test_record(w,local,28)) else { assert false; return }
+        assert floor.tracks3 == local+28 && floor.local3 == local && floor.crossing3 == local+28
+        assert floor.local_cut == w.start+3 && floor.crossing_cut == w.start+1
+        let gaps = section_gaps(40,[w],[section_test_log(w)],[section_test_record(w,local,28)])
+        assert gaps.len() == 21 && gaps[0].cut == 10 && gaps[20].cut == 30
+        for g in gaps {
+            assert g.local3 == local && g.crossing3 == local+28
+            if local == 0 { assert g.reason == "remote only" }
+            else { assert g.reason == "sparse local" }
+        }
+    }
+    let vacant = section_gaps(40,[w],[section_test_log(w)],[section_test_record(w,0)])
+    assert vacant.len() == 23 && vacant[0].cut == 8 && vacant[22].cut == 30
+    for g in vacant { assert g.reason == "no crossing" }
+}
+
+test "reused section summaries find the same weak steps without reading unrelated point pages" {
+    let w = Span { start:12,end:40 }
+    let report = RigReport { layout:"separate",width:256,height:256,sensors:[],threshold_deg:0.2,threads:1,
+                             high_detail:false,adaptive:true,pair_window:5,cut_support:section_test_record(w,0,29) }
+    let part = spatial.walk.Section { start:w.start,path:"unavailable",
+        views:Vec.filled(w.end-w.start,spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }) }
+    provide { std.sys.MemFs } {
+        let run = rotation_fixture()?
+        run.local.push(part.clone())
+        run.reports.push(report.clone())
+        weak_sections(mut run,20)?
+        assert run.evidence.weak_cuts.len() == w.end-w.start-3
+        for c in run.evidence.weak_cuts { assert c.cut > w.start+2 && c.cut < w.end && c.crossing3 == 0 }
+        run.reports[0].cut_support = .None
+        let result: Option<()> = try weak_sections(mut run,20)
+        assert result.is_none()
+    }
+}
+
+test "overlapping accepted sections bound duplicated support and any strong witness clears a cut" {
+    let plan: Vec<Span> = [Span { start:2,end:9 },Span { start:5,end:13 },Span { start:7,end:15 },Span { start:17,end:22 }]
+    let logs = [section_test_log(w) for w in plan]
+    let records: Vec<Option<SectionSupport>> = [section_test_record(plan[0],7),section_test_record(plan[1],14),
+                                               section_test_record(plan[2],29),section_test_record(plan[3],0)]
+    for flip in [false,true] {
+        let gaps = section_gaps(27,plan,logs,records)
+        let slots = [g.cut for g in gaps]
+        assert slots == [3u64,4,5,6,7,18,19,20,21]
+        for g in gaps {
+            if g.cut < 6 {
+                assert g.reason == "sparse crossing" && g.covering == 1 && g.local3_upper == 7
+            } else if g.cut < 8 {
+                assert g.reason == "uncertain overlap" && g.covering == 2
+                assert g.local3 == 14 && g.local3_upper == 21 && g.crossing3 == 14 && g.crossing3_upper == 21
+                assert logs[g.section].start == 5
+            } else { assert g.reason == "no crossing" && g.covering == 1 }
+        }
+        if !flip { plan.reverse(); logs.reverse(); records.reverse() }
+    }
+}
+
+test "cached support is usable only for its exact contiguous slots and complete accepted records" {
+    let a = Span { start:1,end:8 }
+    let b = Span { start:4,end:11 }
+    let records = [section_test_record(a,4),section_test_record(b,7)]
+    let logs = [section_test_log(a),section_test_log(b)]
+    logs[1].cached_section = true
+    let all = section_gaps(11,[a,b],logs,records)
+    assert all.len() == 9 && all[3].covering == 2 && all[3].local3_upper == 11
+    assert section_gaps(11,[a,b],logs,records[0..1]).is_empty()
+    let .Some(s) = records[1] else { assert false; return }
+    assert section_record(records[1],[4,5,6,9,10,11,12],7,0).is_none()
+    assert section_record(records[1],[4,5,6,7,8,9,10],7,1).is_none()
+    let incomplete = s.clone()
+    incomplete.local3.truncate(2)
+    for record in [Option<SectionSupport>.None,records[0].clone(),.Some(incomplete)] {
+        let gaps = section_gaps(11,[a,b],logs,[records[0].clone(),record.clone()])
+        assert [g.cut for g in gaps] == [2u64,3,4]
+    }
+    logs[1].stride = .Some(2)
+    assert section_gaps(11,[a,b],logs,records).len() == 3
+    logs[1].stride = .Some(1)
+    logs[1].accepted = false
+    assert section_gaps(11,[a,b],logs,records).len() == 3
+}
+
+test "incomplete streams and non-monotone associations cannot become early zero support flags" {
+    let short = section_counter(8,2,0)
+    section_test_track(mut short,[2,3,5])
+    assert section_support(short,1).is_none()
+    section_begin(mut short,3)
+    section_sighting(mut short,0)
+    assert section_support(short,2).is_none()
+    for k in [1u64,2,8] {
+        let bad = section_counter(8,1,0)
+        section_test_track(mut bad,[0,2,k])
+        assert section_support(bad,1).is_none()
+    }
+    assert section_support(section_counter(8,1,2),0).is_none()
+}
+
+@derive(std.Json)
+priv struct SectionSupportHeader { cut_support: Option<SectionSupport> = .None }
+
+test "a compact worker header survives cache reuse while absent and partial fields remain unknown" {
+    let c = section_counter(4,2,1)
+    section_test_track(mut c,[0,1,2])
+    section_test_track(mut c,[0,1,2,3])
+    let worker = SectionSupportHeader { cut_support:section_support(c,2) }
+    let header = std.json.decode<SectionSupportHeader>(std.json.encode(worker))?
+    let .Some(s) = header.cut_support else { assert false; return }
+    assert s.start.is_none() && s.primary3 == 1 && s.local3 == [1u64,1,0]
+    let w = Span { start:8,end:12 }
+    let log = section_test_log(w)
+    assert section_gaps(20,[w],[log.clone()],[header.cut_support.clone()]).is_empty()
+    let bound = section_record(header.cut_support,[8,9,10,11],2,1)
+    let hits = section_gaps(20,[w],[log],[bound])
+    assert hits.len() == 3 && hits[2].cut == 11 && hits[2].reason == "no crossing"
+    for raw in ["{}",r#"{"cut_support":{"positions":4,"crossing3":[0,0,0],"local3":[0,0,0]}}"#] {
+        let legacy = std.json.decode<SectionSupportHeader>(raw)?
+        assert section_record(legacy.cut_support,[8,9,10,11],0,0).is_none()
+    }
+    let truncated = s.clone()
+    truncated.crossing3 = [0,0,0]
+    truncated.local3 = [0,0,0]
+    assert section_record(.Some(truncated),[8,9,10,11],2,1).is_none()
+}
+
+test "a confirmed return survives when there is no room to widen both visits" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.os.Libc, BackendSetup, NativeMatcher, std.tasks.Tasks.Deterministic } {
+        let r = rotation_fixture()?
+        let poses = [spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(i.to_f64(),0.0,0.0) }
+                     for i in 0..30u64]
+        let proposal = spatial.walk.Proposal { a:3,b:25,score:1.0 }
+        let slots = loop_slots(proposal,poses.len(),8)?
+        let cycle = spatial.walk.Cycle { accepted:true,strict_crossing:100 }
+        let trials: Vec<LoopTrial> = [LoopTrial { proposal,slots:slots.clone(),solve:section_test_log(Span { start:0,end:slots.len() }),
+                                  final_cycle:.Some(cycle),fusion_index:.Some(0) }]
+        let visits: Vec<FusionVisit> = [FusionVisit { path:"/verified",slots,corroborated:true }]
+        let solver = LoopSolver {}
+        loop_extend(mut solver,mut r,poses,mut trials,mut visits)?
+        assert trials.len() == 1 && trials[0].fusion_index == .Some(0)
+        assert visits.len() == 1 && visits[0].path == "/verified" && visits[0].corroborated
+    }
+}

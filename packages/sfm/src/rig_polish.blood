@@ -1,0 +1,157 @@
+namespace spatial.sfm
+
+// Check depth again after discarding a camera. The only useful baseline
+// of a long track may have belonged to the discarded observation.
+priv fn polish_depth(frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                     xyz: spatial.geometry.V3, obs: [spatial.vision.Link]) -> bool {
+    if obs.len < 3 { return false }
+    let first = obs[0]
+    let d = xyz.sub(world_ray(frames[first.a].pose,rays[first.a][first.b]).origin)
+    for l in obs {
+        let v = xyz.sub(world_ray(frames[l.a].pose,rays[l.a][l.b]).origin)
+        let cross = d.cross(v)
+        if cross.dot(cross) > 0.0001*d.dot(d)*v.dot(v) { return true }
+    }
+    false
+}
+
+priv const POLISH_SUPPORT: u64 = 12
+
+// Peel the camera/track graph until every remaining camera has the
+// original support floor and every point has three observable bearings.
+// Nothing from an excluded pose may pull one of its neighbors.
+priv fn supported_polish(frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                         mut active: Vec<RigTrack>, mut support: [u64]) {
+    let owned: Vec<Vec<u64>> = []
+    for _ in frames { owned.push([]) }
+    for i in 0..active.len() {
+        for l in active[i].obs { owned[l.a].push(i) }
+    }
+    let queue = [i for i in 0..support.len if support[i] < POLISH_SUPPORT]
+    let next = 0u64
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        for k in owned[i] {
+            if active[k].obs.is_empty() { continue }
+            let links = [l for l in active[k].obs if l.a != i]
+            if polish_depth(frames,rays,active[k].xyz,links) {
+                active[k].obs = move links
+                continue
+            }
+            for l in links {
+                if support[l.a] == POLISH_SUPPORT { queue.push(l.a) }
+                support[l.a] -= 1
+            }
+            active[k].obs.clear()
+        }
+        support[i] = 0
+    }
+}
+
+// Keep each surviving point paired with its input slot. Camera peeling
+// and return ties leave empty rows until this single stable compaction.
+priv fn compact_polish(mut active: Vec<RigTrack>, mut sources: Vec<u64>) {
+    let kept = 0u64
+    for i in 0..active.len() {
+        if active[i].obs.is_empty() { continue }
+        if kept != i {
+            active.swap(i,kept)
+            sources[kept] = sources[i]
+        }
+        kept += 1
+    }
+    active.truncate(kept)
+    sources.truncate(kept)
+}
+
+// The fixed-pose refit cannot start behind a camera. Use the accepted
+// joint estimate only for that failure and only when the fit retained
+// this exact track. A temporary return tie has no single point owner.
+priv fn recover_polished(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>],
+                        fitted: [RigTrack], sources: [u64]) {
+    for i in 0..fitted.len {
+        let t = fitted[i]
+        let old = model.tracks[sources[i]]
+        if t.obs.len() != old.obs.len() || !t.xyz.finite() { continue }
+        let stale = false
+        let same = for j in 0..t.obs.len() {
+            let l = t.obs[j]
+            if l.a != old.obs[j].a || l.b != old.obs[j].b { break false }
+            let r = world_ray(model.frames[l.a].pose,rays[l.a][l.b])
+            if !(r.direction.dot(t.xyz.sub(r.origin)) > 0.0) { break false }
+            if r.direction.dot(old.xyz.sub(r.origin)) <= 0.0 { stale = true }
+        } else { true }
+        if same && stale { model.tracks[sources[i]].xyz = t.xyz }
+    }
+}
+
+// Any disconnected supported component retains its own coordinate frame
+// and scale. Use its original anchor when available and fix a distant
+// observed center. A component with no baseline cannot set a scale.
+priv fn polish_pins(frames: [Frame], anchor: u64, active: [RigTrack], support: [u64]) -> Vec<bool> {
+    let parents = [i for i in 0..frames.len]
+    // A single stray landmark must not give one island the other's
+    // scale. Count consecutive sightings with the same visual support
+    // used to admit a relative rotation. Local rigs have at most 256 views.
+    let shared = Vec.filled(frames.len*frames.len,0u8)
+    for t in active {
+        if t.obs.is_empty() { continue }
+        for j in 1..t.obs.len() {
+            let a = t.obs[j-1].a
+            let b = t.obs[j].a
+            let i = a*frames.len+b
+            if shared[i].to_u64() >= GYRO_SHARED { continue }
+            shared[i] += 1
+            if shared[i].to_u64() == GYRO_SHARED {
+                let left = root(parents,a)
+                let right = root(parents,b)
+                parents[right] = left
+            }
+        }
+    }
+    let first = Vec.filled(frames.len,frames.len)
+    let components = 0u64
+    let supported = 0u64
+    for i in 0..frames.len {
+        if support[i] < POLISH_SUPPORT { continue }
+        supported += 1
+        let k = root(parents,i)
+        if first[k] == frames.len { components += 1 }
+        if first[k] == frames.len || i == anchor || (first[k] != anchor && support[i] > support[first[k]]) {
+            first[k] = i
+        }
+    }
+    // A connected run already has the original gauge and baseline.
+    if supported == frames.len && components == 1 { return [] }
+    let second = Vec.filled(frames.len,frames.len)
+    let far = Vec.filled(frames.len,0.0f64)
+    for i in 0..frames.len {
+        if support[i] < POLISH_SUPPORT { continue }
+        let k = root(parents,i)
+        let length = frames[first[k]].pose.center().sub(frames[i].pose.center()).norm()
+        if length > far[k] && length.is_finite() { far[k] = length; second[k] = i }
+    }
+    let fixed = Vec.filled(frames.len,true)
+    for i in 0..frames.len {
+        let k = root(parents,i)
+        if i != first[k] && i != second[k] && second[k] != frames.len { fixed[i] = false }
+    }
+    move fixed
+}
+
+priv fn supported_factors(move factors: Vec<GyroFactor>, fixed: [bool], support: [u64],
+                          mut checks: [GyroStep]) -> Vec<GyroFactor> {
+    if fixed.is_empty() { return move factors }
+    for step in mut checks {
+        if step.before_deg.is_none() { continue }
+        if support[step.a] < POLISH_SUPPORT || support[step.b] < POLISH_SUPPORT {
+            step.applied = false
+            step.reason = "insufficient camera support"
+        } else if step.applied && fixed[step.a] && fixed[step.b] {
+            step.applied = false
+            step.reason = "fixed references"
+        }
+    }
+    [f for f in factors if checks[f.a].applied]
+}

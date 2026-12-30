@@ -1,0 +1,184 @@
+namespace spatial.vision
+
+/// Small detector prefixes in shutter order. The rows rank image pairs
+/// for full verification, never observations or constraints on the map.
+pub struct ReturnIndex {
+    priv frames: Vec<u64> = []
+    priv bytes: Vec<u8> = []
+}
+
+pub fn ReturnIndex.new() -> ReturnIndex { ReturnIndex {} }
+
+/// Add one lens of a shutter. Later shutters cannot precede earlier
+/// ones, but either sensor order is valid within each exposure.
+pub fn ReturnIndex.append(mut book: ReturnIndex, slot: u64, f: Features, limit: u64) -> bool {
+    let n = std.num.min(f.norm2.len(),limit)
+    let size = book.frames.len()
+    if size > 0 && slot < book.frames[size-1] { return false }
+    if n > std.u32.MAX.to_u64()-size || n > f.descriptors.len()/128 { return false }
+    book.bytes.push_bytes(f.descriptors[..n*128])
+    for _ in 0..n { book.frames.push(slot) }
+    true
+}
+
+@derive(Copy,std.Json)
+pub struct RetrievalStats {
+    pub rows: u64 = 0, pub constant: u64 = 0
+    pub capped_words: u64 = 0, pub capped_entries: u64 = 0
+    pub comparisons: u64 = 0, pub multiple: u64 = 0, pub votes: u64 = 0, pub pairs: u64 = 0
+}
+
+@derive(Copy)
+pub struct ReturnVote { pub a: u64, pub b: u64, pub votes: u64 = 0, pub score: f64 = 0.0 }
+
+@derive(Copy)
+priv struct WordRow { words: [u16;8], norm: u32 }
+
+// Center then mix with two signed Walsh-Hadamard transforms. A fixed
+// xorshift32 sign stream makes lookup independent of backend and FMA.
+// 128*255*128*128 < 2^30 bounds every signed intermediate. A constant
+// descriptor has no preferred direction and cannot vote or compete.
+priv fn return_words(bytes: [u8]) -> WordRow {
+    let v: [i32;128] = [0;128]
+    let out = WordRow { words:[0;8],norm:0 }
+    let sum = 0i32
+    for x in bytes { sum += x.to_i32() }
+    let varied = false
+    for i in 0..128u64 {
+        let x = bytes[i].to_i32()
+        v[i] = 128*x-sum
+        if v[i] != 0 { varied = true }
+    }
+    if !varied { return out }
+    out.norm = dot(bytes,0,bytes,0)
+    let state = 0x9e3779b9u32
+    for _ in 0..2u64 {
+        for i in 0..128u64 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 17)
+            state = state ^ (state << 5)
+            if state >> 31 != 0 { v[i] = -v[i] }
+        }
+        let h = 1u64
+        while h < 128 {
+            let base = 0u64
+            while base < 128 {
+                for j in base..(base+h) {
+                    let a = v[j]
+                    let b = v[j+h]
+                    v[j] = a+b
+                    v[j+h] = a-b
+                }
+                base += 2*h
+            }
+            h *= 2
+        }
+    }
+    for i in 0..128u64 {
+        if v[i] > 0 { out.words[i/16] |= 1u16 << (i%16).to_u16() }
+    }
+    out
+}
+
+priv fn word_key(item: WordRow, g: u64) -> u64 { 65536*g+item.words[g].to_u64() }
+
+priv fn ranked_votes(mut hits: Vec<ReturnVote>) -> Vec<ReturnVote> {
+    hits.sort_by { x,y =>
+        if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) }
+    }
+    let pairs = Vec.new<ReturnVote>()
+    for row in hits {
+        let k = pairs.len()
+        if k == 0 || pairs[k-1].a != row.a || pairs[k-1].b != row.b { pairs.push(row) }
+        else { pairs[k-1].votes += 1; pairs[k-1].score += row.score }
+    }
+    pairs.sort_by { x,y =>
+        if x.score != y.score { y.score.cmp(x.score) }
+        else if x.votes != y.votes { y.votes.cmp(x.votes) }
+        else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) }
+    }
+    move pairs
+}
+
+/// Vote across one cut in a bounded local solve. One word is sufficient
+/// to compete as a runner-up, two for a vote. Require unique mutual best
+/// rows across both lenses and ALL eligible shutters on the other side.
+/// Skip entire frequent words on both sides, never a prefix of owners.
+/// Work is bounded by eight posting lists per query, each at most cap.
+pub fn return_votes(book: ReturnIndex, cut: u64, cap: u64, mut stats: RetrievalStats,
+                    eligible: |u64,u64| -> bool) -> Vec<ReturnVote> {
+    let n = book.frames.len()
+    stats = RetrievalStats { rows:n }
+    let split = 0u64
+    while split < n && book.frames[split] < cut { split += 1 }
+    if split == 0 || split == n { return [] }
+    let words = Vec.with_capacity<WordRow>(n)
+    let counts = Vec.filled(8*65536u64,0u32)
+    let first = Vec.filled(8*65536u64,0u32)
+    let prev = Vec.filled(8*split,0u32)
+    for i in 0..n {
+        let row = return_words(book.bytes[128*i..128*i+128])
+        words.push(row)
+        if row.norm == 0 { stats.constant += 1; continue }
+        for g in 0..8u64 {
+            let w = word_key(row,g)
+            counts[w] += 1
+            if i < split {
+                prev[i*8+g] = first[w]
+                first[w] = (i+1).to_u32()
+            }
+        }
+    }
+    for i in 0..counts.len() {
+        if counts[i].to_u64() <= cap { continue }
+        stats.capped_words += 1
+        stats.capped_entries += counts[i].to_u64()
+        first[i] = 0
+    }
+    let best = Vec.filled(n,Neighbor {})
+    let shared = Vec.filled(split,0u8)
+    let touched = Vec.new<u64>()
+    let repeated = Vec.filled(n-split,false)
+    for j in split..n {
+        if words[j].norm == 0 { continue }
+        touched.clear()
+        for g in 0..8u64 {
+            let k = first[word_key(words[j],g)]
+            while k > 0 {
+                let i = k.to_u64()-1
+                if shared[i] == 0 { touched.push(i) }
+                shared[i] += 1
+                k = prev[8*i+g]
+            }
+        }
+        for i in touched {
+            let multiple = shared[i] >= 2
+            shared[i] = 0
+            if !eligible(book.frames[i],book.frames[j]) { continue }
+            stats.comparisons += 1
+            if multiple { stats.multiple += 1 }
+            let d = words[i].norm+words[j].norm-2*dot(book.bytes,i,book.bytes,j)
+            if d < best[j].distance { repeated[j-split] = multiple }
+            offer(mut best[i],j,d)
+            offer(mut best[j],i,d)
+        }
+    }
+    let votes = Vec.new<ReturnVote>()
+    for j in split..n {
+        let y = best[j]
+        if !repeated[j-split] || y.second == std.u32.MAX { continue }
+        let x = best[y.index]
+        if x.index != j || x.second == std.u32.MAX { continue }
+        let other = std.num.min(x.second,y.second)
+        if y.distance >= other { continue }
+        // Exact dyadic weights keep the result invariant to lens order.
+        let weight = ((other-y.distance).to_u64() << 20)/other.to_u64()
+        if weight == 0 { continue }
+        let score = (weight*weight).to_f64()/1099511627776.0
+        votes.push(ReturnVote { a:book.frames[y.index],b:book.frames[j],votes:1,score })
+    }
+    stats.votes = votes.len()
+    let ranked = ranked_votes(mut votes)
+    stats.pairs = ranked.len()
+    move ranked
+}

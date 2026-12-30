@@ -1,0 +1,260 @@
+namespace bsfm
+
+@derive(std.Json)
+priv struct StartProbe {
+    section: u64, reason: spatial.sfm.RelativeStatus, add: Vec<u64> = [], resect: Vec<u64> = []
+    status: str = "proposed"
+}
+
+priv fn start_probe(section: u64, ids: [u64], route: [RoutePose], init: spatial.sfm.RouteInitialization,
+                    views: [RigView]) -> Option<StartProbe> {
+    let n = ids.len
+    let rel = init.relative
+    if n < 3 || n != views.len || n != route.len || init.status == .Accepted ||
+       rel.status == .Accepted || init.lost_scale { return .None }
+    let plan = StartProbe { section,reason:rel.status }
+    if n > 3 && rel.joints is .Some(joints) && joints.disputed > 0 {
+        let resolved = if joints.boundary is .Some(proof) { proof.accepted } else { false }
+        if !resolved {
+            for q in joints.profile {
+                if q.resolved < 3 || 2*q.consistent > q.resolved || (q.slot != 1 && q.slot != n-2) { continue }
+                let i = if q.slot == 1 { 0u64 } else { n-1 }
+                if !route[i].relative_t.is_empty() || !route[i].metric_t.is_empty() { plan.resect.push(ids[i]) }
+            }
+        }
+    }
+    let cuts = rel.weak_cuts.clone()
+    if cuts.is_empty() && rel.status == .WeakStartingGeometry && rel.training is .Some(t) && t.cut > 0 {
+        cuts.push(t.cut)
+    }
+    let weakest = 0u64
+    if rel.adjusted is .Some(a) && a.depth is .Some(depth) { weakest = depth.cut }
+    let first = 0u64
+    while first < cuts.len() {
+        let k = 0u64
+        let gap = 1u64
+        let end = first
+        while end < cuts.len() && (end == first || cuts[end] == cuts[end-1]+1) {
+            let i = cuts[end]
+            if i == 0 || i >= n || (end > 0 && i <= cuts[end-1]) || ids[i] <= ids[i-1] { return .None }
+            let width = ids[i]-ids[i-1]
+            if width > 1 && (i == weakest || (k != weakest && width > gap) || k == 0) { k = i; gap = width }
+            end += 1
+        }
+        first = end
+        if k == 0 { continue }
+        // Bracket a registration break on both the approach and departure.
+        let radius = if views[k-1].registered != views[k].registered { 1u64 } else { 0u64 }
+        for j in std.num.max(1u64,k-radius)..std.num.min(n,k+radius+1) {
+            let width = ids[j]-ids[j-1]
+            if width <= 1 { continue }
+            let id = ids[j-1]+width/2
+            if !plan.add.contains(id) { plan.add.push(id) }
+        }
+    }
+    if plan.add.is_empty() && plan.resect.is_empty() { return .None }
+    .Some(move plan)
+}
+
+priv fn start_guidance(mut route: Vec<RoutePose>, probes: [StartProbe]) {
+    for row in mut route {
+        for p in probes {
+            if p.add.contains(row.frame) { row = RoutePose { frame:row.frame,r:[] }; break }
+            if row.direct is .Some(d) && p.add.contains(d.from) { row.direct = .None }
+            if row.overlap_from is .Some(id) && p.add.contains(id) { row.overlap_from = .None }
+        }
+    }
+}
+
+// Only the requesting section defers a disputed boundary. Its neighbor
+// can still use a valid seed at that same exposure.
+priv fn start_resections(r: Walk, slots: [u64]) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for p in r.starts {
+        if p.section >= r.history.windows.len() || slots.is_empty() { continue }
+        let w = r.history.windows[p.section]
+        if w.start != slots[0] || w.end != slots[slots.len-1]+1 { continue }
+        for id in p.resect { ids.push(id) }
+    }
+    move ids
+}
+
+// A newly accepted initialization does not excuse damage to the existing
+// image solution. Check the original cameras in a common similarity gauge.
+priv fn start_quality(old: RigReport, next: RigReport, supported: bool = true) -> bool {
+    if next.registered != next.views.len() || next.suspect_scale || next.views.len() < old.views.len() { return false }
+    let before = Vec.new<spatial.geometry.Pose>()
+    let after = Vec.new<spatial.geometry.Pose>()
+    let i = 0u64
+    for v in next.views {
+        if i >= old.views.len() || v.name != old.views[i].name { continue }
+        let a = old.views[i]
+        if a.images != v.images || a.masks != v.masks || !v.registered { return false }
+        if supported && a.registered {
+            let .Some(left) = fusion_pose(a.r,a.t) else { return false }
+            let .Some(right) = fusion_pose(v.r,v.t) else { return false }
+            before.push(left)
+            after.push(right)
+        }
+        i += 1
+    }
+    if i != old.views.len() || (before.len() >= 3 && spatial.adjust.fit_similarity(before,after).is_none()) { return false }
+    if !supported || old.registered < old.views.len() { return true }
+    let .Some(a) = old.p95_deg else { return false }
+    let .Some(b) = next.p95_deg else { return false }
+    b <= 1.05*a && 20*next.tracks3 >= 19*old.tracks3
+}
+
+priv fn prepare_insertion(mut opts: X5Options, original: std.sys.Stat, folder: str, frames: [u64],
+                          mut row: Attempt) -> PreparedProof
+    needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.tasks.Tasks,PersonVision,SamVision }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid,spatial.x5.Invalid } {
+    let previous = opts.output.clone()
+    opts.output = "$folder/prepared"
+    opts.indices = "$folder/selected.json"
+    opts.expected_indices = [f for f in frames]
+    opts.reuse = [move previous]
+    std.sys.Fs.write_atomic(opts.indices,std.json.encode(opts.expected_indices))?
+    std.sys.Fs.create_dir_mode(opts.output,0o700)?
+    let proof = PreparedProof {}
+    let data = prepare_staged(opts,opts.output,original,PreparedPrefix {},mut proof)?
+    let prep = std.json.Cursor.new(data)
+    row.extraction_s += prep.field("decode_window_s")?.as_f64()?
+    row.masking_s += prep.field("masking_s")?.as_f64()?
+    move proof
+}
+
+priv fn accepted_start(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let header = spatial.storage.section_header(path)?
+    let .Some(use) = std.json.decode<RouteHeader>(header)?.slam_route else { return false }
+    use.initialization.status == .Accepted && !use.initialization.seeded.is_empty() && !use.initialization.lost_scale
+}
+
+priv fn retry_refusal(pilot: Walk, trial: Walk) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    if trial.local.len() != pilot.local.len() { return .Some("changed section plan") }
+    let changed = [trial.evidence.sections[i].section_key != pilot.evidence.sections[i].section_key
+                   for i in 0..trial.local.len()]
+    for i in 0..trial.local.len() {
+        if i > 0 && (changed[i-1] || changed[i]) && !compatible_join(trial.local[i-1],trial.local[i]) &&
+           compatible_join(pilot.local[i-1],pilot.local[i]) { return .Some("inconsistent retry overlap") }
+        let requested = for p in pilot.row.start_probes { if p.section == i { break true } } else { false }
+        if !requested && !changed[i] { continue }
+        if !trial.evidence.sections[i].accepted { return .Some("incomplete or inconsistent retry") }
+        if (requested || accepted_start(pilot.local[i].path)?) && !accepted_start(trial.local[i].path)? {
+            return .Some("retry did not verify starting poses")
+        }
+        if !start_quality(pilot.reports[i],trial.reports[i],pilot.evidence.sections[i].accepted) { return .Some("retry changed supported geometry") }
+    }
+    .None
+}
+
+// Probe before changing the project. Import into scratch to verify the
+// complete preparation (including reused PNGs, clocks and masks). Section
+// keys are identical on promotion. The normal attempt validates them again.
+priv fn try_start(mut run: WalkRun, mut pilot: Walk, folder: str) -> bool
+    needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,
+            PersonVision,SamVision,BackendSetup,NativeMatcher }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid,spatial.x5.Invalid } {
+    let probes = Vec.new<StartProbe>()
+    let add = Vec.new<u64>()
+    for p in pilot.row.start_probes {
+        if accepted_start(pilot.local[p.section].path)? { continue }
+        for id in p.add { if !add.contains(id) { add.push(id) } }
+        probes.push(p.clone())
+    }
+    pilot.row.start_probes = probes.clone()
+    if probes.is_empty() { return false }
+    let frames = pilot.indices.clone()
+    for id in add { frames.push(id) }
+    frames.sort()
+    let plan = remap(pilot.history.windows,pilot.indices,frames)?
+    if plan.len() != pilot.local.len() {
+        for p in mut pilot.row.start_probes { p.status = "would split a section" }
+        return false
+    }
+    let work = spatial.storage.scratch_dir(pilot.work)?
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let opts = run.opts.clone()
+    let start = std.perf.now_ns()
+    let proof = Option<PreparedProof>.None
+    let job = if add.is_empty() { pilot.job.clone() } else {
+        let staged = prepare_insertion(mut opts,run.original,work,frames,mut pilot.row)?
+        walk_unchanged(run)?
+        let path = "$work/trial"
+        let src = spatial.storage.Prepared { rig:"${opts.output}/rig.json",images:"${opts.output}/frames",
+            video:run.source.clone(),expected_video:.Some(run.original),expected_rig_sha256:staged.rig_sha256.clone(),
+            expected_receipt:.Some(spatial.storage.PreparedReceipt { lenses:staged.lenses.clone(),hashes:staged.hashes.clone() }) }
+        let _ = spatial.storage.initialize(path,src,"",pilot.job.budget/1048576)?
+        proof = .Some(move staged)
+        spatial.storage.walk_job(path,.None,pilot.options,pilot.job.hash)?
+    }
+    let history = pilot.history.clone()
+    history.early.clear()
+    // Keep incomplete solves out of the shared section directory. Reuse
+    // existing evidence by hard link, checking its digest on each hit.
+    history.folder = "$work/sections"
+    std.sys.Fs.create_dir_mode(history.folder,0o700)?
+    for key in history.requests.keys_view() {
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${pilot.history.folder}/$key.json"),
+                           std.path.OsPath.from_str("${history.folder}/$key.json"))?
+    }
+    history.windows = move plan
+    if history.measurements.is_empty() { history.measurements = pilot.job.root.clone() }
+    let motion = walk_motion(run.source,frames,run.report.options.step,run.report.options.imu)?
+    let trial = walk_input(move job,work,pilot.options,move history,move motion.full,true,pilot.loops,true,"")?
+    trial.motion_runs = move motion.runs
+    trial.motion_gaps = move motion.gaps
+    trial.rig.walk_patch_retry = pilot.rig.walk_patch_retry
+    x5_require(trial.indices == frames && trial.source == pilot.source,"Changed start retry input")?
+    trial.route = route_for(run.selection,frames,run.selection.gyro_prediction && (trial.motion.is_some() || !trial.motion_runs.is_empty()))
+    start_guidance(mut trial.route,probes)
+    trial.starts = probes.clone()
+    pilot.row.insertion_s += seconds(start)
+    trial.row = pilot.row.clone()
+    let _ = local_sections(mut trial)?
+    let refusal = retry_refusal(pilot,trial)?
+    let decision = refusal.clone() ?? "accepted"
+    trial.row.wide_first = move pilot.row.wide_first
+    pilot.row = move trial.row
+    for p in mut pilot.row.start_probes { p.status = decision.clone() }
+    std.sys.Stdio.eprintln("Position retry · ${add.len()} additional exposures · $decision")
+    pilot.history.measurement_bytes = trial.history.measurement_bytes
+    pilot.history.color_bytes = trial.history.color_bytes
+    if refusal.is_some() { return false }
+    for key in trial.history.requests.keys_view() {
+        if pilot.history.requests.contains(key) { continue }
+        let .Some(entry) = trial.history.requests.get_view(key) else {
+            fail spatial.storage.Invalid { message:"Missing retry section digest" }
+        }
+        let target = "${pilot.history.folder}/$key.json"
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${trial.history.folder}/$key.json"),std.path.OsPath.from_str(target))?
+        pilot.history.requests.insert(key.clone(),RequestRecord { hash:entry.hash.clone(),exit:entry.exit })
+        keep_section(pilot,entry,target)?
+    }
+    if proof.is_some() {
+        // The solver work directory is ephemeral. Move only the checked
+        // inputs into the attempt before releasing the project lock.
+        opts.output = "$folder/prepared"
+        opts.indices = "$folder/selected.json"
+        std.sys.Fs.rename("$work/prepared",opts.output)?
+        errdefer { let _ = try std.sys.Fs.rename(opts.output,"$work/prepared") }
+        std.sys.Fs.rename("$work/selected.json",opts.indices)?
+        run.opts = move opts
+        run.insertion = move proof
+    }
+    pilot.row.added = move add
+    run.starts = move probes
+    true
+}
+
+// A failed optional decode or scratch solve must not discard a usable
+// reconstruction. Changes to the source, solver and cancellation are fatal.
+priv fn start_failed(run: WalkRun, mut row: Attempt, reason: str) -> bool
+    needs { std.sys.Fs,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
+    walk_unchanged(run)?
+    x5_require(!std.tasks.scope_cancelled(),"Position retry cancelled")?
+    for p in mut row.start_probes { p.status = "retry unavailable: $reason" }
+    std.sys.Stdio.eprintln("Position retry unavailable · $reason")
+    false
+}
