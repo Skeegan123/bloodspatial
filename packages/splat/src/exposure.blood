@@ -14,22 +14,54 @@ priv fn dot_gains(x: [f64],y: [f64]) -> f64 {
     sum
 }
 
+// Calibration emits photos in order. Keep each accumulator local for the
+// entire run, including its prior, without regrouping floating-point sums.
+priv fn photo_ordered(rows: [ExposureRow]) -> bool {
+    for i in 1..rows.len {
+        if rows[i].photo < rows[i-1].photo { return false }
+    }
+    true
+}
+
+priv fn schur_term(r: ExposureRow,x: f64,tmp: [f64],weight: [f64]) -> f64 {
+    let t = r.track.to_u64()
+    r.weight.to_f64()*(x-tmp[t]/weight[t])
+}
+
 // Schur complement of the per-landmark radiance, applied without
 // materializing a dense photograph graph.
-priv fn apply_gains(rows: [ExposureRow],weight: [f64],x: [f64],mut tmp: [f64],mut out: [f64]) {
+priv fn apply_gains(rows: [ExposureRow],ordered: bool,weight: [f64],x: [f64],mut tmp: [f64],mut out: [f64]) {
     for j in 0..tmp.len { tmp[j] = 0.0 }
     for j in 0..out.len { out[j] = ANCHOR*x[j] }
     for r in rows { tmp[r.track.to_u64()] += r.weight.to_f64()*x[r.photo.to_u64()] }
-    for r in rows {
-        let i = r.photo.to_u64()
-        let t = r.track.to_u64()
-        out[i] += r.weight.to_f64()*(x[i]-tmp[t]/weight[t])
+    if ordered {
+        let at = 0u64
+        for i in 0..out.len {
+            let value = out[i]
+            while at < rows.len && rows[at].photo.to_u64() == i {
+                value += schur_term(rows[at],x[i],tmp,weight)
+                at += 1
+            }
+            out[i] = value
+        }
+    } else {
+        for r in rows {
+            let i = r.photo.to_u64()
+            out[i] += schur_term(r,x[i],tmp,weight)
+        }
     }
+}
+
+priv fn normal_terms(r: ExposureRow,photo: f64,sum: [f64],weight: [f64]) -> (f64,f64) {
+    let j = r.track.to_u64()
+    let w = r.weight.to_f64()
+    (w*(1.0-w/weight[j]),w*(r.value.to_f64()-photo-sum[j]/weight[j]))
 }
 
 // Eight Huber fits with a 4% residual threshold. The diagonal of the
 // reduced system preconditions the conjugate-gradient iterations.
 priv fn fit_gain(mut rows: [ExposureRow],n: u64,k: u64) -> Vec<f64> {
+    let ordered = photo_ordered(rows)
     let photo = Vec.filled(n,0.0f64)
     let weight = Vec.filled(k,0.0f64)
     let sum = Vec.filled(k,0.0f64)
@@ -47,12 +79,27 @@ priv fn fit_gain(mut rows: [ExposureRow],n: u64,k: u64) -> Vec<f64> {
             weight[j] += w
             sum[j] += w*(r.value.to_f64()-photo[r.photo.to_u64()])
         }
-        for r in rows {
-            let i = r.photo.to_u64()
-            let j = r.track.to_u64()
-            let w = r.weight.to_f64()
-            diagonal[i] += w*(1.0-w/weight[j])
-            b[i] += w*(r.value.to_f64()-photo[i]-sum[j]/weight[j])
+        if ordered {
+            let at = 0u64
+            for i in 0..n {
+                let d = diagonal[i]
+                let rhs = b[i]
+                while at < rows.len && rows[at].photo.to_u64() == i {
+                    let (a,y) = normal_terms(rows[at],photo[i],sum,weight)
+                    d += a
+                    rhs += y
+                    at += 1
+                }
+                diagonal[i] = d
+                b[i] = rhs
+            }
+        } else {
+            for r in rows {
+                let i = r.photo.to_u64()
+                let (a,y) = normal_terms(r,photo[i],sum,weight)
+                diagonal[i] += a
+                b[i] += y
+            }
         }
         for i in 0..n {
             b[i] -= ANCHOR*photo[i]
@@ -62,7 +109,7 @@ priv fn fit_gain(mut rows: [ExposureRow],n: u64,k: u64) -> Vec<f64> {
         let rho = dot_gains(z,b)
         for _ in 0..48u64 {
             if rho < 1e-12 { break }
-            apply_gains(rows,weight,p,mut sum,mut q)
+            apply_gains(rows,ordered,weight,p,mut sum,mut q)
             let alpha = rho/dot_gains(p,q)
             for i in 0..n {
                 photo[i] += alpha*p[i]

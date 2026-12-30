@@ -12,7 +12,7 @@ priv const PREFETCH_LINKS: u64 = 32+4*12300
 
 priv struct PrefetchWindow {
     previous: Vec<AdjacentRanks> = [], target: f64 = 0.0, side: u64 = 0
-    full: bool = false, skip_colors: bool = false
+    full: bool = false, skip_colors: bool = false, adjacent_only: bool = false
     cache: str, domain: str, media: RigMedia, sensors: Vec<spatial.camera.Sensor>, backend: u32
     frames: Vec<PrefetchFrame> = []
 }
@@ -35,7 +35,7 @@ priv fn prefetch_rows(first: u64, end: u64, adjacent_only: bool = false) -> Vec<
 priv fn prefetch_frame(rig: RigInput, media: RigMedia, sensors: [spatial.camera.Sensor],
                        i: u64, cache: str, domain: str, colors: bool) -> Result<PrefetchFrame,FrameError> needs { std.sys.Fs } {
     let stamp = ColorSource {}
-    if colors && !cache.is_empty() { stamp.domain = domain.clone() }
+    if colors && !cache.is_empty() && color_pair(rig,media,rig.frames[i]) { stamp.domain = domain.clone() }
     let lenses = match load_stamped(rig,media,"",i,0,mut stamp) {
         .Ok(lenses) => move lenses,
         .Err(e) => return .Err(move e),
@@ -52,7 +52,7 @@ priv fn prefetch_frame(rig: RigInput, media: RigMedia, sensors: [spatial.camera.
         f.keys.push(move key)
     }
     if !stamp.domain.is_empty() && f.failures == 0 {
-        if sample_colors(stamp,lenses,f) is .Some(bytes) {
+        if sample_colors(stamp,rig.frames[i],lenses,f) is .Some(bytes) {
             let n = bytes.len()+32
             // Only spend space left by the compact descriptor encoding.
             if f.written+n <= 2*PREFETCH_LENS {
@@ -71,10 +71,12 @@ priv fn reserve_features(mut state: PrefetchWindow, mut report: PrefetchReport, 
     -> bool needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     if state.full { return false }
     let needed = count*2*PREFETCH_LENS
-    let store = report.feature_bytes-report.color_bytes+needed <= PREFETCH_SCRATCH-PREFETCH_RANKS
+    let limit = std.num.min(PREFETCH_SCRATCH,report.cache_limit ?? PREFETCH_SCRATCH)
     let ranks = report.link_bytes+pairs*4*PREFETCH_LINKS
+    let descriptors = report.feature_bytes-report.color_bytes
+    let store = descriptors+needed <= PREFETCH_SCRATCH-PREFETCH_RANKS && descriptors+needed+ranks <= limit
     let reserve = if store { needed } else { 0u64 }
-    if report.feature_bytes+reserve+ranks > PREFETCH_SCRATCH && report.color_bytes > 0 {
+    if report.feature_bytes+reserve+ranks > limit && report.color_bytes > 0 {
         prepare_early_cache(state.cache,false)?
         report.feature_bytes -= report.color_bytes
         report.color_reclaimed_bytes += report.color_bytes
@@ -87,13 +89,20 @@ priv fn reserve_features(mut state: PrefetchWindow, mut report: PrefetchReport, 
 priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, rig: RigInput, requested: str)
     -> bool needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
     let first = 0u64
+    // Bound the live decoded area for larger prepared lenses. A complete
+    // coverage window needs four predecessors, even with a one-frame batch.
+    let batch = if state.adjacent_only {
+        std.num.max(1u64,std.num.min(8u64,8*1024*1024/(state.side*state.side)))
+    } else { 8u64 }
     while first < rig.frames.len() {
-        let end = std.num.min(first+8,rig.frames.len())
+        let end = std.num.min(first+batch,rig.frames.len())
         let offset = state.frames.len()
-        let rows = prefetch_rows(offset,offset+end-first)
+        let rows = prefetch_rows(offset,offset+end-first,state.adjacent_only)
         // A full or read-only cache may stop speculative writes. Coverage
         // still needs each adjacent pair, including the last batch seam.
-        if state.full || report.link_bytes+rows.len()*4*PREFETCH_LINKS > PREFETCH_RANKS || report.write_failures > 0 {
+        let ranks = report.link_bytes+rows.len()*4*PREFETCH_LINKS
+        if state.full || ranks > PREFETCH_RANKS || report.write_failures > 0 ||
+           report.feature_bytes-report.color_bytes+ranks > (report.cache_limit ?? PREFETCH_SCRATCH) {
             state.full = true
             if state.target == 0.0 { return true }
             rows = prefetch_rows(offset,offset+end-first,true)
@@ -141,7 +150,7 @@ priv fn prefetch_matches(mut state: PrefetchWindow, mut report: PrefetchReport, 
             report.pairs += 1
         }
         report.match_s += seconds(match_start)
-        let keep = if state.full { 4u64 } else { PREFETCH_REACH }
+        let keep = if state.full || state.adjacent_only { 4u64 } else { PREFETCH_REACH }
         while state.frames.len() > keep { let _ = state.frames.try_remove(0) }
         first = end
     }

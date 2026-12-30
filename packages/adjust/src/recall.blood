@@ -115,36 +115,78 @@ priv fn separated(poses: [spatial.geometry.Pose], edges: [Crossing]) -> bool {
     false
 }
 
-/// Only accepted solutions contain poses. The caller must supply a single
-/// continuous metric span, world-to-rig poses, shutter times in seconds,
-/// and the same gravity axis used for stabilization. Exposure folds are
-/// fixed by the source clock before matching. No held ray enters the fit.
-pub fn close_returns(poses: [spatial.geometry.Pose], times: [f64], up: spatial.geometry.V3,
-                      lines: [ReturnLine], mut report: ReturnReport) -> Vec<spatial.geometry.Pose> {
-    let started = std.perf.now_ns()
-    report = ReturnReport {}
-    if poses.len < 2 || poses.len > 131072 || poses.len != times.len || !valid_poses(poses) || lines.len > 1024 ||
-       !((up.norm()-1.0).abs() < 1e-5 && times[0] >= 0.0 && times[times.len-1] < 2048.0) { return [] }
-    let arc: Vec<f64> = [0.0]
-    for i in 1..poses.len {
-        let dt = times[i]-times[i-1]
-        let ds = poses[i].center().sub(poses[i-1].center()).norm()
-        if !(dt > 0.0 && dt <= 1.0 && ds.is_finite()) { return [] }
-        arc.push(arc[i-1]+ds)
+// The fit only reads endpoints. Recover their exact path lengths by walking
+// the original exposures, including all steps between those endpoints.
+priv struct ReturnPath {
+    count: u64, slots: Vec<u64>, poses: Vec<spatial.geometry.Pose> = []
+    times: Vec<f64> = [], arc: Vec<f64> = []
+}
+
+priv fn return_path(n: u64, lines: [ReturnLine], started: u64, mut report: ReturnReport,
+                    sample: |u64| -> (spatial.geometry.Pose,f64)) -> Option<ReturnPath> {
+    let keep = Set.new<u64>()
+    for l in lines {
+        if l.a >= l.b || l.b >= n || !keep.insert(l.a) || !keep.insert(l.b) {
+            report.status = "invalid or overlapping support"
+            return .None
+        }
     }
+    let _ = keep.insert(0)
+    let _ = keep.insert(n-1)
+    let slots = [i for i in keep.items_view()]
+    slots.sort_u64()
+    let path = ReturnPath { count:n,slots:move slots }
+    let last = spatial.geometry.v(0.0,0.0,0.0)
+    let previous = 0.0
+    let length = 0.0
+    for i in 0..n {
+        if i%1024 == 0 && !passage_budget(started,mut report) { return .None }
+        let (p,t) = sample(i)
+        let center = p.center()
+        // Whole-second folds must remain distinguishable in a double.
+        if !(t >= 0.0 && t < (1u64<<53).to_f64() && spatial.geometry.valid_rotation(p.r) && center.finite()) { return .None }
+        if i > 0 {
+            let dt = t-previous
+            if !(dt > 0.0 && dt <= 1.0) { return .None }
+            length += center.sub(last).norm()
+            if !length.is_finite() { return .None }
+        }
+        if i == path.slots[path.poses.len()] {
+            path.poses.push(p)
+            path.times.push(t)
+            path.arc.push(length)
+        }
+        last = center
+        previous = t
+    }
+    .Some(move path)
+}
+
+/// Fit one continuous metric span without retaining another full trajectory.
+/// Each read of an index must return the same measured world-to-rig pose
+/// and shutter time in seconds. Use the stabilization gravity axis.
+pub fn fit_return_stream(n: u64, up: spatial.geometry.V3, lines: [ReturnLine], mut report: ReturnReport,
+                         sample: |u64| -> (spatial.geometry.Pose,f64)) -> Option<ReturnCorrection> {
+    let started = std.perf.now_ns()
+    let limits = ReturnReport {}
+    limits.max_fit_ns = std.num.min(limits.max_fit_ns,report.max_fit_ns)
+    limits.max_refits = std.num.min(limits.max_refits,report.max_refits)
+    report = move limits
+    if n < 2 || lines.len > 1024 || !((up.norm()-1.0).abs() < 1e-5) { return .None }
+    let path = return_path(n,lines,started,mut report,sample)?
+    let poses = path.poses.view_of()
+    let times = path.times.view_of()
     let fit = Vec.new<Crossing>()
     let held = Vec.new<Crossing>()
-    let used = Vec.filled(poses.len,false)
     report.status = "invalid or overlapping support"
     for index in 0..lines.len {
         let l = lines[index]
-        if l.a >= l.b || l.b >= poses.len || used[l.a] || used[l.b] ||
-           !spatial.geometry.valid_rotation(l.r) || !l.origin_a.finite() || !l.origin_b.finite() ||
-           !((l.direction.norm()-1.0).abs() < 1e-6) { return [] }
+        l.a = path.slots.view_of().partition_point({ i => i < l.a })
+        l.b = path.slots.view_of().partition_point({ i => i < l.b })
+        if !spatial.geometry.valid_rotation(l.r) || !l.origin_a.finite() || !l.origin_b.finite() ||
+           !((l.direction.norm()-1.0).abs() < 1e-6) { return .None }
         let fold = times[l.a].floor().to_u64()%2
-        if times[l.b].floor().to_u64()%2 != fold || times[l.b]-times[l.a] < 60.0 { return [] }
-        used[l.a] = true
-        used[l.b] = true
+        if times[l.b].floor().to_u64()%2 != fold || times[l.b]-times[l.a] < 60.0 { return .None }
         let d = spatial.geometry.log_rotation(poses[l.b].r.transpose().mul(l.r).mul(poses[l.a].r))
         let yaw = -up.dot(d)
         if !(yaw.abs() < 0.25 && d.add(up.scale(yaw)).norm() < 0.035) { continue }
@@ -158,10 +200,9 @@ pub fn close_returns(poses: [spatial.geometry.Pose], times: [f64], up: spatial.g
     report.supported_training = training.len()
     report.supported_reserved = checks.len()
     report.status = "insufficient corroborated lines"
-    if training.len() < 6 || !separated(poses,training) || !separated(poses,checks) { return [] }
+    if training.len() < 6 || !separated(poses,training) || !separated(poses,checks) { return .None }
     report.status = "invalid solve or inconsistent local motion"
-    let candidate = correct_returns(poses,times,arc,up,training,mut report)
-    if candidate.len() != poses.len || !valid_poses(candidate) { return [] }
+    let (model,candidate) = correct_returns(path,up,training,started,mut report,sample)?
     let before = return_score(poses,checks)
     let after = return_score(candidate,checks)
     report.original = .Some(before)
@@ -169,9 +210,21 @@ pub fn close_returns(poses: [spatial.geometry.Pose], times: [f64], up: spatial.g
     report.status = "held return geometry did not improve"
     if !(after.line_m < 0.95*before.line_m && after.line_p90_m <= before.line_p90_m &&
          after.angle_deg < before.angle_deg && after.angle_p90_deg <= before.angle_p90_deg &&
-         after.cycle_m < before.cycle_m && after.reversed == 0) { return [] }
-    if !passage_check(poses,times,arc,up,training,checks,started,mut report) { return [] }
+         after.cycle_m < before.cycle_m && after.reversed == 0) { return .None }
+    if !passage_check(path,up,training,checks,started,mut report,sample) { return .None }
     report.status = "supported by held lines and withheld passages"
     report.accepted = true
-    move candidate
+    .Some(move model)
+}
+
+/// Materialize all corrected poses only on acceptance. The source clock
+/// fixes exposure folds before matching. No held ray enters the fit.
+pub fn close_returns(poses: [spatial.geometry.Pose], times: [f64], up: spatial.geometry.V3,
+                      lines: [ReturnLine], mut report: ReturnReport) -> Vec<spatial.geometry.Pose> {
+    if poses.len != times.len { report = ReturnReport {}; return [] }
+    let .Some(model) = fit_return_stream(poses.len,up,lines,mut report,{ i => (poses[i],times[i]) }) else { return [] }
+    let cursor = ReturnCursor {}
+    let result = Vec.with_capacity<spatial.geometry.Pose>(poses.len)
+    for i in 0..poses.len { result.push(cursor.step(model,poses[i],times[i])) }
+    move result
 }

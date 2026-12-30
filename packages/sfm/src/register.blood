@@ -70,16 +70,68 @@ priv fn inverse_pose(p: spatial.geometry.Pose) -> spatial.geometry.Pose {
     spatial.geometry.Pose { r: p.r.transpose(), t: p.center() }
 }
 
+priv const REGISTRATION_PX: f64 = 4.0
+
+/// Full support is unbeatable. Among those fits locate keeps the first
+/// widest pair, so preserve its enumeration order and strict angle comparison.
+priv fn full_location(group: [Observation], frames: [Frame], k: spatial.camera.Pinhole) -> Option<spatial.geometry.V3> {
+    if group.len() < 4 || group.len() > 64 { return .None }
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let rays: [spatial.geometry.Ray; 64] = [spatial.geometry.Ray { origin: zero, direction: zero }; 64]
+    let count: u64 = 0
+    for o in group {
+        let f = frames[o.view_id]
+        if !f.registered { continue }
+        rays[count] = k.ray(f.pose, o.pixel)
+        count += 1
+    }
+    let widest = 0.0
+    let left: u64 = 0
+    let right: u64 = 0
+    for i in 0..count {
+        let direction = rays[i].direction
+        for j in (i+1)..count {
+            let angle = direction.cross(rays[j].direction).norm()
+            if !angle.is_finite() { return .None }
+            if angle > widest {
+                widest = angle
+                left = i
+                right = j
+            }
+        }
+    }
+    if widest < 0.01 { return .None }
+    let point = spatial.geometry.triangulate(rays[left], rays[right])?
+    for o in group {
+        let f = frames[o.view_id]
+        if !f.registered { continue }
+        let error = squared_error(k, f.pose.apply(point), o.pixel)
+        if !(error <= REGISTRATION_PX*REGISTRATION_PX) { return .None }
+    }
+    .Some(point)
+}
+
+priv fn registration_track(group: [Observation], frames: [Frame], k: spatial.camera.Pinhole) -> Option<Track> {
+    let .Some(xyz) = full_location(group, frames, k) else { return locate(group, frames, k, REGISTRATION_PX) }
+    .Some(Track { xyz, obs: [o for o in group if frames[o.view_id].registered] })
+}
+
 /// Evaluate each edge from a registered camera, using the same set of
 /// world-space tracks so the inlier scores can be compared directly.
-priv fn next_camera(frames: [Frame], edges: [Edge], groups: [Vec<Observation>], k: spatial.camera.Pinhole) -> Option<(u64, spatial.geometry.Pose)> {
+priv fn next_camera(frames: [Frame], edges: [Edge], groups: [PhotoGroup], registered: u64,
+                    k: spatial.camera.Pinhole) -> Option<(u64, spatial.geometry.Pose)> {
     let candidates: Vec<Vec<Tie>> = []
     for _ in 0..frames.len() { candidates.push([]) }
     for group in groups {
-        let .Some(t) = locate(group, frames, k, 4.0) else { continue }
-        for o in group {
+        let seen = group.views & registered
+        if seen == group.views || seen.popcount() < 2 { continue }
+        let xyz = if full_location(group.obs, frames, k) is .Some(point) { point } else {
+            let .Some(t) = locate(group.obs, frames, k, REGISTRATION_PX) else { continue }
+            t.xyz
+        }
+        for o in group.obs {
             if !frames[o.view_id].registered {
-                candidates[o.view_id].push(Tie { xyz: t.xyz, pixel: o.pixel })
+                candidates[o.view_id].push(Tie { xyz, pixel: o.pixel })
             }
         }
     }
@@ -134,12 +186,15 @@ pub fn reconstruct(features: [spatial.vision.Features], edges: [Edge], k: spatia
         let groups = components(features, edges)
         frames[anchor] = Frame { pose: origin, registered: true }
         frames[second] = Frame { pose, registered: true }
+        let registered = (1u64 << anchor) | (1u64 << second)
         for _ in 2..features.len() {
-            let .Some(next) = next_camera(frames, edges, groups, k) else { break }
+            let .Some(next) = next_camera(frames, edges, groups, registered, k) else { break }
             frames[next.0] = Frame { pose: next.1, registered: true }
+            registered |= 1u64 << next.0
         }
         for group in groups {
-            if locate(group, frames, k, 4.0) is .Some(track) { tracks.push(move track) }
+            if (group.views & registered).popcount() < 2 { continue }
+            if registration_track(group.obs, frames, k) is .Some(track) { tracks.push(move track) }
         }
     }
     Reconstruction { frames: move frames, tracks: move tracks, anchor, second }

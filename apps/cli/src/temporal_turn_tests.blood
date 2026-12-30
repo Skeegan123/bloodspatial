@@ -1,0 +1,272 @@
+namespace bsfm
+
+priv fn turn_recording() -> spatial.storage.Recording {
+    // Both encoded streams index the same displays, past the last exactly
+    // representable consecutive integer in f64. A variable-rate stretch
+    // places the time midpoint of displays 60 and 72 at display 69.
+    let ticks = Vec.new<i64>()
+    for i in 0..137u64 {
+        let t = if i < 60 || i >= 72 { 2*i } else if i <= 68 { 120+i-60 } else { 128+4*(i-68) }
+        ticks.push(9007199254740993i64+t.to_i64())
+    }
+    spatial.storage.Recording { source:spatial.storage.digest("temporal turn"),count:ticks.len(),streams:[
+        spatial.x5.Stream { index:2,width:3840,height:3840,num:1,den:60,ticks:ticks.clone() },
+        spatial.x5.Stream { index:4,width:3840,height:3840,num:1,den:120,ticks:[2*t for t in ticks] }
+    ] }
+}
+
+priv fn turn_yaw(degrees: f64) -> spatial.geometry.M3 {
+    let angle = degrees*std.f64.PI/180.0
+    let c = angle.cos()
+    let s = angle.sin()
+    spatial.geometry.M3 { x:spatial.geometry.v(c,0.0,s),y:spatial.geometry.v(0.0,1.0,0.0),z:spatial.geometry.v(-s,0.0,c) }
+}
+
+priv fn turn_fixture(rec: spatial.storage.Recording, step: u64, width: u64, rate: f64, weak: bool) -> Selection
+    fails { spatial.storage.Invalid } {
+    let plan = Selection { start:12,source:rec.source.clone(),step,track_step:4 }
+    let all = walk_slots(plan.start,rec.count,1)
+    let samples = spatial.storage.exposure_rows(rec,all)?
+    let source = Selection { step }
+    let last = plan.start
+    for id in all {
+        let on = (id-plan.start)%step == 0
+        let t = rec.streams[0].ticks[id]-rec.streams[0].ticks[plan.start]
+        // World-to-rig yaw is linear in actual time, independent of the
+        // extraction grid. The arbitrary visual translation has no scale.
+        let r = turn_yaw(rate*t.to_f64()/2.0)
+        let v = Preview { frame:id,lenses:std.mem.take(mut samples[id-plan.start]),candidate:on,keep:false,
+                          state:.Tracked,span:.Some(plan.start),submap:.Some(plan.start),r:rows(r),t:[t.to_f64(),0.0,0.0],
+                          features:512,inliers:180,common:150,held:40,confirmed:38 }
+        if on {
+            if id > plan.start {
+                let dt = rec.streams[0].ticks[id]-rec.streams[0].ticks[last]
+                v.direct = .Some(DirectTurn { from:last,r:rows(turn_yaw(rate*dt.to_f64()/2.0)),candidates:240,
+                    fitted:144,held:60,confirmed:54,front:98,rear:100,parallax:0.056 })
+            }
+            if !weak || (id != 60 && id != 60+step) {
+                v.bridge_front = 70
+                v.bridge_rear = 65
+                v.bridge_parallax = 0.065
+            }
+            source.views.push(v.clone())
+            last = id
+        }
+        plan.views.push(move v)
+    }
+    let selected = select_partitioned(source,width)
+    for v in move selected.views {
+        if v.reliable { plan.reliable_poses += 1 }
+        plan.views[v.frame-plan.start] = move v
+    }
+    plan.selected = move selected.selected
+    plan.candidates = selected.candidates
+    move plan
+}
+
+test "temporal turn joins retain actual displays across selection partitions" {
+    let rec = turn_recording()
+    for width in [1u64,3,7,19] {
+        let plan = turn_fixture(rec,12,width,1.5,true)?
+        let grid = walk_slots(plan.start,rec.count,plan.step)
+        let original = plan.selected.clone()
+        let reliable = plan.reliable_poses
+        assert plan.views[60-plan.start].decision == "turn"
+        assert plan.views[72-plan.start].direct.is_some() && !plan.selected.contains(69)
+        cover_turns(mut plan,grid,rec)?
+        assert plan.supplement == [69u64] && plan.candidates == grid.len()+1 && plan.reliable_poses == reliable+1
+        assert [id for id in plan.selected if id != 69] == original
+        let chosen = plan.views[69-plan.start]
+        assert chosen.candidate && chosen.keep && chosen.reliable && chosen.decision == "weak turn bridge"
+        assert chosen.lenses == spatial.storage.exposure_rows(rec,[69u64])?[0]
+        cover_turns(mut plan,grid,rec)?
+        assert plan.supplement == [69u64] && plan.reliable_poses == reliable+1
+    }
+}
+
+test "temporal turn joins respond to observed motion and density without changing existing decisions" {
+    let rec = turn_recording()
+    for step in [1u64,4,8,16] {
+        let plan = turn_fixture(rec,step,5,if step <= 4 { 7.0 } else { 3.0 },true)?
+        let grid = walk_slots(plan.start,rec.count,step)
+        let original = plan.selected.clone()
+        let expected: Vec<u64> = if step == 8 { [64] } else if step == 16 { [70] } else { [] }
+        cover_turns(mut plan,grid,rec)?
+        assert plan.supplement == expected
+        assert [id for id in plan.selected if !expected.contains(id)] == original
+    }
+    let short = turn_fixture(rec,12,5,1.5,true)?
+    short.views = short.views.slice(36,73)
+    short.start = 48
+    short.selected = [48,60,72,84]
+    let small = short.selected.clone()
+    cover_turns(mut short,small,rec)?
+    assert short.selected == small && short.supplement.is_empty()
+}
+
+test "temporal turn joins need an observed intermediate orientation even with a valid time midpoint" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let early = turn_fixture(rec,12,3,1.5,true)?
+    let abrupt = early.clone()
+    let .Some(start) = fusion_pose(early.views[60-12].r,early.views[60-12].t) else { assert false; return }
+    // The same endpoints turn through 18 degrees. Display 69 divides
+    // time equally, but display 68 now divides the measured turn.
+    for id in 61..72u64 {
+        let degrees = if id <= 68 { (id-60).to_f64()*9.0/8.0 } else { (id-54).to_f64() }
+        early.views[id-12].r = rows(turn_yaw(degrees).mul(start.r))
+        let endpoint = if id < 69 { 60u64 } else { 72u64 }
+        abrupt.views[id-12].r = early.views[endpoint-12].r.clone()
+    }
+    cover_turns(mut early,grid,rec)?
+    cover_turns(mut abrupt,grid,rec)?
+    assert early.supplement == [68u64] && abrupt.supplement.is_empty()
+}
+
+priv fn turn_key(key: u64) -> SlamCheck {
+    SlamCheck { key,candidates:240,ties:88,inliers:76,accepted:70,reason:.Verified }
+}
+
+test "temporal turn joins distinguish independent support from repeated use of one anchor" {
+    let rec = turn_recording()
+    let plan = turn_fixture(rec,12,7,1.5,true)?
+    let grid = walk_slots(plan.start,rec.count,plan.step)
+    plan.views[48-plan.start].key = true
+    plan.views[54-plan.start].key = true
+    plan.views[72-plan.start].checks = [turn_key(48)]
+    plan.views[84-plan.start].checks = [turn_key(54)]
+    let repeated = plan.clone()
+    repeated.views[84-plan.start].checks = [turn_key(48)]
+    let rejected = plan.clone()
+    rejected.views[84-plan.start].checks[0].accepted = 3
+    cover_turns(mut plan,grid,rec)?
+    cover_turns(mut repeated,grid,rec)?
+    cover_turns(mut rejected,grid,rec)?
+    assert plan.supplement.is_empty() && repeated.supplement == [69u64] && rejected.supplement == [69u64]
+}
+
+test "temporal turn joins require a weak cut and observable two-view geometry" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let supported = turn_fixture(rec,12,7,1.5,false)?
+    let straight = turn_fixture(rec,12,7,0.0,true)?
+    let weak = turn_fixture(rec,12,7,1.5,true)?
+    let one_sided = weak.clone()
+    one_sided.views[60-12].bridge_front = 140
+    let pure = weak.clone()
+    for v in mut pure.views { v.direct = .None }
+    let inconsistent = weak.clone()
+    let .Some(pair) = inconsistent.views[72-12].direct.take() else { assert false; return }
+    pair.r = rows(spatial.geometry.identity())
+    inconsistent.views[72-12].direct = .Some(move pair)
+    let unconfirmed = weak.clone()
+    unconfirmed.views[69-12].confirmed = 2
+    let controls: Vec<Selection> = [move supported,move straight,move one_sided,move pure,move inconsistent,move unconfirmed]
+    for plan in move controls {
+        let before = plan.selected.clone()
+        cover_turns(mut plan,grid,rec)?
+        assert plan.supplement.is_empty() && plan.selected == before
+    }
+    // The two shoulder fits can still corroborate a missing middle fit.
+    weak.views[72-12].direct = .None
+    cover_turns(mut weak,grid,rec)?
+    assert weak.supplement == [69u64]
+}
+
+test "temporal turn joins check parallax independently of retained turn labels" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let plan = turn_fixture(rec,12,7,1.5,true)?
+    // Preserve the same selection decisions and measure a straight path.
+    for v in mut plan.views {
+        v.r = rows(spatial.geometry.identity())
+        if v.direct.take() is .Some(pair) {
+            pair.r = v.r.clone()
+            v.direct = .Some(move pair)
+        }
+    }
+    let wide = plan.clone()
+    let .Some(pair) = wide.views[72-12].direct.take() else { assert false; return }
+    pair.parallax = 0.14
+    wide.views[72-12].direct = .Some(move pair)
+    let diverging = plan.clone()
+    for id in [60u64,72] {
+        diverging.views[id-12].bridge_front = 10
+        diverging.views[id-12].bridge_rear = 10
+        diverging.views[id-12].bridge_parallax = 0.15
+    }
+    cover_turns(mut plan,grid,rec)?
+    cover_turns(mut wide,grid,rec)?
+    cover_turns(mut diverging,grid,rec)?
+    assert plan.supplement.is_empty() && wide.supplement == [69u64] && diverging.supplement == [69u64]
+}
+
+test "temporal turn joins preserve earlier supplements and never relabel a direct pair" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let plan = turn_fixture(rec,12,7,1.5,true)?
+    plan.track_overlap = .Some(0.7)
+    plan.supplement = [18]
+    plan.views[18-12].candidate = true
+    plan.views[18-12].keep = true
+    plan.views[18-12].decision = "track overlap"
+    plan.candidates += 1
+    plan.selected.push(18)
+    plan.selected.sort()
+    // A scale and world-axis change must leave the selected IDs intact.
+    for v in mut plan.views {
+        let .Some(pose) = fusion_pose(v.r,v.t) else { assert false; return }
+        v.visual_r = std.mem.replace(mut v.r,rows(pose.r.mul(turn_yaw(35.0))))
+        v.visual_t = std.mem.replace(mut v.t,coords(pose.t.scale(0.003)))
+    }
+    cover_turns(mut plan,grid,rec)?
+    assert plan.supplement == [18u64,69] && plan.track_overlap == .Some(0.7)
+    assert plan.candidates == grid.len()+2 && plan.views[18-12].decision == "track overlap"
+    let .Some(old) = plan.views[72-12].direct else { assert false; return }
+    assert old.from == 60
+    let route = route_for(plan,[48u64,60,69,72,84],true)
+    assert route[1].direct.is_some() && route[2].direct.is_none() && route[3].direct.is_none() && route[4].direct.is_some()
+    assert !route[2].r.is_empty() && route[2].metric_t.is_empty()
+}
+
+test "temporal turn joins refuse to bridge losses or reinstate rejected exposures" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let source = turn_fixture(rec,12,7,1.5,true)?
+    let lost = source.clone()
+    lost.views[67-12].state = .Lost
+    let reset = source.clone()
+    reset.views[64-12].span = .Some(64)
+    let changed = source.clone()
+    changed.views[71-12].submap = .Some(71)
+    let missing = source.clone()
+    missing.views[67-12].r.clear()
+    let omitted = source.clone()
+    omitted.views[60-12].keep = false
+    omitted.selected.retain { id => id != 60 }
+    let rejected = source.clone()
+    rejected.views[69-12].candidate = true
+    let controls: Vec<Selection> = [move lost,move reset,move changed,move missing,move omitted,move rejected]
+    for plan in move controls {
+        let before = plan.selected.clone()
+        cover_turns(mut plan,grid,rec)?
+        assert plan.selected == before && plan.supplement.is_empty()
+    }
+    source.views[72-12].reliable = false
+    let reliable = source.reliable_poses
+    cover_turns(mut source,grid,rec)?
+    assert source.supplement == [69u64] && !source.views[69-12].reliable && source.reliable_poses == reliable
+}
+
+test "temporal turn joins validate ordered tick and lens identities before promotion" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    let plan = turn_fixture(rec,12,7,1.5,true)?
+    let shifted = rec.clone()
+    shifted.streams[0].ticks[68] = shifted.streams[0].ticks[67]
+    let duplicate: Option<()> = try cover_turns(mut plan,grid,shifted)
+    assert duplicate.is_none() && plan.supplement.is_empty()
+    plan.views[69-12].lenses = plan.views[68-12].lenses.clone()
+    let mismatch: Option<()> = try cover_turns(mut plan,grid,rec)
+    assert mismatch.is_none() && !plan.views[69-12].candidate && !plan.selected.contains(69)
+}
