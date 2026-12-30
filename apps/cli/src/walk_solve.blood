@@ -62,7 +62,8 @@ priv fn inline_loop(mut solver: LoopSolver, r: Walk, manifest: str, out: str, wi
         defer { std.sys.Stdio.Capture.clear_stdout(); std.sys.Stdio.Capture.clear_stderr() }
         std.sys.Stdio.eprintln("Progress prepare 0/1")
         std.sys.Stdio.eprintln("Matcher ${backend_name(backend)} (requested $requested)")
-        let code: u8 = run_rig(manifest,r.job.images,out,window,cache,RepairOptions {},device,false,r.scene.masks,"","",true) catch {
+        let options = RigRequest { device:move device,window,cache:cache.clone(),project_masks:r.scene.masks.clone(),inline_check:true }
+        let code: u8 = run_rig(manifest,r.job.images,out,options) catch {
             spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid camera configuration. Check the calibration, rig manifest or saved components."); 2 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not read or write $path. Check paths and permissions."); 1 },
@@ -192,6 +193,14 @@ priv fn charge_measurements(mut h: History, written: u64) -> u64
     reclaimed
 }
 
+@derive(Copy)
+priv struct SectionTrial {
+    wide: bool, optional: bool, exhaustive: bool, swapped: bool, unguided: bool, rotation: LocalRoll
+}
+
+@derive(Copy)
+priv struct SectionExecution { code: u64, hit: bool, in_process: bool = false }
+
 priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label: str, wide: bool, optional: bool,
                         exhaustive: bool, swapped: bool, unguided: bool = false, rotation: LocalRoll = .Ordinary) -> Candidate
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
@@ -201,15 +210,12 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     for i in 0..slots.len() {
         x5_require(slots[i] < r.indices.len() && (i == 0 || slots[i] > slots[i-1]),"Invalid section slots")?
     }
-    let SectionRequest { config,budget,gaps,roll,links,route,key } =
-        section_request(r,slots,wide,optional,exhaustive,swapped,unguided,rotation == .Compensate)?
+    let trial = SectionTrial { wide,optional,exhaustive,swapped,unguided,rotation }
+    let request = section_request(r,slots,wide,optional,exhaustive,swapped,unguided,rotation == .Compensate)?
     let manifest = "${r.work}/$label.json"
-    std.sys.Fs.write_atomic(manifest,config)?
-    let path = "${r.history.folder}/$key.json"
-    let code = 0u64
-    let hit = false
+    std.sys.Fs.write_atomic(manifest,request.config)?
+    let path = "${r.history.folder}/${request.key}.json"
     let recorded = r.row.solves.len()
-    let in_process = false
     let launched = false
     // A hard worker error has no validated report to charge. Preserve
     // its label and wait separately from completed and rejected fits.
@@ -219,6 +225,14 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
             else { failed_work(mut r.row.section_work,label,seconds(start)) }
         }
     }
+    let execution = if reuse_section(mut r,label,request.key,path,recorded)? is .Some(prior) { move prior }
+                    else { section_worker(mut solver,mut r,slots,label,request,manifest,path,exhaustive,mut launched)? }
+    let (candidate,guided) = assess_section(mut r,slots,label,trial,move request,move path,execution,start)?
+    retry_candidate(mut r,slots,label,trial,move candidate,guided)?
+}
+
+priv fn reuse_section(mut r: Walk, label: str, key: str, path: str, recorded: u64) -> Option<SectionExecution>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     let early = recorded < r.history.early.len()
     if early {
         let row = r.history.early[recorded]
@@ -226,57 +240,73 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     }
     if r.history.requests.get_view(key) is .Some(prior) {
         x5_require(spatial.storage.file_hash(path)? == prior.hash,"Saved section changed during reconstruction")?
-        code = prior.exit
-        hit = !early || r.history.early[recorded].reused
+        let hit = !early || r.history.early[recorded].reused
         if !hit { keep_section(r,prior,path)? }
-    } else if section_hit(r,key,path)? is .Some(record) {
-        code = record.exit
-        hit = true
-        r.history.requests.insert(key.clone(),move record)
-    } else {
-        let out = "${r.work}/$label"
-        std.sys.Stdio.eprintln("Solving $label · ${slots.len()} positions")
-        let args: Vec<str> = ["rig",manifest.clone(),r.job.images.clone(),out.clone(),"--project-masks",r.scene.masks.clone(),
-                              "--window","$budget","--backend",r.options.backend.clone()]
-        if !route.is_empty() {
-            let file = "${r.work}/$label-route.json"
-            std.sys.Fs.write_atomic(file,route)?
-            args.push("--slam-route")
-            args.push(move file)
-        }
-        if !links.is_empty() {
-            let file = "${r.work}/$label-links.json"
-            std.sys.Fs.write_atomic(file,links)?
-            args.push("--slam-links")
-            args.push(move file)
-        }
-        let cache = if r.job.budget > 0 { measurement_cache(r) } else { "" }
-        let direct: Option<u64> = .None
-        launched = true
-        if exhaustive && slots.len() <= 32 && route.is_empty() && links.is_empty() && !r.history.measurements.is_empty() {
-            direct = inline_loop(mut solver,r,manifest,out,budget,cache)?
-        }
-        if direct is .Some(done) { code = done; in_process = true }
-        else {
-            if r.job.budget > 0 {
-                args.push("--cache")
-                args.push(move cache)
-            }
-            let preview = section_preview(r,slots,label)
-            let cmd = child_command(r.job.binary,move args,r.options.threads,preview)
-            code = walk_child(cmd)?
-        }
-        std.sys.Fs.link_os(std.path.OsPath.from_str("$out/run.json"),std.path.OsPath.from_str(path))?
-        let entry = RequestRecord { hash:spatial.storage.file_hash(path)?,exit:code }
-        if r.history.measurements.is_empty() { keep_section(r,entry,path)? }
-        r.history.requests.insert(key.clone(),move entry)
-        r.pending += slots.len()
-        if r.job.budget > 0 && r.history.measurements.is_empty() && (!r.adaptive || r.pending >= 128) {
-            let _ = spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive)?
-            r.pending = 0
-        }
-        std.sys.Fs.remove_tree(out)?
+        return .Some(SectionExecution { code:prior.exit,hit })
     }
+    let .Some(record) = section_hit(r,key,path)? else { return .None }
+    let code = record.exit
+    r.history.requests.insert(key.clone(),move record)
+    .Some(SectionExecution { code,hit:true })
+}
+
+priv fn section_worker(mut solver: LoopSolver, mut r: Walk, slots: [u64], label: str, request: SectionRequest,
+                       manifest: str, path: str, exhaustive: bool, mut launched: bool) -> SectionExecution
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let budget = request.budget
+    let route = request.route
+    let links = request.links
+    let out = "${r.work}/$label"
+    std.sys.Stdio.eprintln("Solving $label · ${slots.len()} positions")
+    let args: Vec<str> = ["rig",manifest.clone(),r.job.images.clone(),out.clone(),"--project-masks",r.scene.masks.clone(),
+                          "--window","$budget","--backend",r.options.backend.clone()]
+    if !route.is_empty() {
+        let file = "${r.work}/$label-route.json"
+        std.sys.Fs.write_atomic(file,route)?
+        args.push("--slam-route")
+        args.push(move file)
+    }
+    if !links.is_empty() {
+        let file = "${r.work}/$label-links.json"
+        std.sys.Fs.write_atomic(file,links)?
+        args.push("--slam-links")
+        args.push(move file)
+    }
+    let cache = if r.job.budget > 0 { measurement_cache(r) } else { "" }
+    let direct: Option<u64> = .None
+    launched = true
+    if exhaustive && slots.len() <= 32 && route.is_empty() && links.is_empty() && !r.history.measurements.is_empty() {
+        direct = inline_loop(mut solver,r,manifest,out,budget,cache)?
+    }
+    let code = if direct is .Some(done) { done } else {
+        if r.job.budget > 0 {
+            args.push("--cache")
+            args.push(move cache)
+        }
+        let preview = section_preview(r,slots,label)
+        let cmd = child_command(r.job.binary,move args,r.options.threads,preview)
+        walk_child(cmd)?
+    }
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$out/run.json"),std.path.OsPath.from_str(path))?
+    let entry = RequestRecord { hash:spatial.storage.file_hash(path)?,exit:code }
+    if r.history.measurements.is_empty() { keep_section(r,entry,path)? }
+    r.history.requests.insert(request.key.clone(),move entry)
+    r.pending += slots.len()
+    if r.job.budget > 0 && r.history.measurements.is_empty() && (!r.adaptive || r.pending >= 128) {
+        let _ = spatial.storage.trim_cache(r.job.root,r.job.budget,r.adaptive)?
+        r.pending = 0
+    }
+    std.sys.Fs.remove_tree(out)?
+    SectionExecution { code,hit:false,in_process:direct.is_some() }
+}
+
+priv fn assess_section(mut r: Walk, slots: [u64], label: str, trial: SectionTrial, move request: SectionRequest,
+                       move path: str, execution: SectionExecution, start: u64) -> (Candidate,Option<RouteUse>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let SectionRequest { config,budget,gaps,roll,route,key,.. } = move request
+    let SectionTrial { wide,optional,exhaustive,swapped,rotation,.. } = trial
+    let SectionExecution { code,hit,in_process } = execution
     let header = spatial.storage.section_header(path)?
     spatial.storage.compatible_report(header,config)?
     let h = std.json.decode<RigReport>(header)?
@@ -308,6 +338,8 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     }
     let lost = if guided is .Some(use) { use.initialization.lost_scale } else { false }
     let accepted = code == 0 && h.registered == slots.len() && !h.suspect_scale && !conflict && !lost
+    let recorded = r.row.solves.len()
+    let early = recorded < r.history.early.len()
     let time = if early { r.history.early[recorded].seconds } else { seconds(start) }
     let info = SectionLog {
         primary:section_floor(h.cut_support),
@@ -332,7 +364,19 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
     else { record_work(mut r.row.section_work,h,hit,time) }
     r.row.solves.push(SolveLog { label:label.clone(),key:move key,reused:hit,exit:code,seconds:time,in_process,
         registered:h.registered,positions:slots.len(),gyro_pairs:h.gyro_pairs,gyro_factors:h.gyro_factors })
-    if !accepted && !conflict && !lost && rotation == .Check && !roll && !wide && !optional && !exhaustive && !swapped && !unguided {
+    (Candidate { info:move info,report:move h,path:move path },move guided)
+}
+
+priv fn retry_candidate(mut r: Walk, slots: [u64], label: str, trial: SectionTrial, move candidate: Candidate,
+                        guided: Option<RouteUse>) -> Candidate
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    if candidate.info.accepted { return move candidate }
+    let Candidate { info,report:h,path } = move candidate
+    let SectionTrial { wide,optional,exhaustive,swapped,unguided,rotation } = trial
+    let conflict = turn_conflict(info.turns)
+    let lost = if guided is .Some(use) { use.initialization.lost_scale } else { false }
+    if !conflict && !lost && rotation == .Check && !info.roll && !wide && !optional && !exhaustive && !swapped && !unguided {
         let (retry,reason) = local_roll_check(h,slots,r.scene.sensors,r.motion,r.route,r.indices,r.motion_runs)
         info.reason = move reason
         if retry {
@@ -355,7 +399,7 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
             } else { r.evidence.retries.push(move other.info) }
         }
     }
-    if !accepted && rotation != .Compensate && guided is .Some(use) {
+    if rotation != .Compensate && guided is .Some(use) {
         if applied_route(use) {
             if info.reason.is_empty() { info.reason = "Guided section rejected" }
             let other = walk_candidate(mut r,slots,"$label-unguided",wide,optional,exhaustive,swapped,true)?
@@ -366,7 +410,7 @@ priv fn solve_candidate(mut solver: LoopSolver, mut r: Walk, slots: [u64], label
             r.evidence.retries.push(move other.info)
         }
     }
-    if !accepted && !optional && !exhaustive && info.reason.is_empty() {
+    if !optional && !exhaustive && info.reason.is_empty() {
         info.reason = if h.suspect_scale { "Rejected section scale" }
                       else if h.registered < slots.len() { "Only ${h.registered} of ${slots.len()} cameras registered" }
                       else { "Section solver rejected the reconstruction" }

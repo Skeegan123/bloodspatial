@@ -53,30 +53,47 @@ jobs:
         run: |
           sh tools/ci/install-blood.sh "$RUNNER_TEMP/blood"
           export PATH="$RUNNER_TEMP/blood:$PATH"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld libgtk-3-dev pkg-config
+          # The runner can have ld.lld beside Clang without a link in /usr/bin.
+          if compiler=$(command -v clang); then
+            export PATH="$PATH:$(dirname "$(realpath "$compiler")")"
+          fi
           mapfile -d '' -t targets < "$RUNNER_TEMP/targets"
-          sh tools/ci/verify.sh --focused "${targets[@]}"
+          BS_CI_INSTALL_DEPS=1 sh tools/ci/verify.sh --focused "${targets[@]}"
 
   verify:
-    name: Linux x86_64
+    name: Linux x86_64 (${{ matrix.task }})
     needs: scope
     if: needs.scope.outputs.mode == 'unit' || needs.scope.outputs.mode == 'native'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Manual verification keeps the full suite, reconstruction and Studio in one checkout.
+        task: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["manual"]' || '["cli-tests","solver-tests","package-tests","app-tests","bsfm","bsplat","lint-python"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install native build dependencies
+        if: matrix.task == 'app-tests' || matrix.task == 'manual'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld time libgtk-3-dev pkg-config
       - uses: ./.github/actions/bootstrap
+        if: matrix.task == 'lint-python' || matrix.task == 'manual'
         with:
           video: ${{ inputs.reconstruct || false }}
-      - name: Check, run unit tests and build
-        if: ${{ !inputs.reconstruct }}
+      - name: Install pinned Blood and standard library
+        if: matrix.task != 'lint-python' && matrix.task != 'manual'
+        run: |
+          sh tools/ci/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Run one part of the unit checks
+        if: matrix.task != 'manual'
+        run: sh tools/ci/verify.sh --unit "${{ matrix.task }}"
+      - name: Run all unit checks
+        if: matrix.task == 'manual' && !inputs.reconstruct
         run: sh tools/ci/verify.sh --unit
       - name: Verify with generated reconstructions
         if: inputs.reconstruct
@@ -136,16 +153,20 @@ jobs:
           done
 
   windows:
-    name: Windows x86_64
+    name: Windows x86_64 (${{ matrix.task }})
     needs: scope
     if: needs.scope.outputs.mode == 'native'
     runs-on: windows-2025
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, bsfm, bsplat]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and probe the CLI
+      - name: Verify ${{ matrix.task }}
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -162,22 +183,31 @@ jobs:
           blood --frozen pkg fetch
           blood check
           New-Item -ItemType Directory bin
-          blood --frozen test -k 'spatial.storage.'
-          blood --frozen test --release packages/walk/src/track_descriptor_tests.blood packages/walk/src/track_tests.blood packages/walk/src/track_schedule_tests.blood packages/walk/src/track_schedule_votes_tests.blood apps/cli/src/track_device_tests.blood
-          blood --frozen build bsfm.main -o bin/bsfm.exe
-          blood --frozen build bsplat.main -o bin/bsplat.exe
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            blood --frozen build studio.main -o bin/studio.exe
+          switch ('${{ matrix.task }}') {
+            'tests' {
+              blood --frozen test -k 'spatial.storage.'
+              blood --frozen test --release packages/walk/src/track_descriptor_tests.blood packages/walk/src/track_tests.blood packages/walk/src/track_schedule_tests.blood packages/walk/src/track_schedule_votes_tests.blood apps/cli/src/track_device_tests.blood
+            }
+            'bsfm' {
+              blood --frozen build bsfm.main -o bin/bsfm.exe
+              .\bin\bsfm.exe --devices
+            }
+            'bsplat' {
+              blood --frozen build bsplat.main -o bin/bsplat.exe
+              .\bin\bsplat.exe --devices
+              if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+                blood --frozen build studio.main -o bin/studio.exe
+              }
+            }
+            default { throw "Unknown Windows task: $_" }
           }
           git diff --exit-code -- package.lock
-          .\bin\bsfm.exe --devices
-          .\bin\bsplat.exe --devices
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: inputs.reconstruct
+        if: matrix.task == 'bsfm' && inputs.reconstruct
         with:
           python-version: '3.13'
       - name: Reconstruct a generated room
-        if: inputs.reconstruct
+        if: matrix.task == 'bsfm' && inputs.reconstruct
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --only-binary=:all: -r tools/ci/requirements.txt

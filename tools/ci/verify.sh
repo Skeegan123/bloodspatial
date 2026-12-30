@@ -10,7 +10,15 @@ case "$version" in
     *) echo 'Expected Blood 0.0.26 as pinned in workspace.blood.' >&2; exit 1 ;;
 esac
 python3 --version
-if [ "${1:-}" != --focused ]; then
+unit=all
+if [ "${1:-}" = --unit ]; then
+    unit=${2:-all}
+    case "$unit" in
+        all|cli-tests|solver-tests|package-tests|app-tests|bsfm|bsplat|lint-python) ;;
+        *) echo "Unknown unit task: $unit" >&2; exit 1 ;;
+    esac
+fi
+if [ "${1:-}" != --focused ] && { [ "$unit" = all ] || [ "$unit" = lint-python ]; }; then
     python3 -c 'import numpy, PIL, scipy'
 fi
 if [ "${1:-}" != --unit ] && [ "${1:-}" != --focused ] && ! ffmpeg -hide_banner -encoders | grep -F ' libx264 ' >/dev/null; then
@@ -39,7 +47,10 @@ run_tests() (
             *) export STUDIO_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/studio-gtk-clang" ;;
         esac
     fi
-    blood --db "$work/store" --frozen test "$@"
+    case "$unit" in
+        cli-tests|solver-tests|package-tests|app-tests) python3 tools/ci/test_shard.py "$work/store" "$unit" ;;
+        *) blood --db "$work/store" --frozen test "$@" ;;
+    esac
 )
 
 # A new store needs one accepted head before frozen verdicts can run.
@@ -47,6 +58,27 @@ blood --db "$work/store" check
 if [ "${1:-}" = --focused ]; then
     shift
     test "$#" -gt 0
+    if [ "${BS_CI_INSTALL_DEPS:-}" = 1 ]; then
+        # Shared code can reach Studio. Skip APT only for a complete, nonempty
+        # selection outside Studio. With no matches we run the full suite below.
+        if command -v clang && command -v ld.lld && command -v pkg-config &&
+            run_tests --all-reaching --list --json "$@" > "$work/selection" &&
+            jq -es '
+                length == 1 and (.[0] |
+                    .route == "query-v2" and .scope == "Reaching" and .listing == true and
+                    .ok == true and .exit_code == 0 and
+                    .refused == 0 and .omitted == 0 and .listed == .picked and
+                    .listed > 0 and .listed == (.choices | length) and
+                    (.choices | type == "array") and all(.choices[]; .path |
+                        test("^(apps|packages)/[a-zA-Z0-9_-]+/src/[a-zA-Z0-9_-]+[.]blood\\z") and
+                        (startswith("apps/studio/") | not)))
+            ' "$work/selection" > /dev/null; then
+            echo 'No Studio tests selected. Using the installed build tools.'
+        else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld libgtk-3-dev pkg-config
+        fi
+    fi
     status=0
     run_tests --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
     cat "$work/tests"
@@ -62,17 +94,27 @@ if [ "${1:-}" = --focused ]; then
     cmp "$work/package.lock" package.lock
     exit 0
 fi
-run_tests
-blood --db "$work/store" --frozen lint
+case "$unit" in
+    all|cli-tests|solver-tests|package-tests|app-tests) run_tests ;;
+esac
+if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
+    blood --db "$work/store" --frozen lint
+fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ "${1:-}" = --unit ]; then
-    blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
-    blood --db "$work/store" --frozen build bsplat.main -o "$work/bsplat"
-    BSFM_VULKAN_LIBRARY='' "$work/bsfm" --devices
-    BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
+    if [ "$unit" = all ] || [ "$unit" = bsfm ]; then
+        blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
+        BSFM_VULKAN_LIBRARY='' "$work/bsfm" --devices
+    fi
+    if [ "$unit" = all ] || [ "$unit" = bsplat ]; then
+        blood --db "$work/store" --frozen build bsplat.main -o "$work/bsplat"
+        BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
+    fi
+    if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
+        # NativeWalk skips when BSFM_BINARY is empty, even with a local bin/bsfm.
+        BSFM_BINARY='' python3 -m unittest discover -s benchmarks
+    fi
     cmp "$work/package.lock" package.lock
-    # NativeWalk skips when BSFM_BINARY is empty, even with a local bin/bsfm.
-    BSFM_BINARY='' python3 -m unittest discover -s benchmarks
     exit 0
 fi
 
