@@ -27,8 +27,9 @@ photographs from a project or HTML export.
 
 Follow the [build instructions](docs/workflows.md#build) for x86-64 Linux or Apple
 silicon macOS. Install Python 3.13 for the independent tests.
-On Linux, install GNU time (`sudo apt-get install time` on Ubuntu) for
-memory measurements. Run these commands from the repository root.
+On Linux, install GNU time for memory measurements and GTK 3 development
+files for the offscreen Studio tests. On Ubuntu, run
+`sudo apt-get install time libgtk-3-dev pkg-config`. Run these commands from the repository root.
 
 ```sh
 python3.13 -m venv .venv
@@ -50,14 +51,23 @@ sh tools/ci/verify.sh --focused packages/splat/src/project.blood
 
 Code pushes to `main`, changes to either CLI entry point, source deletions,
 renames and changes outside the [focused scope](tools/ci/check-scope.sh)
-run `--unit` on Ubuntu. This runs all Blood tests, builds development versions
-of `bsfm` and `bsplat`, probes both with `--devices` without a plugin and
-runs the independent Python unit tests.
+run `--unit` on Ubuntu. Automatic runs divide the work across seven isolated
+jobs. Four split the complete Blood test list by source path. `cli-tests`
+covers the main CLI, `solver-tests` covers SfM, adjustment, vision and walk,
+`package-tests` covers the other packages, and `app-tests` covers everything
+else, including Studio.
+Two build development versions of `bsfm` and `bsplat` and probe each with
+`--devices` without a plugin. The last runs lint and the independent Python
+tests. Every job checks the workspace and lockfile. Replay one job with
+`sh tools/ci/verify.sh --unit package-tests`, substituting any of the seven
+task names, including `bsfm`, `bsplat` and `lint-python`. Omit the task
+name to run the entire suite locally.
 
-Changes to Studio, native adapters, project storage, platform bindings, package manifests,
-the lockfile or CI also build both CLIs on
-[Windows](docs/workflows.md#windows-x86-64) in parallel with Linux. Windows
-runs the storage tests and probes both CLIs without requiring a GPU.
+Changes to Studio, native adapters, project storage, platform bindings, package
+manifests, the lockfile or CI also run three [Windows](docs/workflows.md#windows-x86-64)
+jobs in parallel with Linux. One runs the storage tests and then runs the
+tracking tests in release mode. The other two each build one CLI (`bsfm` or
+`bsplat`) and probe it with `--devices` without requiring a GPU.
 The existing required check named `macOS arm64` runs on Ubuntu and reports
 the combined result of the selected jobs.
 

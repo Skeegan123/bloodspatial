@@ -17,6 +17,14 @@ tracking and the camera and point solves. Cached pairs and pairs without
 enough features need no GPU work. The CPU path uses the same search extent,
 second-neighbor ratio, mutual check and tie order as the GPU paths.
 
+On Apple silicon with macOS 15 or newer, large walk graph searches with
+`--backend metal` or `auto` can also use [track.metal](track.metal).
+The shader proposes two indices per row using single-precision products.
+[Blood](../../../packages/walk/src/track_device.blood) repeats uncertain
+rankings, computes reciprocal scores and resolves all ties. Small workloads,
+unsupported devices and unsuccessful proposals use the complete CPU search.
+This optional step runs after the ordinary descriptor matcher.
+
 ## Build
 
 From the workspace root, with the pinned Blood toolchain and a native compiler
@@ -142,4 +150,4 @@ python3 benchmarks/rig.py runs/walk/rig.json runs/walk/frames runs/backends \
 
 ## X5 image preparation
 
-The [X5 preparation command](../../../docs/phase-6n2.md) has separate controls. `vision.m` bridges a single unrotated PNG or RGBA image to Apple Vision and returns the raw foreground plane. It can also return RGB pixels so Blood can sample the overlapping fisheye views. Blood owns the sensor transforms, seam projection, prediction threshold, dilation, scheduling and PNG output. The non-Apple stub reports Vision unavailable. CPU decoding and unmasked preparation do not require Vision. FFmpeg provides video decode and scaling, including optional VideoToolbox acceleration.
+The [X5 preparation command](../../../docs/phase-6n2.md) has separate controls. `vision.m` bridges a single unrotated PNG or RGBA image to Apple Vision and returns the raw foreground plane. It can also return RGB pixels so Blood can sample the overlapping fisheye views. Blood owns the sensor transforms, seam projection, prediction threshold, dilation, scheduling and PNG output. The non-Apple stub reports Vision unavailable. CPU decoding and unmasked preparation do not require Vision. [Native SAM 2.1](../../../tools/masking/README.md#native-sam-21) uses a separate optional ONNX Runtime adapter for the detector and prompt graphs. The shared Blood catalog, pixel transforms, prompt selection and output logic remain independent of that SDK. FFmpeg provides video decode and scaling, including optional VideoToolbox acceleration.

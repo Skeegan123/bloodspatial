@@ -7,6 +7,7 @@ pub struct SlamMap {
     priv keys: Vec<SlamKey> = []
     priv last: Option<spatial.geometry.Pose> = .None
     priv lost: bool = false
+    priv archive_open: bool = false
     priv preview: bool = false
     priv next: u64 = 0
     priv serial: u64 = 0, active: u64 = 0
@@ -24,6 +25,7 @@ pub fn SlamMap.preview(first: u64) -> SlamMap { SlamMap { next:first,preview:tru
 /// localization must still pass the full remote held-out test.
 pub fn SlamMap.resume(mut s: SlamMap, index: u64) -> bool {
     if !s.preview || !s.lost || s.last.is_none() || index < s.next { return false }
+    s.archive_open = false
     s.next = index
     true
 }
@@ -46,20 +48,24 @@ priv struct SlamKey {
 
 pub struct SlamTest {
     pub key: u64, pub candidates: u64, pub ties: u64 = 0
-    pub inliers: u64 = 0, pub reason: str
+    pub inliers: u64 = 0, pub reason: SlamMatch
     pub links: Vec<spatial.vision.Link> = [], pub parallax: f64 = 0.0
+    pub remote_held: u64 = 0, pub remote_confirmed: u64 = 0
 }
 
 pub struct SlamStep {
-    pub index: u64, pub state: str, pub reason: str
+    pub index: u64, pub state: SlamState, pub reason: SlamReason
     pub pose: Option<spatial.geometry.Pose> = .None
     pub reference: Option<u64> = .None
     pub keyframe: bool = false, pub inliers: u64 = 0
     pub added: u64 = 0, pub updated: u64 = 0, pub adjusted: u64 = 0
     pub held: u64 = 0, pub confirmed: u64 = 0
     pub gyro_error_deg: Option<f64> = .None, pub gyro_used: bool = false
+    // Empty unless an accepted gyro fit reached the center comparison.
+    pub joint_center: str = ""
     pub visual_support: u64 = 0
     pub second: Option<SecondTrial> = .None
+    pub archive: Vec<ArchiveOffer> = []
     pub scale_trials: Vec<ScaleTrial> = []
     pub units: Option<f64> = .None
     // Median sine of observed parallax and common landmarks with the newest key.
@@ -139,34 +145,96 @@ priv fn turn_only(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], links: [
     false
 }
 
+// A poorly observed lever arm can put the preliminary rig motion inside
+// the two lens centers. Only reconsider it when the joint solution clears
+// that baseline. Keep the original optical motion direction and rotation,
+// require forward triangulation in both lenses, and defer scale to a later
+// exposure. Normalizing rig translation would also scale the pupil offset.
+priv fn bootstrap_direction(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray],
+                            links: [spatial.vision.Link], seed: spatial.geometry.Pose,
+                            source: spatial.vision.Link, diameter: f64, width: f64) -> Option<spatial.geometry.Pose> {
+    let offset = b[source.b].origin.sub(seed.r.apply(a[source.a].origin))
+    let d = seed.t.sub(offset)
+    if !(d.norm() > 1e-9) { return .None }
+    let pose = spatial.geometry.Pose { r:seed.r,t:offset.add(d.scale(1.0/d.norm())) }
+    let total: [u64;2] = [0;2]
+    let good: [u64;2] = [0;2]
+    for l in links {
+        let ray = a[l.a]
+        let k = if ray.origin.sub(a[source.a].origin).norm() > diameter*0.5 { 1u64 } else { 0u64 }
+        total[k] += 1
+        let target = world_ray(pose,b[l.b])
+        if ray.direction.cross(target.direction).norm() < 0.014 { continue }
+        let .Some(p) = spatial.geometry.triangulate(ray,target) else { continue }
+        if ray_error(ray,p) <= width && ray_error(target,p) <= width { good[k] += 1 }
+    }
+    for k in 0..2u64 {
+        if good[k] < 8 || 2*good[k] < total[k] { return .None }
+    }
+    .Some(pose)
+}
+
+// A rejected frame can become the next origin. Keep its identity pose
+// and empty landmark table intact until the whole baseline is supported.
+priv fn bootstrap_landmarks(mut frame: SlamKey, first: [spatial.geometry.Ray], links: [spatial.vision.Link],
+                           pose: spatial.geometry.Pose, serial: u64, width: f64) -> u64 {
+    let points = Vec.filled(frame.rays.len(),Option<Mapped>.None)
+    let created = 0u64
+    for l in links {
+        let a = first[l.a]
+        let b = world_ray(pose,frame.rays[l.b])
+        if a.direction.cross(b.direction).norm() < 0.014 { continue }
+        let .Some(xyz) = spatial.geometry.triangulate(a,b) else { continue }
+        if ray_error(a,xyz) > width || ray_error(b,xyz) > width { continue }
+        points[l.b] = .Some(Mapped { id:serial+created, xyz, other:a })
+        created += 1
+    }
+    if created >= 24 {
+        frame.pose = pose
+        frame.points = move points
+    }
+    created
+}
+
 priv fn bootstrap(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width: f64, mut step: SlamStep) {
     if !s.keys.is_empty() {
         let first = s.keys[0]
         for pair in matches {
             if pair.a != first.index || pair.links.len() < 24 { continue }
-            let trial = SlamTest { key:pair.a, candidates:pair.links.len(),reason:"insufficient parallax" }
+            let trial = SlamTest { key:pair.a, candidates:pair.links.len(),reason:.InsufficientParallax }
             if !turn_only(first.rays,frame.rays,pair.links,width) {
-                let edge = rig_edge(first.rays,frame.rays,pair,width,3571+frame.index,.None)
-                if edge is .Some(e) {
+                if rig_pair_seed(first.rays,frame.rays,pair,3571) is .Some(seed) &&
+                   rig_edge_source(first.rays,frame.rays,pair,width,seed,.None) is .Some((e,source)) {
                     let diameter = 0.0
                     for r in frame.rays { diameter = std.num.max(diameter,r.origin.sub(frame.rays[0].origin).norm()) }
-                    if e.links.len() >= 24 && e.parallax > std.num.max(0.021f64,2.0*width) &&
-                       e.pose.center().norm() > diameter*0.5 {
+                    if e.links.len() >= 24 && e.parallax > std.num.max(0.021f64,2.0*width) {
                         let support = baseline_support(first.rays,frame.rays,pair.links,e.pose,width)
                         let fit = ScaleTrial { key:pair.a,matches:support.len() }
                         let fitted = fit_baseline(mut fit,first.rays,frame.rays,support,e.pose,diameter,width)
-                        step.scale_trials.push(move fit)
-                        frame.pose = fitted ?? e.pose
-                        let created = 0u64
-                        for l in e.links {
-                            let a = first.rays[l.a]
-                            let b = world_ray(frame.pose,frame.rays[l.b])
-                            if a.direction.cross(b.direction).norm() < 0.014 { continue }
-                            let .Some(xyz) = spatial.geometry.triangulate(a,b) else { continue }
-                            if ray_error(a,xyz) > width || ray_error(b,xyz) > width { continue }
-                            frame.points[l.b] = .Some(Mapped { id:s.serial+created, xyz, other:a })
-                            created += 1
+                        let relative = e.pose.t.norm() <= diameter*0.5
+                        let proposed = fitted ?? e.pose
+                        if relative {
+                            let pose: Option<spatial.geometry.Pose> = if fitted.is_some() {
+                                bootstrap_direction(first.rays,frame.rays,e.links,e.pose,source,diameter,width)
+                            } else { .None }
+                            if pose is .Some(p) {
+                                proposed = p
+                                fit.reason = "baseline disagreement, direction only"
+                            } else {
+                                if fitted.is_some() { fit.reason = "insufficient two-lens depth" }
+                                trial.reason = .ShortBaseline
+                                trial.parallax = e.parallax
+                                step.scale_trials.push(move fit)
+                                step.tests.push(move trial)
+                                continue
+                            }
                         }
+                        let created = bootstrap_landmarks(mut frame,first.rays,e.links,proposed,s.serial,width)
+                        trial.inliers = created
+                        trial.parallax = e.parallax
+                        trial.reason = .InsufficientDepth
+                        if created < 24 { fit.reason = "insufficient depth" }
+                        step.scale_trials.push(move fit)
                         if created >= 24 {
                             for l in e.links {
                                 if frame.points[l.b] is .Some(m) {
@@ -174,17 +242,16 @@ priv fn bootstrap(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width
                                     s.keys[0].points[l.a] = .Some(Mapped { id:m.id, xyz:m.xyz, other:b })
                                 }
                             }
-                            if fitted.is_some() { s.units = .Some(1.0) }
+                            if !relative && fitted.is_some() { s.units = .Some(1.0) }
                             s.serial += created
                             step.added = created
                             step.inliers = created
-                            step.state = "bootstrap"
-                            step.reason = "triangulated baseline"
+                            step.state = .Bootstrap
+                            step.reason = .TriangulatedBaseline
                             step.reference = .Some(pair.a)
                             step.pose = .Some(frame.pose)
                             step.keyframe = true
-                            trial.inliers = created
-                            trial.reason = "baseline"
+                            trial.reason = .Baseline
                             step.tests.push(move trial)
                             s.last = .Some(frame.pose)
                             slam_key(mut s,move frame)
@@ -199,7 +266,7 @@ priv fn bootstrap(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width
     }
     s.keys.clear()
     step.keyframe = true
-    step.reason = "waiting for baseline"
+    step.reason = .WaitingForBaseline
     slam_key(mut s,move frame)
 }
 
@@ -245,7 +312,7 @@ priv fn slam_training(key: SlamKey, pair: RigPair) -> RigPair {
 priv fn slam_propose(key: SlamKey, frame: SlamKey, pair: RigPair, previous: spatial.geometry.Pose,
                      remote: bool, width: f64) -> (Option<spatial.geometry.Pose>,SlamTest) {
     let ties = slam_ties(key,frame,pair)
-    let trial = SlamTest { key:key.index,candidates:pair.links.len(),ties:ties.len(),reason:"too few mapped points" }
+    let trial = SlamTest { key:key.index,candidates:pair.links.len(),ties:ties.len(),reason:.TooFewMappedPoints }
     let minimum = if remote { 24u64 } else { 12u64 }
     if ties.len() < minimum { return (.None,move trial) }
     let training = if remote { [ties[i].clone() for i in 0..ties.len() if i%2 == 0] } else { ties.clone() }
@@ -254,25 +321,27 @@ priv fn slam_propose(key: SlamKey, frame: SlamKey, pair: RigPair, previous: spat
     let count = if pose is .Some(p) { slam_inliers(p,training,width) } else { 0u64 }
     if count*2 < training.len() {
         let proposal = if remote { slam_training(key,pair) } else { pair.clone() }
-        if rig_edge(key.rays,frame.rays,proposal,width,3571+frame.index,.None) is .Some(e) {
+        if seeded_rig_edge(key.rays,frame.rays,proposal,width,3571,.None) is .Some(e) {
             if rig_place(key.pose,e.pose,training,width) is .Some(p) {
                 if slam_inliers(p,training,width) > count { pose = .Some(p) }
             }
         }
     }
-    trial.reason = "inconsistent map bearings"
+    trial.reason = .InconsistentBearings
     let .Some(p) = pose else { return (.None,move trial) }
     if remote {
         let held = [ties[i].clone() for i in 0..ties.len() if i%2 == 1]
         let n = slam_inliers(p,held,width)
         if n < 10 || 2*n < held.len() { return (.None,move trial) }
+        trial.remote_held = held.len()
+        trial.remote_confirmed = n
     }
     let .Some(fit) = refine_rig_pose(p,ties,width*0.5) else { return (.None,move trial) }
     trial.inliers = slam_inliers(fit,ties,width)
     if trial.inliers < minimum || trial.inliers*(if remote { 2u64 } else { 3u64 }) < ties.len() {
         return (.None,move trial)
     }
-    trial.reason = "pose support"
+    trial.reason = .PoseSupport
     (.Some(fit),move trial)
 }
 
@@ -282,12 +351,12 @@ priv fn extend_map(mut s: SlamMap, mut frame: SlamKey, matches: [RigPair], width
     for j in 0..matches.len() {
         let pair = matches[j]
         let .Some(k) = slam_slot(s,pair.a) else { continue }
-        if step.tests[j].reason != "pose support" { continue }
+        if step.tests[j].reason != .PoseSupport { continue }
         let key = s.keys[k]
         let ties = slam_ties(key,frame,pair)
         let support = slam_inliers(frame.pose,ties,width)
         if support < 12 || support*4 < step.tests[j].inliers*3 {
-            step.tests[j].reason = "disagrees with selected pose"
+            step.tests[j].reason = .PoseConflict
             continue
         }
         // Validate the same physical feature at the selected pose. A
@@ -317,7 +386,7 @@ priv fn extend_map(mut s: SlamMap, mut frame: SlamKey, matches: [RigPair], width
             step.tests[j].parallax = std.perf.stats.median_sorted(bridge)
         }
         step.tests[j].links = move links
-        step.tests[j].reason = "verified"
+        step.tests[j].reason = .Verified
     }
     let last = s.keys[s.keys.len()-1].index
     std.perf.stats.sort_f64(mut angles)
@@ -329,7 +398,7 @@ priv fn extend_map(mut s: SlamMap, mut frame: SlamKey, matches: [RigPair], width
     let thinning = s.preview && (angles.len() < 80 || 8*angles.len() < frame.rays.len())
     step.keyframe = s.lost || thinning || (frame.index-last >= 2 && (parallax || angles.len() < 64 || frame.index-last >= 5))
     for j in 0..matches.len() {
-        if step.tests[j].reason != "verified" { continue }
+        if step.tests[j].reason != .Verified { continue }
         let pair = matches[j]
         let .Some(k) = slam_slot(s,pair.a) else { continue }
         for l in pair.links {
@@ -356,25 +425,25 @@ priv fn extend_map(mut s: SlamMap, mut frame: SlamKey, matches: [RigPair], width
         }
     }
     if step.keyframe {
-        step.reason = if s.lost { "relocalized" } else if parallax { "parallax" }
-                      else if thinning || angles.len() < 64 { "low overlap" } else { "keyframe age" }
+        step.reason = if s.lost { .Relocalized } else if parallax { .Parallax }
+                      else if thinning || angles.len() < 64 { .LowOverlap } else { .KeyframeAge }
     }
 }
 
 /// Flow uses the measured turn as a search seed. It cannot independently
 /// settle a conflict with that turn or replace a verified alternative pose.
 pub fn SlamStep.allows_flow(step: SlamStep) -> bool {
-    if step.reason == "ambiguous map locations" || step.reason == "turn disagrees with visual pose" ||
+    if step.reason == .AmbiguousLocations || step.reason == .TurnConflict ||
         step.second.is_some() { return false }
-    step.state == "lost" || step.state == "recovered" || (step.state == "tracked" && step.inliers < 72)
+    step.state == .Lost || step.state == .Recovered || (step.state == .Tracked && step.inliers < 72)
 }
 
 priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], width: f64,
                      turn: Option<spatial.geometry.M3>, mut step: SlamStep, protect: bool,
                      mut prior: Option<SlamMap>) needs { std.tasks.Tasks } {
     if frame.rays.len() < 12 {
-        step.reason = "too few features"
-        if s.last.is_some() { step.state = "lost" }
+        step.reason = .TooFewFeatures
+        if s.last.is_some() { step.state = .Lost }
         return
     }
     let .Some(last) = s.last else {
@@ -402,8 +471,9 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
         local = temporal_consensus(s,frame,matches,width,turn,mut step)
     }
     let .Some(pose) = step.pose else {
-        step.state = "lost"
-        step.reason = "no consistent 3D support"
+        step.state = .Lost
+        step.reason = .NoConsistentSupport
+        offer_archive(s,move frame,matches,move proposals,width,turn,mut step)
         return
     }
     if !local {
@@ -417,77 +487,85 @@ priv fn slam_advance(mut s: SlamMap, move frame: SlamKey, matches: [RigPair], wi
                 step.pose = .None
                 step.reference = .None
                 step.inliers = 0
-                step.state = "lost"
-                step.reason = "ambiguous map locations"
+                step.state = .Lost
+                step.reason = .AmbiguousLocations
                 return
             }
         }
     }
     let joint = step.held > 0
-    let supported = true
+    let checked = Vec.new<RigTie>()
     let second: Vec<RigPair> = []
     if s.preview && local && !joint && step.inliers >= 24 {
         for pair in matches {
             if step.reference != .Some(pair.a) { continue }
             let .Some(k) = slam_slot(s,pair.a) else { return }
-            supported = check_local(s.keys[k],frame,pair,last,pose,width,mut step)
+            if check_local(s.keys[k],frame,pair,last,pose,width,mut step) is .Some(ties) { checked = move ties }
         }
     }
     frame.pose = slam_refine(s,frame,matches,width,pose,mut step)
     if s.preview {
         // Only a verified image solution can contradict the measured
         // turn. Keep diagnostics for weaker fits even when flow takes over.
-        let reason = ""
+        let rejection: Option<SlamReason> = .None
         for pair in matches {
             if step.reference != .Some(pair.a) { continue }
             let .Some(k) = slam_slot(s,pair.a) else { return }
             let n = slam_inliers(frame.pose,slam_ties(s.keys[k],frame,pair),width)
             step.visual_support = std.num.min(step.inliers,n)
         }
-        if step.visual_support < 24 { reason = "insufficient verified landmarks" }
-        else if !supported { reason = "local holdout rejected pose" }
+        if step.visual_support < 24 { rejection = .Some(.InsufficientLandmarks) }
+        else if local && !joint && checked.is_empty() { rejection = .Some(.HoldoutRejected) }
         if !s.lost {
             if turn is .Some(r) {
                 let reference = r.mul(last.r)
                 let diff = spatial.geometry.log_rotation(reference.mul(frame.pose.r.transpose())).norm()
                 step.gyro_error_deg = .Some(diff*180.0/std.f64.PI)
-                if reason.is_empty() && diff > 0.025 { reason = "turn disagrees with visual pose" }
-                if local && reason == "turn disagrees with visual pose" {
-                    let trial = SecondTrial { source_reason:reason.clone(),source_error_deg:diff*180.0/std.f64.PI,
+                if rejection.is_none() && diff > 0.025 { rejection = .Some(.TurnConflict) }
+                if local && rejection == .Some(.TurnConflict) {
+                    let trial = SecondTrial { source_reason:SlamReason.TurnConflict.label(),source_error_deg:diff*180.0/std.f64.PI,
                                               source_inliers:step.visual_support }
                     let data = second_ties(s,frame,matches)
                     if second_pose(s,frame,data,reference,last,width,mut trial,mut step) is .Some(fit) {
                         frame.pose = fit
                         second = move data.pairs
-                        reason = ""
+                        rejection = .None
                     }
                     step.second = .Some(move trial)
-                } else if reason.is_empty() {
+                } else if rejection.is_none() {
                     if local && !joint && diff > 0.0015 {
-                        frame.pose = constrain_attitude(s,frame,matches,reference,width,mut step)
+                        frame.pose = constrain_attitude(s,frame,matches,checked,reference,width,mut step)
                     }
                 }
             }
         }
-        if !reason.is_empty() {
+        if rejection is .Some(reason) {
             step.pose = .None
             step.reference = .None
             step.inliers = 0
-            step.state = "lost"
-            step.reason = move reason
+            step.state = .Lost
+            step.reason = reason
+            // Preserve the local failure and the pre-observation map for
+            // measured flow. A conflicting *alternative* has no veto here.
+            if local && !joint { offer_archive(s,move frame,matches,move proposals,width,turn,mut step) }
             return
         }
     }
     step.pose = .Some(frame.pose)
-    step.state = if s.lost || !local { "recovered" } else { "tracked" }
-    step.reason = "map localization"
+    step.state = if s.lost || !local { .Recovered } else { .Tracked }
+    step.reason = .MapLocalization
     let selected = if second.is_empty() { matches } else { second.view_of() }
     // No map state has changed during fitting. Only a weak visual
     // proposal can still be replaced by an optical-flow update.
     if protect && step.allows_flow() { prior = .Some(s.clone()) }
+    commit_slam(mut s,move frame,selected,width,turn,mut step)
+    if joint { step.reason = .MultiKeyUpdate }
+    if !second.is_empty() { step.reason = .SecondPose }
+}
+
+priv fn commit_slam(mut s: SlamMap, move frame: SlamKey, selected: [RigPair], width: f64,
+                    turn: Option<spatial.geometry.M3>, mut step: SlamStep) {
     extend_map(mut s,mut frame,selected,width,mut step)
-    if joint { step.reason = "verified multi-key update" }
-    if !second.is_empty() { step.reason = "verified second pose" }
     s.last = .Some(frame.pose)
     s.lost = false
     // Keep the emitted trajectory in one immutable gauge, including the
@@ -527,27 +605,18 @@ pub fn SlamMap.observe_with_flow(mut s: SlamMap, move rays: Vec<spatial.geometry
     for r in rays {
         if !r.origin.norm().is_finite() || !((r.direction.norm()-1.0).abs() < 1e-6) { return .None }
     }
-    let seen = Set.new<u64>()
-    for pair in matches {
-        let k = slam_slot(s,pair.a)?
-        if !seen.insert(pair.a) || pair.b != s.next { return .None }
-        let left = Vec.filled(s.keys[k].rays.len(),false)
-        let right = Vec.filled(rays.len(),false)
-        for l in pair.links {
-            if l.a >= left.len() || l.b >= right.len() || left[l.a] || right[l.b] { return .None }
-            left[l.a] = true
-            right[l.b] = true
-        }
-    }
-    let step = SlamStep { index:s.next,state:"waiting",reason:"insufficient parallax or matches" }
+    if !valid_slam_matches(s,s.next,rays.len(),matches) { return .None }
+    let step = SlamStep { index:s.next,state:.Waiting,reason:.InsufficientParallaxOrMatches }
     let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
     let points = Vec.filled(rays.len(),Option<Mapped>.None)
     let frame = SlamKey { index:s.next,pose,rays:move rays,points:move points }
     let prior: Option<SlamMap> = .None
+    s.archive_open = false
     slam_advance(mut s,move frame,matches,width,turn,mut step,protect,mut prior)
-    if step.state == "lost" {
+    if step.state == .Lost {
         if protect && step.allows_flow() { prior = .Some(s.clone()) }
         s.lost = true
+        s.archive_open = !step.archive.is_empty()
     }
     s.next += 1
     if step.keyframe { s.active = active_landmarks(s) }

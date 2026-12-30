@@ -18,6 +18,7 @@ pub struct RigSolution {
     pub frames: Vec<Frame>
     pub tracks: Vec<RigTrack>
     priv anchor: u64 = 0, second: u64 = 0
+    priv held_ends: Vec<Vec<spatial.vision.Link>> = []
 }
 
 /// Index of the gauge-fixed camera, present only on a registered component.
@@ -55,9 +56,11 @@ pub fn verify_rig_parallel(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], 
 /// frame to each rig, so the unknown reference cancels. The second result
 /// counts additional edges before cycle filtering.
 pub fn verify_rig_assisted(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], threshold: f64, seed: u64,
-                           rotations: [spatial.geometry.M3]) -> (Vec<Edge>,u64) needs { std.tasks.Tasks } {
+                           rotations: [spatial.geometry.M3], blocks: [GyroBlock] = []) -> (Vec<Edge>,u64) needs { std.tasks.Tasks } {
+    let valid = blocks.is_empty() || valid_gyro_blocks(blocks,rays.len)
     let checked = std.tasks.par_map_dynamic(pairs, 1) { p =>
-        verify_rig_assisted_pair(rays,p,threshold,seed,rotations)
+        if valid { assisted_pair(rays,p,threshold,seed,rotations,blocks) }
+        else { (verify_rig_pair(rays,p,threshold,seed),false) }
     }
     let edges: Vec<Edge> = []
     let assisted: u64 = 0
@@ -72,27 +75,61 @@ pub fn verify_rig_assisted(rays: [Vec<spatial.geometry.Ray>], pairs: [RigPair], 
 }
 
 /// Run the same visual fit and optional gyro retry for a single pair.
-/// Keep the original full ray table and pair indices for deterministic seeds.
+/// Sampling follows the ordered measured bearings across section boundaries.
 /// Count a gyro recovery only when the returned edge exists.
 pub fn verify_rig_assisted_pair(rays: [Vec<spatial.geometry.Ray>], p: RigPair, threshold: f64, seed: u64,
-                                rotations: [spatial.geometry.M3]) -> (Option<Edge>,bool) {
+                                rotations: [spatial.geometry.M3], blocks: [GyroBlock] = []) -> (Option<Edge>,bool) {
+    if !blocks.is_empty() && !valid_gyro_blocks(blocks,rays.len) { return (verify_rig_pair(rays,p,threshold,seed),false) }
+    assisted_pair(rays,p,threshold,seed,rotations,blocks)
+}
+
+priv fn assisted_pair(rays: [Vec<spatial.geometry.Ray>], p: RigPair, threshold: f64, seed: u64,
+                      rotations: [spatial.geometry.M3], blocks: [GyroBlock]) -> (Option<Edge>,bool) {
     let visual = verify_rig_pair(rays,p,threshold,seed)
-    if visual.is_some() || rotations.len() != rays.len() || rays.len() > 256 ||
+    if visual.is_some() || rays.len() > 256 ||
        p.a >= rays.len() || p.b >= rays.len() || p.a == p.b || !(threshold > 0.0 && threshold < 0.2) {
         (move visual,false)
     } else {
-        let r = rotations[p.b].mul(rotations[p.a].transpose())
-        let key = seed.wrapping_add(p.a*256+p.b)
-        (rig_edge(rays[p.a],rays[p.b],p,threshold,key,.Some(r)),true)
+        let .Some(r) = gyro_pair_turn(rotations,blocks,rays.len(),p.a,p.b) else { return (.None,false) }
+        (seeded_rig_edge(rays[p.a],rays[p.b],p,threshold,seed,.Some(r)),true)
     }
 }
 
 priv fn verify_rig_pair(rays: [Vec<spatial.geometry.Ray>], pair: RigPair, threshold: f64, seed: u64) -> Option<Edge> {
     if rays.len() > 256 || pair.a >= rays.len() || pair.b >= rays.len() || pair.a == pair.b ||
        !(threshold > 0.0 && threshold < 0.2) { return .None }
-    let stride: u64 = if rays.len() > 64 { 256 } else { 64 }
-    let key = seed.wrapping_add(pair.a*stride+pair.b)
-    rig_edge(rays[pair.a],rays[pair.b],pair,threshold,key,.None)
+    seeded_rig_edge(rays[pair.a],rays[pair.b],pair,threshold,seed,.None)
+}
+
+// Round unit bearing components to roughly a milliradian for sampling
+// only. Leave room on both sides for rounding and avoid converting a
+// malformed component to an integer. Geometry keeps the original rays.
+priv fn bearing_bin(x: f64) -> u64 {
+    let q = 2048.5+1024.0*x
+    if q >= 0.0 && q < 4096.0 { q.to_u64() } else { 0u64 }
+}
+
+priv fn mix_bearing(key: u64, d: spatial.geometry.V3) -> u64 {
+    let code = bearing_bin(d.x) | (bearing_bin(d.y) << 12) | (bearing_bin(d.z) << 24)
+    (key ^ code).wrapping_mul(1099511628211)
+}
+
+// The confidence order also determines the progressively sampled pools.
+// Frame slots, other frames and unused detections have no part in a draw.
+priv fn rig_pair_seed(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], pair: RigPair, seed: u64) -> Option<u64> {
+    let key = seed.wrapping_add(pair.links.len())
+    for l in pair.links {
+        if l.a >= a.len || l.b >= b.len { return .None }
+        key = mix_bearing(key,a[l.a].direction)
+        key = mix_bearing(key,b[l.b].direction)
+    }
+    .Some(key)
+}
+
+priv fn seeded_rig_edge(a: [spatial.geometry.Ray], b: [spatial.geometry.Ray], pair: RigPair,
+                        width: f64, seed: u64, gyro: Option<spatial.geometry.M3>) -> Option<Edge> {
+    let key = rig_pair_seed(a,b,pair,seed)?
+    rig_edge(a,b,pair,width,key,gyro)
 }
 
 /// Map the verified edges for these same ordered rig frames. Reject a
@@ -120,6 +157,29 @@ pub fn map_rig_preview(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>,
                        observe: RigEvent -> (),
                        preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
     -> RigSolution needs { std.tasks.Tasks } {
+    map_rig_spans(rays,move edges,threshold,priors,gyro,[],mut log,observe,preview)
+}
+
+/// Verify proposed starts against measured gyro steps in each continuous
+/// interval. Complete and block rotation tables are mutually exclusive.
+pub fn map_rig_spans(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>, threshold: f64,
+                     priors: [RoutePrior], gyro: [spatial.geometry.M3], blocks: [GyroBlock],
+                     mut log: RouteInitialization, observe: RigEvent -> (),
+                     preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
+    -> RigSolution needs { std.tasks.Tasks } {
+    let trial = StartTrial {}
+    map_with_trial(rays,move edges,threshold,priors,gyro,blocks,mut log,mut trial,observe,preview)
+}
+
+/// Retain at most one fully placed, checked proposal when a shortfall in
+/// crossing support would otherwise discard it. Ordinary mapping still
+/// runs on the original tracks and edges and is the default solution.
+pub fn map_with_trial(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>, threshold: f64,
+                      priors: [RoutePrior], gyro: [spatial.geometry.M3], blocks: [GyroBlock],
+                      mut log: RouteInitialization, mut trial: StartTrial, observe: RigEvent -> (),
+                      preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
+    -> RigSolution needs { std.tasks.Tasks } {
+    trial = StartTrial { requested:trial.requested }
     log = RouteInitialization {}
     let origin = spatial.geometry.Pose { r: spatial.geometry.identity(), t: spatial.geometry.v(0.0,0.0,0.0) }
     let frames = Vec.filled(rays.len(), Frame { pose: origin, registered: false })
@@ -137,11 +197,17 @@ pub fn map_rig_preview(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>,
             }
         }
     }
-    let long_walk = rays.len() > 64
     let keep = consistent_edges(edges, rays.len())
+    for i in 0..edges.len() {
+        if keep[i] && edges[i].guided { log.retained_pairs.push(256*edges[i].a+edges[i].b) }
+    }
     let groups = rig_groups(rays,edges,keep)
     if !priors.is_empty() {
-        if route_map(rays,groups,edges,keep,threshold,priors,gyro,mut log,observe,preview) is .Some(model) {
+        if blocks.is_empty() && route_map(rays,groups,edges,keep,threshold,priors,gyro,mut log,observe,preview) is .Some(model) {
+            preview(.Mapped { anchor:model.anchor },model.frames,model.tracks,[])
+            return move model
+        }
+        if relative_map(rays,mut groups,edges,keep,threshold,priors,gyro,blocks,mut log,mut trial,observe,preview) is .Some(model) {
             preview(.Mapped { anchor:model.anchor },model.frames,model.tracks,[])
             return move model
         }
@@ -153,14 +219,15 @@ pub fn map_rig_preview(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>,
     let placed: u64 = 0
     let anchor: u64 = 0
     let second: u64 = 0
-    let attempts = if long_walk { 3u64 } else { 1u64 }
-    for _ in 0..attempts {
+    for _ in 0..3u64 {
         let best = 0.0
         let strongest = edges.len()
         for i in 0..edges.len() {
             let e = edges[i]
             if !keep[i] || (covered[e.a] && covered[e.b]) { continue }
-            let weight = if long_walk { std.num.min(0.08f64,e.parallax) } else { 1.0 }
+            // Reward a triangulable baseline up to the same parallax
+            // saturation for every section containing these measurements.
+            let weight = std.num.min(0.08f64,e.parallax)
             let score = e.links.len().to_f64()*weight
             if score > best {
                 best = score
@@ -191,6 +258,12 @@ pub fn map_rig_preview(rays: [Vec<spatial.geometry.Ray>], move edges: Vec<Edge>,
         tracks = collect_tracks(groups,rays,frames,threshold)
         groups.clear()
         refine_rig(mut frames,rays,mut tracks,anchor,second,threshold,1e-6,observe,preview)
+        if log.relative.adjusted.is_some() || log.relative.training.is_some() || log.relative.core.is_some() {
+            let ordinary = route_profile(rays,frames,tracks,std.num.min(threshold,std.f64.PI/720.0))
+            ordinary.depth = .Some(support_minima(depth_support(rays,frames,tracks,threshold)))
+            log.ordinary = .Some(ordinary)
+        }
+        if !priors.is_empty() { log.ordinary_joints = joint_evidence(rays,frames,tracks,threshold) }
         preview(.Mapped { anchor },frames,tracks,[])
     }
     RigSolution { frames: move frames, tracks: move tracks, anchor, second }
@@ -230,12 +303,15 @@ priv fn complete_rig(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
     while placed < rays.len() {
         let n = placed
         observe(RigEvent.Registered { count:n, total:rays.len() })
-        // Correct accumulated scale and orientation before growing the
-        // next part of a long sequence. Only registered views contribute.
-        if !batch && rays.len() > 64 && (n == 10 || (n >= 48 && (n-48)%64 == 0 && rays.len()-n >= 32)) {
+        // Checkpoints follow registered cameras. Unrelated rows cannot
+        // schedule an adjustment after the last supported placement.
+        let checkpoint = n == 10 || (n >= 48 && (n-48)%64 == 0)
+        if !batch && checkpoint && has_rig_frontier(frames,edges,keep,frontier) {
             let active = collect_tracks(groups,rays,frames,threshold)
-            refine_rig(mut frames,rays,mut active,anchor,second,threshold,1e-5,observe,preview)
-            for i in 0..frontier.active.len() { frontier.dirty[i] = frontier.active[i] }
+            if active.len() >= 8 {
+                refine_rig(mut frames,rays,mut active,anchor,second,threshold,1e-5,observe,preview)
+                for i in 0..frontier.active.len() { frontier.dirty[i] = frontier.active[i] }
+            }
         }
         let placements = next_rig_frames(frames,groups,rays,edges,keep,threshold,mut frontier,mut cache,mut candidates,batch,observe)
         preview(.Mapping { anchor,selected },frames,[],cache)
@@ -478,6 +554,29 @@ priv struct Frontier {
     dirty: Vec<u64>
 }
 
+priv const MIN_RIG_TIES: u64 = 8
+
+// Before spending a bundle on an extension, require a kept edge to a
+// camera with enough shared groups to offer a placement. Check each such
+// camera once. Actual triangulation and pose support are still required.
+priv fn has_rig_frontier(frames: [Frame], edges: [Edge], keep: [bool], frontier: Frontier) -> bool {
+    let checked = Vec.filled(frames.len,false)
+    for i in 0..edges.len {
+        let e = edges[i]
+        if !keep[i] || frames[e.a].registered == frames[e.b].registered { continue }
+        let target = if frames[e.a].registered { e.b } else { e.a }
+        if checked[target] { continue }
+        checked[target] = true
+        let shared = 0u64
+        for j in frontier.groups[target] {
+            if frontier.support[j] < 2 { continue }
+            shared += 1
+            if shared >= MIN_RIG_TIES { return true }
+        }
+    }
+    false
+}
+
 priv fn frontier_index(groups: [Vec<spatial.vision.Link>], cameras: u64) -> Frontier {
     let index: Vec<Vec<u64>> = []
     for _ in 0..cameras { index.push([]) }
@@ -549,7 +648,7 @@ priv fn next_rig_frames(frames: [Frame], groups: [Vec<spatial.vision.Link>],
         if !keep[i] || frames[e.a].registered == frames[e.b].registered { continue }
         let fwd = frames[e.a].registered
         let index = if fwd { e.b } else { e.a }
-        if candidates[index].len() < 8 { continue }
+        if candidates[index].len() < MIN_RIG_TIES { continue }
         let known = if fwd { e.a } else { e.b }
         let motion = if fwd { e.pose } else { inverse_pose(e.pose) }
         trials.push(Proposal { index, from_pose: frames[known].pose, motion })
@@ -583,9 +682,9 @@ priv fn next_rig_frames(frames: [Frame], groups: [Vec<spatial.vision.Link>],
             let index = if fwd { e.b } else { e.a }
             let known = if fwd { e.a } else { e.b }
             let ties = candidates[index].len()
-            let fit = ties >= 8 && results[k].is_some()
+            let fit = ties >= MIN_RIG_TIES && results[k].is_some()
             let support = if fit && results[k] is .Some(p) { p.support } else { 0u64 }
-            if ties >= 8 { k += 1 }
+            if ties >= MIN_RIG_TIES { k += 1 }
             observe(RigEvent.Boundary { from:known, target:index, links:e.links.len(), ties, fit, support })
         }
     }

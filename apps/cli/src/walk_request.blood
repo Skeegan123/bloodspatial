@@ -14,7 +14,8 @@ priv fn walk_input(move job: spatial.storage.WalkJob, work: str, o: spatial.stor
     let rig = std.json.decode<RigInput>(job.spec)?
     let cap = std.json.decode<WalkCapture>(job.capture)?
     let n = rig.frames.len()
-    x5_require(n > 256 && !rig.raw_tracks && n == cap.lenses.len(),"Long walks require refined tracks")?
+    x5_require(n >= 3 && !rig.raw_tracks && n == cap.lenses.len(),"Walks require at least three refined positions")?
+    rig.walk_visit_keys = if rig.revisits { visit_sample(rig.frames) } else { [] }
     x5_require(!loops || rig.sensors.len() == 2,"Loop search needs two lenses")?
     let sensors: Vec<spatial.camera.Sensor> = []
     for s in rig.sensors {
@@ -49,25 +50,52 @@ priv fn walk_input(move job: spatial.storage.WalkJob, work: str, o: spatial.stor
            adaptive,loops,all_sections:all,history:move history,row:move row,evidence:move evidence }
 }
 
-priv fn offsets(times: [f64], slots: [u64], window: u64, wide: bool) -> Vec<u64> {
-    if window != 5 { return [] }
+priv fn offsets(times: [f64], slots: [u64], window: u64, wide: bool, control: bool = false) -> Vec<u64> {
+    if slots.len < 2 || window == 0 || window > 63 { return [] }
+    // The normal local request always includes each near neighbor. A
+    // fast clock by itself cannot establish a useful visual baseline.
+    if !wide && !control { return [] }
+    let dt = 0.0
     if !times.is_empty() {
         let gaps = [times[slots[i]]-times[slots[i-1]] for i in 1..slots.len()]
         std.perf.stats.sort_f64(mut gaps)
-        let dt = std.perf.stats.median_sorted(gaps)
-        if dt > 0.0 && dt < 0.05 {
-            if wide { return [3,5,8,13,21,29,34,42,55,63] }
-            return [3,5,8,13,21]
-        }
-        if dt > 0.0 && dt < 0.10 {
-            if wide { return [1,2,3,5,8,13,21,29,34] }
-            return [1,2,3,5,8]
-        }
+        dt = std.perf.stats.median_sorted(gaps)
     }
-    if wide { return [i for i in 1..13u64] }
-    []
+    // A wider request augments the same local measurements. Decimated
+    // controls are independent fits and can use longer baselines sooner.
+    let dense = dt > 0.0 && dt < 0.05
+    let timed = dt > 0.0 && dt < 0.10
+    if !timed && !wide { return [] }
+    let preferred: Vec<u64> = if timed { [1,2,3,5,8,13,21,29,34,42,55,63] } else { [] }
+    let extra = if !wide { 0u64 } else if dense { 5 } else if timed { 4 } else { 7 }
+    let budget = std.num.min(std.num.min(window+extra,63u64),slots.len-1)
+    let result = if control { [] } else { walk_slots(1,std.num.min(window+1,slots.len),1) }
+    for gap in preferred {
+        if gap < slots.len && result.len() < budget && !result.contains(gap) { result.push(gap) }
+    }
+    // Short sections and budgets beyond the timed list use remaining
+    // consecutive gaps. The worker requires strictly increasing offsets.
+    for gap in 1..budget+1 {
+        if result.len() == budget { break }
+        if !result.contains(gap) { result.push(gap) }
+    }
+    result.sort()
+    move result
 }
 
+
+// A later retry can establish a return that earlier mapping missed.
+// Keep one coherent record. Never sum repeated landmark evidence.
+priv fn better_return(next: spatial.sfm.ReturnCheck, old: spatial.sfm.ReturnCheck) -> bool {
+    if next.applied != old.applied { return next.applied }
+    if next.submitted != old.submitted { return next.submitted }
+    if next.applied && next.supported.saturating_sub(next.shared) != old.supported.saturating_sub(old.shared) {
+        return next.supported.saturating_sub(next.shared) > old.supported.saturating_sub(old.shared)
+    }
+    if next.supported != old.supported { return next.supported > old.supported }
+    if next.keys != old.keys { return next.keys > old.keys }
+    next.tested > old.tested
+}
 
 priv fn remember_pairs(mut h: History, indices: [u64], slots: [u64], pairs: [RigPairRow])
     fails { spatial.storage.Invalid } {
@@ -82,13 +110,23 @@ priv fn remember_pairs(mut h: History, indices: [u64], slots: [u64], pairs: [Rig
                 h.pairs[i].first_candidates = .Some(initial)
                 h.pairs[i].candidates = p.candidates
             }
+            if p.return_check is .Some(check) {
+                if p.revisit_links >= h.pairs[i].revisit_links &&
+                   (h.pairs[i].return_check.is_none() || better_return(check,h.pairs[i].return_check ?? spatial.sfm.ReturnCheck {})) {
+                    h.pairs[i].return_check = .Some(check)
+                    h.pairs[i].revisit_links = p.revisit_links
+                }
+            } else if h.pairs[i].return_check.is_none() {
+                h.pairs[i].revisit_links = std.num.max(h.pairs[i].revisit_links,p.revisit_links)
+            }
             if p.verified_inliers is .Some(count) {
                 let best = std.num.max(count,h.pairs[i].verified_inliers ?? 0)
                 h.pairs[i].verified_inliers = .Some(best)
             }
         } else {
             h.pair_ids.insert(move key,h.pairs.len())
-            h.pairs.push(WalkPair { a,b,candidates:p.candidates,verified_inliers:p.verified_inliers,revisit_links:p.revisit_links })
+            h.pairs.push(WalkPair { a,b,candidates:p.candidates,verified_inliers:p.verified_inliers,
+                                    revisit_links:p.revisit_links,return_check:p.return_check })
         }
     }
 }

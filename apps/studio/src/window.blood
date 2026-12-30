@@ -1,5 +1,18 @@
 namespace studio
 
+priv fn scroll_sidebar(mut s:Screen,dy:f64,refresh:bool) -> bool {
+    let before=s.scroll
+    s.scroll=clamp(before-dy,0.0,s.scroll_max)
+    refresh || s.scroll!=before
+}
+
+priv fn scroll_frame(selection:u64,count:u64,dx:f64,dy:f64,refresh:bool) -> Option<u64> {
+    let delta=if dx.abs()>dy.abs() {dx} else {dy}
+    if delta==0.0 {return .None}
+    let next=step(selection,count,delta<0.0)
+    if next!=selection || refresh {.Some(next)} else {.None}
+}
+
 priv fn handle(mut a:App,mut c:spatial.session.Control,kind:u32,d:[f64]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     if kind==9 {return request_close(mut a)}
     if kind==10 {return project_action(mut a,file_command(d[7].to_u64()))?}
@@ -11,20 +24,26 @@ priv fn handle(mut a:App,mut c:spatial.session.Control,kind:u32,d:[f64]) -> bool
     let shift=mods%2==1
     let target=hit(a.screen,x,y)
     let prev=hit(a.screen,a.screen.cursor_x,a.screen.cursor_y)
+    let pointer_moved=x!=a.screen.cursor_x || y!=a.screen.cursor_y
     a.screen.cursor_x=x;a.screen.cursor_y=y
     if kind==4 {
         if target.op!=prev.op || target.id!=prev.id || target.value!=prev.value || a.editing {a.dirty=true}
         return false
     }
     if kind==5 || kind==6 {
+        // A wheel event can move the hover or brush, sync a match pair or
+        // retry an unavailable photo even when the scroll position is pinned.
+        let refresh=pointer_moved || matching(a) || loading(a) || a.moving ||
+            a.photos.frame!=.Some(a.selection) || a.photos.lens!=a.lens
         if !a.screen.pop.is_empty() {
             let n=choices(a).total
             if n>10 && d[3]!=0.0 {a.screen.menu_offset=step(a.screen.menu_offset,n-9,d[3]<0.0);a.dirty=true}
         } else if x<b.x {
-            a.screen.scroll=clamp(a.screen.scroll-d[3],0.0,a.screen.scroll_max);a.dirty=true
+            if scroll_sidebar(mut a.screen,d[3],refresh) {a.dirty=true}
         } else if y>=b.y+b.h {
-            let delta=if d[2].abs()>d[3].abs() {d[2]} else {d[3]}
-            if delta!=0.0 {select_frame(mut a,step(a.selection,a.session.frames.len(),delta<0.0))?}
+            if scroll_frame(a.selection,a.session.frames.len(),d[2],d[3],refresh) is .Some(i) {
+                select_frame(mut a,i)?
+            }
         } else if matching(a) {
             if target.op=="match-cell" && d[3]!=0.0 {match_scroll(mut a,target.id,d[3],kind==6)?}
         } else if inside(b,x,y) && (a.screen.wide || a.source) {
@@ -90,6 +109,19 @@ priv fn motion_wait(elapsed_ms:f64) -> u32 {
     (12.0-elapsed_ms).ceil().to_u32()
 }
 
+// Only successful idle reads can share a paint. Count the first read against
+// the frame budget and never extend it when another thumbnail arrives.
+priv fn strip_paint(mut deadline:u64,mut dirty:bool,started:u64,finished:u64,added:bool) -> bool {
+    if added {
+        if deadline==0 {deadline=started+12*1000000}
+        if finished<deadline {dirty=false;return false}
+    }
+    if deadline==0 {return false}
+    deadline=0
+    dirty=true
+    true
+}
+
 // Read the actual size without dequeuing input. Otherwise the welcome
 // screen paints at 1x and immediately repaints on a high-DPI display.
 priv fn initial_size(mut s:Screen) needs {Desktop} {
@@ -105,6 +137,7 @@ priv fn window(mut a:App,mut c:spatial.session.Control,devices:std.sync.Channel<
     let last_poll=stamp()
     let last_draw=0u64
     let more_thumbs=true
+    let strip_deadline=0u64
     let data=[0.0f64;12]
     let loading_draw=stamp()
     let last_walk=0u64
@@ -166,13 +199,22 @@ priv fn window(mut a:App,mut c:spatial.session.Control,devices:std.sync.Channel<
             a.refining=false
             if a.splats {invalidate(mut a)}
         }
-        if kind==0 && !a.moving && !needs_paint(a) && !loading(a) {more_thumbs=fill_strip(mut a)}
-        if needs_paint(a) && (kind==0 || elapsed(last_draw)>=12.0) {
+        let started=stamp()
+        let idle=kind==0 && !a.moving && !needs_paint(a) && !loading(a)
+        let added=false
+        if idle && (strip_deadline==0 || started<strip_deadline) {
+            more_thumbs=fill_strip(mut a)
+            // The strip was the only writer of dirty. Empty placeholders
+            // carry an error banner which must be shown immediately.
+            added=more_thumbs && !a.photos.strip[a.photos.strip.len()-1].pixels.is_empty()
+        }
+        let flush=strip_paint(mut strip_deadline,mut a.dirty,started,stamp(),added)
+        if needs_paint(a) && (flush || kind==0 || elapsed(last_draw)>=12.0) {
             try {load_photo(mut a)?} catch {
                 std.sys.IoError {path,..} => banner(mut a,"Could not read $path",true),
                 spatial.storage.Invalid {message} => banner(mut a,message,true),
             }
-            more_thumbs=true
+            if !idle {more_thumbs=true}
             last_draw=stamp()
             render(mut a)?
         }

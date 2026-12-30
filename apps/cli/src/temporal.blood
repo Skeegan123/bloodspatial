@@ -1,11 +1,43 @@
 namespace bsfm
 
+priv struct TemporalMotion {
+    first: u64, rotations: Vec<spatial.geometry.M3>, profile: MotionProfile
+}
+
 priv struct Timeline {
-    profiles: Vec<MotionProfile> = []
+    motion: Vec<TemporalMotion> = [], current: u64 = 0
     before: Map<u64,spatial.geometry.V3> = Map.new<u64,spatial.geometry.V3>()
     middle: Map<u64,spatial.geometry.V3> = Map.new<u64,spatial.geometry.V3>()
-    map: Selection, rotations: Vec<spatial.geometry.M3> = [], grid: u64 = 0
+    map: Selection, grid: u64 = 0
     previous: Option<PreviewPair> = .None, last: u64 = 0, lost: u64 = 0
+}
+
+priv fn temporal_sensors(mut time: Timeline, motion: WalkSensors) {
+    if motion.full is .Some(m) {
+        time.motion.push(TemporalMotion { first:0,rotations:m.rotations.clone(),profile:profile_for(m) })
+    } else {
+        for run in motion.runs {
+            time.motion.push(TemporalMotion { first:run.first,rotations:run.motion.rotations.clone(),
+                                             profile:profile_for(run.motion,run.first) })
+        }
+    }
+}
+
+// Both endpoints must be in the current measured interval. At a seam
+// the visual tracker can still try a fresh match without a prediction.
+priv fn temporal_delta(time: Timeline, a: u64, b: u64) -> Option<spatial.geometry.M3> {
+    if time.current >= time.motion.len() || b <= a { return .None }
+    let block = time.motion[time.current]
+    if a < block.first || b-block.first >= block.rotations.len() { return .None }
+    .Some(block.rotations[b-block.first].mul(block.rotations[a-block.first].transpose()))
+}
+
+priv fn advance_motion(mut time: Timeline, i: u64) {
+    while time.current < time.motion.len() {
+        let current = time.motion[time.current]
+        if i < current.first+current.rotations.len() { break }
+        time.current += 1
+    }
 }
 
 // Prepare independent lens work in a bounded window. The map still consumes
@@ -65,8 +97,8 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         }
     }
     let scheduled = i%plan.track_step == 0
-    let gyro: Option<spatial.geometry.M3> = if time.rotations.is_empty() || i == 0 { .None }
-        else { .Some(time.rotations[i].mul(time.rotations[i-1].transpose())) }
+    advance_motion(mut time,i)
+    let gyro: Option<spatial.geometry.M3> = if i == 0 { .None } else { temporal_delta(time,i-1,i) }
     let follow = i > 0 && plan.track_step > 1
     let delayed = follow && scheduled && tracking.live.map_id.is_some() && tracking.flow.pose.is_some()
     let flow = if follow && !delayed {
@@ -78,13 +110,13 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
         pending = .Some(PendingFlow { frame,images:move images,gyro })
     } else { tracking.flow.images = move images }
     let direct: Option<PreviewPair> = .None
-    let extra = early_mapping(plan,time.lost,flow)
-    let view = if scheduled || extra.is_some() || flow.state == "lost" || (plan.poses > 0 && flow.state == "waiting") {
+    let extra = early_mapping(plan,flow)
+    let view = if scheduled || extra.is_some() || flow.state == .Lost || (plan.poses > 0 && flow.state == .Waiting) {
         let previous_turn = tracking.turn
         tracking.turn = .None
-        if !time.rotations.is_empty() && !time.map.views.is_empty() {
+        if !time.map.views.is_empty() {
             let j = time.map.views[time.map.views.len()-1].frame-plan.start
-            tracking.turn = .Some(time.rotations[i].mul(time.rotations[j].transpose()))
+            tracking.turn = temporal_delta(time,j,i)
         }
         let pair = temporal_pair(tracking,time.map.views.len(),mut prepared,a,b)
         if scheduled && !tracking.revisits.dir.is_empty() {
@@ -118,7 +150,7 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     view.bridge_parallax = 0.0
     if plan.poses > 0 && view.submap.is_none() { time.lost += 1 }
     if view.submap.is_some() {
-        let same = i > 0 && view.state == "tracked" && plan.views[i-1].submap == view.submap
+        let same = i > 0 && view.state == .Tracked && plan.views[i-1].submap == view.submap
         view.span = if same { plan.views[i-1].span } else { .Some(frame) }
         plan.poses += 1
     }
@@ -138,6 +170,11 @@ priv fn temporal_image(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
                         fitted:turn.fitted,held:turn.held,confirmed:turn.confirmed,front:turn.front,rear:turn.rear,
                         parallax:turn.parallax })
                     plan.direct_pairs += 1
+                    if temporal_delta(time,time.last,i) is .Some(delta) {
+                        view.direct_check = check_direct(old,view,delta)
+                        if view.direct_check.is_some() { plan.direct_checks += 1 }
+                        if conflicting_turn(view) { plan.conflicting_turns += 1 }
+                    }
                 }
             }
         }
@@ -261,14 +298,18 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
                 preview_image(mut tracking,mut plan,frame,std.mem.take(mut lenses[k-seen]),move pair,.None)?
                 let count = plan.views.len()
                 if count%PREVIEW_BATCH == 0 || count == grid.len() {
-                    choose_frames(mut plan,((count-1)/PREVIEW_BATCH)*PREVIEW_BATCH)
+                    let first = plan.candidates
+                    choose_frames(mut plan,first)
                 }
                 time.grid += 1
             } else {
                 let candidate = time.grid < grid.len() && grid[time.grid] == frame
                 temporal_image(mut tracking,mut time,mut plan,frame,candidate,std.mem.take(mut lenses[k-seen]),x,y,
                                mut prepared[2*j..2*j+2])?
-                if !time.profiles.is_empty() { apply_motion_scale(mut tracking,mut plan,mut time.profiles[0]) }
+                let index = time.current
+                if index < time.motion.len() && plan.views.len() > time.motion[index].first {
+                    apply_motion_scale(mut tracking,mut plan,mut time.motion[index].profile)
+                }
             }
             publish_color(mut tracking.preview,plan,tracking.live,rec,dir,all[slot.first..slot.end],slot.seek,k,x,y)
         }
@@ -286,7 +327,7 @@ priv fn temporal_track(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
 // As in RGB preview, decode_s includes work performed while the child runs.
 priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: Selection, rec: spatial.storage.Recording,
                        run: WalkRun, recipe: X5Recipe, flag: str, all: [u64], stage: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+    needs { std.sys.Clock, std.sys.Fs, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let scratch = spatial.storage.scratch_dir(run.dest)?
     defer { let _ = try std.sys.Fs.remove_tree(scratch) }
@@ -296,7 +337,10 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     plan.single_decode = !run.report.preview_only && run.opts.reuse.is_empty() && grid.len() <= all.len/2
     let prefetch = plan.single_decode && plan.gyro_prediction && run.opts.decoder == "videotoolbox" &&
                    all.len >= 2*TEMPORAL_BATCH && prefetch_enabled(run,rec)
-    if run.track_overlap > 0.0 {
+    if run.track_overlap > 0.0 && run.opts.mode.is_empty() {
+        x5_require(plan.single_decode && grid.len() >= 5,
+                   "Unmasked track overlap needs at least five candidates and at most half of the source frames")?
+    } else if run.track_overlap > 0.0 {
         x5_require(prefetch,
                    "Track overlap requires 257 to 8192 sparse candidates, valid gyro and room for the preview cache")?
     }
@@ -360,19 +404,17 @@ priv fn temporal_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
 }
 
 priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spatial.storage.Recording,
-                         run: WalkRun, recipe: X5Recipe, flag: str, stage: str, motion: Option<spatial.adjust.Motion>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
+                         run: WalkRun, recipe: X5Recipe, flag: str, stage: str, motion: WalkSensors)
+    needs { std.sys.Clock, std.sys.Fs, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Env, NativeMatcher, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let o = run.report.options
     let stop = plan.start+(o.limit ?? (rec.count-plan.start))
     let all = walk_slots(plan.start,stop,1)
     plan.adaptive_track = run.report.adaptive_track
     let time = Timeline { map:Selection { side:plan.side } }
-    if motion is .Some(m) {
-        time.rotations = m.rotations.clone()
-        time.profiles.push(profile_for(m))
-        plan.gyro_prediction = true
-    }
+    temporal_sensors(mut time,motion)
+    plan.gyro_prediction = !time.motion.is_empty()
+    plan.motion_gaps = motion.gaps.clone()
     let grid = run.report.selected
     if plan.spool {
         check_spool(rec,run.spool,stop)?
@@ -387,6 +429,9 @@ priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spa
         temporal_video(mut tracking,mut time,mut plan,rec,run,recipe,flag,all,stage)?
     }
     x5_require(time.grid == grid.len(),"Incomplete extraction grid")?
+    if run.track_overlap > 0.0 && run.opts.mode.is_empty() {
+        prefetch_staged(mut plan,rec,run,recipe,stage,tracking.backend)?
+    }
     if !tracking.temporal { return }
     plan.anchor = time.map.anchor
     plan.submaps = move time.map.submaps
@@ -399,15 +444,13 @@ priv fn temporal_preview(mut tracking: PreviewMap, mut plan: Selection, rec: spa
         if v.submap is .Some(id) { counts.insert(id,(counts.lookup(id) ?? 0)+1) }
     }
     for map in mut plan.submaps { map.poses = counts.lookup(map.anchor) ?? 0 }
-    if motion is .Some(m) { stabilize_preview(mut plan,m) }
+    if motion.full is .Some(m) { stabilize_preview(mut plan,m) }
+    for run in motion.runs { stabilize_preview(mut plan,run.motion,run.first,.Some(run.end)) }
     let selection = Selection { step:plan.step }
     for frame in grid {
-        let v = plan.views[frame-plan.start].clone()
-        v.keep = true
-        selection.views.push(move v)
-        let n = selection.views.len()
-        if n%PREVIEW_BATCH == 0 || n == grid.len() { choose_frames(mut selection,((n-1)/PREVIEW_BATCH)*PREVIEW_BATCH) }
+        selection.views.push(plan.views[frame-plan.start].clone())
     }
+    choose_frames(mut selection,0)
     for v in move selection.views { plan.views[v.frame-plan.start] = move v }
     plan.candidates = grid.len()
     plan.selected = move selection.selected

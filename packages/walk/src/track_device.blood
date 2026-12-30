@@ -1,0 +1,145 @@
+namespace spatial.walk
+
+/// Optional dense nearest-neighbor proposals. A job is (start, count) for
+/// each side. Empty centers requests both directions over the same input.
+/// Each result packs the first and second local indices in the low and
+/// high halves. 65535 means the device cannot certify that rank.
+pub service TrackDevice {
+    fn enabled() -> bool
+    fn rank(rows: [f32], centers: [f32], jobs: [u32], mut out: [u32]) -> bool
+}
+
+pub layer TrackDevice.Cpu: TrackDevice {
+    fn enabled() -> bool { false }
+    fn rank(_rows: [f32], _centers: [f32], _jobs: [u32], mut _out: [u32]) -> bool { false }
+}
+
+// Replay the full row for close scores and invalid indices. Visit candidates
+// in input order, including ties spanning different device tiles.
+priv fn track_resolve(query: [f32], targets: [f32], word: u32) -> TrackWord {
+    let first = (word & 65535).to_u64()
+    let second = (word >> 16).to_u64()
+    let n = targets.len()/128
+    if first < n && second < n && first != second { return TrackWord { first,second } }
+    let hit = TrackWinner {}
+    for j in 0..n {
+        track_score(mut hit,j,track_similarity(query,targets[j*128..(j+1)*128]))
+    }
+    TrackWord {first:hit.index,second:hit.runner}
+}
+
+priv fn track_device_labels(rows: [f32], centers: [f32], mut labels: [TrackWord]) -> bool
+    needs { TrackDevice, std.tasks.Tasks } {
+    let n = labels.len()
+    let k = centers.len()/128
+    if n < 32 || k < 32 || n > 16777216 || n*k < 8388608 || !TrackDevice.enabled() { return false }
+    let jobs = Vec.new<u32>()
+    let start = 0u64
+    while start < n {
+        // At most 4096 x 4096 scores per job. Keep the final job full enough
+        // for a complete tile on each side.
+        let count = if n-start <= 4096 { n-start } else { std.num.min(4096u64,n-start-32) }
+        jobs.push(start.to_u32())
+        jobs.push(count.to_u32())
+        jobs.push(0)
+        jobs.push(k.to_u32())
+        start += count
+    }
+    let ranks = Vec.filled(n,std.u32.MAX)
+    if !TrackDevice.rank(rows,centers,jobs,mut ranks) { return false }
+    std.tasks.par_for_chunks_mut(mut labels,256) { block, mut votes =>
+        for i in 0..votes.len {
+            let j = block*256+i
+            votes[i] = track_resolve(rows[j*128..(j+1)*128],centers,ranks[j])
+        }
+    }
+    true
+}
+
+priv fn track_device_match(b: TrackBlocks, features: [f32], key: u64, ranks: [u32]) -> Vec<TrackLink> {
+    let i = key >> 32
+    let j = key & 4294967295
+    let a = b.starts[i]
+    let c = b.starts[j]
+    let m = b.sizes[i]
+    let n = b.sizes[j]
+    if ranks.is_empty() { return track_match(b,features,key) }
+    // A flat or highly repetitive patch can force a replay in almost every
+    // row. The tiled CPU scan is cheaper than repeated single-row scans.
+    let uncertain = 0u64
+    for word in ranks {
+        if (word & 65535) == 65535 {
+            uncertain += 1
+            if uncertain*8 > m+n { return track_match(b,features,key) }
+        }
+    }
+    let left = features[a*128..(a+m)*128]
+    let right = features[c*128..(c+n)*128]
+    let links: Vec<TrackLink> = []
+    for k in 0..m {
+        let x = left[k*128..(k+1)*128]
+        let forward = track_resolve(x,right,ranks[k])
+        let t = forward.first
+        if b.frames[c+t]-b.frames[a+k] < 4 { continue }
+        let y = right[t*128..(t+1)*128]
+        let reverse = track_resolve(y,left,ranks[m+t])
+        if reverse.first != k { continue }
+        let u = forward.second*128
+        let v = reverse.second*128
+        track_accept(mut links,b.order[a+k],b.order[c+t],x,y,track_similarity(x,y),
+                     track_similarity(x,right[u..u+128]),track_similarity(y,left[v..v+128]))
+    }
+    track_cap(move links)
+}
+
+// Preserve proposal order even when small pairs stay on the CPU. Limit
+// device output to 64 MiB per submission and fall back on any failure.
+priv fn track_match_pairs(b: TrackBlocks, features: [f32], pairs: [u64]) -> Vec<TrackLink>
+    needs { std.tasks.Tasks, TrackDevice } {
+    let links: Vec<TrackLink> = []
+    if !TrackDevice.enabled() || features.len > std.u32.MAX.to_u64() {
+        let chunks = std.tasks.par_map_dynamic(pairs,1) { key => track_match(b,features,key) }
+        for chunk in move chunks { links.append_move(move chunk) }
+        return move links
+    }
+    // Each pair has at most two 1536-row blocks.
+    let limit = 16777216u64/(2*1536)
+    let first = 0u64
+    while first < pairs.len() {
+        let end = std.num.min(first+limit,pairs.len())
+        let batch = pairs[first..end]
+        let jobs = Vec.new<u32>()
+        let offsets = Vec.new<u64>()
+        let count = 0u64
+        let work = 0u64
+        for key in batch {
+            offsets.push(count)
+            let i = key >> 32
+            let j = key & 4294967295
+            let m = b.sizes[i]
+            let n = b.sizes[j]
+            if m < 32 || n < 32 || b.frames[b.starts[j]+n-1]-b.frames[b.starts[i]] < 4 { continue }
+            jobs.push(b.starts[i].to_u32())
+            jobs.push(m.to_u32())
+            jobs.push(b.starts[j].to_u32())
+            jobs.push(n.to_u32())
+            count += m+n
+            work += m*n
+        }
+        offsets.push(count)
+        let ranks = Vec.new<u32>()
+        // A single dense block pair uses one CPU worker. At roughly two
+        // million products even that pair can amortize a warm submission.
+        if work >= 2097152 {
+            ranks = Vec.filled(count,std.u32.MAX)
+            if !TrackDevice.rank(features,[],jobs,mut ranks) { ranks.clear() }
+        }
+        let chunks = std.tasks.par_map_dynamic([i for i in 0..batch.len],1) { i =>
+            if ranks.is_empty() { track_match(b,features,batch[i]) }
+            else { track_device_match(b,features,batch[i],ranks[offsets[i]..offsets[i+1]]) }
+        }
+        for chunk in move chunks { links.append_move(move chunk) }
+        first = end
+    }
+    move links
+}

@@ -5,112 +5,340 @@ priv struct RevisitLog {
     version: u64 = 1, source: str, binary_sha256: str, calibration_sha256: str, backend: str
     start: u64, exposures: u64, poses: u64, track_step: u64, hz: u64 = 4
     captured: u64, bytes: u64, max_bytes: u64 = REVISIT_BYTES, max_probes: u64 = REVISIT_PROBES
+    available: u64 = 0, sampled_windows: u64 = 0, sampling: str = "quarter-second grid"
+    max_lines: u64 = REVISIT_LINES, probe_limited: u64 = 0, witness_limited: u64 = 0
     samples: u64 = 0, verified_bytes: u64 = 0, exhausted: bool = false
     original: u64 = 0, supplemented: u64 = 0, proposed: u64 = 0, added: u64 = 0
     probes: u64 = 0, sparse: u64 = 0, unverified: u64 = 0, gpu_pairs: u64 = 0, gpu_fallbacks: u64 = 0
     witnesses: Vec<RevisitWitness> = [], verdict: spatial.adjust.ReturnReport = spatial.adjust.ReturnReport {}
-    records_sha256: str = "", max_sample_pairs: u64 = REVISIT_ROWS
+    records_sha256: str = "", max_sample_pairs: u64 = revisit_capacity(REVISIT_BYTES)
     max_capture_ns: u64 = REVISIT_CAPTURE_NS, max_match_ns: u64 = REVISIT_MATCH_NS
     before: str = "", before_sha256: str = "", first_pose: Option<u64> = .None
+    spans: Vec<RevisitSpan> = [], unsupported: Vec<RevisitGap> = [], corrected_poses: u64 = 0
     capture_s: f64, verification_s: f64 = 0.0, matching_s: f64 = 0.0, fit_s: f64 = 0.0, seconds: f64 = 0.0
 }
 
-// Keep the uncorrected metric poses independently recoverable. The
-// original visual poses and direct image measurements stay in keyframes.
-// The first row is first_pose and all following exposures are consecutive.
-priv fn revisit_commit(dest: str, mut plan: Selection, mut log: RevisitLog, result: [spatial.geometry.Pose])
+priv struct RevisitCorrection { pieces: Vec<RevisitPiece>, zero: f64, input: str }
+
+// The immutable fit can overlap preparation. Bind its replay to every
+// measured pose and both shutter clocks, including non-witness rows.
+priv fn revisit_input(plan: Selection) -> str {
+    let hash = std.crypto.Sha256.new()
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_array()
+    w.value(plan.source)
+    w.value(plan.start)
+    w.value(plan.poses)
+    w.value(plan.version)
+    w.value(plan.side)
+    w.value(plan.track_step)
+    w.value(plan.calibration_sha256)
+    w.value(plan.calibration_units_per_unit)
+    w.value(plan.gyro_prediction)
+    w.value(plan.spans)
+    w.value(plan.continuous)
+    w.value(plan.post_bootstrap_missing)
+    w.end_array()
+    hash.update(w.view_of())
+    for map in plan.submaps {
+        w.clear()
+        w.begin_array()
+        w.value(map.anchor)
+        w.value(map.poses)
+        w.value(map.scale_source)
+        w.value(map.calibration_units_per_unit)
+        w.value(map.metric_spans.len())
+        w.end_array()
+        hash.update(w.view_of())
+        for span in map.metric_spans {
+            w.clear()
+            w.begin_array()
+            w.value(span.first)
+            w.value(span.last)
+            w.value(span.poses.len())
+            w.end_array()
+            hash.update(w.view_of())
+            for pose in span.poses {
+                w.clear()
+                w.value(pose)
+                hash.update(w.view_of())
+            }
+        }
+    }
+    for window in plan.scale_windows {
+        w.clear()
+        w.value(window)
+        hash.update(w.view_of())
+    }
+    for v in plan.views {
+        w.clear()
+        w.begin_array()
+        w.value(v.frame)
+        w.value(v.lenses)
+        w.value(v.mapping)
+        w.value(v.span)
+        w.value(v.submap)
+        w.value(v.visual_r)
+        w.value(v.visual_t)
+        w.value(v.r)
+        w.value(v.t)
+        w.end_array()
+        hash.update(w.view_of())
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+// Corrected spans are concatenated in source order. before_index in the
+// per-span report maps each accepted range to its exact pre-fit poses.
+// Complete the backup and log writes before changing any measured pose.
+priv fn revisit_backup(path: str, plan: Selection, spans: [RevisitSpan]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path,0o644)?
+    let hash = std.crypto.Sha256.new()
+    let w = std.json.Writer.with_capacity(65536)
+    {
+        errdefer file.abort()
+        file.write_all("[")?
+        hash.update("[")
+        let count = 0u64
+        for span in spans {
+            if !span.verdict.accepted { continue }
+            let r = span.range
+            let n = r.last-r.first+1
+            let first = 0u64
+            while first < n {
+                let end = std.num.min(first+128,n)
+                w.clear()
+                w.begin_array()
+                for i in first..end {
+                    if r.local is .Some(k) {
+                        w.value(plan.submaps[r.map].metric_spans[k].poses[i])
+                    } else {
+                        let v = plan.views[r.first-plan.start+i]
+                        w.value(MetricPose { r:v.r.clone(),t:v.t.clone() })
+                    }
+                }
+                w.end_array()
+                let data = w.view_of()
+                if count > 0 { file.write_all(",")?; hash.update(",") }
+                file.write_all(data[1..data.len-1])?
+                hash.update(data[1..data.len-1])
+                first = end
+                count += 1
+            }
+        }
+        file.write_all("]")?
+        hash.update("]")
+    }
+    file.commit()?
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn revisit_check(plan: Selection, mut log: RevisitLog, correction: RevisitCorrection)
+    fails { spatial.storage.Invalid } {
+    x5_require(plan.poses >= 2 && plan.poses <= plan.views.len() && !correction.pieces.is_empty() &&
+               correction.input == revisit_input(plan),"Changed revisit correction input")?
+    let next = 0u64
+    let previous = plan.start
+    let used = 0u64
+    let count = 0u64
+    for j in 0..log.spans.len() {
+        let r = log.spans[j].range
+        let n = log.spans[j].witnesses
+        x5_require(r.first >= previous && r.last >= r.first && r.last < plan.start+plan.views.len() &&
+                   log.spans[j].first_witness == used && n <= log.witnesses.len()-used,
+                   "Changed revisit span or witness range")?
+        previous = r.last+1
+        used += n
+        if !log.spans[j].verdict.accepted { continue }
+        x5_require(next < correction.pieces.len(),"Missing accepted correction")?
+        let piece = correction.pieces[next]
+        x5_require(piece.span == j && piece.range.first == r.first && piece.range.last == r.last &&
+                   piece.range.map == r.map && piece.range.local == r.local,"Changed revisit metric source")?
+        if next == 0 { log.first_pose = .Some(r.first) }
+        log.spans[j].before_index = .Some(count)
+        count += r.last-r.first+1
+        for i in used-n..used {
+            let e = log.witnesses[i]
+            x5_require(e.a >= r.first && e.a < e.b && e.b <= r.last,"Invalid revisit observation identity")?
+            let ta = revisit_time(plan,e.a,correction.zero)
+            let tb = revisit_time(plan,e.b,correction.zero)
+            x5_require(ta == e.seconds_a && tb == e.seconds_b,"Changed revisit observation clock")?
+            let ra = piece.model.orientation(revisit_pose(plan,r,e.a-r.first).r,ta)
+            let rb = piece.model.orientation(revisit_pose(plan,r,e.b-r.first).r,tb)
+            log.witnesses[i].corrected_r = rows(rb.mul(ra.transpose()))
+        }
+        next += 1
+    }
+    x5_require(next == correction.pieces.len() && used == log.witnesses.len(),"Incomplete revisit correction")?
+    log.corrected_poses = count
+}
+
+priv fn revisit_commit(dest: str, mut plan: Selection, mut log: RevisitLog, result: Option<RevisitCorrection>)
     needs { std.sys.Fs } fails { spatial.storage.Invalid,std.sys.IoError } {
-    if !log.verdict.accepted { return }
-    x5_require(plan.continuous && plan.poses >= 2 && result.len == plan.poses && result.len <= plan.views.len() &&
-               spatial.adjust.valid_poses(result),"Incomplete revisit correction")?
-    let offset = plan.views.len()-result.len
-    log.first_pose = .Some(plan.start+offset)
-    for e in mut log.witnesses {
-        x5_require(e.a >= plan.start+offset && e.a < e.b && e.b < plan.start+plan.views.len(),
-                   "Invalid revisit observation identity")?
-        let a = e.a-plan.start-offset
-        let b = e.b-plan.start-offset
-        e.corrected_r = rows(result[b].r.mul(result[a].r.transpose()))
+    let start = std.perf.now_ns()
+    if !log.verdict.accepted {
+        std.sys.Fs.write_atomic("$dest/revisits.json",std.json.encode(log))?
+        return
     }
-    let previous = Vec.with_capacity<MetricPose>(result.len)
-    for i in offset..plan.views.len() {
-        let v = plan.views[i]
-        previous.push(MetricPose { r:v.r.clone(),t:v.t.clone() })
-    }
-    let text = std.json.encode(previous)
+    let .Some(correction) = result else { fail spatial.storage.Invalid { message:"Missing revisit correction" } }
+    revisit_check(plan,mut log,correction)?
     log.before = "revisits-before.json"
-    log.before_sha256 = spatial.storage.digest(text)
-    std.sys.Fs.write_atomic("$dest/${log.before}",text)?
-    for i in 0..result.len {
-        plan.views[offset+i].r = rows(result[i].r)
-        plan.views[offset+i].t = coords(result[i].t)
+    log.before_sha256 = revisit_backup("$dest/${log.before}",plan,log.spans)?
+    x5_require(!std.tasks.scope_cancelled(),"Revisit publication cancelled")?
+    log.seconds += seconds(start)
+    std.sys.Fs.write_atomic("$dest/revisits.json",std.json.encode(log))?
+    for piece in correction.pieces {
+        let r = piece.range
+        let cursor = spatial.adjust.ReturnCursor.new()
+        for i in 0..r.last-r.first+1 {
+            let t = revisit_time(plan,r.first+i,correction.zero)
+            let next = cursor.step(piece.model,revisit_pose(plan,r,i),t)
+            if r.local is .Some(k) {
+                plan.submaps[r.map].metric_spans[k].poses[i] = MetricPose { r:rows(next.r),t:coords(next.t) }
+            } else {
+                plan.views[r.first-plan.start+i].r = rows(next.r)
+                plan.views[r.first-plan.start+i].t = coords(next.t)
+            }
+        }
+        if r.local is .Some(k) {
+            plan.submaps[r.map].metric_spans[k].return_corrected_poses = .Some(r.last-r.first+1)
+        } else { plan.submaps[r.map].return_corrected_poses = .Some(r.last-r.first+1) }
     }
 }
 
+priv struct RevisitBudget {
+    max_fit_ns: u64, max_refits: u64, matching: u64 = 0, fitting: u64 = 0
+    refits: u64 = 0, earlier: u64 = 0, eligible: u64 = 0
+}
+
+priv fn revisit_piece(plan: Selection, zero: f64, range: RevisitRange, g: spatial.geometry.V3,
+                      lines: [spatial.adjust.ReturnLine], mut budget: RevisitBudget,
+                      mut report: spatial.adjust.ReturnReport) -> Option<spatial.adjust.ReturnCorrection> {
+    let begin = std.perf.now_ns()
+    report.max_refits = budget.max_refits.saturating_sub(budget.refits)
+    report.max_fit_ns = budget.max_fit_ns.saturating_sub(budget.fitting)
+    if report.max_fit_ns == 0 || report.max_refits == 0 {
+        report.status = "revisit fit budget exhausted"
+        return .None
+    }
+    let model = spatial.adjust.fit_return_stream(range.last-range.first+1,g.scale(1.0/g.norm()),lines,mut report,
+        { i => (revisit_pose(plan,range,i),revisit_time(plan,range.first+i,zero)) })
+    budget.refits += report.refits
+    budget.fitting += std.perf.now_ns()-begin
+    if budget.fitting >= budget.max_fit_ns {
+        report.accepted = false
+        report.status = "revisit fit time budget exhausted"
+        return .None
+    }
+    move model
+}
+
+// Scores from different gauges are not pooled. Preserve the original
+// top-level scores when there is exactly one measured interval.
+priv fn revisit_summary(mut log: RevisitLog, accepted: u64) {
+    if log.spans.len() == 1 { log.verdict = log.spans[0].verdict.clone(); return }
+    let summary = spatial.adjust.ReturnReport { accepted:accepted > 0,
+        status:"$accepted/${log.spans.len()} independent metric spans corrected",
+        max_fit_ns:log.verdict.max_fit_ns,max_refits:log.verdict.max_refits }
+    for span in log.spans {
+        let v = span.verdict
+        summary.training += v.training
+        summary.reserved += v.reserved
+        summary.supported_training += v.supported_training
+        summary.supported_reserved += v.supported_reserved
+        summary.passage_count += v.passage_count
+        summary.refits += v.refits
+        summary.max_yaw_rad = std.num.max(summary.max_yaw_rad,v.max_yaw_rad)
+        summary.peak_rate = std.num.max(summary.peak_rate,v.peak_rate)
+        summary.peak_step_fraction = std.num.max(summary.peak_step_fraction,v.peak_step_fraction)
+        summary.max_displacement_m = std.num.max(summary.max_displacement_m,v.max_displacement_m)
+    }
+    log.verdict = move summary
+}
+
 priv fn revisit_fit(cap: RevisitCapture, sensors: [spatial.camera.Sensor], plan: Selection, backend: u32,
-                    mut log: RevisitLog) -> Vec<spatial.geometry.Pose>
+                    mut log: RevisitLog) -> Option<RevisitCorrection>
     needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError } {
-    if !cap.skipped.is_empty() { log.verdict.status = cap.skipped.clone(); return [] }
+    if !cap.skipped.is_empty() { log.verdict.status = cap.skipped.clone(); return .None }
     let check = std.perf.now_ns()
     x5_require(revisit_clock(plan,cap),"Invalid revisit clocks or sampling schedule")?
-    log.verdict.status = "requires one continuous metric preview"
-    if !plan.continuous || plan.spans != 1 || plan.post_bootstrap_missing != 0 || plan.submaps.len() != 1 ||
-       plan.submaps[0].scale_source != "visual-inertial" || plan.calibration_units_per_unit != .Some(1.0) ||
-       plan.poses < 2 || plan.poses > plan.views.len() { return [] }
-    let offset = plan.views.len()-plan.poses
-    let start = plan.start+offset
-    let poses = Vec.with_capacity<spatial.geometry.Pose>(plan.poses)
-    for i in 0..plan.views.len() {
-        let v = plan.views[i]
-        if i < offset {
-            if v.span.is_some() || v.submap.is_some() || !v.r.is_empty() || !v.t.is_empty() { return [] }
+    if !plan.gyro_prediction { log.verdict.status = "requires measured inertial timing"; return .None }
+    log.verdict.status = "invalid preview segmentation"
+    log.unsupported.clear()
+    log.spans.clear()
+    let .Some(ranges) = revisit_regions(plan,mut log) else { return .None }
+    if ranges.is_empty() { log.verdict.status = "requires a measured metric span"; return .None }
+    let limits = spatial.adjust.ReturnReport {}
+    let budget = RevisitBudget { max_fit_ns:std.num.min(log.verdict.max_fit_ns,limits.max_fit_ns),
+                                 max_refits:std.num.min(log.verdict.max_refits,limits.max_refits) }
+    let axes = Vec.new<Option<spatial.geometry.V3>>()
+    for r in ranges {
+        let item = RevisitSpan { range:r,anchor:plan.submaps[r.map].anchor }
+        let axis = revisit_axis(plan,r)
+        item.samples = lower_frame(cap.slots,r.last+1)-lower_frame(cap.slots,r.first)
+        if axis.is_none() { item.verdict.status = "requires a measured gravity axis" }
+        else if item.samples < 2 || revisit_time(plan,r.last,cap.zero)-revisit_time(plan,r.first,cap.zero) < 60.0 {
+            item.verdict.status = "insufficient within-span return interval"
+            axis = .None
+        } else { budget.eligible += item.samples }
+        axes.push(axis)
+        log.spans.push(move item)
+    }
+    if budget.eligible == 0 { revisit_summary(mut log,0); return .None }
+    log.records_sha256 = spatial.storage.digest(std.json.encode(cap.records))
+    let samples = revisit_samples(cap.dir,cap,plan.start,mut log)?
+    x5_require(log.verified_bytes == cap.bytes && samples.len() == cap.slots.len(),"Changed return archive length")?
+    log.samples = budget.eligible
+    log.verification_s = seconds(check)
+    let pieces = Vec.new<RevisitPiece>()
+    for j in 0..ranges.len() {
+        x5_require(!std.tasks.scope_cancelled(),"Return fit cancelled")?
+        log.spans[j].first_witness = log.witnesses.len()
+        let .Some(g) = axes[j] else { continue }
+        if log.exhausted { log.spans[j].verdict.status = "revisit search time budget exhausted"; continue }
+        let r = ranges[j]
+        let begin = std.perf.now_ns()
+        let a = lower_frame(cap.slots,r.first)
+        let b = a+log.spans[j].samples
+        let path = revisit_path(plan,r,cap.slots[a..b],cap.zero)
+        for i in a..b { samples[i].index = cap.slots[i]-r.first }
+        let probes = log.probes
+        let lines = revisit_matches(samples[a..b],sensors,path,r.first,g,backend,mut log,
+                                    budget.earlier,budget.eligible,budget.matching)?
+        log.spans[j].probes = log.probes-probes
+        log.spans[j].witnesses = lines.len()
+        budget.earlier += b-a
+        budget.matching += std.perf.now_ns()-begin
+        if log.exhausted || budget.matching >= std.num.min(REVISIT_MATCH_NS,log.max_match_ns) {
+            log.exhausted = true
+            log.spans[j].verdict.status = "revisit search time budget exhausted"
             continue
         }
-        if v.span != .Some(start) || v.submap != .Some(plan.submaps[0].anchor) ||
-           fusion_pose(v.visual_r,v.visual_t).is_none() { return [] }
-        let .Some(p) = fusion_pose(v.r,v.t) else { return [] }
-        poses.push(p)
-    }
-    // stabilize_profile uses the first supported gravity sample as its
-    // fixed axis (the median smoother replicates the first endpoint).
-    let axis: Option<spatial.geometry.V3> = .None
-    for w in plan.scale_windows {
-        if w.first >= start && w.submap == plan.submaps[0].anchor && w.gravity.len() == 3 {
-            axis = .Some(triple(w.gravity,0))
-            break
+        x5_require(!std.tasks.scope_cancelled(),"Return fit cancelled")?
+        if revisit_piece(plan,cap.zero,r,g,lines,mut budget,mut log.spans[j].verdict) is .Some(model) {
+            pieces.push(RevisitPiece { span:j,range:r,model:move model })
         }
     }
-    let .Some(g) = axis else { return [] }
-    if !((g.norm()-1.0).abs() < 1e-5) { return [] }
-    log.records_sha256 = spatial.storage.digest(std.json.encode(cap.records))
-    let samples = revisit_samples(cap.dir,cap,start,mut log)?
-    x5_require(log.verified_bytes == cap.bytes,"Changed return archive length")?
-    log.verification_s = seconds(check)
+    log.matching_s = budget.matching.to_f64()/1e9
+    log.fit_s = budget.fitting.to_f64()/1e9
+    revisit_summary(mut log,pieces.len())
+    if pieces.is_empty() { return .None }
     let begin = std.perf.now_ns()
-    let times = cap.seconds[offset..]
-    let lines = revisit_matches(samples,sensors,poses,times,start,g,backend,mut log)?
-    log.matching_s = seconds(begin)
-    if std.perf.now_ns()-begin >= REVISIT_MATCH_NS {
-        log.exhausted = true
-        log.verdict.status = "revisit search time budget exhausted"
-        return []
-    }
-    if log.exhausted { log.verdict.status = "revisit search budget exhausted"; return [] }
-    x5_require(!std.tasks.scope_cancelled(),"Return fit cancelled")?
-    let fit = std.perf.now_ns()
-    let result = spatial.adjust.close_returns(poses,times,g.scale(1.0/g.norm()),lines,mut log.verdict)
-    log.fit_s = seconds(fit)
-    move result
+    let input = revisit_input(plan)
+    log.verification_s += seconds(begin)
+    .Some(RevisitCorrection { pieces:move pieces,zero:cap.zero,input:move input })
 }
 
 // A return fit reads only immutable preview measurements. Its correction
 // cannot influence which color images are decoded, hashed or masked.
 priv struct ReturnWork {
     cap: RevisitCapture, sensors: Vec<spatial.camera.Sensor>, backend: u32, requested: str
+    preview: TrackingPreview = TrackingPreview {}
 }
 
 priv struct ReturnSolution {
-    log: RevisitLog, poses: Vec<spatial.geometry.Pose>, start: u64, end: u64
+    log: RevisitLog, correction: Option<RevisitCorrection>, start: u64, end: u64
 }
 
 priv fn revisit_solution(work: ReturnWork, plan: Selection) -> ReturnSolution
@@ -120,19 +348,20 @@ priv fn revisit_solution(work: ReturnWork, plan: Selection) -> ReturnSolution
     let log = RevisitLog { source:plan.source.clone(),binary_sha256:plan.binary_sha256.clone(),
         calibration_sha256:plan.calibration_sha256.clone(),backend:plan.backend.clone(),start:plan.start,
         exposures:plan.views.len(),poses:plan.poses,track_step:plan.track_step,captured:cap.records.len(),
-        bytes:cap.bytes,capture_s:cap.capture_ns.to_f64()/1000000000.0 }
-    let poses = revisit_fit(cap,work.sensors,plan,work.backend,mut log)?
+        available:cap.available,sampled_windows:cap.windows,bytes:cap.bytes,max_bytes:cap.max_bytes,
+        max_sample_pairs:revisit_capacity(cap.max_bytes),capture_s:cap.capture_ns.to_f64()/1000000000.0 }
+    if cap.windows > 0 { log.sampling = "two-second windows spread over the recording to fit the descriptor budget" }
+    let correction = revisit_fit(cap,work.sensors,plan,work.backend,mut log)?
     if log.verification_s == 0.0 && cap.skipped.is_empty() && log.matching_s == 0.0 { log.verification_s = seconds(start) }
-    ReturnSolution { log:move log,poses:move poses,start,end:std.perf.now_ns() }
+    ReturnSolution { log:move log,correction:move correction,start,end:std.perf.now_ns() }
 }
 
-priv fn revisit_finish(dest: str, requested: str, mut plan: Selection, move solution: ReturnSolution)
+priv fn revisit_finish(dest: str, work: ReturnWork, mut plan: Selection, move solution: ReturnSolution)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, spatial.storage.Invalid } {
-    let start = std.perf.now_ns()
     let log = move solution.log
-    x5_require(allow_fallbacks(requested,log.gpu_fallbacks),"Revisit matcher failed")?
-    revisit_commit(dest,mut plan,mut log,solution.poses)?
-    log.seconds = log.capture_s+(solution.end-solution.start).to_f64()/1e9+seconds(start)
-    std.sys.Fs.write_atomic("$dest/revisits.json",std.json.encode(log))?
+    x5_require(allow_fallbacks(work.requested,log.gpu_fallbacks),"Revisit matcher failed")?
+    log.seconds = log.capture_s+(solution.end-solution.start).to_f64()/1e9
+    revisit_commit(dest,mut plan,mut log,solution.correction)?
+    if solution.correction.is_some() { corrected_tracking(work.preview,plan) }
     std.sys.Stdio.eprintln("Revisits · ${log.witnesses.len()}/${log.probes} verified · ${log.verdict.status} · ${log.seconds} s")
 }

@@ -156,7 +156,7 @@ priv fn capture_fixture(root: str, video: str, exe: str, masked: bool = false, r
              "decision":"pick","lenses":${std.json.encode(lenses[i])},"r":[],"t":[]}
             """)
     }
-    let row = std.json.decode<RevisionRow>(last)?
+    let row = std.json.decode<spatial.storage.Revision>(last)?
     let folder = "$project/records"
     let capture = text_of(spatial.storage.get_object(folder,row.capture,".json",65536)?)?
     std.sys.write_text("$dir/run.json","""
@@ -176,7 +176,7 @@ priv fn capture_fixture(root: str, video: str, exe: str, masked: bool = false, r
         """
     let head = spatial.storage.digest(solve)
     std.sys.write_text("$folder/$head.json",solve)?
-    let history = project_history(project)?
+    let history = spatial.storage.open_project(project)?.history().to_vec()
     history.push(move head)
     std.sys.write_text("$project/project.json","""
         {"format":"bloodspatial","version":1,"cache_mib":0,"history":${std.json.encode(history)}}
@@ -225,6 +225,18 @@ priv fn capture_checked(c: CaptureRecord) -> CaptureResult needs { std.sys.Fs } 
     check_capture(CaptureCheck { record:.Some(c.clone()) })
 }
 
+priv fn fixed_capture_report(c: CaptureRecord, grid: spatial.storage.IntervalGrid) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path="${c.root}/measurements.json"
+    let contents=std.sys.Fs.read_text(path)?
+    let fixed=contents.replace("\"tracking\":\"test\",\"slam\":true,\"track_only\":false,\"keyframes\":true",
+        "\"interval\":${std.json.encode(grid)}").replace("\"loops\":true",
+        "\"loops\":true,\"fixed_interval\":true,\"imu\":\"auto\",\"step\":${grid.step}")
+    std.sys.Fs.remove("${c.root}/keyframes.json")?
+    std.sys.write_text(path,fixed)?
+    move fixed
+}
+
 test "fixed interval verifies the requested grid and every saved input without a tracking report" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c=capture_test_record()?
@@ -233,12 +245,10 @@ test "fixed interval verifies the requested grid and every saved input without a
         assert !capture_checked(c).ok
         let path="/walk/measurements.json"
         let rec=spatial.storage.open_recording(c.source)?
-        let g=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,length:2,step:1}
-        let contents=std.sys.Fs.read_text(path)?
-        let fixed=contents.replace("\"tracking\":\"test\",\"slam\":true,\"track_only\":false,\"keyframes\":true",
-            "\"interval\":${std.json.encode(g)}").replace("\"loops\":true","\"loops\":true,\"imu\":\"off\",\"step\":1")
-        std.sys.Fs.remove("/walk/keyframes.json")?
-        std.sys.write_text(path,fixed)?
+        let clocks=spatial.storage.file_hash("/walk/prepared/source-frames.json")?
+        let g=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,
+                                           length:2,step:1,clocks_sha256:clocks.clone()}
+        let fixed=fixed_capture_report(c,g)?
         assert capture_checked(c).ok
         c.slam=true
         assert !capture_checked(c).ok
@@ -247,7 +257,38 @@ test "fixed interval verifies the requested grid and every saved input without a
         assert !capture_checked(c).ok
         std.sys.write_text(path,fixed.replace(rec.source,spatial.storage.digest("other")))?
         assert !capture_checked(c).ok
-        std.sys.write_text(path,fixed.replace("\"imu\":\"off\"","\"imu\":\"auto\""))?
+        std.sys.write_text(path,fixed.replace("\"imu\":\"auto\"","\"imu\":\"off\""))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"fixed_interval\":true","\"fixed_interval\":false"))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace(clocks,spatial.storage.digest("changed clocks")))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"imu\":\"auto\",",""))?
+        assert !capture_checked(c).ok
+    }
+}
+
+test "fixed interval keeps the original clocks across an explicit insertion and omission" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record(false,true)?
+        c.step=2
+        c.slam=false
+        let rec=spatial.storage.open_recording(c.source)?
+        let initial=spatial.storage.file_hash("/walk/prepared/source-frames.json")?
+        let retry=spatial.storage.file_hash("/walk/attempt-0/prepared/source-frames.json")?
+        assert initial!=retry
+        let grid=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,
+                                              length:3,step:2,clocks_sha256:initial.clone()}
+        let fixed=fixed_capture_report(c,grid)?
+        let verified=capture_checked(c)
+        assert verified.ok && verified.revision==3
+        let path="/walk/measurements.json"
+        std.sys.write_text(path,fixed.replace(initial,retry))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed.replace("\"added\":[1]","\"added\":[2]"))?
+        assert !capture_checked(c).ok
+        std.sys.write_text(path,fixed)?
+        std.sys.write_text("/walk/attempt-0/prepared/source-frames.json",std.sys.Fs.read_text("/walk/prepared/source-frames.json")?)?
         assert !capture_checked(c).ok
     }
 }
@@ -256,7 +297,8 @@ test "capture verifies the accepted head, clocks and report and rejects changed 
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record()?
         let success = capture_checked(c)
-        assert success.ok && success.revision == 1 && success.record_hash == project_history("/walk/project")?[1]
+        let saved = spatial.storage.open_project("/walk/project")?
+        assert success.ok && success.revision == 1 && success.record_hash == saved.history()[1]
         // A self-consistent solve at a different size cannot satisfy this request.
         c.lens_size = 1024
         let mismatch = capture_checked(c)
@@ -281,8 +323,7 @@ test "capture verifies the accepted head, clocks and report and rejects changed 
         std.sys.write_text(path,plan)?
         let project = "/walk/project/project.json"
         let index = std.sys.Fs.read_text(project)?
-        let history = project_history("/walk/project")?
-        std.sys.write_text(project,index.replace(",\"${history[1]}\"",""))?
+        std.sys.write_text(project,index.replace(",\"${saved.history()[1]}\"",""))?
         assert !capture_checked(c).ok
         std.sys.write_text(project,index)?
         assert capture_checked(c).ok
@@ -388,7 +429,7 @@ priv fn walk(args: Vec<str>) -> u8
     let expected: Vec<str> = ["walk",args[1].clone(),dest.clone(),"--slam","--keyframes","--live","--loops","--backend","auto"]
     if dest.ends_with("accepted") { expected.append_move(["--limit","2","--size","256"]) }
     if args != expected || std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") != .Some("1") ||
-       std.sys.Env.var("BLOOD_THREADS").is_none() || std.sys.Env.var("OPENBLAS_NUM_THREADS") != .Some("1") ||
+       std.sys.Env.var("BLOOD_THREADS").is_none() || std.sys.Env.var("OMP_NUM_THREADS") != .Some("1") ||
        std.sys.Fs.resolve(".")? == (std.path.parent_in(std.path.host_flavor(),args[1]) ?? "") {
         std.sys.Stdio.eprintln("Unexpected walk command")
         return 1
@@ -500,7 +541,8 @@ priv fn capture_command_case(base: str, exe: str)
     capture_fixture(dest,video,exe)?
     std.sys.Fs.write_atomic("$dest/finished",CAPTURE_REPORT)?
     let result = await_capture(mut c)?
-    need(result.ok && result.revision == 1 && result.record_hash == project_history("$dest/project")?[1],result.message)?
+    let saved = spatial.storage.open_project("$dest/project")?
+    need(result.ok && result.revision == 1 && result.record_hash == saved.history()[1],result.message)?
     // A different project can have the same revision number.
     let selected = Options { root:"$dest/project",binary:exe.clone(),revision:.Some(result.revision),
                              versioned_only:true,expected_record:spatial.storage.digest("another walk") }
@@ -613,7 +655,8 @@ test "capture verifies the initial and retry preparations across insertion and o
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record(true,true)?
         let result = capture_checked(c)
-        assert result.ok && result.revision == 3 && result.record_hash == project_history("/walk/project")?[3]
+        let saved = spatial.storage.open_project("/walk/project")?
+        assert result.ok && result.revision == 3 && result.record_hash == saved.history()[3]
         let file = "/walk/measurements.json"
         let data = std.sys.Fs.read_text(file)?
         std.sys.write_text(file,data.replace("\"masks\":6","\"masks\":4"))?
@@ -650,11 +693,16 @@ test "capture verifies the initial and retry preparations across insertion and o
 test "walk counters handle fragmented writes without overriding the final report or failure" {
     let out = CaptureOutput { line:std.bytes.Bytes.new() }
     capture_bytes(mut out,"Solving section-2 · 42 positions\nProgress match 19/")
-    assert out.counter.is_none()
+    assert out.counters.is_empty()
     capture_bytes(mut out,"28\nProgress invalid 8/0\nProgress mapping 45/42\n")
-    let .Some(c) = out.counter.take() else { assert false; return }
+    let .Some(c) = out.counters.try_remove(0) else { assert false; return }
     assert c.name == "match" && c.done == 19 && c.total == 28 && out.section.starts_with("Solving section-2")
     capture_bytes(mut out,"Prepared 19/42 positions\nMissing images\n{}\n")
-    let .Some(p) = out.counter.take() else { assert false; return }
+    let .Some(p) = out.counters.try_remove(0) else { assert false; return }
     assert p.name == "images" && p.done == 19 && p.total == 42 && out.message == "Missing images" && out.report == "{}"
+    capture_bytes(mut out,"Progress masks 2/8\nProgress features 4/4\nPrepared 3/8 positions\nProgress match 3/6\n")
+    assert out.counters.len() == 2 && out.counters[0].name == "images" && out.counters[0].done == 3
+    assert out.counters[1].name == "match" && out.counters[1].done == 3
+    capture_bytes(mut out,"Progress masks 4/8\n")
+    assert out.counters.len() == 2 && out.counters[0].name == "match" && out.counters[1].name == "masks"
 }

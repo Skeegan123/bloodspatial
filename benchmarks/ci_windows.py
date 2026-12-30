@@ -53,7 +53,7 @@ def check_project(binary, root, frames):
 def smoke(binary, root):
     frames, output = root / "input frames", root / "room result"
     room.generate(frames, prefix=24, clock=True)
-    env = dict(os.environ, BLOOD_THREADS=str(min(4, os.cpu_count() or 1)), OPENBLAS_NUM_THREADS="1")
+    env = dict(os.environ, BLOOD_THREADS=str(min(4, os.cpu_count() or 1)))
     subprocess.run([binary, "rig", frames / "rig.json", frames, output, "--backend", "cpu",
                     "--window", "5"], env=env, check=True)
     # The same route and tolerances as test_harness.NativeWalk.
