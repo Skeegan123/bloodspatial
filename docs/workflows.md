@@ -196,6 +196,12 @@ bin/bsfm walk /path/to/video.insv runs/repeat --loops --backend metal --reuse ru
 
 On a fresh Mac run with VideoToolbox, X5 masks and over 256 selected positions, ordinary walks can [start solving complete sections during extraction](phase-6b9.md). Guided walks can [mask and match the color frames during tracking](slam.md#prepare-and-solve-in-parallel) or solve complete sections while later frames are masked. Check `prefetch` and `overlap` in `measurements.json`. The [performance notes](phase-6b7.md) cover cache compatibility and memory measurements. To control preparation and solving separately, use the visual workflow below.
 
+For X5 person masks above 1024 pixels per lens, the CLI runs up to four
+exposure pairs concurrently, limited by the worker pool and a 256 MiB
+budget for the paired RGBX buffers. Vision, PNG decoding and the rest of
+the pipeline use additional memory. The first pair of each batch runs
+alone. Each worker uses the native prepared resolution.
+
 For a fresh, sparse X5 solve, add [`--track-overlap 0.8`](slam.md#inspect-coverage-before-mapping) to `--slam --keyframes`. It checks which features persist across five exposures and fills weak stretches before mapping. On one 39,791-frame indoor walk it registered all 2,811 positions on the first attempt. Tracking and selection took 7m 06s. The rest of reconstruction and saving took 4m 24s. See the [full command, timing breakdown and accuracy checks](slam-handoff.md) for the hardware, extra frames and memory cost.
 
 ~~~sh
@@ -347,9 +353,15 @@ The [manifest](phase-4.md#rig-inputs) supports equirectangular, equidistant and 
 
 ### Check alignment between the two lenses
 
-Use `--refine-lenses` to test one calibration for a whole capture. It is
-optional and requires 32–256 positions, two separate square Mei images at
-least 640 pixels wide per position, and normal patch refinement. Use a fresh
+A full `walk --slam --keyframes` tests one lens correction automatically
+when the entire walk fits in a single section with 32–256 positions and
+two separate square Mei images at least 640 pixels wide per position.
+Use `--factory-lenses` to skip the trial. A rejected fit keeps the factory
+calibration. Re-solving the walk inherits its choice. Feature identities
+and independent loop checks always use the original capture calibration.
+
+For a standalone rig or a dedicated project calibration, request the same
+check with `--refine-lenses` and normal patch refinement. Use a fresh
 run directory or solve a new project revision.
 
 ~~~sh
