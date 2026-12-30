@@ -4,13 +4,91 @@ namespace spatial.sfm
 /// attempted initialization never contributes a pose unless accepted.
 @derive(std.Json)
 pub struct RouteInitialization {
-    pub status: str = "rotation only", pub offered: u64 = 0, pub seeded: Vec<u64> = []
+    pub status: RouteStatus = .RotationOnly, pub offered: u64 = 0, pub seeded: Vec<u64> = []
+    // Verified SLAM-guided edges that also survived the rotation cycles.
+    // Same section-local encoding as RouteVerification.seeded.
+    @std.Json(omit_empty)
+    pub retained_pairs: Vec<u64> = []
     pub tested: u64 = 0, pub agreeing: u64 = 0, pub connected: u64 = 0, pub baselines: u64 = 0
     pub scale_ratio: Option<f64> = .None
     pub adjusted_scale: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub failed_step: Option<RouteStepFailure> = .None
     pub gyro_steps: u64 = 0
+    pub gyro_status: str = "not checked", pub failed_gyro_step: Option<u64> = .None
     pub consistent_baselines: u64 = 0
     pub min_support: u64 = 0, pub min_crossing: u64 = 0
+    @std.Json(omit_empty)
+    pub metric_depth: Option<RouteDepth> = .None
+    @std.Json(omit_empty)
+    pub metric_joints: Option<RouteJoints> = .None
+    @std.Json(omit_empty)
+    pub ordinary: Option<RouteSupport> = .None
+    @std.Json(omit_empty)
+    pub ordinary_joints: Option<RouteJoints> = .None
+    @std.Json(omit_empty)
+    pub polished_joints: Option<RouteJoints> = .None
+    pub lost_scale: bool = false
+    pub relative: RelativeInitialization = RelativeInitialization {}
+}
+
+/// A relative trial is a separate candidate. It has no authority to set
+/// export units. The metric decision survives in the enclosing status on
+/// refusal and in metric_status if the second trial succeeds.
+@derive(std.Json)
+pub struct RelativeInitialization {
+    pub status: RelativeStatus = .NotOffered, pub metric_status: str = ""
+    pub offered: u64 = 0, pub tested: u64 = 0, pub agreeing: u64 = 0, pub connected: u64 = 0
+    pub components: u64 = 0, pub trusted: u64 = 0, pub placed: u64 = 0
+    pub conflicting_edges: u64 = 0, pub excluded: u64 = 0
+    @std.Json(omit_empty)
+    pub uncertain_cuts: Vec<u64> = []
+    pub factor: Option<f64> = .None, pub observable: bool = false, pub witnesses: u64 = 0
+    pub gauge_source: str = "", pub baselines: u64 = 0, pub consistent_baselines: u64 = 0
+    pub baseline_ratio: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub deferred: Vec<u64> = []
+    @std.Json(omit_empty)
+    pub remaining: Vec<u64> = []
+    @std.Json(omit_empty)
+    pub core: Option<RouteSupport> = .None
+    @std.Json(omit_empty)
+    pub training: Option<RouteSupport> = .None
+    pub effort: BearingEffort = BearingEffort {}
+    @std.Json(omit_empty)
+    pub refresh: Option<RouteRefresh> = .None
+    @std.Json(omit_empty)
+    pub reserved: Option<RouteSupport> = .None
+    @std.Json(omit_empty)
+    pub adjusted: Option<RouteSupport> = .None
+    @std.Json(omit_empty)
+    pub fit: Option<RouteFit> = .None
+    @std.Json(omit_empty)
+    pub split: Option<RouteSplit> = .None
+    @std.Json(omit_empty)
+    pub joints: Option<RouteJoints> = .None
+    @std.Json(omit_empty)
+    pub core_scale: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub training_scale: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub failed_step: Option<RouteStepFailure> = .None
+    @std.Json(omit_empty)
+    pub core_chords: Option<RouteChords> = .None
+    @std.Json(omit_empty)
+    pub training_chords: Option<RouteChords> = .None
+    @std.Json(omit_empty)
+    pub adjusted_chords: Option<RouteChords> = .None
+    @std.Json(omit_empty)
+    pub comparison: Option<StartComparison> = .None
+    // Section-local cuts requiring independent verification. The same
+    // return may cover many cuts, but an unrelated loop covers none.
+    @std.Json(omit_empty)
+    pub weak_cuts: Vec<u64> = []
+    pub recovery: str = ""
+    pub held: u64 = 0, pub min_support: u64 = 0, pub min_crossing: u64 = 0
+    pub adjusted_scale: Option<f64> = .None, pub gyro_steps: u64 = 0
+    pub gyro_status: str = "not checked", pub failed_gyro_step: Option<u64> = .None
 }
 
 // Positions live in the SLAM world. Compare only A-to-B motions. In
@@ -20,25 +98,29 @@ priv fn route_motion(a: spatial.geometry.Pose, b: spatial.geometry.Pose) -> spat
     spatial.geometry.Pose { r,t:b.t.sub(r.apply(a.t)) }
 }
 
+priv const ROUTE_DIRECTION_COS: f64 = 0.94
+
 priv fn agrees_with_edge(motion: spatial.geometry.Pose, pair: spatial.geometry.Pose) -> bool {
     let a = motion.r
     let b = pair.r
     let trace = a.x.dot(b.x)+a.y.dot(b.y)+a.z.dot(b.z)
     let scale = motion.t.norm()*pair.t.norm()
-    trace > 1.0+2.0*(2.0*std.f64.PI/180.0).cos() && scale > 1e-10 && motion.t.dot(pair.t) > 0.94*scale
+    trace > 1.0+2.0*(2.0*std.f64.PI/180.0).cos() && scale > 1e-10 && motion.t.dot(pair.t) > ROUTE_DIRECTION_COS*scale
 }
 
 // Estimate scale independently from calibrated lens offsets. Prefer
 // turns in each part of the section. Pure translations and single-lens
 // pairs cannot establish metric scale and must not vote for a unit step.
-priv fn baseline_ratio(rays: [Vec<spatial.geometry.Ray>], e: Edge, frames: [Frame], width: f64) -> Option<f64> {
+priv fn baseline_ratio(rays: [Vec<spatial.geometry.Ray>], e: Edge, frames: [Frame], width: f64,
+                      links: [spatial.vision.Link]) -> Option<f64> {
+    if links.is_empty() { return .None }
     let a = rays[e.a]
     let b = rays[e.b]
-    let origin = a[e.links[0].a].origin
+    let origin = a[links[0].a].origin
     let diameter = 0.0
-    for l in e.links { diameter = std.num.max(diameter,origin.sub(a[l.a].origin).norm()) }
-    let trial = ScaleTrial { key:e.a,matches:e.links.len() }
-    let fit = fit_baseline(mut trial,a,b,e.links,e.pose,diameter,width)?
+    for l in links { diameter = std.num.max(diameter,origin.sub(a[l.a].origin).norm()) }
+    let trial = ScaleTrial { key:e.a,matches:links.len }
+    let fit = fit_baseline(mut trial,a,b,links,e.pose,diameter,width)?
     let motion = route_motion(frames[e.a].pose,frames[e.b].pose)
     if !agrees_with_edge(motion,fit) { return .None }
     .Some(fit.t.norm()/motion.t.norm())
@@ -52,14 +134,45 @@ priv fn consistent_scale(ratios: [f64], median: f64) -> u64 {
     support
 }
 
+priv struct BaselineProbes { edges: Vec<u64>, scores: Vec<f64> }
+
+priv fn baseline_probes(n: u64, empty: u64) -> BaselineProbes {
+    let count = (n+3)/4
+    BaselineProbes { edges:Vec.filled(count,empty),scores:Vec.filled(count,0.0f64) }
+}
+
+priv fn baseline_probe(mut probes: BaselineProbes, i: u64, e: Edge, motion: spatial.geometry.Pose) -> f64 {
+    let score = e.links.len().to_f64()*std.num.min(0.08f64,e.parallax)
+    let weight = score*(3.0-motion.r.x.x-motion.r.y.y-motion.r.z.z)
+    let slot = e.a/4
+    if weight > probes.scores[slot] { probes.scores[slot] = weight; probes.edges[slot] = i }
+    score
+}
+
+priv fn baseline_estimates(probes: BaselineProbes, frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                           edges: [Edge], width: f64, reserved: [Vec<bool>]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let estimates = std.tasks.par_map_dynamic(probes.edges,1) { i =>
+        if i == edges.len || !frames[edges[i].a].registered || !frames[edges[i].b].registered { Option<f64>.None }
+        else if reserved.is_empty() { baseline_ratio(rays,edges[i],frames,width,edges[i].links) }
+        else {
+            let e = edges[i]
+            let train = [l for l in e.links if !reserved[e.a][l.a] && !reserved[e.b][l.b]]
+            baseline_ratio(rays,e,frames,width,train)
+        }
+    }
+    let ratios = Vec.new<f64>()
+    for ratio in estimates { if ratio is .Some(x) { ratios.push(x) } }
+    std.perf.stats.sort_f64(mut ratios)
+    move ratios
+}
+
 priv fn route_anchor(rays: [Vec<spatial.geometry.Ray>], mut frames: [Frame], edges: [Edge], keep: [bool],
                      width: f64, mut log: RouteInitialization) -> Option<u64> needs { std.tasks.Tasks } {
     let parents = [i for i in 0..frames.len]
-    let probes = Vec.filled((frames.len+3)/4,edges.len)
-    let scores = Vec.filled(probes.len(),0.0f64)
+    let probes = baseline_probes(frames.len,edges.len)
     let anchor = edges.len
     let best = 0.0
-    log.status = "inconsistent motion"
+    log.status = .InconsistentMotion
     for i in 0..edges.len {
         let e = edges[i]
         if !keep[i] || !frames[e.a].registered || !frames[e.b].registered ||
@@ -71,12 +184,8 @@ priv fn route_anchor(rays: [Vec<spatial.geometry.Ray>], mut frames: [Frame], edg
         let left = root(parents,e.a)
         let right = root(parents,e.b)
         parents[left] = right
-        let score = e.links.len().to_f64()*std.num.min(0.08f64,e.parallax)
+        let score = baseline_probe(mut probes,i,e,motion)
         if score > best { best = score; anchor = i }
-        let turn = 3.0-motion.r.x.x-motion.r.y.y-motion.r.z.z
-        let weight = score*turn
-        let slot = e.a/4
-        if weight > scores[slot] { scores[slot] = weight; probes[slot] = i }
     }
     if anchor == edges.len || 4*log.agreeing < 3*log.tested { return .None }
     let key = root(parents,edges[anchor].a)
@@ -89,96 +198,206 @@ priv fn route_anchor(rays: [Vec<spatial.geometry.Ray>], mut frames: [Frame], edg
         else { frames[i].registered = false }
     }
     if log.connected < 12 || 4*log.connected < 3*frames.len {
-        log.status = "disconnected poses"
+        log.status = .DisconnectedPoses
         return .None
     }
-    let estimates = std.tasks.par_map_dynamic(probes,1) { i =>
-        if i == edges.len || !frames[edges[i].a].registered { Option<f64>.None }
-        else { baseline_ratio(rays,edges[i],frames,width) }
-    }
-    let ratios = Vec.new<f64>()
-    for ratio in estimates { if ratio is .Some(x) { ratios.push(x) } }
-    log.status = "weak metric scale"
+    let ratios = baseline_estimates(probes,frames,rays,edges,width,[])
+    log.status = .WeakMetricScale
     log.baselines = ratios.len()
     if ratios.len() < 3 { return .None }
-    std.perf.stats.sort_f64(mut ratios)
     let ratio = std.perf.stats.median_sorted(ratios)
     log.scale_ratio = .Some(ratio)
     log.consistent_baselines = consistent_scale(ratios,ratio)
     if !(ratio >= 0.5 && ratio <= 2.0) || log.consistent_baselines < 3 || 2*log.consistent_baselines <= log.baselines {
-        log.status = "inconsistent metric scale"
+        log.status = .InconsistentMetricScale
         return .None
     }
     .Some(anchor)
 }
 
-// Require measured, positive-depth three-view support at every camera
-// and through every cut before and after adjustment. Count each track once.
-priv fn route_support(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], tracks: [RigTrack],
-                      width: f64, mut log: RouteInitialization, adjusted: bool = false) -> bool {
+/// Section-local indices into the ordered request. A cut at k separates
+/// k-1 from k. Only registered views count in a deferred-camera trial.
+@derive(Copy,std.Json)
+pub struct RouteSupport {
+    pub views: u64 = 0, pub tracks3: u64 = 0, pub observations: u64 = 0
+    pub min_support: u64 = 0, pub view: u64 = 0, pub min_crossing: u64 = 0, pub cut: u64 = 0
+    pub rms_deg: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub depth: Option<RouteDepth> = .None
+}
+
+// Count each positive-depth three-view track once per cut. For a partial
+// submap, require continuity through every gap between its two endpoints.
+priv fn route_profile(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], tracks: [RigTrack],
+                      width: f64) -> RouteSupport {
+    let (stats,_) = profile_crossings(rays,frames,tracks,width)
+    stats
+}
+
+priv fn profile_crossings(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], tracks: [RigTrack],
+                          width: f64) -> (RouteSupport,Vec<u64>) {
     let support = Vec.filled(frames.len,0u64)
     let crossing = Vec.filled(frames.len,0u64)
     let ids = Vec.new<u64>()
+    let stats = RouteSupport {}
+    let sq = 0.0
     for t in tracks {
         if t.obs.len() < 3 { continue }
         ids.clear()
+        let sum = 0.0
         for o in t.obs {
-            if ray_error(rays[o.a][o.b],frames[o.a].pose.apply(t.xyz)) < width { ids.push(o.a) }
+            if !frames[o.a].registered { continue }
+            let sine = ray_error(rays[o.a][o.b],frames[o.a].pose.apply(t.xyz))
+            if sine < width { ids.push(o.a); let angle = sine.asin(); sum += angle*angle }
         }
         if ids.len() < 3 { continue }
+        stats.tracks3 += 1
+        stats.observations += ids.len()
+        sq += sum
         for i in ids { support[i] += 1 }
-        // rig_groups enumerates observations in frame order.
-        for i in ids[0]..ids[ids.len()-1] { crossing[i] += 1 }
+        // rig_groups enumerates frames in order. Only consecutive local
+        // sightings support a cut, just as in the fused track audit. A
+        // landmark seen on a remote return cannot fill an unseen hallway.
+        for j in 1..ids.len() {
+            if ids[j]-ids[j-1] > 12 { continue }
+            for i in ids[j-1]..ids[j] { crossing[i] += 1 }
+        }
     }
-    log.min_support = support[0]
-    log.min_crossing = crossing[0]
-    for i in 1..frames.len {
-        log.min_support = std.num.min(log.min_support,support[i])
-        log.min_crossing = std.num.min(log.min_crossing,crossing[i-1])
+    let first = frames.len
+    let last = 0u64
+    for i in 0..frames.len {
+        if !frames[i].registered { continue }
+        if first == frames.len || support[i] < stats.min_support { stats.min_support = support[i]; stats.view = i }
+        if first == frames.len { first = i }
+        last = i
+        stats.views += 1
     }
+    if stats.views == 0 { return (stats,move crossing) }
+    for i in first..last {
+        if i == first || crossing[i] < stats.min_crossing { stats.min_crossing = crossing[i]; stats.cut = i+1 }
+    }
+    if stats.observations > 0 {
+        stats.rms_deg = .Some((sq/stats.observations.to_f64()).sqrt()*180.0/std.f64.PI)
+    }
+    (stats,move crossing)
+}
+
+priv fn route_adequate(stats: RouteSupport, adjusted: bool = false) -> bool {
     // A narrow cut allows the two sides to drift in relative scale even
     // when each camera has many inliers. Before accepting the adjusted
     // start, allow for a third of the crossing tracks to fail final
     // depth, angular or patch filtering while retaining 60 at the cut.
     let required = if adjusted { 90u64 } else { 60u64 }
-    log.min_support >= 60 && log.min_crossing >= required
+    if stats.depth is .Some(depth) {
+        if depth.min_view < 60 || depth.min_crossing < required { return false }
+    }
+    stats.min_support >= 60 && stats.min_crossing >= required
+}
+
+priv fn route_support(rays: [Vec<spatial.geometry.Ray>], frames: [Frame], tracks: [RigTrack],
+                      width: f64, mut log: RouteInitialization, adjusted: bool = false) -> bool {
+    let stats = route_profile(rays,frames,tracks,width)
+    log.min_support = stats.min_support
+    log.min_crossing = stats.min_crossing
+    if stats.views != frames.len || !route_adequate(stats,adjusted) { return false }
+    if !adjusted { return true }
+    stats.depth = .Some(support_minima(depth_support(rays,frames,tracks,width)))
+    log.metric_depth = stats.depth
+    if !route_adequate(stats,true) { return false }
+    log.metric_joints = joint_evidence(rays,frames,tracks,width)
+    supported_joints(log.metric_joints,frames.len)
 }
 
 // Direction alone cannot detect a stretched step along a straight walk.
 // Compare distances after freeing the poses in the calibrated image fit.
 // Permit a common scale correction, never a separate scale per interval.
 priv fn route_distances(before: [Frame], after: [Frame], seeded: [u64], mut log: RouteInitialization) -> bool {
+    if !relative_distances(before,after,seeded,mut log.adjusted_scale,mut log.failed_step) { return false }
+    let .Some(scale) = log.adjusted_scale else { return false }
+    let .Some(reference) = log.scale_ratio else { return false }
+    scale >= 0.5 && scale <= 2.0 && scale >= 0.8*reference && scale <= 1.25*reference
+}
+
+/// First incompatible displacement between section-local camera indices.
+@derive(Copy,std.Json)
+pub struct RouteStepFailure {
+    pub a: u64, pub b: u64
+    // Distances are in starting scene units. Normalized divides the
+    // fitted distance by the common scale. Reference bounds short pauses.
+    pub initial: f64, pub normalized: f64, pub reference: f64
+}
+
+// A visual start can change gauge freely, but not stretch a single
+// step independently. Short pauses have almost no leverage on scale.
+// Bound their absolute error by travel per interval as in route_chords.
+priv fn relative_distances(before: [Frame], after: [Frame], seeded: [u64], mut adjusted: Option<f64>,
+                           mut failure: Option<RouteStepFailure>) -> bool {
+    adjusted = .None
+    failure = .None
+    if seeded.len < 2 || before.len != after.len { return false }
     let ratios = Vec.new<f64>()
+    let lengths = Vec.new<f64>()
     for i in 1..seeded.len {
         let a = seeded[i-1]
         let b = seeded[i]
+        if a >= b || b >= before.len || !before[a].registered || !before[b].registered ||
+           !after[a].registered || !after[b].registered { return false }
         let initial = before[a].pose.center().sub(before[b].pose.center()).norm()
-        let adjusted = after[a].pose.center().sub(after[b].pose.center()).norm()
-        if !(initial > 1e-9 && adjusted > 1e-9) { return false }
-        let ratio = adjusted/initial
-        if !ratio.is_finite() { return false }
-        ratios.push(ratio)
+        let fitted = after[a].pose.center().sub(after[b].pose.center()).norm()
+        if !(initial.is_finite() && fitted.is_finite()) { return false }
+        if initial > 1e-9 {
+            lengths.push(initial)
+            let ratio = fitted/initial
+            if !ratio.is_finite() { return false }
+            ratios.push(ratio)
+        }
     }
-    std.perf.stats.sort_f64(mut ratios)
-    let scale = std.perf.stats.median_sorted(ratios)
-    log.adjusted_scale = .Some(scale)
-    let .Some(reference) = log.scale_ratio else { return false }
-    scale >= 0.5 && scale <= 2.0 && scale >= 0.8*reference && scale <= 1.25*reference &&
-        ratios[0] >= 0.8*scale && ratios[ratios.len()-1] <= 1.25*scale
+    if ratios.is_empty() { return false }
+    let (scale,_) = motion_median(lengths,ratios)
+    let (typical,mean) = motion_median(lengths,lengths)
+    if !(scale > 0.0 && scale.is_finite()) { return false }
+    adjusted = .Some(scale)
+    for i in 1..seeded.len {
+        let a = seeded[i-1]
+        let b = seeded[i]
+        let x = before[a].pose.center().sub(before[b].pose.center()).norm()
+        let y = after[a].pose.center().sub(after[b].pose.center()).norm()/scale
+        let reference = std.num.max(x,typical.min(mean))
+        if !(y >= x-0.2*reference && y <= x+0.25*reference) {
+            if y.is_finite() && reference.is_finite() {
+                failure = .Some(RouteStepFailure { a,b,initial:x,normalized:y,reference })
+            }
+            return false
+        }
+    }
+    true
 }
 
 // Use the same one-degree agreement as gyro_factors, here strictly
 // as a veto. This cannot establish a pose or bridge a visual gap.
-priv fn route_turns(frames: [Frame], gyro: [spatial.geometry.M3], mut log: RouteInitialization) -> bool {
-    if gyro.is_empty() { return true }
-    if gyro.len != frames.len { return false }
+priv fn route_turns(frames: [Frame], gyro: [spatial.geometry.M3], mut log: RouteInitialization,
+                    blocks: [GyroBlock] = []) -> bool {
+    log.gyro_steps = 0
+    log.failed_gyro_step = .None
+    log.gyro_status = "not observed"
+    if gyro.is_empty() && blocks.is_empty() { return true }
+    log.gyro_status = "invalid input"
+    if (!gyro.is_empty() && (gyro.len != frames.len || !blocks.is_empty())) ||
+       !valid_gyro_blocks(blocks,frames.len) { return false }
+    for r in gyro { if !spatial.geometry.valid_rotation(r) { return false } }
     let limit = 1.0+2.0*(std.f64.PI/180.0).cos()
     for i in 1..frames.len {
-        let r = gyro[i].mul(gyro[i-1].transpose()).mul(frames[i-1].pose.r)
+        let .Some(step) = gyro_pair_turn(gyro,blocks,frames.len,i-1,i) else { continue }
+        let r = step.mul(frames[i-1].pose.r)
         let q = frames[i].pose.r
         log.gyro_steps += 1
-        if !(r.x.dot(q.x)+r.y.dot(q.y)+r.z.dot(q.z) > limit) { return false }
+        if !(r.x.dot(q.x)+r.y.dot(q.y)+r.z.dot(q.z) > limit) {
+            log.gyro_status = "inconsistent"
+            log.failed_gyro_step = .Some(i)
+            return false
+        }
     }
+    log.gyro_status = if log.gyro_steps > 0 { "verified" } else { "not observed" }
     true
 }
 
@@ -187,10 +406,10 @@ priv fn route_map(rays: [Vec<spatial.geometry.Ray>], groups: [Vec<spatial.vision
                   mut log: RouteInitialization, observe: RigEvent -> (),
                   preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
     -> Option<RigSolution> needs { std.tasks.Tasks } {
-    if priors.len != rays.len { log.status = "mismatched route"; return .None }
+    if priors.len != rays.len { log.status = .MismatchedRoute; return .None }
     for p in priors { if p.metric_t.is_some() { log.offered += 1 } }
     if log.offered == 0 { return .None }
-    log.status = "insufficient poses"
+    log.status = .InsufficientPoses
     if log.offered < 12 || 4*log.offered < 3*rays.len { return .None }
     let origin = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
     let frames = Vec.filled(rays.len,Frame { registered:false,pose:origin })
@@ -198,7 +417,7 @@ priv fn route_map(rays: [Vec<spatial.geometry.Ray>], groups: [Vec<spatial.vision
     for i in 0..priors.len {
         let p = priors[i]
         if p.span.is_some() {
-            if span.is_some() && span != p.span { log.status = "broken span"; return .None }
+            if span.is_some() && span != p.span { log.status = .BrokenSpan; return .None }
             span = p.span
         }
         let .Some(t) = p.metric_t else { continue }
@@ -222,22 +441,24 @@ priv fn route_map(rays: [Vec<spatial.geometry.Ray>], groups: [Vec<spatial.vision
     observe(RigEvent.Seed { a:anchor,b:second,links:seed.links.len(),parallax:seed.parallax })
     if seeded.len() < frames.len() {
         complete_rig(mut frames,rays,groups,edges,keep,anchor,second,width,true,observe,preview)
-        for f in frames { if !f.registered { log.status = "unplaced frame"; return .None } }
+        for f in frames { if !f.registered { log.status = .UnplacedFrame; return .None } }
     }
     let tracks = collect_tracks(groups,rays,frames,width)
-    if !route_support(rays,frames,tracks,width,mut log) { log.status = "weak initial tracks"; return .None }
+    if !route_support(rays,frames,tracks,width,mut log) { log.status = .WeakInitialTracks; return .None }
     let before = frames.clone()
     if !refine_preview(mut frames,rays,mut tracks,anchor,second,width,20,[],[],[],1e-6,observe,preview) {
-        log.status = "adjustment failed"
+        log.status = .AdjustmentFailed
         return .None
     }
     if !route_support(rays,frames,tracks,std.num.min(width,std.f64.PI/720.0),mut log,true) {
-        log.status = "weak adjusted tracks"
+        log.status = if log.metric_joints.is_some() { .UnverifiedJointScale }
+                     else if log.metric_depth.is_some() { .WeakAdjustedDepth }
+                     else { .WeakAdjustedTracks }
         return .None
     }
-    if !route_distances(before,frames,seeded,mut log) { log.status = "inconsistent distances"; return .None }
-    if !route_turns(frames,gyro,mut log) { log.status = "inconsistent gyro"; return .None }
-    log.status = "accepted"
+    if !route_distances(before,frames,seeded,mut log) { log.status = .InconsistentDistances; return .None }
+    if !route_turns(frames,gyro,mut log) { log.status = .InconsistentGyro; return .None }
+    log.status = .Accepted
     log.seeded = move seeded
     .Some(RigSolution { frames:move frames,tracks:move tracks,anchor,second })
 }

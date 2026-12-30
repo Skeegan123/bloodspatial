@@ -71,28 +71,24 @@ priv fn return_heading(times: [f64], edges: [Crossing]) -> Option<Vec<f64>> {
         }
         x = solve_returns(normal)?
     }
-    let yaw = Vec.with_capacity<f64>(times.len)
-    for t in times {
-        let angle = 0.0
-        for j in 0..b.count { angle += x[j]*fraction_at(b,t,j) }
-        yaw.push(angle)
-    }
-    .Some(move yaw)
+    .Some(move x)
 }
 
 priv fn drift_at(b: ReturnBasis, x: [f64], d: f64) -> spatial.geometry.V3 {
     let sum = spatial.geometry.v(0.0,0.0,0.0)
     for j in 0..b.count {
         let k = j*3
+        let fraction = fraction_at(b,d,j)
+        if fraction == 0.0 { break }
         let step = spatial.geometry.v(x[k],x[k+1],x[k+2])
-        sum = sum.add(step.scale(fraction_at(b,d,j)))
+        sum = sum.add(step.scale(fraction))
     }
     sum
 }
 
 // Each loop measures only the two components perpendicular to its seed
 // lens baseline. Unknown separation along the observed ray stays free.
-priv fn return_shift(poses: [spatial.geometry.Pose], arc: [f64], edges: [Crossing]) -> Option<Vec<spatial.geometry.V3>> {
+priv fn return_shift(poses: [spatial.geometry.Pose], arc: [f64], edges: [Crossing]) -> Option<Vec<f64>> {
     let b = return_basis(arc,20.0)
     let n = 3*b.count
     let x = Vec.filled(n,0.0f64)
@@ -119,38 +115,112 @@ priv fn return_shift(poses: [spatial.geometry.Pose], arc: [f64], edges: [Crossin
         }
         x = solve_returns(normal)?
     }
-    .Some([drift_at(b,x,s) for s in arc])
+    .Some(move x)
 }
 
-priv fn correct_returns(poses: [spatial.geometry.Pose], times: [f64], arc: [f64], up: spatial.geometry.V3,
-                        edges: [Crossing], mut report: ReturnReport) -> Vec<spatial.geometry.Pose> {
-    if !(arc[arc.len-1] > 1.0 && arc[arc.len-1].is_finite()) { return [] }
-    let .Some(yaw) = return_heading(times,edges) else { return [] }
-    let out = Vec.with_capacity<spatial.geometry.Pose>(poses.len)
-    let center = poses[0].center()
-    out.push(poses[0])
-    for i in 1..poses.len {
-        let rate = (yaw[i]-yaw[i-1]).abs()/(times[i]-times[i-1])
-        report.max_yaw_rad = std.num.max(report.max_yaw_rad,yaw[i].abs())
-        report.peak_rate = std.num.max(report.peak_rate,rate)
-        if !(yaw[i].abs() <= 0.25 && rate < 0.002) { return [] }
-        let q = spatial.geometry.exp_rotation(up.scale(0.5*(yaw[i-1]+yaw[i])))
-        center = center.add(q.apply(poses[i].center().sub(poses[i-1].center())))
-        let r = poses[i].r.mul(spatial.geometry.exp_rotation(up.scale(-yaw[i])))
-        out.push(spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) })
+/// Bounded yaw and displacement coefficients for the original measured span.
+pub struct ReturnCorrection {
+    priv up: spatial.geometry.V3, priv clock: ReturnBasis, priv distance: ReturnBasis
+    priv yaw: Vec<f64>, priv shift: Vec<f64> = []
+}
+
+// Orientation depends only on the shutter time. Publication can therefore
+// report witness rotations before replaying any position increments.
+priv fn return_orientation(model: ReturnCorrection, r: spatial.geometry.M3, t: f64) -> (spatial.geometry.M3,f64) {
+    if t == model.clock.start { return (r,0.0) }
+    let angle = 0.0
+    for j in 0..model.clock.count {
+        let f = fraction_at(model.clock,t,j)
+        if f == 0.0 { break }
+        angle += model.yaw[j]*f
     }
-    let .Some(offsets) = return_shift(out,arc,edges) else { return [] }
-    for i in 1..out.len() {
-        let ds = arc[i]-arc[i-1]
-        let change = offsets[i].sub(offsets[i-1]).norm()
-        let ratio = change/std.num.max(ds,1e-9)
-        report.peak_step_fraction = std.num.max(report.peak_step_fraction,ratio)
-        if !(ratio <= 0.035) { return [] }
-        let c = out[i].center().add(offsets[i])
-        let drift = c.sub(poses[i].center()).norm()
-        if !(drift < 6.0) { return [] }
-        report.max_displacement_m = std.num.max(report.max_displacement_m,drift)
-        out[i].t = out[i].r.apply(c).scale(-1.0)
+    (r.mul(spatial.geometry.exp_rotation(model.up.scale(-angle))),angle)
+}
+
+/// Correct a measured world-to-rig orientation at its original shutter time.
+pub fn ReturnCorrection.orientation(model: ReturnCorrection, r: spatial.geometry.M3, t: f64) -> spatial.geometry.M3 {
+    let (corrected,_) = return_orientation(model,r,t)
+    corrected
+}
+
+/// One forward traversal of the original world-to-rig poses.
+pub struct ReturnCursor {
+    priv started: bool = false, priv arc: f64 = 0.0, priv time: f64 = 0.0, priv angle: f64 = 0.0
+    priv rate: f64 = 0.0, priv ratio: f64 = 0.0
+    priv previous: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    priv center: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    priv shifted: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+    priv offset: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0)
+}
+
+pub fn ReturnCursor.new() -> ReturnCursor { ReturnCursor {} }
+
+/// Replay in order with exactly the poses and shutter times supplied to
+/// fit_return_stream. Rotate each measured increment at its midpoint.
+pub fn ReturnCursor.step(mut c: ReturnCursor, model: ReturnCorrection, pose: spatial.geometry.Pose,
+                         t: f64) -> spatial.geometry.Pose {
+    let here = pose.center()
+    if !c.started {
+        c.started = true
+        c.previous = here
+        c.center = here
+        c.shifted = here
+        c.time = t
+        return pose
     }
-    move out
+    let (r,angle) = return_orientation(model,pose.r,t)
+    c.rate = (angle-c.angle).abs()/(t-c.time)
+    let delta = here.sub(c.previous)
+    let q = spatial.geometry.exp_rotation(model.up.scale(0.5*(c.angle+angle)))
+    c.center = c.center.add(q.apply(delta))
+    c.previous = here
+    c.angle = angle
+    c.time = t
+    let out = spatial.geometry.Pose { r,t:r.apply(c.center).scale(-1.0) }
+    if model.shift.is_empty() { return out }
+    let arc = c.arc+delta.norm()
+    let shift = drift_at(model.distance,model.shift,arc)
+    c.ratio = shift.sub(c.offset).norm()/std.num.max(arc-c.arc,1e-9)
+    c.arc = arc
+    c.offset = shift
+    c.shifted = out.center().add(shift)
+    out.t = r.apply(c.shifted).scale(-1.0)
+    out
+}
+
+// Validate each source step independently of where witnesses were sampled.
+// Only the bounded set of endpoints survives to the linear solve or score.
+priv fn return_evaluate(path: ReturnPath, model: ReturnCorrection, started: u64, mut report: ReturnReport,
+                        sample: |u64| -> (spatial.geometry.Pose,f64)) -> Option<Vec<spatial.geometry.Pose>> {
+    let cursor = ReturnCursor {}
+    let out = Vec.with_capacity<spatial.geometry.Pose>(path.slots.len())
+    for i in 0..path.count {
+        if i%1024 == 0 && !passage_budget(started,mut report) { return .None }
+        let (pose,t) = sample(i)
+        let p = cursor.step(model,pose,t)
+        if !(cursor.angle.abs() <= 0.25 && cursor.rate < 0.002) { return .None }
+        report.max_yaw_rad = std.num.max(report.max_yaw_rad,cursor.angle.abs())
+        report.peak_rate = std.num.max(report.peak_rate,cursor.rate)
+        if !model.shift.is_empty() {
+            let drift = cursor.shifted.sub(pose.center()).norm()
+            if !(cursor.ratio <= 0.035 && drift < 6.0 && spatial.geometry.valid_rotation(p.r) &&
+                 p.center().finite()) { return .None }
+            report.peak_step_fraction = std.num.max(report.peak_step_fraction,cursor.ratio)
+            report.max_displacement_m = std.num.max(report.max_displacement_m,drift)
+        }
+        if i == path.slots[out.len()] { out.push(p) }
+    }
+    .Some(move out)
+}
+
+priv fn correct_returns(path: ReturnPath, up: spatial.geometry.V3, edges: [Crossing], started: u64,
+                        mut report: ReturnReport, sample: |u64| -> (spatial.geometry.Pose,f64))
+    -> Option<(ReturnCorrection,Vec<spatial.geometry.Pose>)> {
+    if !(path.arc[path.arc.len()-1] > 1.0) { return .None }
+    let yaw = return_heading(path.times,edges)?
+    let model = ReturnCorrection { up,clock:return_basis(path.times,30.0),distance:return_basis(path.arc,20.0),yaw:move yaw }
+    let oriented = return_evaluate(path,model,started,mut report,sample)?
+    model.shift = return_shift(oriented,path.arc,edges)?
+    let result = return_evaluate(path,model,started,mut report,sample)?
+    .Some((move model,move result))
 }

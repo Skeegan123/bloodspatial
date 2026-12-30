@@ -1,0 +1,110 @@
+namespace studio
+
+// While the revisit check runs, the measured selection is published
+// before the keyframe file. Its live tracking tail has no selection.
+priv fn pending_preparation() -> Follow needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let solver=spatial.storage.digest("solver")
+    let source=spatial.storage.digest("recording")
+    let rig=spatial.storage.digest("rig")
+    let tracking="{'version':2,'source':'$source','binary_sha256':'$solver','calibration_sha256':'$rig',"
+    tracking.push("'tracking':'Tracking','status':'tracking','total':12,'processed':12,'posed':0,'selected':[],")
+    tracking.push("'views':[{'frame':11,'r':[],'t':[],'state':'waiting','submap':null,'key':true,")
+    tracking.push("'inliers':0,'decision':'','reliable':false}]}")
+    let report="{'status':'incomplete','binary_sha256':'$solver','source_frames':12,'keyframes':true,"
+    report.push("'measured':6,'initial':6,'selected':[0,2,4,5,6,9],'grid':8,'supplement':[5,9],")
+    report.push("'prefetch':{'masked':8,'frames':8},'options':{'mask':'x5'}}")
+    std.sys.Fs.create_dir("/walk")?
+    std.sys.write_text("/walk/tracking-preview.json",tracking.replace("'","\""))?
+    std.sys.write_text("/walk/measurements.json",report.replace("'","\""))?
+    let w=Follow {owned:true,screen:Screen {},raster:spatial.viewport.Raster.new(),
+        orbit:spatial.viewport.frame([],[],.None,false)}
+    apply_walk(mut w,read_walk("/walk",WalkRequest {files:walk_stat("/walk")})?)
+    move w
+}
+
+test "supplemental batches cannot replace the selected photo total before keyframes are published" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        let w=pending_preparation()?
+        assert w.stage=="Preparing images" && w.plan[0].selected.is_empty() && !w.media
+        follow_counter(mut w,spatial.session.Counter {name:"images",done:0,total:6})
+        assert walk_activity(w).total==6
+        for i in 0..2u64 {
+            follow_counter(mut w,spatial.session.Counter {name:"masks",done:i,total:2})
+            assert walk_activity(w).total==6 && walk_activity(w).done==0
+            follow_counter(mut w,spatial.session.Counter {name:"images",done:i+1,total:2})
+            assert walk_activity(w).total==6 && walk_activity(w).done==0
+        }
+        follow_counter(mut w,spatial.session.Counter {name:"images",done:6,total:6})
+        let a=walk_activity(w)
+        assert a.step==2 && a.done==6 && a.total==6 && !a.complete && !w.media
+    }
+}
+
+test "coalesced counters keep preparation on its own clock through concurrent solving and interruption" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        let w=pending_preparation()?
+        w.started=1
+        assert w.preparation_total==6 && w.picks==0 && !w.media && w.pw==0
+        // The child queue can already have coalesced away images 0/6.
+        // Neither the two extra positions nor the eight grid positions
+        // identify progress through the six selected pairs.
+        for total in [2u64,8] {
+            follow_counter(mut w,spatial.session.Counter {name:"masks",done:1,total})
+            follow_counter(mut w,spatial.session.Counter {name:"images",done:total,total})
+            assert w.preparation.name.is_empty() && walk_activity(w).total==0 && w.preparation_total==6
+        }
+        let photos=walk_activity(w)
+        assert photos.step==2 && !photos.overlap
+        time_stage(mut w,photos,10)
+        follow_counter(mut w,spatial.session.Counter {name:"images",done:3,total:6})
+        follow_counter(mut w,spatial.session.Counter {name:"match",done:4,total:8})
+        follow_counter(mut w,spatial.session.Counter {name:"masks",done:1,total:2})
+        let both=walk_activity(w)
+        time_stage(mut w,both,20)
+        assert both.step==3 && both.overlap && both.total==8 && both.done==4
+        assert photo_activity(w).total==6 && photo_activity(w).done==3
+        assert w.timer.since[1]==0 && w.timer.since[2]==10 && w.timer.since[3]==20
+        follow_counter(mut w,spatial.session.Counter {name:"import",done:0,total:1})
+        let importing=walk_activity(w)
+        time_stage(mut w,importing,30)
+        assert importing.step==2 && !importing.overlap && w.timer.took[3]==10
+        retire_walk(mut w)
+        follow_counter(mut w,spatial.session.Counter {name:"images",done:0,total:6})
+        let stopped=walk_activity(w)
+        time_stage(mut w,stopped,40)
+        assert stopped.failed && w.preparation_total==0 && w.preparation.name.is_empty()
+        assert w.timer.since[2]==0 && w.timer.took[2]==30 && w.timer.took[3]==10
+    }
+}
+
+test "only an explicit whole-walk start can own photo progress before a report appears" {
+    let w=Follow {owned:true,stage:"Opening recording",screen:Screen {},raster:spatial.viewport.Raster.new(),
+        orbit:spatial.viewport.frame([],[],.None,false)}
+    follow_counter(mut w,spatial.session.Counter {name:"masks",done:3,total:8})
+    assert walk_activity(w).step==0 && w.preparation_total==0 && w.preparation.name.is_empty()
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:0,total:6})
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:2,total:2})
+    assert walk_activity(w).step==2 && walk_activity(w).total==6 && walk_activity(w).done==0
+    assert !w.media && w.picks==0 && w.plan.is_empty()
+}
+
+test "an incomplete or changed selection cannot supply the pending photo count" {
+    let m=WalkReport {keyframes:true,status:"incomplete",binary_sha256:"solver",initial:3,
+        selected:[0,5,9],source_frames:10,measured:3}
+    assert pending_pairs(m)==3
+    m.selected[1]=9
+    assert pending_pairs(m)==0
+    m.selected[1]=5
+    m.source_frames=9
+    assert pending_pairs(m)==0
+    m.source_frames=10
+    m.measured=0
+    assert pending_pairs(m)==0
+    m.measured=3
+    m.initial=2
+    assert pending_pairs(m)==0
+    m.initial=3
+    m.attempts.push(WalkAttempt {positions:3,error:"retry"})
+    assert pending_pairs(m)==0
+}

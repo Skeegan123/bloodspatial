@@ -69,7 +69,8 @@ priv const LENS: str = r#"{"model":"mei"}"#
 priv fn rig_text(from: u64, to: u64) -> str {
     let rows: Vec<str> = []
     for i in from..to { rows.push("{\"name\":\"f$i\",\"images\":[\"$i-0.png\",\"$i-1.png\"]}") }
-    "{\"width\":32,\"height\":32,\"sensors\":[$LENS,$LENS],\"frames\":[${std.text.join(rows,",")}]}"
+    // The mock solver always returns standard detector snapshots.
+    "{\"width\":32,\"height\":32,\"adaptive\":false,\"sensors\":[$LENS,$LENS],\"frames\":[${std.text.join(rows,",")}]}"
 }
 
 priv fn report_text(from: u64, to: u64, masks: str) -> str {
@@ -336,28 +337,92 @@ test "versioned masks save both lenses atomically and cancellation cleans up" {
     }
 }
 
+priv fn history_session() -> Session {
+    Session { format:.Versioned, root:"/scene", name:"scene", binary:"", width:32, height:32, lenses:2,
+              frames:[], gap:Gap { first:0,last:0,overlap:3 } }
+}
+
+priv fn save_test_revision(mut history: Vec<str>, kind: str, parent: Option<u64>, capture: str, constraints: str,
+                           solution: Option<str> = .None) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = history.len()
+    let row = spatial.storage.Revision { id, kind:kind.clone(), parent,
+        previous:if id == 0 { .None } else { .Some(history[id-1].clone()) },
+        capture:spatial.storage.digest(capture), constraints:spatial.storage.digest(constraints), solution:solution.clone() }
+    let text = std.json.encode(row)
+    let key = spatial.storage.digest(text)
+    std.sys.Fs.make_dir_all("/scene/records")?
+    std.sys.write_text("/scene/records/$key.json",text)?
+    history.push(move key)
+    std.sys.write_text("/scene/project.json","""
+        {"format":"bloodspatial","version":1,"cache_mib":0,"history":${std.json.encode(history)}}
+        """)?
+}
+
+test "storage and Studio reject self-parent frame edits but accept a branch from an older revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let s = history_session()
+        let history: Vec<str> = []
+        save_test_revision(mut history,"import",.None,"original","m")?
+        save_test_revision(mut history,"insert",.Some(0),"first","m")?
+        assert refresh(mut s)?
+        for kind in ["insert","omit"] {
+            let invalid = history.clone()
+            save_test_revision(mut invalid,kind,.Some(2),"second","m")?
+            let stored: Option<str> = try spatial.storage.operate(s.root,.None,.History)
+            let loaded: Option<bool> = try refresh(mut s)
+            assert stored.is_none() && loaded.is_none()
+            assert s.history == history && s.inputs.len() == 2
+        }
+        save_test_revision(mut history,"insert",.Some(0),"second","m")?
+        let _ = spatial.storage.operate(s.root,.None,.History)?
+        let lock = spatial.storage.walk_lock(s.root)?
+        defer std.sys.close_quiet(move lock)
+        assert refresh(mut s)? && s.history == history && s.inputs.len() == 3
+    }
+}
+
+test "Studio rejects a malformed solution digest and a replacement for an accepted revision" {
+    provide { std.sys.MemFs } {
+        let s = history_session()
+        let invalid: Vec<str> = []
+        save_test_revision(mut invalid,"import",.None,"c","m",.Some("bad"))?
+        let malformed: Option<bool> = try refresh(mut s)
+        assert malformed.is_none() && s.inputs.is_empty() && s.solutions.is_empty()
+        let history: Vec<str> = []
+        save_test_revision(mut history,"import",.None,"c","m")?
+        assert refresh(mut s)?
+        let replacement: Vec<str> = []
+        save_test_revision(mut replacement,"import",.None,"different","m")?
+        let stale: Option<bool> = try refresh(mut s)
+        assert stale.is_none() && s.history == history && s.inputs.len() == 1
+    }
+}
+
 test "history follows parents instead of newest solutions" {
-    let s = Session { format:.Versioned, root:"/scene", name:"scene", binary:"", width:32, height:32, lenses:2,
-                      frames:[], gap:Gap { first:0,last:0,overlap:3 } }
-    let key = std.text.join(Vec.filled(64,"a"),"")
-    let row = RevisionRow { id:0, kind:"import", previous:.None, parent:.None, capture:"c", constraints:"m0" }
-    let _ = add_revision(mut s,row,.None)?
-    let _ = add_revision(mut s,RevisionRow { id:1, kind:"rig", previous:.None, parent:.Some(0), capture:"c", constraints:"m0", solution:.Some(key.clone()) },.None)?
-    let _ = add_revision(mut s,RevisionRow { id:2, kind:"brush", previous:.None, parent:.Some(1), capture:"c", constraints:"m1" },.None)?
-    let _ = add_revision(mut s,RevisionRow { id:3, kind:"rig", previous:.None, parent:.Some(2), capture:"c", constraints:"m1", solution:.Some(key.clone()) },.None)?
-    // A branch from the first import has no solution of its own.
-    let _ = add_revision(mut s,RevisionRow { id:4, kind:"brush", previous:.None, parent:.Some(0), capture:"c", constraints:"m2" },.None)?
-    let _ = add_revision(mut s,RevisionRow { id:5, kind:"omit", previous:.None, parent:.Some(3), capture:"d", constraints:"m1" },.None)?
-    assert revision_solution(s,2) == .Some(1) && revision_solution(s,3) == .Some(3)
-    assert revision_solution(s,4).is_none() && revision_solution(s,5).is_none() && revision_solution(s,0).is_none()
-    assert revision_input(s,3)? == 2 && s.inputs[3].frame_set == 5
-    s.solution = .Some(3)
-    assert active_revision(s,2) == 3 && active_revision(s,4) == 4
-    // The solve started here owns its revision. An unrelated one does not.
-    s.jobs.push(Job { id:s.jobs.len()+1, settings:Settings { input:4 }, status:.Running, stage:"" })
-    let owner = s.jobs.len()-1
-    let mine = add_revision(mut s,RevisionRow { id:6, kind:"rig", previous:.None, parent:.Some(4), capture:"c", constraints:"m2", solution:.Some(key.clone()) },.Some(4))?
-    assert mine && s.jobs.len() == owner+1 && s.jobs[owner].solution == .Some(6)
+    provide { std.sys.MemFs } {
+        let s = history_session()
+        let history: Vec<str> = []
+        let key = spatial.storage.digest("solution")
+        save_test_revision(mut history,"import",.None,"c","m0")?
+        save_test_revision(mut history,"rig",.Some(0),"c","m0",.Some(key.clone()))?
+        save_test_revision(mut history,"brush",.Some(1),"c","m1")?
+        save_test_revision(mut history,"rig",.Some(2),"c","m1",.Some(key.clone()))?
+        // A branch from the first import has no solution of its own.
+        save_test_revision(mut history,"brush",.Some(0),"c","m2")?
+        save_test_revision(mut history,"omit",.Some(3),"d","m1")?
+        assert refresh(mut s)?
+        assert revision_solution(s,2) == .Some(1) && revision_solution(s,3) == .Some(3)
+        assert revision_solution(s,4).is_none() && revision_solution(s,5).is_none() && revision_solution(s,0).is_none()
+        assert revision_input(s,3)? == 2 && s.inputs[3].frame_set == 5
+        s.solution = .Some(3)
+        assert active_revision(s,2) == 3 && active_revision(s,4) == 4
+        // The solve started here owns its revision. An unrelated one does not.
+        s.jobs.push(Job { id:s.jobs.len()+1, settings:Settings { input:4 }, status:.Running, stage:"" })
+        let owner = s.jobs.len()-1
+        save_test_revision(mut history,"rig",.Some(4),"c","m2",.Some(move key))?
+        let mine = read_history(mut s,.Some(4))?
+        assert mine && s.jobs.len() == owner+1 && s.jobs[owner].solution == .Some(6)
+    }
 }
 
 test "Studio opens localized lenses after relocation and rejects changed bytes on demand" {

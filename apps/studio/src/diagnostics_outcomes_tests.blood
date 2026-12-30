@@ -1,0 +1,182 @@
+namespace studio
+
+test "An impossible fused visit total cannot become a saved camera result" {
+    let report=r#"{"walk":{"loops":{"attempted":2,"verified":2,"applied_to_poses":1,"submitted_to_fusion":1,"fused_visits":2}}}"#
+    let saved:Option<SavedReturns>=try saved_returns(report)
+    assert saved.is_none()
+}
+
+test "A rejected walk can contain a discarded trial without saving either alignment" {
+    let report=r#"{"status":"rejected","reason":"Low support","discarded_returns":{"applied":false,"reason":"Rejected turn","loops":{"attempted":2,"verified":1,"applied_to_poses":1}}}"#
+    let old=saved_returns(report)?
+    assert old.rejected && old.history==.RolledBack && old.rollback=="Rejected turn"
+    assert saved_repairs(report)?.failure=="Low support"
+}
+
+test "Only explicit outcomes distinguish a fused fixed-camera visit from a trial pose constraint" {
+    let report="""
+    {"walk":{"loops":{"attempted":3,"verified":2,"corroborated":1,"applied_to_poses":1,"submitted_to_fusion":2,
+      "attempts":[{"accepted":false,"fusion_index":0,"fused":true,"reason":"Fixed-camera extension only"},
+                  {"accepted":true,"fusion_index":1,"fused":false,"reason":"Joint bundle accepted"},
+                  {"accepted":false,"reason":"Low support"}]}}}
+    """
+    let active=saved_returns(report)?
+    let c=active.counts
+    assert c.verified==.Some(2) && c.corroborated==.Some(1) && c.applied_to_poses==.Some(1)
+    assert c.fused_visits==.Some(1) && c.submitted_to_fusion==.Some(2)
+    assert active.unused.contains("Low support") && !active.unused.contains("Fixed-camera")
+    let incomplete=report.replace(r#","fused":false"#,"")
+    assert saved_returns(incomplete)?.counts.fused_visits.is_none()
+    let duplicate:Option<SavedReturns>=try saved_returns(report.replace(r#""fusion_index":1"#,r#""fusion_index":0"#))
+    assert duplicate.is_none()
+    let stale=report.replace(r#""attempted":3"#,r#""attempted":3,"fused_visits":2"#)
+    let invalid:Option<SavedReturns>=try saved_returns(stale)
+    assert invalid.is_none()
+    let old=report.replace(r#""submitted_to_fusion":2,"#,"")
+    let legacy=saved_returns(old)?
+    assert legacy.counts.fused_visits==.Some(1) && legacy.counts.submitted_to_fusion==.Some(2)
+    let unknown=old.replace(r#","fused":false"#,"")
+    assert saved_returns(unknown)?.counts.fused_visits.is_none()
+}
+
+priv fn turn_report() -> str {
+    """
+    {"steps":3,"measured":3,"tracked":3,"agreeing":2,"conflicts":[
+        {"cut":6,"frame_a":103,"frame_b":121,"gyro_deg":9.7,"preview_deg":9.5,"reference_deg":0.23,"shared_tracks":0}]}
+    """
+}
+
+priv fn repaired_walk() -> str {
+    let audit=turn_report()
+    """
+    {"walk":{"count":9,"sections":[{"start":0,"count":6,"accepted":true},
+      {"start":5,"count":4,"accepted":true,"roll":true,"wide":true}],
+      "retries":[{"start":0,"count":6,"accepted":false,"reason":"Replacement failed its neighbors"},
+      {"start":5,"count":4,"accepted":false,"reason":"Section turns contradict both tracking and gyro","turns":$audit}],
+      "loops":{"attempted":4,"verified":3,"corroborated":1,"applied_to_poses":0,
+               "submitted_to_fusion":2,"fused_visits":1}}}
+    """
+}
+
+test "Alternate section fits report original exposure identities and never assign a winner by array order" {
+    let report=repaired_walk()
+    let split=saved_repairs(report)?
+    assert split.kept.contains("Section 2") && split.kept.contains("wide search with roll")
+    assert split.declined==2 && split.alternate.contains("Section turns")
+    let .Some(t)=split.turn else {assert false;return}
+    assert split.origin=="Alternate 2" && t.cut==6 && t.frame_a==103 && t.frame_b==121
+    assert t.gyro_deg==9.7 && t.preview_deg==9.5 && t.reference_deg==0.23 && t.shared_tracks==.Some(0)
+    let changed=report.replace(r#""count":4,"accepted":true"#,r#""count":3,"accepted":true"#)
+    assert saved_repairs(changed)?.kept.is_empty()
+    assert saved_repairs(report.replace(r#""cut":6"#,r#""cut":5"#))?.turn.is_none()
+    assert saved_repairs(report.replace(r#""frame_b":121"#,r#""frame_b":103"#))?.turn.is_none()
+    assert saved_repairs(report.replace(r#""tracked":3"#,r#""tracked":1"#))?.turn.is_none()
+}
+
+test "Turn examples distinguish discarded paths from a rejected section or final path" {
+    let trial=turn_report().replace(r#""shared_tracks":0"#,r#""shared_tracks":null"#).replace(r#""cut":6"#,r#""cut":1"#)
+    let discarded="{\"walk\":{\"count\":4,\"discarded_returns\":{\"applied\":false,\"turns\":$trial}}}"
+    let d=saved_repairs(discarded)?
+    let .Some(t)=d.turn else {assert false;return}
+    assert d.origin=="Discarded trial" && t.shared_tracks.is_none()
+    let path=saved_repairs("{\"status\":\"rejected\",\"count\":4,\"turns\":$trial}")?
+    assert path.origin=="Rejected path" && path.turn.is_some()
+    let raw="""
+    {"status":"rejected","sections":[{"accepted":false,"start":0,"count":4,"reason":"Turn conflict","turns":$trial}],
+     "retries":[{"accepted":false,"reason":"Rejected overlap"}]}
+    """
+    let section=saved_repairs(raw)?
+    assert section.origin=="Section 1" && section.turn.is_some() && section.section.contains("Turn conflict")
+    assert section.alternate.contains("Rejected overlap") && section.kept.is_empty()
+}
+
+test "Legacy archives omit unsupported diagnostics and long retry histories remain bounded" {
+    for h in ["{}",r#"{"walk":{"sections":[{"start":0,"count":9}],"retries":[],"loops":{}}}"#] {
+        let s=saved_repairs(h)?
+        assert s.turn.is_none() && s.section.is_empty() && s.alternate.is_empty() && s.declined==0
+        assert saved_returns(h)?.history==.Missing
+    }
+    let text=std.text.join(Vec.filled(300,"ä"),"")
+    let row="{\"accepted\":false,\"reason\":\"$text\"}"
+    let rows=std.text.join(Vec.filled(400,row),",")
+    let s=saved_repairs("{\"walk\":{\"retries\":[$rows]}}")?
+    assert s.declined==256 && s.truncated && s.alternate.len()<200 && s.alternate.ends_with("…")
+}
+
+test "Fixed-interval timing can describe a repaired selection with an extra exposure" {
+    let source=spatial.storage.digest("sample")
+    let binary=spatial.storage.digest("solver")
+    let grid=spatial.storage.IntervalGrid {source:source.clone(),calibration_sha256:spatial.storage.digest("rig"),length:11,step:5}
+    let record=TimingRecord {id:4,binary_sha256:binary.clone(),capture:""}
+    let m=TimingReport {status:"accepted",revision:4,registered:4,points:21,binary_sha256:binary.clone(),
+        source_frames:11,selected:[0,2,5,10],initial:3,interval:.Some(grid.clone()),options:TimingOptions {},
+        seconds:4.0,selection_s:0.2,import_s:0.1,preparation:TimingPreparation {masking_s:0.0},
+        attempts:[TimingSolve {solve_s:1.0,error:"Incomplete section"},TimingSolve {solve_s:1.5}]}
+    let t=measured_time(m,record,source,4,21,0.0)?
+    assert t.fixed && t.changed_grid && t.prior_error=="Incomplete section"
+    let unchanged=m.clone()
+    unchanged.selected=spatial.storage.interval_frames(grid,3)?
+    unchanged.registered=3
+    assert !measured_time(unchanged,record,source,3,21,0.0)?.changed_grid
+    m.attempts.truncate(1)
+    assert (try measured_time(m,record,source,4,21,0.0)).is_err()
+}
+
+priv fn diagnostic_ink(bytes:[u8]) -> bool {
+    for b in bytes {if b>128 && b<255 {return true}}
+    false
+}
+
+test "Studio renders bounded walk and return checks at both sidebar widths without blank legacy rows" {
+    let report=repaired_walk()
+    let checks=saved_repairs(report)?
+    let returns=saved_returns(report)?
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks,Desktop} {
+        let views=std.text.join(["{\"name\":\"view-$i\",\"registered\":true,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[-$i,0,0]}" for i in 1..10u64],",")
+        let with_units=report.replace(r#""count":9"#,r#""count":9,"scene_units":{"scope":"rig_center_distances","applied":false,"status":"uncertain","reason":"Unstable scale"}"#)
+        let fields=with_units[1..with_units.len()-1]
+        let run="""
+            {"model":"rig","schema":2,"width":64,"height":64,"sensors":[{}],"views":[$views],$fields,"points":[]}
+            """
+        std.sys.write_text("/run.json",run)?
+        let reader=spatial.inspection.open_run("/run.json")?
+        spatial.inspection.preview(mut reader)?
+        let stats=scene_stats(reader)?
+        let data=Diagnostics {}
+        load_walk_checks(mut data,reader.header)
+        assert reader.complete && stats.registered==9 && data.repairs.turn.is_some()
+        assert data.units.status=="uncertain" && data.units.estimated_metres_per_scene_unit.is_none()
+        assert Desktop.open(344.0,720.0,0)!=0
+        defer Desktop.close()
+        for width in [298u32,344u32] {
+            let w=width.to_f64()
+            assert Desktop.begin(width,720,1.0)!=0
+            rect(0.0,0.0,w,720.0,PANEL)
+            let mid=repair_panel(checks,30.0,w)
+            let bottom=return_details(returns,mid,w)
+            assert repair_panel(SavedRepairs {},bottom,w)==bottom
+            assert return_details(SavedReturns {},bottom,w)==bottom
+            Desktop.end()
+            assert mid>200.0 && mid<400.0 && bottom>mid+140.0 && bottom<650.0
+            let pixels=Vec.filled(width.to_u64()*720*4,0u8)
+            Desktop.capture(mut pixels)
+            let cut=mid.to_u64()*width.to_u64()*4
+            assert diagnostic_ink(pixels[0..cut]) && diagnostic_ink(pixels[cut..])
+            let scroll=0.0
+            for lower in [false,true] {
+                let ui=UI {mx:-1.0,my:-1.0}
+                assert Desktop.begin(width,720,1.0)!=0
+                rect(0.0,0.0,w,720.0,PANEL)
+                clip(0.0,163.0,w,521.0)
+                let end=quality_overview(stats,reader,data,0,true,720.0,mut ui,w,195.0-scroll)
+                unclip()
+                Desktop.end()
+                Desktop.capture(mut pixels)
+                assert ui.zones.len()==2 && ui.zones[0].op=="panel" && ui.zones[1].op=="grid"
+                assert diagnostic_ink(pixels[width.to_u64()*4*200..])
+                if lower {assert end==684.0}
+                else {scroll=end-684.0;assert scroll>200.0 && scroll<1100.0}
+            }
+        }
+    }
+}

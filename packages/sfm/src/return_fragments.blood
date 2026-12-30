@@ -1,0 +1,122 @@
+namespace spatial.sfm
+
+// Tracks can break at the limits of a temporal section or reappear on
+// a later pass. They are equivalent only if they occupy disjoint shutters
+// and predict each other's observations. The loose return search cone is
+// not a measurement tolerance.
+priv fn disjoint_sights(ids: [u64], tracks: [RigTrack], count: u64) -> bool {
+    let used = Vec.filled(count,false)
+    for i in ids {
+        let obs = tracks[i].obs
+        if obs.len() < 3 { return false }
+        for o in obs {
+            if used[o.a] { return false }
+            used[o.a] = true
+        }
+    }
+    true
+}
+
+priv fn predict_siblings(ids: [u64], tracks: [RigTrack], frames: [Frame],
+                         rays: [Vec<spatial.geometry.Ray>]) -> bool {
+    let limit = (std.f64.PI/720.0).sin()
+    for i in ids {
+        for j in ids {
+            if i == j { continue }
+            for o in tracks[j].obs {
+                if !(ray_error(rays[o.a][o.b],frames[o.a].pose.apply(tracks[i].xyz)) < limit) { return false }
+            }
+        }
+    }
+    true
+}
+
+// Group verified proposals only. A poor second descriptor cannot erase a
+// good visual identity. Unverified rows are still counted by the tally.
+priv fn join_claim(mut seen: Map<u64,u64>, id: u64, k: u64, mut parents: Vec<u64>, mut sizes: Vec<u64>) {
+    let .Some(t) = seen.lookup(id) else { seen.insert(id,k); return }
+    let a = root(parents,t)
+    let b = root(parents,k)
+    if a == b { return }
+    if sizes[a] < sizes[b] { parents[a] = b; sizes[b] += sizes[a] }
+    else { parents[b] = a; sizes[a] += sizes[b] }
+}
+
+priv fn sibling_changes(rows: [TransferRow], set: [u64], a: RigSolution, b: RigSolution,
+                        rays: [Vec<spatial.geometry.Ray>], mut left: Map<u64,u64>, mut right: Map<u64,u64>) -> u64 {
+    if set.len < 2 { return 0 }
+    let seed = rows[set[0]]
+    let early = true
+    let late = true
+    let first = true
+    let second = true
+    for i in set {
+        let row = rows[i]
+        if row.i != seed.i || row.k != seed.k { early = false }
+        if row.j != seed.j || row.m != seed.m { late = false }
+        if !row.ordinary.verified { first = false }
+        if !row.relative.verified { second = false }
+    }
+    // One side must be a common anchor in both maps. Chains of partial
+    // agreement or a mix of winners from different maps still abstain.
+    if early == late || !(first || second) { return 0 }
+    let x = Vec.new<u64>()
+    let y = Vec.new<u64>()
+    let ix = Map.new<u64,u64>()
+    let iy = Map.new<u64,u64>()
+    for i in set {
+        let row = rows[i]
+        let u = if early { row.j } else { row.i }
+        let v = if early { row.m } else { row.k }
+        if ix.lookup(u) == .Some(v) { continue }
+        if ix.lookup(u).is_some() || iy.lookup(v).is_some() { return 0 }
+        ix.insert(u,v)
+        iy.insert(v,u)
+        x.push(u)
+        y.push(v)
+    }
+    if x.len() < 2 || !disjoint_sights(x,a.tracks,rays.len) || !disjoint_sights(y,b.tracks,rays.len) { return 0 }
+    if !(first && predict_siblings(x,a.tracks,a.frames,rays) ||
+         second && predict_siblings(y,b.tracks,b.frames,rays)) { return 0 }
+    let keep = 0u64
+    for i in 1..x.len() { if x[i] < x[keep] { keep = i } }
+    for i in 0..x.len() {
+        left.insert(x[i],x[keep])
+        right.insert(y[i],y[keep])
+    }
+    x.len()-1
+}
+
+priv fn repeated_landmarks(mut rows: Vec<TransferRow>, a: RigSolution, b: RigSolution,
+                           rays: [Vec<spatial.geometry.Ray>]) -> u64 {
+    if rows.len() < 2 { return 0 }
+    let parents = [i for i in 0..rows.len()]
+    let sizes = Vec.filled(rows.len(),1u64)
+    let left = Map.new<u64,u64>()
+    let right = Map.new<u64,u64>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !row.ordinary.verified && !row.relative.verified { continue }
+        join_claim(mut left,row.i,i,mut parents,mut sizes)
+        join_claim(mut left,row.j,i,mut parents,mut sizes)
+        join_claim(mut right,row.k,i,mut parents,mut sizes)
+        join_claim(mut right,row.m,i,mut parents,mut sizes)
+    }
+    let sets = [Vec.new<u64>() for _ in 0..rows.len()]
+    for i in 0..rows.len() {
+        let id = root(parents,i)
+        if sizes[id] > 1 { sets[id].push(i) }
+    }
+    let x = Map.new<u64,u64>()
+    let y = Map.new<u64,u64>()
+    let total = 0u64
+    for set in sets { total += sibling_changes(rows,set,a,b,rays,mut x,mut y) }
+    if total == 0 { return 0 }
+    for row in mut rows {
+        row.i = x.lookup(row.i) ?? row.i
+        row.j = x.lookup(row.j) ?? row.j
+        row.k = y.lookup(row.k) ?? row.k
+        row.m = y.lookup(row.m) ?? row.m
+    }
+    total
+}

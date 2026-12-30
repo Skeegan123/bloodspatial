@@ -1,0 +1,171 @@
+namespace bsfm
+
+priv struct RigScene {
+    input: RigInput, sensors: Vec<spatial.camera.Sensor>, media: RigMedia
+    domain: str, previews: str, offset: u64, threshold: f64
+}
+
+priv struct RigMotion {
+    rotations: Vec<spatial.geometry.M3>, blocks: Vec<spatial.sfm.GyroBlock>
+    verify_turns: Vec<spatial.geometry.M3> = [], priors: Vec<spatial.sfm.RoutePrior> = []
+    guidance: RouteUse = RouteUse { sha256:"",frames:[] }
+}
+
+priv struct RigPlan {
+    gaps: Vec<u64>, visits: Vec<bool>, expected_pairs: u64
+    constraints: Vec<SlamEdge>, pending: Vec<spatial.sfm.RigPair>
+}
+
+priv fn validate_rig(input: RigInput, options: RigRequest) -> RigMotion needs { std.sys.Stdio } fails { RigStop } {
+    let total = input.frames.len()
+    let repairing = !options.repair.left.is_empty()
+    if options.refine_passes && !options.refine_lenses {
+        std.sys.Stdio.eprintln("Pass refinement requires --refine-lenses.")
+        fail RigStop.Invalid
+    }
+    if options.refine_lenses && (repairing || options.inline_check || input.raw_tracks || input.walk_swap_after != 0 ||
+       input.layout != "separate" || input.width != input.height || input.width < 640 || total < 32 ||
+       input.sensors.len() != 2 || input.sensors[0].model != "mei" || input.sensors[1].model != "mei") {
+        std.sys.Stdio.eprintln("Lens refinement requires 32–256 positions and two separate square Mei images at least 640 pixels wide, with aligned tracks.")
+        fail RigStop.Invalid
+    }
+    if input.walk_swap_after != 0 && (repairing || input.sensors.len() != 2 || total%2 != 0 || input.walk_swap_after != total/2) {
+        std.sys.Stdio.eprintln("Expected two equal visits of a dual-lens rig.")
+        fail RigStop.Invalid
+    }
+    let rotations: Vec<spatial.geometry.M3> = []
+    let .Some(blocks) = section_gyro_blocks(input.walk_gyro_blocks,total) else {
+        std.sys.Stdio.eprintln("Invalid local gyro intervals.")
+        fail RigStop.Invalid
+    }
+    if !blocks.is_empty() {
+        if repairing || !input.walk_rotations.is_empty() {
+            std.sys.Stdio.eprintln("Expected a single source of walk rotations.")
+            fail RigStop.Invalid
+        }
+    } else if !input.walk_rotations.is_empty() || input.walk_gyro_ba {
+        if repairing || input.walk_rotations.len() != total {
+            std.sys.Stdio.eprintln("Expected one world-to-rig rotation per frame in a reconstruction.")
+            fail RigStop.Invalid
+        }
+        for row in input.walk_rotations {
+            let .Some(pose) = fusion_pose(row,[0.0,0.0,0.0]) else {
+                std.sys.Stdio.eprintln("Invalid walk rotation. Use nine row-major entries of a proper rotation.")
+                fail RigStop.Invalid
+            }
+            rotations.push(pose.r)
+        }
+    }
+    if repairing && (!options.project_masks.is_empty() || !options.geometry_masks.is_empty()) {
+        std.sys.Stdio.eprintln("Project and geometry masks are only supported for rig reconstruction.")
+        fail RigStop.Invalid
+    }
+    RigMotion { rotations:move rotations,blocks:move blocks }
+}
+
+// Sample revisits on the original manifest before narrowing the solve to
+// the gap. The offset also keeps preview numbers in the original frame space.
+priv fn rig_repair_inputs(mut input: RigInput, options: RepairOptions) -> (u64,Option<Components>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, RigStop } {
+    if options.left.is_empty() { return (0,.None) }
+    let total = input.frames.len()
+    let left = read_component(options.left)?
+    let right = read_component(options.right)?
+    let a = left.views.len()
+    let b = right.views.len()
+    if a < options.overlap || b < options.overlap || a+b >= total || total-a-b+2*options.overlap > 64 ||
+       left.adaptive != right.adaptive || !compatible(left,input,0) || !compatible(right,input,total-b) {
+        std.sys.Stdio.eprintln("Need two complete, compatible rig snapshots at the ends of the manifest and a nonempty gap. Keep the local solve within 64 frames.")
+        fail RigStop.Invalid
+    }
+    let offset = a-options.overlap
+    input.adaptive = .Some(left.adaptive)
+    let all = std.mem.take(mut input.frames)
+    for i in offset..(total-b+options.overlap) {
+        let v = all[i]
+        input.frames.push(Capture { name:v.name.clone(), images:v.images.clone(), masks:v.masks.clone() })
+    }
+    (offset,.Some(Components { left:move left,right:move right,frames:move all }))
+}
+
+priv fn begin_rig_run(input: RigInput, out: str, window: u64, options: RigRequest) -> RigReport
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, RigStop } {
+    let cache = options.cache
+    let device = options.device
+    let w = input.width
+    let h = input.height
+    let width = w*input.sensors.len()
+    if width*h > image.DEFAULT_MAX_PIXELS {
+        std.sys.Stdio.eprintln("Combined preview exceeds ${image.DEFAULT_MAX_PIXELS} pixels per frame.")
+        fail RigStop.Invalid
+    }
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Output already exists. Choose a new directory to preserve previous results.")
+        fail RigStop.Invalid
+    }
+    let output_parent = std.path.parent(out) ?? ""
+    if !output_parent.is_empty() { std.sys.Fs.make_dir_all(output_parent)? }
+    std.sys.Fs.create_dir_mode(out, 0o700)?
+    if !cache.is_empty() && !std.sys.Fs.exists(cache)? {
+        let cache_parent = std.path.parent(cache) ?? ""
+        if !cache_parent.is_empty() { std.sys.Fs.make_dir_all(cache_parent)? }
+        std.sys.Fs.create_dir_mode(cache,0o700)?
+    }
+    let (_,adaptive) = spatial.storage.rig_detector("default",input.high_detail,input.adaptive,input.raw_tracks)
+    RigReport { cache_enabled: !cache.is_empty(), width, height: h, layout: input.layout.clone(), sensors: [],
+        backend_requested: device.requested.clone(), backend: backend_name(device.id), backend_ms: device.ms,
+        threads: std.tasks.Tasks.width(), adaptive,
+        raw_tracks: input.raw_tracks, high_detail: input.high_detail, threshold_deg: input.threshold_deg, pair_window: window }
+}
+
+priv fn rig_plan(input: RigInput, options: RigRequest, window: u64, move visits: Vec<bool>, mut motion: RigMotion) -> RigPlan
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, RigStop } {
+    let repairing = !options.repair.left.is_empty()
+    let n = input.frames.len()
+    // Dense video needs translation as well as overlap. The project planner
+    // can space the same row budget over wider, explicitly recorded offsets.
+    let gaps = input.walk_gaps.clone()
+    if gaps.is_empty() {
+        let span = if window == 0 { n-1 } else { std.num.min(window, n-1) }
+        gaps = [i+1 for i in 0..span]
+    } else {
+        if options.project_masks.is_empty() || gaps.len() > window { fail RigStop.Invalid }
+        let previous: u64 = 0
+        for delta in gaps {
+            if delta <= previous || delta > 63 || delta >= n { fail RigStop.Invalid }
+            previous = delta
+        }
+    }
+    if !options.slam_route.is_empty() {
+        if options.project_masks.is_empty() || repairing || !options.slam_links.is_empty() { fail RigStop.Invalid }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(options.slam_route,1048576)?
+        let route = std.json.decode_bytes<Vec<RoutePose>>(bytes)?
+        let .Some(checks) = checked_turns(route) else { fail RigStop.Invalid }
+        if !checks.is_empty() && (!motion.rotations.is_empty() || !motion.blocks.is_empty()) { fail RigStop.Invalid }
+        if !motion.blocks.is_empty() {
+            // A metric initializer requires a single common reference.
+            for row in route { if !row.metric_t.is_empty() { fail RigStop.Invalid } }
+        }
+        motion.verify_turns = move checks
+        if !route_inputs(route,input.frames,mut motion.priors,mut motion.guidance) {
+            std.sys.Stdio.eprintln("Mismatched SLAM route.")
+            fail RigStop.Invalid
+        }
+        // Match the section request exactly, including older rotation-only
+        // JSON that omitted optional fields and external number spellings.
+        motion.guidance.sha256 = spatial.storage.digest(bytes)
+    }
+    let constraints: Vec<SlamEdge> = []
+    if !options.slam_links.is_empty() {
+        if options.project_masks.is_empty() || repairing { fail RigStop.Invalid }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(options.slam_links,24*1024*1024)?
+        constraints = std.json.decode_bytes<Vec<SlamEdge>>(bytes)?
+    }
+    let .Some(pending_rows) = slam_pending(constraints,n,gaps) else {
+        std.sys.Stdio.eprintln("Invalid SLAM matches.")
+        fail RigStop.Invalid
+    }
+    let expected_pairs: u64 = 0
+    for delta in gaps { expected_pairs += n-delta }
+    RigPlan { gaps:move gaps,visits:move visits,expected_pairs,constraints:move constraints,pending:move pending_rows }
+}
