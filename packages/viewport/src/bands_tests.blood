@@ -37,3 +37,120 @@ test "parallel redraw preserves every scalar depth owner and color across seams 
         }
     }
 }
+
+test "selection undoes overlapping strokes in reverse order without changing depth ownership" {
+    provide { std.tasks.PoolTasks } {
+        let pts = Vec.filled(33000,at(0.0,0.0,0.0,0x445566))
+        pts[1] = at(0.0,0.0,-1.0,0x112233)
+        let cams = [level(-1.0,0.0,0.0),level(0.0,0.0,0.0),level(1.0,0.0,0.0)]
+        let path: [Option<spatial.geometry.V3>;3] = [.Some(position(pts[0])),.Some(position(pts[1])),.None]
+        let a = ahead(frame(pts,cams,.None,false))
+        let o = Options { width:640, height:320, filter:spatial.inspection.Filter {}, selected:.Some(0) }
+        let r = Raster.new()
+        let full = Raster.new()
+        r.draw_parallel(a,pts,cams,[],[],o,[],true)
+        let target = a.project(position(pts[1]),640.0,320.0)
+        for i in 0..6u64 {
+            let change = Options { selected:.Some(i%3), picked:.Some(1), compass_bottom:92.0, ..o }
+            let view = a.view(change.view_width(),change.view_height(),change.ratio)
+            assert r.matches_cloud(CloudKey.new(view,a,pts.len(),change))
+            r.draw_parallel(a,pts,cams,[0,1],path,change,[false,true,false],true)
+            full.draw_segments(a,pts,cams,[0,1],path,change,[false,true,false])
+            assert r.pixels == full.pixels && r.cells == full.cells
+            assert r.pick(target.x,target.y,2.0) == .Some(1)
+        }
+        let clean = Options { cameras:false, axes:false, ..o }
+        r.draw_parallel(a,pts,cams,[],[],clean,[],true)
+        full.draw(a,pts,cams,[],[],clean)
+        assert r.pixels == full.pixels && r.cells == full.cells
+    }
+}
+
+test "cloud reuse invalidates for projection, floor, point data, filter and shading changes" {
+    provide { std.tasks.PoolTasks } {
+        let pts = box()
+        pts[0].strict = false
+        pts[0].rms = 0.3
+        let a = frame(pts,[],.None,false)
+        let o = Options { width:241, height:147, filter:spatial.inspection.Filter {}, color:.Error }
+        let r = Raster.new()
+        // Doubling both fit extents cancels the zoom in the projection.
+        // The footprint must still grow.
+        let larger = Orbit { zoom:2.0, wide:a.wide*2.0, high:a.high*2.0, ..a }
+        for b in [pan(a,4.0,0.0),pan(a,0.0,3.0),orbit(a,5.0,0.0),orbit(a,0.0,5.0),
+                  larger,focus(a,position(pts[0])),Orbit { flying:true, ..a },
+                  Orbit { grid:a.pivot, ..a },Orbit { grounded:true, ..a },Orbit { span:a.span*2.0, ..a },
+                  Orbit { basis:camera_turn(0.1,0.1), ..a },Orbit { wide:a.wide*2.0, ..a },Orbit { high:a.high*2.0, ..a }] {
+            r.draw_parallel(a,pts,[],[],[],o,[],true)
+            r.draw_parallel(b,pts,[],[],[],o,[],true)
+            let expected = render(b,pts,[],[],[],o)
+            assert r.pixels == expected.pixels && r.cells == expected.cells
+        }
+        for change in [Options { width:242, ..o },Options { height:148, ..o },Options { ratio:1.5, ..o },
+                       Options { grid:false, ..o },Options { color:.Tracks, ..o },Options { pixel_errors:true, ..o },
+                       Options { filter:spatial.inspection.Filter { minimum:4 }, ..o },
+                       Options { filter:spatial.inspection.Filter { strict:true }, ..o },
+                       Options { filter:spatial.inspection.Filter { cut:.Some(2) }, ..o }] {
+            r.draw_parallel(a,pts,[],[],[],o,[],true)
+            let projection = a.view(change.view_width(),change.view_height(),change.ratio)
+            assert !r.matches_cloud(CloudKey.new(projection,a,pts.len(),change))
+            r.draw_parallel(a,pts,[],[],[],change,[],true)
+            let expected = render(a,pts,[],[],[],change)
+            assert r.pixels == expected.pixels && r.cells == expected.cells
+            if change.filter.minimum == 4 {
+                for cell in r.cells { assert cell == EMPTY }
+                assert r.pick(120.0,74.0,250.0).is_none()
+            }
+        }
+        r.draw_parallel(a,pts,[],[],[],o,[],true)
+        let view = a.view(o.view_width(),o.view_height(),o.ratio)
+        assert !r.matches_cloud(CloudKey.new(view,a,pts.len()-1,o))
+        pts[0] = at(100.0,0.0,0.0,0)
+        let revised = Options { revision:1, ..o }
+        assert !r.matches_cloud(CloudKey.new(view,a,pts.len(),revised))
+        r.draw_parallel(a,pts,[],[],[],revised,[],true)
+        let expected = render(a,pts,[],[],[],revised)
+        assert r.pixels == expected.pixels && r.cells == expected.cells
+    }
+}
+
+test "a plan, sampled draw, empty view or ordinary redraw cannot leave a reusable cloud" {
+    provide { std.tasks.PoolTasks } {
+        let pts = box()
+        let a = frame(pts,[],.None,false)
+        let o = Options { width:241, height:147, filter:spatial.inspection.Filter {} }
+        let r = Raster.new()
+        let expected = render(a,pts,[],[],[],o)
+        r.draw_parallel(a,pts,[],[],[],o,[],true)
+        for i in 0..4u64 {
+            if i == 0 { r.draw_parallel(top(a,pts,[]),pts,[],[],[],o,[]) }
+            if i == 1 { r.draw_parallel(a,pts,[],[],[],Options { limit:.Some(5), ..o },[],true) }
+            if i == 2 { r.draw_parallel(a,pts,[],[],[],Options { width:0, ..o },[],true) }
+            if i == 3 { r.draw(a,[],[],[],[],o) }
+            assert r.cloud.is_none()
+            r.draw_parallel(a,pts,[],[],[],o,[],true)
+            assert r.pixels == expected.pixels && r.cells == expected.cells
+        }
+    }
+}
+
+test "dense camera overlays fall back to a fresh draw instead of restoring a partial log" {
+    provide { std.tasks.PoolTasks } {
+        let cams = Vec.new<spatial.inspection.Camera>()
+        for i in 0..20u64 {
+            let x = if i%2 == 0 { -3.0 } else { 3.0 }
+            let y = i.to_f64()*0.3-4.0
+            cams.push(level(x,y,0.0))
+            cams.push(level(-x,y,0.0))
+        }
+        let a = ahead(frame([],[],.None,false))
+        let o = Options { width:1024, height:1024, ratio:16.0, grid:false, filter:spatial.inspection.Filter {} }
+        let r = Raster.new()
+        r.draw_parallel(a,[],cams,[],[],o,[],true)
+        assert r.cloud.is_none() && r.underlay.is_empty()
+        let expected = render(a,[],cams,[],[],o)
+        assert r.pixels == expected.pixels
+        r.draw_parallel(a,[],[],[],[],o,[],true)
+        for pixel in r.pixels { assert pixel == BACKGROUND }
+    }
+}

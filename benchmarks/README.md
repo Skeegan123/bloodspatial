@@ -53,6 +53,129 @@ any [projects](../docs/project-storage.md) and comparisons you want to retain
 outside it. The helper never deletes, replaces or expires data. If a check fails,
 inspect the saved runs before starting another.
 
+## Replay a global SLAM correction
+
+This independent Python reference uses separate X5 lens PNGs. For the automatic native route and its decision log, see [the walk guide](../docs/slam.md#check-the-global-route-before-mapping). It reads a prepared
+selection and its matching tracking log. Use a copy with the original tracking
+poses, before any return correction. A saved reconstruction is unnecessary.
+The Python experiment requires OpenCV with SIFT, NumPy and SciPy. It does
+not change the native pipeline, Studio or the input project.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py global-route-01 --reserve-gib 1 --create) || exit 1
+export OMP_NUM_THREADS=1
+python3 benchmarks/global_slam.py "$walk/prepared" "$walk/keyframes.json" "$study/global.json"
+~~~
+
+Set `walk` to the directory containing both inputs. The replay computes
+RootSIFT descriptors separately per lens. It looks across the entire walk
+in both lens orders. Within a tracking span, the source images used to
+estimate the two depths must be disjoint. One neighbor is selected just
+by appearance. A detour relative to straight-line distance increases the
+priority of other matches. Different spans are eligible even if they have
+unrelated origins. A single camera pair cannot join two spans.
+
+Each landmark pair constrains a joint fit of smoothly varying position,
+rotation and scale corrections. The fit uses only measured intervals and
+keeps the lens calibration fixed. The JSON contains world-to-rig poses
+(`r` row-major, `t` in nominal meters, center `-r.T @ t`) with original
+frame IDs. Compare coordinates only within a common `origin`. Unposed or
+unscaled frames remain omitted. `used_pairs` lists two exposure IDs and
+their supported feature count per lens match. Count distinct exposure pairs
+separately from loops. Multiple matches may describe the same visit.
+
+The defaults sample every other eligible exposure, retrieve four candidates
+per lens, request 650 features per 640-pixel-wide lens and place adjustment
+knots about 24 selected views apart. See `--help` for the budgets. There is
+no elapsed-time minimum by default. For a controlled comparison, rerun with
+`--hold-every 5` to exclude every fifth exposure from image matching, then
+add `--min-interval-s 60` to discard shorter pairs after verification.
+Use `--exclude` with source IDs to reserve additional evaluation images.
+The original tracker still saw these images. Score the same views in each
+run and report missing poses. This comparison measures consistency with a
+reference, and cannot establish surveyed scale. Feature memory grows with
+the number of images and signature search is quadratic. This prototype
+does not model moving objects or use project masks during retrieval.
+
+To test initialization, pick a continuous, calibrated slice supported by the
+native mapper. The following example uses selected indices 10 through 73.
+Supply the matching project masks directory in `masks`. Add `--relative` to
+the exporter only for a solver that accepts relative position priors.
+
+~~~sh
+python3 benchmarks/global_section.py "$walk/prepared" "$walk/keyframes.json" \
+  "$study/global.json" "$study/section" 10 74
+for route in raw corrected; do
+  bin/bsfm rig "$study/section/rig.json" "$walk/prepared/frames" "$study/$route" \
+    --window 5 --backend cpu --project-masks "$masks" --slam-route "$study/section/$route.json" || {
+      status=$?
+      [ "$status" = 3 ] && [ -f "$study/$route/run.json" ] || exit "$status"
+      echo "$route returned a partial registration"
+    }
+done
+~~~
+
+Inspect `slam_route.initialization` in each `run.json`. A mapper can register
+every view after declining the proposed start. Compare rejected tracks and
+angular errors as well as the initialization decision.
+
+### Probe a rejected relative start
+
+Use the current `bin/bsfm` for this opt-in experiment. Older metric-only
+solvers lack relative position priors and joint diagnostics. Use the study
+directory from the global replay with fresh output paths. Set `source` to
+the original X5 recording, `size` to its prepared lens width and `masks` to
+the matching project masks directory. Keep calibration, masks, feature
+settings and decoder fixed.
+
+~~~sh
+set -e
+solver=bin/bsfm
+solve_section() {
+  output=$3
+  "$solver" rig "$@" --window 5 --backend cpu --project-masks "$masks" --cache "$study/cache" || {
+    status=$?
+    [ "$status" = 3 ] && [ -f "$output/run.json" ] || exit "$status"
+    echo "Partial registration in $output" >&2
+  }
+}
+python3 benchmarks/global_section.py "$walk/prepared" "$walk/keyframes.json" \
+  "$study/global.json" "$study/pilot" 10 74 --relative --roll
+solve_section "$study/pilot/rig.json" "$walk/prepared/frames" "$study/first" \
+  --slam-route "$study/pilot/corrected.json"
+python3 benchmarks/global_start.py "$study/pilot" "$study/first/run.json" "$study/retry"
+if [ -f "$study/retry/indices.json" ]; then
+  "$solver" x5 prepare "$source" "$study/images" --indices "$study/retry/indices.json" \
+    --size "$size" --decoder cpu --reuse "$walk/prepared"
+  for route in control candidate; do
+    solve_section "$study/retry/rig.json" "$study/images/frames" "$study/$route" \
+      --slam-route "$study/retry/$route.json"
+  done
+fi
+~~~
+
+The pilot lets the native matcher try rotated descriptors on weak nearby
+pairs. The planner uses the pilot's source IDs, route digest, camera models
+and image names to check correspondence. Use the matching pilot report and
+original media. A rejected pilot must show a rotated matching attempt.
+The report alone cannot prove the image contents or settings.
+A successful start or a rejection without an actionable diagnostic produces
+no retry directory.
+
+The plan records source frame numbers in `decision.json`. For each contiguous
+group of weak cuts, request one real midpoint at the weakest depth cut if
+possible, otherwise in the widest available gap. If the start fails before
+adjustment on weak geometry, probe the weakest training cut instead.
+When that gap separates registered and missing cameras, also probe the
+neighboring gap on each side to support both ends of the bridge. Check mask
+coverage for new frames. A disputed outer pivot can defer the endpoint's position to
+landmark resection. All original images remain, along with their supplied
+orientations. The control drops all position priors. Neither run invents
+poses for new images or changes solver acceptance criteria. Inspect
+`slam_route.initialization.seeded` against the new frame order and compare
+final geometry on the original exposures. Include preparation and the pilot
+in retry costs. A shared warm cache cannot measure cold speedups.
+
 ## Measure a full walk
 
 `measure_walk.py` times `bsfm walk` from launch through exit, including failed
@@ -64,7 +187,7 @@ eight CPU threads, `ps` and, on Linux, GNU time.
 
 ~~~sh
 study=$(python3 benchmarks/experiments.py walk-memory-01 --reserve-gib 6 --create) || exit 1
-export BLOOD_THREADS=8 OPENBLAS_NUM_THREADS=1
+export BLOOD_THREADS=8
 PYTHONPATH=benchmarks python3 - "$study" <<'PY'
 from pathlib import Path
 import sys

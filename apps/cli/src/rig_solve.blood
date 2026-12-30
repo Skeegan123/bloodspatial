@@ -1,0 +1,151 @@
+namespace bsfm
+
+priv fn map_rig(scene: RigScene, profiling: bool, mut motion: RigMotion, mut data: RigMeasurements,
+                request: Option<SolvingRequest>, mut report: RigReport) -> (spatial.sfm.RigSolution,spatial.sfm.StartTrial)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let n = data.rays.len()
+    let edges = std.mem.take(mut data.edges)
+    if profiling {
+        let consistent = spatial.sfm.consistent_edges(edges,n)
+        for j in 0..edges.len() {
+            let edge = edges[j]
+            std.sys.Stdio.eprintln("Edge ${edge.a} ${edge.b} links=${edge.links.len()} consistent=${consistent[j]}")
+        }
+    }
+    std.sys.Stdio.eprintln("Progress mapping 0/$n")
+    let start = std.perf.now_ns()
+    let turns = if motion.verify_turns.is_empty() { motion.rotations[0..] } else { motion.verify_turns[0..] }
+    let alternate = spatial.sfm.StartTrial { requested:!report.raw_tracks && !data.keys.is_empty() }
+    let fit = map_for_studio(data.rays,move edges,scene.threshold,motion.priors,turns,mut motion.guidance.initialization,
+                             mut alternate,profiling,request,motion.blocks)
+    report.map_ms = elapsed(start)
+    profile_stage(profiling,"map",n)
+    std.sys.Stdio.eprintln("Progress mapping $n/$n")
+    (move fit,move alternate)
+}
+
+priv fn solve_rig(mut scene: RigScene, options: RigRequest, gaps: [u64], mut motion: RigMotion, move data: RigMeasurements,
+                  move sources: Option<Components>, request: Option<SolvingRequest>, mut report: RigReport) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, FrameError, RigStop } {
+    let n = data.rays.len()
+    let (fit,alternate) = map_rig(scene,options.profiling,mut motion,mut data,request,mut report)
+    std.sys.Stdio.eprintln("Progress refine 0/1")
+    let refine = std.perf.now_ns()
+    let extra = MatchStats {}
+    if !report.raw_tracks {
+        let adaptive = report.adaptive
+        let revisits = select_revisits(mut fit,move alternate,mut motion.guidance.initialization,data.rays,
+                                       std.mem.take(mut data.keys),data.gallery,gaps,mut report,options.device.id,
+                                       mut extra,data.checksums,data.samples) { i =>
+            probe_features(scene.input,scene.media,scene.sensors,i,adaptive,options.cache,scene.domain)
+        }?
+        profile_stage(options.profiling,"revisit",n)
+        polish_rig(scene,options.profiling,mut fit,mut data,revisits,mut motion,request,refine,mut report)?
+    }
+    if !options.refine_lenses { std.sys.Stdio.eprintln("Progress refine 1/1") }
+    let fixed = fit.preview_anchor()
+    match move sources {
+        .None => {
+            if options.refine_lenses {
+                refine_rig_lenses(scene,options.refine_passes,!motion.priors.is_empty(),mut fit,mut data,mut report)?
+            } else {
+                let _ = measure_solution(fit,scene.sensors,data.rays,data.samples,mut report)
+            }
+            if !motion.priors.is_empty() && !report.raw_tracks {
+                published_scale(move fit,data.rays,data.samples,report,scene.threshold,mut motion.guidance.initialization)
+            }
+        },
+        .Some(parts) => finish_rig_repair(mut scene,options,move parts,move fit,data,mut report,mut extra)?,
+    }
+    data.rays.clear()
+    data.samples.clear()
+    if !allow_fallbacks(options.device.requested,extra.fallbacks) { fail RigStop.Backend }
+    report.gpu_revisit_pairs = extra.gpu
+    report.gpu_expanded += extra.expanded
+    report.gpu_fallbacks += extra.fallbacks
+    if report.sensors.is_empty() { report.sensors = std.mem.take(mut scene.input.sensors) }
+    report.refine_ms = elapsed(refine)
+    profile_stage(options.profiling,"measure",n)
+    fixed
+}
+
+priv fn polish_rig(scene: RigScene, profiling: bool, mut fit: spatial.sfm.RigSolution, mut data: RigMeasurements,
+                   revisits: [spatial.sfm.RigPair], mut motion: RigMotion, request: Option<SolvingRequest>, refine: u64,
+                   mut report: RigReport) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FrameError } {
+    let n = data.rays.len()
+    let patch_batch = std.num.min(report.threads, std.num.max(1u64, (16*1024*1024)/(report.width*report.height)))
+    let deferred = Vec.new<Adjustment>()
+    report.aligned = align_rig(scene.input,scene.media,patch_batch,data.checksums,scene.sensors,fit.frames,fit.tracks,
+                               mut data.samples,mut data.rays,mut deferred)?
+    profile_stage(profiling,"align",n)
+    let limit_deg = spatial.sfm.landmark_limit(report.threshold_deg)
+    let robust_width = limit_deg*std.f64.PI/360.0
+    let precision: Vec<Vec<u8>> = []
+    for frame in data.samples { precision.push([m.precision for m in frame]) }
+    if !scene.input.walk_gyro_ba { motion.rotations.clear(); motion.blocks.clear() }
+    let stats = refine_for_studio(mut fit,data.rays,precision,robust_width,revisits,motion.rotations,motion.blocks,
+                                  profiling,request,refine)
+    report.recovered = recover_patches(deferred,mut fit,scene.sensors,mut data.samples,mut data.rays,limit_deg)
+    let (offered,accepted) = cross_lens_counts(deferred,data.samples)
+    report.cross_lens_deferred = offered
+    report.cross_lens_recovered = accepted
+    report.aligned += report.recovered
+    report.pose_tracks = stats.tracks
+    report.gyro_factors = stats.gyro_factors
+    report.gyro_checks = move stats.gyro_checks
+    profile_stage(profiling,"polish",n)
+    report.revisit_pairs = revisits.len()
+    let local_count = report.pairs.len()-revisits.len()
+    for i in 0..stats.per_pair.len() {
+        let check = stats.per_pair[i]
+        report.pairs[local_count+i].return_check = .Some(check)
+        if check.applied { report.pairs[local_count+i].revisit_links = check.supported-check.shared }
+    }
+    report.revisit_inliers = stats.links
+    report.revisit_verified = stats.pairs
+}
+
+priv fn refine_rig_lenses(scene: RigScene, passes: bool, keep_rays: bool, mut fit: spatial.sfm.RigSolution,
+                          mut data: RigMeasurements, mut report: RigReport)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FrameError } {
+    stereo_trial(scene.input,scene.media,data.checksums,scene.sensors,mut fit,mut data.rays,data.samples,mut report,
+                 passes,keep_rays)?
+    if report.stereo is .Some(log) {
+        if log.accepted {
+            std.sys.Stdio.eprintln("Refined both lenses using ${log.train} matches. Held median ${log.before} to ${log.after} px on ${log.held} matches.")
+        } else {
+            std.sys.Stdio.eprintln("Keeping original calibration: ${log.reason}.")
+        }
+    }
+    if passes && report.passes.is_none() { report.passes = .Some(PassReport {}) }
+    if report.passes is .Some(log) {
+        if log.accepted {
+            std.sys.Stdio.eprintln("Refined passes using ${log.train} matches. Held mean ${log.before} to ${log.after} px on ${log.held} matches.")
+        } else {
+            std.sys.Stdio.eprintln("Skipped pass refinement: ${log.reason}.")
+        }
+    }
+    std.sys.Stdio.eprintln("Progress refine 1/1")
+}
+
+priv fn finish_rig_repair(mut scene: RigScene, options: RigRequest, move parts: Components, move fit: spatial.sfm.RigSolution,
+                          data: RigMeasurements, mut report: RigReport, mut extra: MatchStats)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, RigStop } {
+    let total = parts.frames.len()
+    let n = data.rays.len()
+    let offset = scene.offset
+    let overlap = options.repair.overlap
+    std.sys.Stdio.eprintln("Progress repair 0/1")
+    scene.input.frames = std.mem.take(mut parts.frames)
+    let .Some(alignment) = anchor_gap(mut parts,overlap,scene.input,scene.sensors,scene.media.images,options.cache,
+                                      scene.domain,mut fit,data.rays,report,options.device.id,mut extra) else { fail RigStop.Repair }
+    measure_rig(move fit,scene.sensors,data.rays,data.samples,mut report)
+    if report.suspect_scale || !merge_components(move parts,move alignment,scene.sensors,mut report) {
+        std.sys.Stdio.eprintln("Repair rejected. Insufficient consistent tracks through the gap.")
+        fail RigStop.Repair
+    }
+    copy_previews(options.repair.left,scene.previews,0,offset,0)?
+    let right_start = offset+n-overlap
+    copy_previews(options.repair.right,scene.previews,overlap,total-right_start,right_start)?
+    std.sys.Stdio.eprintln("Progress repair 1/1")
+}

@@ -1,0 +1,115 @@
+namespace spatial.sfm
+
+// World-to-rig poses in metres. Two banks of tracks share a camera. In
+// the absence of through tracks each bank has a separate scale gauge.
+test "two overlapping chains can leave their shared camera an unobservable scale hinge" {
+    for mid in [3u64,6,9] {
+        let n = 2*mid+1
+        let frames = Vec.new<Frame>()
+        let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+        let points = [spatial.geometry.v(-0.2,0.3,3.7),spatial.geometry.v(0.2,-0.3,-4.8),
+                      spatial.geometry.v(0.4,0.1,200.0),spatial.geometry.v(0.6,0.2,2.5)]
+        for k in 0..n {
+            let c = spatial.geometry.v((k.to_f64()-mid.to_f64())*0.12,0.0,0.0)
+            let r = exp_rotation(spatial.geometry.v(0.0,0.13*k.to_f64(),0.01))
+            let pose = spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) }
+            let view = Vec.new<spatial.geometry.Ray>()
+            for point in points {
+                let u = pose.apply(point)
+                let origin = spatial.geometry.v(0.0,0.0,if u.z < 0.0 { -0.017 } else { 0.017 })
+                let v = u.sub(origin)
+                view.push(spatial.geometry.Ray { origin,direction:v.scale(1.0/v.norm()) })
+            }
+            rays.push(move view)
+            frames.push(Frame { registered:true,pose })
+        }
+        let left = [spatial.vision.Link { a:k,b:0 } for k in 0..(mid+1)]
+        let right = [spatial.vision.Link { a:k,b:1 } for k in mid..n]
+        let far = [spatial.vision.Link { a:k,b:2 } for k in 0..n]
+        let tracks: Vec<RigTrack> = [RigTrack { xyz:points[0],obs:move left },RigTrack { xyz:points[1],obs:move right },
+                      RigTrack { xyz:points[2],obs:move far }]
+        let measured = support_minima(depth_support(rays,frames,tracks,0.006))
+        assert measured.runs == 2 && measured.min_crossing == 1 && measured.min_view == 1
+        assert measured.min_through == 0 && measured.joint == mid
+        // A far landmark still fits after stretching the second half.
+        for k in (mid+1)..n { frames[k].pose.t = frames[k].pose.t.scale(1.25) }
+        assert route_profile(rays,frames,tracks[2..],0.004).min_crossing == 1
+        assert support_minima(depth_support(rays,frames,tracks[2..],0.004)).runs == 0
+        for k in (mid+1)..n { frames[k].pose.t = frames[k].pose.t.scale(0.8) }
+        tracks.push(RigTrack { xyz:points[3],obs:[spatial.vision.Link { a:k,b:3 } for k in 0..n] })
+        let linked = support_minima(depth_support(rays,frames,tracks,0.006))
+        assert linked.min_through == 1 && linked.min_crossing == 2 && linked.runs == 3
+    }
+}
+
+test "a late sighting cannot promote a two-view local pair to a depth witness" {
+    for distance in [28u64,59,200] {
+        let observed = [spatial.vision.Link { a:i,b:0 } for i in [0u64,1,distance,distance+2,distance+3]]
+        let tally = possible_support([observed.clone()],distance+4)
+        assert tally.runs == 1 && tally.cuts[1] == 0 && tally.cuts[distance] == 0
+        assert tally.views[0] == 0 && tally.cuts[distance+1] == 1 && tally.through[distance+1] == 1
+    }
+}
+
+// Clone the measured rays to independent detector indices purely as a
+// symmetry check. With exactly the same noisy data and the same fixed
+// cameras, the predictor must not depend on the role of the observations.
+test "the same observations yield equal depth support on both sides of a prediction check" {
+    provide { std.tasks.PoolTasks } {
+        for noise in [0.0014f64,0.0022] {
+            let d = start_fixture()
+            let frames = Vec.new<Frame>()
+            let keep = Vec.filled(d.edges.len(),true)
+            let groups = rig_groups(d.rays,d.edges,keep)
+            let held = groups.clone()
+            for track in mut held {
+                for l in mut track { l.b += d.rays[l.a].len() }
+            }
+            let rng = std.rand.seeded(382)
+            for i in 0..d.rays.len() {
+                let r = d.turns[i]
+                let t = r.apply(d.centers[i]).scale(-1.0)
+                frames.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t } })
+                let n = d.rays[i].len()
+                for j in 0..n {
+                    let ray = d.rays[i][j]
+                    let u = spatial.geometry.v(rng.normal(),rng.normal(),rng.normal()).scale(noise)
+                    let v = ray.direction.add(u)
+                    ray.direction = v.scale(1.0/v.norm())
+                    d.rays[i][j] = ray
+                    d.rays[i].push(ray)
+                }
+            }
+            let seeded = [i for i in 0..frames.len()]
+            let log = RouteInitialization {}
+            let _ = relative_trial(mut frames,d.rays,groups,held,d.edges,keep,0.006,seeded,2,[],[],true,true,
+                                   mut log,quiet,skip_preview)
+            let .Some(split) = log.relative.split else { assert false;return }
+            assert split.training.runs > 0 && split.training_runs == split.reserved_runs
+            assert split.training.runs == split.reserved.runs
+            assert split.training.min_view == split.reserved.min_view
+            assert split.training.min_crossing == split.reserved.min_crossing
+            assert split.training.min_through == split.reserved.min_through
+            assert split.training_passed == split.reserved_passed && split.failures == 0
+        }
+    }
+}
+
+test "held evidence distinguishes matching rates from many failures hidden behind surviving tracks" {
+    for n in [5u64,72,191] {
+        let training = local_support(n)
+        let held = local_support(n)
+        let total = local_support(n)
+        for k in 1..n {
+            total.cuts[k] = 300
+            held.cuts[k] = 201
+            training.cuts[k] = 210
+        }
+        assert split_rates(training,total,held,total).failures == 0
+        let cut = n/2
+        held.cuts[cut] = 12
+        let result = split_rates(training,total,held,total)
+        assert result.failures == 1 && result.cut == cut
+        assert result.training_passed == 210 && result.reserved_passed == 12 && result.reserved_total == 300
+    }
+}

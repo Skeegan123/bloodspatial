@@ -1,0 +1,166 @@
+namespace bsfm
+
+priv struct GlobalImage {
+    features: spatial.vision.Features, rays: Vec<spatial.geometry.Ray>
+}
+
+priv struct GlobalInput {
+    slots: Vec<u64> = [], poses: Vec<spatial.geometry.Pose> = [], views: Vec<spatial.adjust.RouteView> = []
+    ranges: Vec<RevisitRange> = [], arc: Vec<f64> = []
+}
+
+priv fn global_pixels(dir: str, leaf: str, proof: PreparedProof, side: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } {
+    let bytes: Option<std.bytes.Bytes> = try spatial.storage.read_file("$dir/$leaf",spatial.storage.IMAGE_LIMIT)
+    let .Some(data) = move bytes else { return .None }
+    if proof.hashes.get_view(leaf) != .Some(spatial.storage.digest(data.view_of())) { return .None }
+    let decoded: Option<image.Image> = try image.decode(data,spatial.storage.photo_caps(data))
+    let .Some(im) = move decoded else { return .None }
+    if im.w.to_u64() != side || im.h.to_u64() != side { return .None }
+    .Some(luminance(im))
+}
+
+// Block averaging retains the half-integer pixel convention. Reject the
+// entire block if a mask excludes any of its source pixels.
+priv fn global_image(dir: str, proof: PreparedProof, rig: RigInput, sensors: [spatial.camera.Sensor],
+                     input: GlobalInput, key: u64, tables: spatial.vision.DescriptorTables) -> Option<GlobalImage>
+    needs { std.sys.Fs } {
+    let i = key/2
+    let k = key%2
+    let frame = rig.frames[input.slots[i]]
+    let w = rig.width
+    let .Some(gray) = global_pixels(dir,frame.images[k],proof,w) else { return .None }
+    let allowed = Vec.new<u8>()
+    if !frame.masks.is_empty() {
+        let .Some(mask) = global_pixels(dir,"masks/${frame.masks[k]}",proof,w) else { return .None }
+        allowed = move mask
+    }
+    let step = (w+639)/640
+    let n = w/step
+    let pixels = Vec.filled(n*n,0u8)
+    let mask = Vec.filled(n*n,255u8)
+    for y in 0..n {
+        for x in 0..n {
+            let sum = 0u64
+            for dy in 0..step {
+                let first = (y*step+dy)*w+x*step
+                for j in first..first+step {
+                    sum += gray[j].to_u64()
+                    if !allowed.is_empty() && allowed[j] < 128 { mask[y*n+x] = 0 }
+                }
+            }
+            pixels[y*n+x] = ((sum+step*step/2)/(step*step)).to_u8()
+        }
+    }
+    let features = tables.extract_oriented(pixels,n,n,mask,650)
+    let rays = Vec.new<spatial.geometry.Ray>()
+    let ids = Vec.new<u64>()
+    for j in 0..features.pixels.len() {
+        let p = features.pixels[j]
+        let uv = spatial.geometry.Pixel { x:p.x*step.to_f64(),y:p.y*step.to_f64() }
+        if sensors[k].ray(uv) is .Some(ray) {
+            ids.push(j)
+            rays.push(world_measurement(input.poses[i],ray))
+        }
+    }
+    let kept = spatial.vision.feature_rows(features,ids)?
+    .Some(GlobalImage { features:move kept,rays:move rays })
+}
+
+@derive(Copy)
+priv struct GlobalDepth { quality: f64 = 0.0, point: spatial.geometry.V3 = spatial.geometry.v(0.0,0.0,0.0) }
+
+// The native matcher is mutual. Match each adjacent lens pair once,
+// share its triangulations, then release the non-sampled neighbor.
+priv fn global_depths(mut images: Vec<GlobalImage>, views: [spatial.adjust.RouteView], keys: [u64],
+                       stride: u64, mut clouds: Vec<Vec<GlobalDepth>>, empty: GlobalImage) needs { std.tasks.Tasks } {
+    let adjacent = [k for k in keys if k >= 2 && (k/2%stride == 0 || (k/2-1)%stride == 0) &&
+                    views[k/2-1].span == views[k/2].span]
+    let matches = std.tasks.par_map(adjacent) { k =>
+        spatial.vision.match_features(images[k-2].features,images[k].features)
+    }
+    for i in 0..adjacent.len() {
+        let k = adjacent[i]
+        for m in matches[i] {
+            let .Some((p,q)) = spatial.adjust.route_depth(images[k-2].rays[m.a],images[k].rays[m.b]) else { continue }
+            let depth = GlobalDepth { quality:q,point:p }
+            if !clouds[k-2].is_empty() && q > clouds[k-2][m.a].quality { clouds[k-2][m.a] = depth }
+            if !clouds[k].is_empty() && q > clouds[k][m.b].quality { clouds[k][m.b] = depth }
+        }
+    }
+    for k in keys { if k >= 2 && (k/2-1)%stride != 0 { images[k-2] = empty.clone() } }
+}
+
+@derive(Copy)
+priv struct GlobalPair { a: u64, b: u64, score: f64 }
+
+priv fn global_rank(input: GlobalInput, samples: [u64], scores: [Vec<f32>], row: u64) -> Vec<GlobalPair> {
+    let i = samples[row]/2
+    let pairs = Vec.new<GlobalPair>()
+    let highest = -2.0
+    let best = 0u64
+    for k in 0..samples.len {
+        let j = samples[k]/2
+        let separate = input.views[i].span != input.views[j].span
+        if !separate && std.num.max(i,j)-std.num.min(i,j) <= 2 { continue }
+        let similarity = scores[std.num.max(row,k)][std.num.min(row,k)].to_f64()
+        if similarity > highest { best = pairs.len(); highest = similarity }
+        let path = (input.arc[i]-input.arc[j]).abs()
+        let chord = input.views[i].center.sub(input.views[j].center).norm()
+        let detour = if separate { 1.0 } else { 1.0-std.num.min(1.0f64,chord/std.num.max(path,1e-9)) }
+        pairs.push(GlobalPair { a:std.num.min(row,k),b:std.num.max(row,k),score:similarity*(0.3+0.7*detour) })
+    }
+    if !pairs.is_empty() { pairs[best].score = 2.0 }
+    pairs.sort_by { a,b => b.score.cmp(a.score) }
+    pairs.truncate(std.num.min(6u64,pairs.len()))
+    move pairs
+}
+
+priv fn global_pairs(input: GlobalInput, images: [GlobalImage], samples: [u64]) -> Vec<GlobalPair>
+    needs { std.tasks.Tasks } {
+    let words = Vec.new<u8>()
+    for i in 0..48u64 {
+        let f = images[samples[i*samples.len/48]].features
+        if f.pixels.is_empty() { continue }
+        let j = 128*((i*137+11)%f.pixels.len())
+        words.push_bytes(f.descriptor_bytes()[j..j+128])
+    }
+    if words.is_empty() { return [] }
+    let signatures = std.tasks.par_map_dynamic(samples,1) { k => spatial.vision.global_signature(images[k].features,words) }
+    let mean = Vec.filled(words.len(),0.0f32)
+    for s in signatures { for j in 0..mean.len() { mean[j] += s[j] } }
+    for s in mut signatures {
+        for j in 0..mean.len() { s[j] -= mean[j]/samples.len.to_f32() }
+        spatial.vision.normalize_signature(mut s)
+    }
+    let rows = [i for i in 0..samples.len]
+    let scores = std.tasks.par_map_dynamic(rows,1) { i =>
+        let row = Vec.filled(i,0.0f32)
+        for j in 0..i {
+            let dot = 0.0f32
+            for d in 0..mean.len() { dot += signatures[i][d]*signatures[j][d] }
+            row[j] = dot
+        }
+        move row
+    }
+    let found = std.tasks.par_map_dynamic(rows,1) { i => global_rank(input,samples,scores,i) }
+    let pairs = Vec.new<GlobalPair>()
+    let seen = Set.new<u64>()
+    for group in found {
+        for p in group { if seen.insert(p.a*samples.len+p.b) { pairs.push(p) } }
+    }
+    move pairs
+}
+
+priv fn global_verify(images: [GlobalImage], samples: [u64], clouds: [Vec<GlobalDepth>],
+                      views: [spatial.adjust.RouteView], pair: GlobalPair) -> Option<spatial.adjust.RouteLink> {
+    let a = samples[pair.a]
+    let b = samples[pair.b]
+    let ties = Vec.new<spatial.adjust.RouteTie>()
+    for link in spatial.vision.match_features(images[a].features,images[b].features) {
+        let x = clouds[a][link.a]
+        let y = clouds[b][link.b]
+        if x.quality > 0.0 && y.quality > 0.0 { ties.push(spatial.adjust.route_tie(x.point,y.point)) }
+    }
+    spatial.adjust.route_link(views,a/2,b/2,move ties)
+}

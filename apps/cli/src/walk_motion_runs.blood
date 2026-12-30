@@ -1,0 +1,166 @@
+namespace bsfm
+
+// Only a complete force grid can attempt the joint fit. A short or
+// interrupted series still supplies turns in its own reference frames.
+priv struct WalkSensors {
+    full: Option<spatial.adjust.Motion> = .None
+    runs: Vec<WalkMotionRun> = []
+    gaps: Vec<spatial.x5.MotionGap> = []
+}
+
+priv const WALK_FORCE_KEYS: u64 = 12
+
+priv fn walk_sensors_present(s: WalkSensors) -> bool { s.full.is_some() || !s.runs.is_empty() }
+
+priv fn optional_motion_runs(source: str, count: u64) -> Option<spatial.x5.MotionRuns>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(spatial.x5.read_motion_runs(source,count)?) } catch {
+        spatial.x5.Invalid {..} => .None,
+        _ => ?,
+    }
+}
+
+priv fn interrupted_sensors(raw: spatial.x5.MotionRuns, ids: [u64], step: u64)
+    -> WalkSensors fails { spatial.storage.Invalid } {
+    let runs = walk_motion_runs(raw,ids,step)?
+    // grid_motion_run checks every selected shutter in one sensor basis.
+    // Check both endpoints too, since a single isolated shutter on the
+    // other side of a break contributes no run of its own.
+    if runs.len() == 1 && runs[0].first == 0 && runs[0].end == ids.len &&
+       runs[0].motion.keyframes.len() >= WALK_FORCE_KEYS && runs.try_remove(0) is .Some(run) {
+        return WalkSensors { full:.Some(move run.motion),gaps:raw.gaps.clone() }
+    }
+    WalkSensors { runs:move runs,gaps:raw.gaps.clone() }
+}
+
+priv fn continuous_sensors(raw: spatial.x5.Motion, ids: [u64], step: u64)
+    -> WalkSensors fails { spatial.storage.Invalid } {
+    let .Some(m) = walk_grid_motion(raw,ids,step)? else { return WalkSensors {} }
+    if m.keyframes.len() >= WALK_FORCE_KEYS { return WalkSensors { full:.Some(move m) } }
+    WalkSensors { runs:[WalkMotionRun { first:0,end:ids.len,motion:move m,ids:[i for i in ids],slots:ids.len }] }
+}
+
+@derive(std.Json)
+priv struct GyroRows { first: u64, rotations: Vec<Vec<f64>> }
+
+// Omitted exposures and unmeasured intervals cannot join two gauges.
+priv fn section_motion(r: Walk, slots: [u64]) -> bool {
+    if slots.is_empty() || !ordered_exposures(slots) { return false }
+    if r.motion is .Some(m) { return m.rotations.len() == r.indices.len() && slots[slots.len-1] < m.rotations.len() }
+    let .Some(k) = walk_motion_at(r.motion_runs,r.indices,slots[0]) else { return false }
+    for i in slots { if walk_motion_at(r.motion_runs,r.indices,i) != .Some(k) { return false } }
+    true
+}
+
+priv fn section_gyro_rows(runs: [WalkMotionRun], ids: [u64], slots: [u64]) -> Vec<GyroRows> {
+    if runs.is_empty() || !ordered_exposures(slots) { return [] }
+    let result = Vec.new<GyroRows>()
+    let first = 0u64
+    while first < slots.len {
+        let .Some(k) = walk_motion_at(runs,ids,slots[first]) else { first += 1; continue }
+        let end = first+1
+        while end < slots.len && walk_motion_at(runs,ids,slots[end]) == .Some(k) { end += 1 }
+        if end-first >= 2 {
+            result.push(GyroRows { first,rotations:walk_run_rows(runs,ids,slots[first..end]) })
+        }
+        first = end
+    }
+    move result
+}
+
+priv fn section_gyro_blocks(rows: [GyroRows], count: u64) -> Option<Vec<spatial.sfm.GyroBlock>> {
+    let result = Vec.new<spatial.sfm.GyroBlock>()
+    let end = 0u64
+    for block in rows {
+        if block.first < end || block.first >= count || block.rotations.len() > count-block.first { return .None }
+        let rotations = Vec.new<spatial.geometry.M3>()
+        for row in block.rotations { rotations.push(fusion_pose(row,[0.0,0.0,0.0])?.r) }
+        end = block.first+rotations.len()
+        result.push(spatial.sfm.GyroBlock {first:block.first,rotations:move rotations})
+    }
+    if !spatial.sfm.valid_gyro_blocks(result,count) { return .None }
+    .Some(move result)
+}
+
+// [first,end) indexes the current selection. Motion keys are local to
+// that slice, times remain on the source shutter clock, and rotations
+// map a run-specific reference into the rig. No common metric basis.
+priv struct WalkMotionRun {
+    first: u64, end: u64, motion: spatial.adjust.Motion
+    ids: Vec<u64>, slots: u64
+}
+
+// Intersect a sorted original-ID selection with the independently
+// integrated X5 runs. Adjacent slices can still straddle a sensor break.
+// Two shutters give a turn even if there are too few keys to fit scale.
+priv fn walk_motion_runs(raw: spatial.x5.MotionRuns, ids: [u64], step: u64)
+    -> Vec<WalkMotionRun> fails { spatial.storage.Invalid } {
+    let count = 0u64
+    if !raw.runs.is_empty() { count = raw.runs[raw.runs.len()-1].end }
+    if !raw.gaps.is_empty() { count = std.num.max(count,raw.gaps[raw.gaps.len()-1].end) }
+    x5_require(step > 0 && ordered_exposures(ids) && (ids.is_empty() || ids[ids.len-1] < count),
+               "Invalid selected X5 motion indices")?
+    let result = Vec.new<WalkMotionRun>()
+    let end = 0u64
+    let previous = 0u64
+    for span in raw.runs {
+        x5_require(span.first >= previous && span.first < span.end && span.end <= count,
+                   "Invalid X5 motion ranges")?
+        previous = span.end
+        while end < ids.len && ids[end] < span.first { end += 1 }
+        let first = end
+        while end < ids.len && ids[end] < span.end { end += 1 }
+        if end-first < 2 { continue }
+        let m = spatial.x5.grid_motion_run(raw,ids[first..end],step) catch {
+            spatial.x5.Invalid { message } => fail spatial.storage.Invalid { message },
+        }
+        let motion = spatial.adjust.Motion {
+            times:move m.times,rotations:move m.rotations,keyframes:move m.keyframes,
+            key_forces:move m.forces,lever:m.lever,returns:[]
+        }
+        result.push(WalkMotionRun { first,end,motion:move motion,ids:[i for i in ids[first..end]],slots:ids.len })
+    }
+    move result
+}
+
+// A run is tied to its selected source IDs. An edited list may still
+// have the old length, so check every requested slot before using it.
+priv fn walk_motion_at(runs: [WalkMotionRun], ids: [u64], slot: u64) -> Option<u64> {
+    if slot >= ids.len { return .None }
+    let lo = 0u64
+    let hi = runs.len
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if runs[mid].end <= slot { lo = mid+1 } else { hi = mid }
+    }
+    if lo == runs.len || runs[lo].first > slot || runs[lo].slots != ids.len ||
+       runs[lo].ids[slot-runs[lo].first] != ids[slot] { return .None }
+    .Some(lo)
+}
+
+priv fn walk_motion_cover(runs: [WalkMotionRun], ids: [u64], slots: [u64]) -> Option<u64> {
+    if slots.is_empty() { return .None }
+    let k = walk_motion_at(runs,ids,slots[0])?
+    let run = runs[k]
+    for i in 1..slots.len {
+        let s = slots[i]
+        if s <= slots[i-1] || s >= run.end || run.ids[s-run.first] != ids[s] { return .None }
+    }
+    .Some(k)
+}
+
+priv fn walk_run_rows(runs: [WalkMotionRun], ids: [u64], slots: [u64]) -> Vec<Vec<f64>> {
+    if slots.len < 2 { return [] }
+    let .Some(k) = walk_motion_cover(runs,ids,slots) else { return [] }
+    let run = runs[k]
+    [rows(run.motion.rotations[i-run.first]) for i in slots]
+}
+
+priv fn walk_run_turn(runs: [WalkMotionRun], ids: [u64], a: u64, b: u64) -> Option<spatial.geometry.M3> {
+    let pair: [u64;2] = [a,b]
+    let k = walk_motion_cover(runs,ids,pair)?
+    let run = runs[k]
+    let delta = run.motion.rotations[b-run.first].mul(run.motion.rotations[a-run.first].transpose())
+    if !spatial.geometry.valid_rotation(delta) { return .None }
+    .Some(delta)
+}

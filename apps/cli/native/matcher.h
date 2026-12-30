@@ -25,3 +25,8 @@ int bsfm_metal_probe(void);
 int bsfm_metal_batch(const uint8_t *, size_t, const uint32_t *, size_t, uint32_t *);
 int bsfm_metal_search(const uint8_t *, size_t, const uint8_t *, size_t, uint32_t *);
 #endif
+
+// Return 1 only for a complete proposal batch, -1 for an unsupported
+// Metal device and 0 on invalid input, allocation or command failure.
+int bsfm_track_rank(const float *a, size_t la, const float *b, size_t lb,
+                    const uint32_t *jobs, size_t len, uint32_t *out, size_t words);

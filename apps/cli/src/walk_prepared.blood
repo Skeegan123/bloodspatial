@@ -1,66 +1,100 @@
 namespace bsfm
 
-priv fn walk_motion(video: str, ids: [u64], step: u64, imu: str) -> Option<spatial.adjust.Motion>
+priv fn walk_motion(video: str, ids: [u64], step: u64, imu: str) -> WalkSensors
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
-    if imu == "off" || step == 0 { return .None }
+    if imu == "off" || step == 0 { return WalkSensors {} }
     let rec = spatial.storage.open_recording(video)?
-    let raw = spatial.x5.read_motion(video,rec.count) catch {
+    sensors_for_ids(video,rec.count,ids,step,imu)?
+}
+
+priv fn sensors_for_ids(video: str, count: u64, ids: [u64], step: u64, imu: str) -> WalkSensors
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if imu == "off" || step == 0 { return WalkSensors {} }
+    let raw = spatial.x5.read_motion(video,count) catch {
         spatial.x5.Invalid { message } => {
             if imu == "require" { fail spatial.storage.Invalid { message } }
-            return .None
+            let .Some(local) = optional_motion_runs(video,count)? else { return WalkSensors {} }
+            if local.gaps.is_empty() || local.runs.is_empty() { return WalkSensors {} }
+            return interrupted_sensors(local,ids,step)?
         },
         _ => ?,
     }
-    walk_grid_motion(raw,ids,step)?
+    continuous_sensors(raw,ids,step)?
 }
 
 priv fn walk_grid_motion(raw: spatial.x5.Motion, ids: [u64], step: u64) -> Option<spatial.adjust.Motion>
     fails { spatial.storage.Invalid } {
+    if ids.len < 2 { return .None }
     let m = spatial.x5.grid_motion(raw,ids,step) catch {
         spatial.x5.Invalid { message } => fail spatial.storage.Invalid { message },
     }
-    if m.keyframes.len() < 12 { return .None }
     .Some(spatial.adjust.Motion { times:move m.times,rotations:move m.rotations,keyframes:move m.keyframes,
         key_forces:move m.forces,lever:m.lever,returns:[] })
 }
 
 priv struct PreparedOptions { plan:bool, cut:Option<u64>, loops:bool, all:bool, previous:str, imu:str }
 
+// Two positions cannot yield three-view support. Specialized calibration,
+// raw-track and non-dual rigs keep the dedicated solver.
+priv fn walk_rig(rig: RigInput, o: spatial.storage.SolveOptions) -> bool {
+    rig.frames.len() >= 3 && rig.sensors.len() == 2 && !rig.raw_tracks &&
+        !o.refine_lenses && !o.refine_passes && o.geometry_masks.is_empty()
+}
+
+// A legacy image-only solve can run from the saved lens images with
+// the recording disconnected. A retained walk still owns its source checks.
+priv fn prepared_source(video: str, images_only: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = std.sys.Fs.lstat(video) catch {
+        std.sys.IoError { kind:.NotFound,.. } if images_only => return .None,
+        _ => ?,
+    }
+    .Some(stamp)
+}
+
 priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveOptions, flags: PreparedOptions)
     -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, blas.cblas.Sys, BackendSetup, NativeMatcher }
+    needs { std.sys.Fs, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let root = spatial.storage.absolute(path)?
     let lock = spatial.storage.walk_lock(root)?
     defer std.sys.close_quiet(move lock)
     let job = spatial.storage.walk_job(root,selected,o)?
-    let n = std.json.decode<RigInput>(job.spec)?.frames.len()
+    let rig = std.json.decode<RigInput>(job.spec)?
     x5_require(flags.imu == "auto" || flags.imu == "off" || flags.imu == "require","Unknown IMU policy")?
-    if n <= 256 {
-        x5_require(!flags.plan,"Section planning requires more than 256 positions")?
-        x5_require(flags.previous.is_empty() && flags.imu != "require","Expected a long walk")?
+    let specialized = !walk_rig(rig,o) && rig.frames.len() <= 256
+    let options = o.clone()
+    let lineage = if specialized { "" } else { spatial.storage.resume_walk(mut job,mut options)? }
+    let field = std.json.Cursor.new(job.capture).opt_field("video")?
+    let linked: Option<str> = if field is .Some(v) { std.json.decode_bytes<Option<str>>(v.raw()?)? } else { .None }
+    let images_only = !flags.plan && flags.previous.is_empty() && flags.imu != "require"
+    let original: Option<std.sys.Stat> = if !specialized && linked is .Some(clip) {
+        prepared_source(clip,images_only && lineage.is_empty() && rig.frames.len() <= 256)?
+    } else { .None }
+    if specialized || (linked.is_some() && original.is_none()) {
+        x5_require(images_only,
+                   "Section planning and motion require a refined dual-lens walk with at least three positions")?
         let short = o.clone()
         short.force_revisits = flags.loops
         return spatial.storage.solve_short(job,short)?
     }
-    // Long solves already require the linked recording at publication.
-    // Pin it before reading any motion, including on a cache-free repair.
-    let field = std.json.Cursor.new(job.capture).opt_field("video")?
-    let linked: Option<str> = if field is .Some(v) { std.json.decode_bytes<Option<str>>(v.raw()?)? } else { .None }
-    let original: Option<std.sys.Stat> = if linked is .Some(clip) { .Some(std.sys.Fs.lstat(clip)?) } else { .None }
     let work = spatial.storage.scratch_dir("$root/scratch")?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
     let history = History { folder:"$work/sections" }
     spatial.storage.ensure_dir(history.folder)?
     let previous = if flags.previous.is_empty() { "" } else { x5_read(spatial.storage.absolute(flags.previous)?)? }
-    let lineage = spatial.storage.previous_walk(job)?
-    let motion: Option<spatial.adjust.Motion> = .None
+    let sensors = WalkSensors {}
     let loops = flags.loops
     let patch_retry = false
     let route: Vec<RoutePose> = []
     let guidance = ""
     if !lineage.is_empty() {
         let plan = std.json.decode<WalkPlan>(lineage)?
+        if !options.fixed_window && plan.window is .Some(reach) {
+            x5_require(reach > 0 && reach <= 63,"Invalid retained local pair window")?
+            options.fixed_window = true
+            options.window = reach
+        }
         let cap = std.json.decode<WalkCapture>(job.capture)?
         let ids = [cap.lenses[i][0].frame ?? i for i in 0..cap.lenses.len()]
         if previous.is_empty() { history.windows = inherited_windows(plan,ids) }
@@ -75,20 +109,25 @@ priv fn run_prepared(path: str, selected: Option<u64>, o: spatial.storage.SolveO
         history.step = plan.step
         loops = loops || plan.loops
         patch_retry = plan.walk_patch_retry
-        // A solve with the IMU disabled keeps the reference for a later
-        // explicit request, but cannot activate the gyro-derived turns.
-        let restore = flags.imu == "require" && (saved is .Some(guide) && guide.imu)
+        // A fixed grid has known exposure identities even without an
+        // adaptive route. Only an explicit request re-enables disabled IMU.
+        let restore = flags.imu == "require" && plan.step > 0
         if flags.imu != "off" && (plan.imu || restore) && ordered_exposures(ids) {
             let .Some(video) = linked else { fail spatial.storage.Invalid { message:"Missing original recording for motion" } }
-            motion = walk_motion(video,ids,plan.step,"require")?
+            let policy = if flags.imu == "require" || plan.motion_gaps.is_empty() { "require" } else { "auto" }
+            sensors = walk_motion(video,ids,plan.step,policy)?
+            x5_require(plan.motion_gaps.is_empty() || std.json.encode(sensors.gaps) == std.json.encode(plan.motion_gaps),
+                       "Changed walk motion coverage")?
         }
-        if saved is .Some(guide) && (!guide.imu || motion.is_some()) {
-            route = inherited_route(guide,ids,cap.lenses[0][0].source)?
+        if saved is .Some(guide) && (!guide.imu || walk_sensors_present(sensors)) {
+            route = inherited_route(guide,ids,cap.lenses[0][0].source,walk_sensors_present(sensors))?
         }
     }
-    x5_require(flags.imu != "require" || motion.is_some(),"Expected a walk with a retained X5 sampling grid")?
+    x5_require(flags.imu != "require" || walk_sensors_present(sensors),"Expected a walk with a retained X5 sampling grid")?
     let adaptive = history.step != 0
-    let r = walk_input(move job,work,o,move history,move motion,adaptive,loops,flags.all,previous)?
+    let r = walk_input(move job,work,options,move history,move sensors.full,adaptive,loops,flags.all,previous)?
+    r.motion_runs = move sensors.runs
+    r.motion_gaps = move sensors.gaps
     // The generated X5 rig predates the selection-specific recovery setting.
     // section_config still requires motion for patch recovery.
     if patch_retry { r.rig.walk_patch_retry = true }
