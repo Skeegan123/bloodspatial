@@ -51,9 +51,17 @@ sh tools/ci/verify.sh --focused packages/splat/src/project.blood
 
 Code pushes to `main`, changes to either CLI entry point, source deletions,
 renames and changes outside the [focused scope](tools/ci/check-scope.sh)
-run `--unit` on Ubuntu. This runs all Blood tests, builds development versions
-of `bsfm` and `bsplat`, probes both with `--devices` without a plugin and
-runs the independent Python unit tests.
+run `--unit` on Ubuntu. Automatic runs divide the work across seven isolated
+jobs. Four split the complete Blood test list by source path. `cli-tests`
+covers the main CLI, `solver-tests` covers SfM, adjustment, vision and walk,
+`package-tests` covers the other packages, and `app-tests` covers everything
+else, including Studio.
+Two build development versions of `bsfm` and `bsplat` and probe each with
+`--devices` without a plugin. The last runs lint and the independent Python
+tests. Every job checks the workspace and lockfile. Replay one job with
+`sh tools/ci/verify.sh --unit package-tests`, substituting any of the seven
+task names, including `bsfm`, `bsplat` and `lint-python`. Omit the task
+name to run the entire suite locally.
 
 Changes to Studio, native adapters, project storage, platform bindings, package
 manifests, the lockfile or CI also run three [Windows](docs/workflows.md#windows-x86-64)
