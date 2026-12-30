@@ -7,11 +7,22 @@ pub struct WalkFrame {
     pub inliers: u64, pub state: str, pub reliable: bool, pub decision: str
     pub lenses: Vec<spatial.storage.LensSample> = []
     pub mapping: bool = true, pub span: Option<u64> = .None
+    /// First shutter of a separate local metric origin, if displayed.
+    pub local: Option<u64> = .None
+}
+
+/// Reported scale for one displayed coordinate system.
+/// Gravity is the unit upward specific force in the displayed world axes.
+@derive(Copy)
+pub struct WalkEstimate {
+    /// Only a verified return applied to the displayed interval.
+    pub return_corrected: bool = false
+    pub gravity: Option<spatial.geometry.V3> = .None
 }
 
 /// Each camera belongs to the frame at the same index. Its provisional transform
 /// maps world to rig (R X + t), with center -Rᵀt in that submap's own units.
-/// Only registered cameras in the same submap share a coordinate system.
+/// Only registered cameras with the same (submap, local) share coordinates.
 pub struct WalkPreview {
     pub fixed: bool = false
     pub clocks_sha256: str = ""
@@ -20,7 +31,10 @@ pub struct WalkPreview {
     pub processed: u64 = 0, pub total: u64 = 0, pub posed: u64 = 0
     /// Number of compact rows before the recent detailed frames.
     pub history: u64 = 0, pub history_stride: u64 = 1
-    /// Provisional XYZ belongs only to this map. Its units match camera centers.
+    pub estimates: Map<u64,WalkEstimate> = Map.new<u64,WalkEstimate>()
+    pub local_estimates: Map<u64,WalkEstimate> = Map.new<u64,WalkEstimate>()
+    /// Provisional XYZ belongs only to the last camera's map and local origin.
+    pub point_local: Option<u64> = .None
     pub points: Vec<Point> = [], pub point_origin: Option<u64> = .None
     /// Optional 192 px pair from the latest sampled exposure, in RGB24 when available.
     pub sample: Option<u64> = .None, pub gray: Vec<Vec<u8>> = [], pub rgb: Vec<Vec<u8>> = []
@@ -39,6 +53,64 @@ priv struct WalkView {
     inliers: u64, state: str, reliable: bool, decision: str
     lenses: Vec<spatial.storage.LensSample> = []
     mapping: bool = true, span: Option<u64> = .None, r: Vec<f64>, t: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct WalkMap {
+    return_corrected_poses: Option<u64> = .None
+    anchor: u64, poses: u64 = 0, scale_source: str = ""
+    calibration_units_per_unit: Option<f64> = .None, gravity: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct WalkWindow { submap: u64, first: u64, last: u64, gravity: Vec<f64> }
+
+@derive(Copy)
+priv struct WalkRange { last: u64, row: u64, span: Option<u64>, poses: u64 = 0 }
+
+priv fn walk_vertical(g: [f64]) -> Option<spatial.geometry.V3> {
+    if g.len != 3 { return .None }
+    let v = spatial.geometry.v(g[0],g[1],g[2])
+    if (v.norm()-1.0).abs() < 1e-5 { .Some(v.scale(1.0/v.norm())) } else { .None }
+}
+
+// A metric header must describe the entire displayed map, with one
+// continuous span. Older sparse history can omit registered source frames.
+priv fn walk_estimates(mut preview: WalkPreview, maps: [WalkMap], windows: Map<u64,WalkWindow>) {
+    if maps.is_empty() { return }
+    let ranges = Map.new<u64,WalkRange>()
+    for i in 0..preview.frames.len() {
+        let f = preview.frames[i]
+        let .Some(id) = f.submap else { continue }
+        let r = ranges.lookup(id) ?? WalkRange { last:f.frame,row:i,span:f.span }
+        if r.span != f.span || (r.poses > 0 && r.row+1 != i) { r.span = .None }
+        r.poses += 1
+        r.last = f.frame
+        r.row = i
+        ranges.insert(id,r)
+    }
+    for map in maps {
+        if map.scale_source != "visual-inertial" || map.calibration_units_per_unit != .Some(1.0) { continue }
+        let .Some(r) = ranges.lookup(map.anchor) else { continue }
+        let .Some(start) = r.span else { continue }
+        let covered = r.last-start+1
+        if map.poses < 2 || map.poses < r.poses || map.poses < covered { continue }
+        // The final exposure of an older submap may fall between two
+        // sampled history rows. An omitted tail cannot cross the next row.
+        if map.poses > covered {
+            if r.row >= preview.history || r.row+1 >= preview.frames.len() { continue }
+            let tail = map.poses-covered
+            if tail >= preview.history_stride || tail >= preview.frames[r.row+1].frame-r.last { continue }
+        }
+        if map.poses > r.poses && (preview.history_stride == 1 || map.poses > preview.posed ||
+           preview.processed < preview.frames.len() || map.poses-r.poses > preview.processed-preview.frames.len()) { continue }
+        let estimate = WalkEstimate { gravity:walk_vertical(map.gravity),
+                                      return_corrected:map.return_corrected_poses == .Some(map.poses) }
+        if map.gravity.is_empty() && windows.get_view(map.anchor) is .Some(row) && row.first >= start && row.last <= r.last {
+            estimate.gravity = walk_vertical(row.gravity)
+        }
+        preview.estimates.insert(map.anchor,estimate)
+    }
 }
 
 priv fn walk_camera(v: WalkView) -> Camera fails { spatial.storage.Invalid } {
@@ -120,6 +192,11 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
     let initial = Vec.new<u64>()
     let trail = Vec.new<u8>()
     let landmarks = Vec.new<u8>()
+    let maps = Vec.new<WalkMap>()
+    let paths = Vec.new<LocalPath>()
+    let version = 0u64
+    let remaining = WALK_PREVIEW_ROWS
+    let windows = Map.new<u64,WalkWindow>()
     let seen = Set.new<str>()
     let p = std.json.Pull.new(data)
     p.enter_object()?
@@ -127,7 +204,7 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
         spatial.storage.require(raw.len <= 256 && seen.len() < 256,"Oversized walk header")?
         let name = std.json.key_str(raw)?
         spatial.storage.require(seen.insert(name.clone()),"Duplicate walk field")?
-        if name == "version" { spatial.storage.require(p.read_u64()? == 2,"Unsupported walk preview version")? }
+        if name == "version" { version = p.read_u64()? }
         else if name == "source" { preview.source = walk_label(mut p)? }
         else if name == "binary_sha256" { preview.binary_sha256 = walk_label(mut p)? }
         else if name == "calibration_sha256" { preview.calibration_sha256 = walk_label(mut p)? }
@@ -136,6 +213,38 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
         else if name == "processed" { preview.processed = p.read_u64()? }
         else if name == "total" { preview.total = p.read_u64()? }
         else if name == "posed" { preview.posed = p.read_u64()? }
+        else if name == "submaps" {
+            let origins = Set.new<u64>()
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                spatial.storage.require(maps.len() < WALK_PREVIEW_ROWS,"Too many walk submaps")?
+                let raw = p.read_raw()?
+                saved_paths(raw,mut paths,mut remaining)?
+                if raw.len > 65536 { continue }
+                let map = std.json.decode_bytes<WalkMap>(raw)?
+                spatial.storage.require(origins.insert(map.anchor),"Duplicate walk submap")?
+                maps.push(move map)
+            }
+        }
+        else if name == "local_intervals" {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                let raw = p.read_raw()?
+                spatial.storage.require(paths.len() < WALK_PREVIEW_ROWS && raw.len <= 1024,"Oversized live interval")?
+                paths.push(LocalPath { range:std.json.decode_bytes<LiveInterval>(raw)? })
+            }
+        }
+        else if name == "scale_windows" {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                let raw = p.read_raw()?
+                if raw.len > 4096 { continue }
+                if (try std.json.decode_bytes<WalkWindow>(raw)) is .Ok(w) && w.first < w.last && w.gravity.len() == 3 &&
+                   !windows.contains(w.submap) && windows.len() < WALK_PREVIEW_ROWS {
+                    windows.insert(w.submap,move w)
+                }
+            }
+        }
         else if name == "trail_v1" { trail = trail_data(p.read_raw()?,TRAIL_BYTES,TRAIL_ROWS)? }
         else if name == "trail_stride" { preview.history_stride = p.read_u64()? }
         else if name == "landmarks_v1" { landmarks = trail_data(p.read_raw()?,12,TRAIL_POINTS)? }
@@ -165,7 +274,9 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
             }
         } else { p.skip_value()? }
     }
-    spatial.storage.require(p.at_end() && seen.contains("version") && seen.contains("selected") &&
+    spatial.storage.require(version == 2 || (version == 3 && preview.status == "tracking" &&
+                            seen.contains("local_intervals") && !paths.is_empty()),"Unsupported walk preview version")?
+    spatial.storage.require(p.at_end() && seen.contains("selected") &&
                             !preview.status.is_empty() && !preview.tracking.is_empty() && !preview.frames.is_empty(),
                             "Incomplete walk preview")?
     spatial.storage.require(preview.attempts == 0 || initial == preview.selected,
@@ -205,7 +316,12 @@ pub fn walk_preview(data: [u8]) -> WalkPreview fails { std.json.Bad, spatial.sto
     }
     spatial.storage.require(k == preview.selected.len(),"Unknown or unordered selected walk exposure")?
     if !trail.is_empty() { prepend_trail(mut preview,trail)? }
-    if !landmarks.is_empty() { read_landmarks(mut preview,landmarks)? }
+    walk_estimates(mut preview,maps,windows)
+    display_intervals(mut preview,mut paths)?
+    if !landmarks.is_empty() {
+        read_landmarks(mut preview,landmarks)?
+        preview.point_local = preview.frames[preview.frames.len()-1].local
+    }
     if !trail.is_empty() || !landmarks.is_empty() {
         let known = 0u64
         for c in preview.cameras { if c.registered { known += 1 } }

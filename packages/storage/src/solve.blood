@@ -2,7 +2,12 @@ namespace spatial.storage
 
 pub struct SolveOptions {
     pub binary: str, pub threads: u64, pub window: u64 = 5
+    // An explicit pair budget pins local work even if it happens to
+    // equal the automatic starting budget. Loop checks are independent.
+    pub fixed_window: bool = false
     pub backend: str = "cpu", pub detector: str = "default", pub fresh: bool = false
+    // Optional scratch preflight bound in bytes for this invocation only.
+    pub cache_limit: u64 = std.u64.MAX
     pub force_revisits: bool = false, pub refine_lenses: bool = false, pub refine_passes: bool = false
     pub geometry_masks: str = ""
     pub slam_links: str = "", pub slam_route: str = ""
@@ -11,18 +16,35 @@ pub struct SolveOptions {
     pub live_preview: str = ""
 }
 
+priv fn solve_cache_budget(cache_mib: u64, o: SolveOptions) -> u64 {
+    if o.fresh { 0u64 } else { std.num.min(cache_mib*1048576,o.cache_limit) }
+}
+
 @derive(std.Json, Copy)
 priv struct DetectorSpec {
-    high_detail: bool = false, raw_tracks: bool = false, adaptive: Option<bool> = .None
+    high_detail: bool = false, raw_tracks: bool = false, adaptive: Option<bool> = .None, walk_roll: bool = false
+}
+
+/// Resolve (high detail, adaptive) before preparing, splitting or opening
+/// a rig. The adaptive search depends on the unsampled area of each lens.
+/// An unrelated shutter cannot change the descriptor set of a saved image.
+pub fn rig_detector(request: str, detail: bool, adaptive: Option<bool>, raw: bool) -> (bool,bool) {
+    let high = if request == "default" { detail } else { request == "detail" }
+    let extra = if request == "default" { adaptive ?? true } else { request == "adaptive" }
+    (high,!raw && !high && extra)
 }
 
 priv fn solver_input(s: Snapshot, rows: [Vec<str>], detector: str, retry: bool, force_revisits: bool = false) -> str
     fails { std.json.Bad, Invalid } {
-    let spec = std.json.Cursor.new(s.capture).field("spec")?
+    solve_manifest(s.capture,s.constraints,rows,detector,retry,force_revisits)?
+}
+
+priv fn solve_manifest(capture: str, constraints: str, rows: [Vec<str>], detector: str, retry: bool, force_revisits: bool) -> str
+    fails { std.json.Bad, Invalid } {
+    let spec = std.json.Cursor.new(capture).field("spec")?
     let options = spec.decode<DetectorSpec>()?
-    let detail = if detector == "default" { options.high_detail } else { detector == "detail" }
-    let use_adaptive = if detector == "default" { options.adaptive ?? (rows.len() > 64) } else { detector == "adaptive" }
-    let masks = std.json.decode<Map<str,str>>(s.constraints)?
+    let (detail,use_adaptive) = rig_detector(detector,options.high_detail,options.adaptive,options.raw_tracks)
+    let masks = std.json.decode<Map<str,str>>(constraints)?
     let frames = spec.field("frames")?.decode<Vec<Map<str,std.json.Value>>>()?
     require(frames.len() == rows.len(),"Capture frame count changed")?
     for i in 0..rows.len() {
@@ -46,7 +68,7 @@ priv fn solver_input(s: Snapshot, rows: [Vec<str>], detector: str, retry: bool, 
     }
     w.field("frames",frames)
     w.field("high_detail",detail)
-    w.field("adaptive",!detail && !options.raw_tracks && use_adaptive)
+    w.field("adaptive",use_adaptive)
     if force_revisits { w.field("revisits",true) }
     if retry { w.field("walk_roll",true) }
     w.end_object()
@@ -226,7 +248,7 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions, original: Option<std.sys
     let images = checked_images(root,s.capture,s.constraints,.Images,o.threads)?
     let spec = solver_input(s,ids,o.detector,false,o.force_revisits)?
     let geometry = pin_geometry_masks(o.geometry_masks,spec)?
-    let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
+    let budget = solve_cache_budget(p.index.cache_mib,o)
     if budget > 0 { ensure_dir("$root/cache")? }
     check_dir("$root/masks")?
     ensure_dir("$root/scratch")?
@@ -243,7 +265,8 @@ priv fn solve(p: Project, s: Snapshot, o: SolveOptions, original: Option<std.sys
         path = "$work/unguided/run.json"
     }
     if retry {
-        require(ids.len() > 64 && !std.json.decode<DetectorSpec>(spec)?.raw_tracks,"Incomplete reconstruction")?
+        let used = std.json.decode<DetectorSpec>(spec)?
+        require(!used.walk_roll && !used.raw_tracks,"Incomplete reconstruction")?
         spec = solver_input(s,ids,o.detector,true,o.force_revisits)?
         require(invoke(runner,o,spec,"retry")?,"Incomplete reconstruction after roll retry")?
         path = "$work/retry/run.json"

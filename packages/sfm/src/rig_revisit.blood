@@ -1,11 +1,23 @@
 namespace spatial.sfm
 
+/// A local return is proposed separately from the original temporal
+/// bundle. Distinguish the key-ray check, whole-track check, and use
+/// in an accepted local refinement from any later global correction.
+@derive(Copy,std.Json)
+pub struct ReturnCheck {
+    pub tested: u64 = 0, pub keys: u64 = 0, pub supported: u64 = 0
+    pub shared: u64 = 0, pub conflicts: u64 = 0
+    pub spread: bool = false, pub enough: bool = false, pub dominant: bool = false
+    pub submitted: bool = false, pub applied: bool = false
+}
+
 pub struct PolishStats {
     pub tracks: u64 = 0
     pub gyro_factors: u64 = 0
+    pub gyro_checks: Vec<GyroStep> = []
     pub pairs: u64 = 0
     pub links: u64 = 0
-    pub per_pair: Vec<u64> = []
+    pub per_pair: Vec<ReturnCheck> = []
 }
 
 // A predicted position must remain in front of all of the other
@@ -18,43 +30,142 @@ priv fn predicts_track(xyz: spatial.geometry.V3, other: RigTrack,
     true
 }
 
-// Verify a return visit with existing three-view tracks. A descriptor
-// match must predict the other measured ray from each side independently.
+// Verify on the original active tracks, before any other shutter pair
+// changes their identities. A second descriptor may name the same
+// partner, but two distinct, equally plausible partners must abstain.
+@derive(Copy)
+priv struct ReturnLink { i:u64, j:u64, a:u64, b:u64 }
+
 priv fn loop_links(pair: RigPair, frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
-                   owners: [Vec<u64>], tracks: [RigTrack], used: [bool]) -> Vec<spatial.vision.Link> {
+                   owners: [Vec<u64>], tracks: [RigTrack], mut check: ReturnCheck) -> Vec<ReturnLink> {
     let a = pair.a
     let b = pair.b
     if a >= b || b >= frames.len() { return [] }
-    let inliers: Vec<spatial.vision.Link> = []
-    let tried: u64 = 0
-    let seen: Set<u64> = Set.new()
-    let varied = false
-    let first = spatial.geometry.v(0.0,0.0,0.0)
+    let found = Vec.new<ReturnLink>()
+    let left = Map.new<u64,u64>()
+    let right = Map.new<u64,u64>()
     for m in pair.links {
         if m.a >= owners[a].len() || m.b >= owners[b].len() { continue }
         let i = owners[a][m.a]
         let j = owners[b][m.b]
-        if i >= tracks.len() || j >= tracks.len() || i == j || used[i] || used[j] { continue }
+        if i >= tracks.len() || j >= tracks.len() || i == j { continue }
         let x = tracks[i]
         let y = tracks[j]
         if x.obs[x.obs.len()-1].a >= y.obs[0].a { continue }
-        tried += 1
+        check.tested += 1
         let u = rays[a][m.a]
         let v = rays[b][m.b]
-        // Reject negative depths, large pose discrepancies and ambiguous
-        // matches across two lenses. Require bearings spread across a view.
         if !(ray_error(u,frames[a].pose.apply(y.xyz)) < 0.05 &&
              ray_error(v,frames[b].pose.apply(x.xyz)) < 0.05) { continue }
+        check.keys += 1
         if !predicts_track(x.xyz,y,frames,rays) || !predicts_track(y.xyz,x,frames,rays) { continue }
-        if seen.contains(i) || seen.contains(j) { continue }
-        let _ = seen.insert(i)
-        let _ = seen.insert(j)
-        if inliers.is_empty() { first = u.direction }
-        if first.dot(u.direction) < 0.94 { varied = true }
-        inliers.push(spatial.vision.Link { a: i, b: j })
+        let already = left.lookup(i)
+        if already == .Some(j) { continue }
+        left.insert(i,if already.is_none() { j } else { std.u64.MAX })
+        right.insert(j,if right.lookup(j).is_none() { i } else { std.u64.MAX })
+        found.push(ReturnLink { i,j,a:m.a,b:m.b })
     }
-    if !varied || inliers.len() < 12 || 3*inliers.len() < tried { return [] }
-    move inliers
+    let links = Vec.new<ReturnLink>()
+    for l in found {
+        if left.lookup(l.i) == .Some(l.j) && right.lookup(l.j) == .Some(l.i) { links.push(l) }
+        else { check.conflicts += 1 }
+    }
+    links.sort_by { l,r => if l.i != r.i { l.i.cmp(r.i) } else { l.j.cmp(r.j) } }
+    move links
+}
+
+// Only a proposal with independent distributed support can compete
+// with another whole proposal. An isolated descriptor never vetoes a tie.
+// Check the original identities before a larger pair can claim them.
+priv fn screen_returns(proposals: [Vec<ReturnLink>], pairs: [RigPair], checks: [ReturnCheck],
+                       frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+                       mut partner: Vec<u64>) {
+    let claims = Vec.new<spatial.vision.Link>()
+    for k in 0..proposals.len {
+        let links = proposals[k]
+        if !strong_return(links.len(),checks[k].tested) { continue }
+        let coverage = StartWitnesses {}
+        let p = pairs[k]
+        for l in links {
+            start_witness(mut coverage,rays[p.a][l.a].direction,rays[p.b][l.b].direction)
+            if coverage.spread { break }
+        }
+        if !coverage.spread { continue }
+        for l in links {
+            claims.push(spatial.vision.Link { a:l.i,b:l.j })
+            claims.push(spatial.vision.Link { a:l.j,b:l.i })
+        }
+    }
+    claims.sort_by { p,q => if p.a != q.a { p.a.cmp(q.a) } else { p.b.cmp(q.b) } }
+    let ids = Vec.new<u64>()
+    let i = 0u64
+    while i < claims.len() {
+        let key = claims[i].a
+        ids.clear()
+        while i < claims.len() && claims[i].a == key {
+            if ids.is_empty() || ids[ids.len()-1] != claims[i].b { ids.push(claims[i].b) }
+            i += 1
+        }
+        if ids.len() < 2 { continue }
+        if !disjoint_sights(ids,tracks,frames.len) || !predict_siblings(ids,tracks,frames,rays) {
+            // A non-index distinct from the unclaimed sentinel.
+            partner[key] = tracks.len
+        }
+    }
+}
+
+priv fn strong_return(supported: u64, tested: u64) -> bool {
+    supported >= 12 && 3*supported >= tested
+}
+
+// Repeated observations of an already claimed pair can confirm this
+// shutter's support, but never add the same residual to the bundle twice.
+priv fn submit_return(pair: RigPair, links: [ReturnLink], rays: [Vec<spatial.geometry.Ray>],
+                      mut partner: Vec<u64>, mut check: ReturnCheck) {
+    let coverage = StartWitnesses {}
+    for l in links {
+        if partner[l.i] == l.j { check.shared += 1 }
+        else if partner[l.i] != std.u64.MAX || partner[l.j] != std.u64.MAX {
+            check.conflicts += 1
+            continue
+        }
+        start_witness(mut coverage,rays[pair.a][l.a].direction,rays[pair.b][l.b].direction)
+    }
+    check.spread = coverage.spread
+    check.supported = coverage.hits
+    check.enough = check.supported >= 12
+    check.dominant = check.supported > 0 && 3*check.supported >= check.tested
+    if !check.spread || !strong_return(check.supported,check.tested) || check.shared == check.supported { return }
+    check.submitted = true
+    for l in links {
+        if partner[l.i] != std.u64.MAX || partner[l.j] != std.u64.MAX { continue }
+        partner[l.i] = l.j
+        partner[l.j] = l.i
+    }
+}
+
+// Spend a landmark only after its whole proposal passes. Prefer the
+// largest independent support and then the higher inlier fraction.
+// Identical exposure pairs are ordered by the actual track identities.
+priv fn return_order(links: [Vec<ReturnLink>], pairs: [RigPair], checks: [ReturnCheck]) -> Vec<u64> {
+    let order = [i for i in 0..pairs.len if !links[i].is_empty()]
+    order.sort_by { i,j =>
+        let a = pairs[i]
+        let b = pairs[j]
+        if links[i].len() != links[j].len() { links[j].len().cmp(links[i].len()) }
+        else if checks[i].tested != checks[j].tested { checks[i].tested.cmp(checks[j].tested) }
+        else if a.a != b.a { a.a.cmp(b.a) }
+        else if a.b != b.b { a.b.cmp(b.b) }
+        else {
+            for k in 0..links[i].len() {
+                let p = links[i][k]
+                let q = links[j][k]
+                if p.i != q.i { break p.i.cmp(q.i) }
+                if p.j != q.j { break p.j.cmp(q.j) }
+            } else { i.cmp(j) }
+        }
+    }
+    move order
 }
 
 // Each measurement appears once in the bundle. Keep the original
@@ -67,26 +178,28 @@ priv fn tie_revisits(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], mut act
     for i in 0..active.len() {
         for l in active[i].obs { owners[l.a][l.b] = i }
     }
-    let used = Vec.filled(active.len(),false)
+    let proposals = Vec.new<Vec<ReturnLink>>()
     for p in pairs {
-        let links = loop_links(p,frames,rays,owners,active,used)
-        stats.per_pair.push(links.len())
-        if links.is_empty() { continue }
+        let check = ReturnCheck {}
+        proposals.push(loop_links(p,frames,rays,owners,active,mut check))
+        stats.per_pair.push(check)
+    }
+    let partner = Vec.filled(active.len(),std.u64.MAX)
+    screen_returns(proposals,pairs,stats.per_pair,frames,rays,active,mut partner)
+    for i in return_order(proposals,pairs,stats.per_pair) {
+        submit_return(pairs[i],proposals[i],rays,mut partner,mut stats.per_pair[i])
+        let check = stats.per_pair[i]
+        if !check.submitted { continue }
         stats.pairs += 1
-        stats.links += links.len()
-        for l in links {
-            used[l.a] = true
-            used[l.b] = true
-            let extra = std.mem.take(mut active[l.b].obs)
-            active[l.a].obs.append_move(move extra)
-        }
+        stats.links += check.supported-check.shared
     }
     if stats.links > 0 {
-        let combined: Vec<RigTrack> = []
-        let all = std.mem.take(mut active)
-        for t in move all {
-            if !t.obs.is_empty() { combined.push(move t) }
+        for i in 0..active.len() {
+            let j = partner[i]
+            if j >= active.len() || active[i].obs.is_empty() || active[j].obs.is_empty() { continue }
+            if active[i].obs[0].a >= active[j].obs[0].a { continue }
+            let extra = std.mem.take(mut active[j].obs)
+            active[i].obs.append_move(move extra)
         }
-        active = move combined
     }
 }

@@ -1,0 +1,100 @@
+namespace bsfm
+
+priv struct RigRequest {
+    device: Matcher, window: u64 = 0, cache: str = "", repair: RepairOptions = RepairOptions {}
+    project_masks: str = "", geometry_masks: str = "", slam_links: str = "", slam_route: str = ""
+    refine_lenses: bool = false, refine_passes: bool = false
+    profiling: bool = false, inline_check: bool = false, live: str = ""
+}
+
+@derive(Copy)
+priv enum RigStop { Invalid, Backend, Repair }
+
+priv fn run_rig(config: str, dir: str, out: str, options: RigRequest) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let raw = std.sys.Fs.read(config)?
+    let input = std.json.decode_bytes<RigInput>(raw)?
+    let .Some(sensors) = rig_cameras(input) else {
+        std.sys.Stdio.eprintln("Expected calibrated sensors and 2–256 unique frames. Supply one image per sensor or a single INSP, and optionally one mask per sensor.")
+        return 2
+    }
+    let total = input.frames.len()
+    let request = solving_request(options.live,out,input.frames)
+    let published = false
+    defer { if !published && request is .Some(s) { clear_solving(s.dir) } }
+    try {
+        let motion = validate_rig(input,options)?
+        let repairing = !options.repair.left.is_empty()
+        let masks = if options.project_masks.is_empty() { "$dir/masks" } else { options.project_masks.clone() }
+        let geometry = spatial.storage.pin_geometry_masks(options.geometry_masks,raw,masks,!options.project_masks.is_empty())?
+        let media = RigMedia { images:dir.clone(),masks:move masks,geometry:move geometry }
+        let previews = if options.project_masks.is_empty() { out.clone() } else { "" }
+        let window = if options.window == 0 && (!input.raw_tracks || total > 64 || repairing) { 5u64 } else { options.window }
+        let visits = if !input.revisits || input.raw_tracks || window >= total-1 { [] }
+                     else if input.walk_visit_keys.is_empty() { visit_sample(input.frames) }
+                     else { input.walk_visit_keys.clone() }
+        let (offset,sources) = rig_repair_inputs(mut input,options.repair)?
+        let report = begin_rig_run(input,out,window,options)?
+        let domain = rig_domain(input.width,input.height,report.adaptive,report.high_detail,input.sensors)
+        let n = input.frames.len()
+        let plan = rig_plan(input,options,window,move visits,mut motion)?
+        let scene = RigScene { input:move input,sensors:move sensors,media:move media,domain:move domain,
+                               previews:move previews,offset,threshold:report.threshold_deg*std.f64.PI/180.0 }
+        let measurements = stream_rig(scene,options,mut plan,mut motion,mut report)?
+        let fixed = solve_rig(mut scene,options,plan.gaps,mut motion,move measurements,move sources,request,mut report)?
+        published = export_rig(out,scene.media,options,mut motion,request,fixed,n,mut report)?
+        rig_status(report,out,n,total,scene.sensors.len(),plan.expected_pairs,motion.guidance.initialization.lost_scale)
+    } catch {
+        RigStop.Invalid => 2,
+        RigStop.Backend => 1,
+        RigStop.Repair => 3,
+        FrameError { code,message } => { std.sys.Stdio.eprintln(message); code },
+        _ => ?,
+    }
+}
+
+priv fn export_rig(out: str, media: RigMedia, options: RigRequest, mut motion: RigMotion, request: Option<SolvingRequest>,
+                   fixed: Option<u64>, n: u64, mut report: RigReport) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    std.sys.Stdio.eprintln("Progress export 0/1")
+    if media.geometry is .Some(layer) {
+        spatial.storage.verify_geometry_masks(layer)?
+        report.geometry_masks_sha256 = .Some(layer.sha256.clone())
+    }
+    if !motion.priors.is_empty() {
+        let ids = section_exposures(motion.guidance,motion.priors,[v.registered for v in report.views])
+        motion.guidance.exposures = move ids
+    }
+    let published = publish_measured(out,mut report,if motion.priors.is_empty() { "" } else { std.json.encode(motion.guidance) },
+                                     options.inline_check,request,fixed)?
+    profile_stage(options.profiling,"publish",n)
+    std.sys.Stdio.eprintln("Progress export 1/1")
+    published
+}
+
+priv fn rig_status(report: RigReport, out: str, n: u64, total: u64, lenses: u64, expected_pairs: u64, lost_scale: bool) -> u8
+    needs { std.sys.Stdio } {
+    if report.repair is .Some(info) {
+        std.sys.Stdio.eprintln("Inserted ${info.inserted_frames} frames. Kept ${info.reused_poses} poses and ${info.reused_points} landmarks. Weakest cut: ${info.min_crossing_tracks} tracks in 3+ frames.")
+        if info.return_pairs > 0 {
+            std.sys.Stdio.eprintln("Checked ${info.return_pairs} return pairs. Reused ${info.return_cache_hits}/${info.return_frames} keyframes. Adjusted alignment: ${info.return_adjusted}.")
+        }
+    }
+    if report.cache_enabled {
+        std.sys.Stdio.eprintln("Reused ${report.features_reused}/$n feature sets and ${report.pairs_reused} pair matches. Cache write failures: ${report.cache_write_failures}")
+        std.sys.Stdio.eprintln("Reused ${report.lens_features_reused}/${n*lenses} lens feature sets and ${report.lens_pairs_reused}/${expected_pairs*lenses} local lens matches.")
+    }
+    if !report.raw_tracks {
+        std.sys.Stdio.eprintln("Filtered ${report.quality_rejected_tracks} tracks for angular error, weak depth or insufficient patch support.")
+    }
+    std.sys.Stdio.eprintln("${report.registered}/$total rig frames, ${report.points.len()} points, ${report.tracks3} in 3+ frames. See $out/run.json")
+    if lost_scale {
+        std.sys.Stdio.eprintln("Guided section lost scale support after adjustment.")
+        return 3
+    }
+    if report.suspect_scale {
+        std.sys.Stdio.eprintln("Unreliable scale. Most observations are closer than the lens spacing. Check calibration and try a different frame interval.")
+        return 3
+    }
+    if report.registered == total && !report.points.is_empty() { 0 } else { 3 }
+}

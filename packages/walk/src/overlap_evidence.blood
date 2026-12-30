@@ -1,0 +1,105 @@
+namespace spatial.walk
+
+/// A valid report has a full fit and both disjoint half fits. Full
+/// percentiles require full_fit. A nonzero held count means the opposing
+/// fits supplied their ratio, angle and held percentiles even if the full
+/// fit failed. Unavailable statistics retain their defaults. The minimum
+/// half span fraction compares both halves to the whole in each chart.
+@derive(Copy, std.Json)
+pub struct OverlapEvidence {
+    pub shared: u64 = 0, pub held: u64 = 0
+    pub valid: bool = false, pub invalid_input: bool = false
+    pub insufficient: bool = false, pub degenerate: bool = false
+    pub full_fit: bool = false, pub first_fit: bool = false, pub second_fit: bool = false
+    pub predicts_first: bool = false, pub predicts_second: bool = false
+    pub median_center_over_span: f64 = 0.0, pub p95_center_over_span: f64 = 0.0
+    pub p95_angle_deg: f64 = 0.0
+    pub min_half_span_fraction: f64 = 0.0
+    pub scale_ratio: f64 = 1.0, pub angle_deg: f64 = 0.0
+    pub held_median_center_over_span: f64 = 0.0, pub held_p95_center_over_span: f64 = 0.0
+    pub held_median_angle_deg: f64 = 0.0, pub held_p95_angle_deg: f64 = 0.0
+}
+
+priv fn overlap_degenerate(left: [spatial.geometry.Pose], right: [spatial.geometry.Pose]) -> bool {
+    !section_distinct([p.center() for p in left],left.len) ||
+    !section_distinct([p.center() for p in right],right.len)
+}
+
+// Apply a similarity learned entirely on the other half. Like section_check,
+// normalize by the smaller span of the two charts in the same units.
+priv fn overlap_predict(target: SectionEdge, fit: spatial.adjust.Similarity,
+                        mut centers: Vec<f64>, mut angles: Vec<f64>) -> bool {
+    let length = target.sx.min(fit.scale*target.sy)
+    if !(length > 0.0 && length.is_finite()) { return false }
+    for row in target.pairs {
+        let delta = row.x.sub(fit.apply(row.y)).norm()/length
+        let angle = spatial.geometry.log_rotation(row.relative.mul(fit.q.transpose())).norm()*180.0/std.f64.PI
+        if !delta.is_finite() || !angle.is_finite() { return false }
+        centers.push(delta)
+        angles.push(angle)
+    }
+    true
+}
+
+/// Compare the same ordered exposures in two local world-to-rig charts.
+/// Similarities map right to left. The scale ratio is larger over smaller
+/// half-fit scale. Angles are degrees. For odd counts the center exposure
+/// contributes only to the full fit. Held predictions test agreement
+/// between fitted charts. Both charts may have used the same images.
+pub fn overlap_evidence(left: [spatial.geometry.Pose], right: [spatial.geometry.Pose]) -> OverlapEvidence {
+    let n = left.len
+    if right.len != n || n > 256 { return OverlapEvidence { invalid_input:true } }
+    let half = n/2
+    // Match adjacent-section eligibility and four-pose control fits.
+    if n < 8 { return OverlapEvidence { shared:n,insufficient:true } }
+    if !section_valid(left) || !section_valid(right) { return OverlapEvidence { shared:n,invalid_input:true } }
+    let out = OverlapEvidence { shared:n }
+    let full = section_edge(0,1,left,right)
+    if full is .Some(edge) {
+        if section_check(edge,section_identity(),edge.fit,0) is .Some(stats) {
+            out.full_fit = true
+            out.median_center_over_span = stats.median_center_over_span
+            out.p95_center_over_span = stats.p95_center_over_span
+            out.p95_angle_deg = stats.p95_angle_deg
+        }
+    } else { out.degenerate = overlap_degenerate(left,right) }
+    let first = section_edge(0,1,left[..half],right[..half])
+    let second = section_edge(0,1,left[n-half..],right[n-half..])
+    out.first_fit = first.is_some()
+    out.second_fit = second.is_some()
+    if !out.first_fit || !out.second_fit {
+        out.degenerate = out.degenerate ||
+            (!out.first_fit && overlap_degenerate(left[..half],right[..half])) ||
+            (!out.second_fit && overlap_degenerate(left[n-half..],right[n-half..]))
+        return out
+    }
+    let .Some(a) = first else { return out }
+    let .Some(b) = second else { return out }
+    // Each half must independently pass the same physical join check
+    // using the opposite similarity. Pooled percentiles can hide a break.
+    out.predicts_first = section_check(a,section_identity(),b.fit,0).is_some()
+    out.predicts_second = section_check(b,section_identity(),a.fit,0).is_some()
+    let ratio = a.fit.scale.max(b.fit.scale)/a.fit.scale.min(b.fit.scale)
+    let turn = spatial.geometry.log_rotation(a.fit.q.mul(b.fit.q.transpose())).norm()*180.0/std.f64.PI
+    let centers = Vec.with_capacity<f64>(2*half)
+    let angles = Vec.with_capacity<f64>(2*half)
+    if !ratio.is_finite() || !turn.is_finite() ||
+       !overlap_predict(a,b.fit,mut centers,mut angles) || !overlap_predict(b,a.fit,mut centers,mut angles) {
+        out.degenerate = true
+        return out
+    }
+    out.held = centers.len()
+    out.scale_ratio = ratio
+    out.angle_deg = turn
+    out.held_median_center_over_span = spatial.adjust.percentile(centers,0.5)
+    out.held_p95_center_over_span = spatial.adjust.percentile(centers,0.95)
+    out.held_median_angle_deg = spatial.adjust.percentile(angles,0.5)
+    out.held_p95_angle_deg = spatial.adjust.percentile(angles,0.95)
+    if full is .Some(edge) {
+        let fraction = (a.sx.min(b.sx)/edge.sx).min(a.sy.min(b.sy)/edge.sy)
+        if !fraction.is_finite() { out.degenerate = true; return out }
+        out.min_half_span_fraction = fraction
+    }
+    out.valid = out.full_fit
+    out
+}

@@ -1,0 +1,151 @@
+namespace bsfm
+
+test "automatic turn coverage reserves only new images and restores the measured selection on low space" {
+    let rec = turn_recording()
+    let grid = walk_slots(12,rec.count,12)
+    for prefetched in [false,true] {
+        let base = sparse_chain(rec,12,4,0.24)?
+        base.single_decode = true
+        for v in mut base.views { if !v.candidate { v.decision = "tracking only" } }
+        if prefetched {
+            base.prefetch = .Some(PrefetchReport { frames:grid.len(),receipt:"retained" })
+            base.fallback = "existing diagnosis"
+        }
+        let proposal = base.clone()
+        cover_turns(mut proposal,grid,rec,false)?
+        assert !proposal.supplement.is_empty()
+        let bytes = proposal.supplement.len()*(1024*1024*4+65536)*2
+        let kept = proposal.clone()
+        budget_supplement(mut kept,base.selected,1024,bytes,false)?
+        assert std.json.encode(kept) == std.json.encode(proposal)
+        for available in [0u64,bytes-1] {
+            let limited = proposal.clone()
+            budget_supplement(mut limited,base.selected,1024,available,false)?
+            assert limited.selected == base.selected && !coverage_changed(limited)
+            assert limited.fallback.contains("Insufficient space")
+            assert limited.fallback.contains("Kept the original selection")
+            if available == 0 { assert limited.fallback.contains("unknown or zero") }
+            else { assert limited.fallback.contains("$available bytes available") }
+            if prefetched { assert limited.fallback.contains(base.fallback) }
+            limited.fallback = base.fallback.clone()
+            assert std.json.encode(limited) == std.json.encode(base)
+        }
+    }
+}
+
+test "a separate color pass must leave room for the undecoded selection as well as additions" {
+    let rec = turn_recording()
+    let base = sparse_chain(rec,12,4,0.24)?
+    let proposal = base.clone()
+    cover_turns(mut proposal,walk_slots(12,rec.count,12),rec,false)?
+    assert !proposal.supplement.is_empty()
+    let one = (1024u64*1024*4+65536)*2
+    let space = base.selected.len()*one
+    let ready = proposal.clone()
+    ready.single_decode = true
+    budget_supplement(mut ready,base.selected,1024,space,false)?
+    assert ready.selected == proposal.selected
+    proposal.single_decode = false
+    let separate = proposal.clone()
+    budget_supplement(mut separate,base.selected,1024,space,false)?
+    assert separate.selected == base.selected && !coverage_changed(separate)
+    let enough = proposal.selected.len()*one
+    budget_supplement(mut proposal,base.selected,1024,enough,false)?
+    assert proposal.selected == ready.selected
+}
+
+test "a failed combined decode frees only the abandoned grid before checking free space" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/stage",0o700)?
+        std.sys.write_text("/stage/frame.png","staged")?
+        std.sys.write_text("/outside.png","original")?
+        let plan = sparse_chain(turn_recording(),12,4,0.24)?
+        plan.single_decode = true
+        plan.decode_fallback = "retried by display index"
+        release_abandoned_colors("/stage",plan)?
+        assert std.sys.Fs.read_text("/stage/frame.png")? == "staged"
+        temporal_separate(mut plan)
+        release_abandoned_colors("/stage",plan)?
+        assert !std.sys.Fs.exists("/stage/frame.png")?
+        assert std.sys.Fs.read_text("/outside.png")? == "original"
+        std.sys.write_text("/stage/fresh.png","ready")?
+    }
+}
+
+test "only compatible local pairs reduce the separate decode reserve" {
+    let rec = turn_recording()
+    let base = sparse_chain(rec,12,4,0.24)?
+    let plan = base.clone()
+    cover_turns(mut plan,walk_slots(12,rec.count,12),rec,false)?
+    plan.single_decode = false
+    assert !plan.supplement.is_empty()
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let cache = X5Cache {}
+        std.sys.Fs.create_dir_mode("/cache",0o700)?
+        let dev = std.sys.Fs.stat("/cache")?.dev
+        let data = spatial.storage.mask_png(32,32,Vec.filled(1024u64,255u8))
+        for id in base.selected {
+            let _ = cache.images.insert(id)
+            for lens in 0..2u64 {
+                let name = "${spatial.storage.video_name(id)}-$lens.png"
+                let path = "/cache/$name"
+                std.sys.Fs.write_atomic(path,data)?
+                cache.files.insert(name.clone(),SharedPng { path,hash:spatial.storage.digest(data) })
+            }
+        }
+        let local = linked_exposures(cache,plan.selected,false,dev)?
+        assert local == base.selected.len()
+        assert linked_exposures(cache,plan.selected,true,dev)? == 0
+        assert linked_exposures(cache,plan.selected,false,dev ^ 1)? == 0
+        let first = base.selected[0]
+        let _ = cache.masks.insert(first)
+        for lens in 0..2u64 {
+            let name = "${spatial.storage.video_name(first)}-$lens.png"
+            let path = "/cache/mask-$name"
+            std.sys.Fs.write_atomic(path,data)?
+            cache.files.insert("masks/$name",SharedPng { path,hash:spatial.storage.digest(data) })
+            assert linked_exposures(cache,plan.selected,true,dev)? == lens
+        }
+        let unit = 1024u64*1024*4+65536
+        let all = plan.selected.len()
+        let available = (all+plan.supplement.len())*unit
+        let linked = plan.clone()
+        budget_supplement(mut linked,base.selected,1024,all*unit,true,all)?
+        assert linked.selected == plan.selected
+        for free in [0u64,all*unit-1] {
+            let low = plan.clone()
+            budget_supplement(mut low,base.selected,1024,free,false,all)?
+            assert low.selected == base.selected
+        }
+        let partial = plan.clone()
+        budget_supplement(mut partial,base.selected,1024,available,false,local-1)?
+        assert partial.selected == base.selected && !coverage_changed(partial)
+        provide { std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher } {
+            std.sys.write_text("/bsfm","solver")?
+            std.sys.write_text("/walk.insv","video")?
+            let run = walk_options(["/walk.insv","/walk","--slam","--keyframes","--mask","none"],0,"/bsfm")?
+            run.report.selection_fallback = partial.fallback.clone()
+            let report = walk_measurements(run.dest,run.report)?
+            assert std.json.Cursor.new(report).field("selection_fallback")?.as_str()? == partial.fallback
+        }
+        let strict = plan.clone()
+        let refused: Option<()> = try budget_supplement(mut strict,base.selected,1024,available,true,local-1)
+        assert refused.is_none() && strict.selected == plan.selected
+        budget_supplement(mut plan,base.selected,1024,available,true,local)?
+        assert plan.selected == strict.selected && coverage_changed(plan)
+    }
+}
+
+test "scratch fallback cannot silently drop requested coverage or changed input" {
+    let rec = turn_recording()
+    let base = sparse_chain(rec,12,4,0.24)?
+    let proposed = base.clone()
+    cover_turns(mut proposed,walk_slots(12,rec.count,12),rec,false)?
+    assert !proposed.supplement.is_empty()
+    let prior = std.json.encode(proposed)
+    let refused: Option<()> = try budget_supplement(mut proposed,base.selected,1024,0,true)
+    assert refused.is_none() && std.json.encode(proposed) == prior
+    base.selected[0] += 1
+    let changed: Option<()> = try budget_supplement(mut proposed,base.selected,1024,0,false)
+    assert changed.is_none() && std.json.encode(proposed) == prior
+}

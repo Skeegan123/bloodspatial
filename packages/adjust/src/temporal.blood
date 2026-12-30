@@ -8,13 +8,47 @@ pub struct ScaleSample {
     pub index: u64, pub scale: f64, pub vertical: spatial.geometry.V3
 }
 
+priv const SCALE_GAP: u64 = 1024
+priv const SCALE_EDGE: u64 = 640
+
+priv fn measured_scale(s: ScaleSample) -> bool {
+    s.scale > 0.0 && s.scale.is_finite() && (s.vertical.norm()-1.0).abs() < 1e-5
+}
+
+/// Half-open range of sample indices with enough timing support to try a
+/// fit. Only a complete range can extend to the ends of the visual span.
+/// Partial ranges stop at their measured force windows. Fit each separately
+/// so neither the median filter nor a scale ramp reaches across a gap or
+/// invalid measurement. Ambiguous exposure order invalidates every range.
+@derive(Copy)
+pub struct ScaleSupport {
+    pub first: u64, pub end: u64, pub complete: bool
+}
+
+pub fn scale_support(count: u64, samples: [ScaleSample]) -> Vec<ScaleSupport> {
+    let out = Vec.new<ScaleSupport>()
+    let first = 0u64
+    for i in 0..samples.len {
+        let index = samples[i].index
+        if index >= count || (i > 0 && index <= samples[i-1].index) { return [] }
+        let valid = measured_scale(samples[i])
+        if valid && (first == i || index-samples[i-1].index <= SCALE_GAP) { continue }
+        if i-first >= 4 { out.push(ScaleSupport { first,end:i,complete:false }) }
+        first = if valid { i } else { i+1 }
+    }
+    if samples.len-first >= 4 {
+        let complete = first == 0 && samples[0].index <= SCALE_EDGE && count-samples[samples.len-1].index <= SCALE_EDGE
+        out.push(ScaleSupport { first,end:samples.len,complete })
+    }
+    move out
+}
+
 priv fn smooth_profile(samples: [ScaleSample], count: u64) -> Vec<ScaleSample> {
     let profile = Vec.new<ScaleSample>()
     if samples.len < 3 { return move profile }
     for i in 0..samples.len {
         let s = samples[i]
-        if s.index >= count || (i > 0 && s.index <= samples[i-1].index) ||
-           !(s.scale > 0.0 && s.scale.is_finite() && (s.vertical.norm()-1.0).abs() < 1e-5) { return [] }
+        if s.index >= count || (i > 0 && s.index <= samples[i-1].index) || !measured_scale(s) { return [] }
     }
     // A single poor window cannot change the neighboring scale or tilt.
     // Replicate endpoints rather than extrapolating beyond the recording.
@@ -42,27 +76,46 @@ pub fn stabilize_span(poses: [spatial.geometry.Pose], samples: [ScaleSample]) ->
 /// gravity profile or the visual rotations used to estimate the forces.
 pub fn stabilize_profile(poses: [spatial.geometry.Pose], samples: [ScaleSample], ramps: [ScaleRamp])
     -> Vec<spatial.geometry.Pose> {
-    if !valid_poses(poses) || samples.len < 4 { return [] }
-    let profile = smooth_profile(samples,poses.len)
-    if profile.len() < 4 || profile[0].index > 640 || poses.len-profile[profile.len()-1].index > 640 { return [] }
+    integrate_profile(poses,samples,ramps,0,.None)
+}
+
+/// Resume the same continuous visual span at a previously integrated
+/// metric center. Sample indices are still relative to the original
+/// span. A new window can revise the previous endpoint median, so save
+/// checkpoints no later than the penultimate sample of the old fit.
+pub fn stabilize_tail(poses: [spatial.geometry.Pose], samples: [ScaleSample], offset: u64,
+                      center: spatial.geometry.V3) -> Vec<spatial.geometry.Pose> {
+    if samples.len < 2 || offset > samples[samples.len-2].index || !center.finite() { return [] }
+    integrate_profile(poses,samples,[],offset,.Some(center))
+}
+
+priv fn integrate_profile(poses: [spatial.geometry.Pose], samples: [ScaleSample], ramps: [ScaleRamp],
+                          offset: u64, seed: Option<spatial.geometry.V3>) -> Vec<spatial.geometry.Pose> {
+    if poses.len == 0 || offset > std.u64.MAX-poses.len { return [] }
+    let count = offset+poses.len
+    let support = scale_support(count,samples)
+    if support.len() != 1 || !support[0].complete || !valid_poses(poses) { return [] }
+    let profile = smooth_profile(samples,count)
+    if profile.len() < 4 { return [] }
     for j in 1..profile.len() {
         let a = profile[j-1]
         let b = profile[j]
-        if b.index-a.index > 1024 || (b.scale/a.scale).ln().abs() > 3.0 ||
+        if (b.scale/a.scale).ln().abs() > 3.0 ||
            a.vertical.sub(b.vertical).norm() > 0.25 { return [] }
     }
     let changes = Map.new<u64,u64>()
     for k in 0..ramps.len {
         let r = ramps[k]
-        if !(r.first <= r.begin && r.begin < r.end && r.end <= r.last && r.last < poses.len) ||
+        if !(r.first <= r.begin && r.begin < r.end && r.end <= r.last && r.last < count) ||
            changes.contains(r.first) { return [] }
         changes.insert(r.first,k)
     }
     let out = Vec.with_capacity<spatial.geometry.Pose>(poses.len)
     let reference = profile[0].vertical
-    let center = poses[0].center().scale(profile[0].scale)
+    let center = seed ?? poses[0].center().scale(profile[0].scale)
     let j = 0u64
-    for i in 0..poses.len {
+    for k in 0..poses.len {
+        let i = offset+k
         while j+1 < profile.len() && i > profile[j+1].index { j += 1 }
         let a = profile[j]
         let b = profile[std.num.min(j+1,profile.len()-1)]
@@ -75,7 +128,7 @@ pub fn stabilize_profile(poses: [spatial.geometry.Pose], samples: [ScaleSample],
         if !(cosine > 0.7) { return [] }
         let q = if sine < 1e-10 { spatial.geometry.identity() }
                 else { spatial.geometry.exp_rotation(axis.scale(sine.atan2(cosine)/sine)) }
-        if i > 0 {
+        if k > 0 {
             let mid = if f > 0.0 { f-0.5/span } else { 0.0 }
             let scale = ((1.0-mid)*a.scale.ln()+mid*b.scale.ln()).exp()
             if changes.lookup(a.index) is .Some(k) {
@@ -83,11 +136,11 @@ pub fn stabilize_profile(poses: [spatial.geometry.Pose], samples: [ScaleSample],
                 if r.last != b.index { return [] }
                 scale = ramp_scale(i-1,i,r.begin,r.end,a.scale.ln(),b.scale.ln()-a.scale.ln())
             }
-            let step = poses[i].center().sub(poses[i-1].center())
+            let step = poses[k].center().sub(poses[k-1].center())
             center = center.add(q.apply(step).scale(scale))
         }
         if !center.finite() { return [] }
-        let r = poses[i].r.mul(q.transpose())
+        let r = poses[k].r.mul(q.transpose())
         out.push(spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) })
     }
     move out

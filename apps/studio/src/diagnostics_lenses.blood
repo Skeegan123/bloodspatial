@@ -1,0 +1,132 @@
+namespace studio
+
+@derive(Copy,std.Eq)
+priv enum LocalFit { Missing, Inconsistent, Skipped, Declined, Accepted }
+
+// The writer keeps one attempt, even when later passes change the final
+// shared points. Check its internal consistency without rerunning policy.
+priv fn local_fit(p:Pair) -> LocalFit {
+    let .Some(c)=p.return_check else {return .Missing}
+    let .Some(tested)=c.tested else {return .Inconsistent}
+    let .Some(keys)=c.keys else {return .Inconsistent}
+    let .Some(supported)=c.supported else {return .Inconsistent}
+    let .Some(spread)=c.spread else {return .Inconsistent}
+    let .Some(enough)=c.enough else {return .Inconsistent}
+    let .Some(dominant)=c.dominant else {return .Inconsistent}
+    let .Some(sent)=c.submitted else {return .Inconsistent}
+    let .Some(applied)=c.applied else {return .Inconsistent}
+    let shared=c.shared ?? 0
+    if shared>supported || supported>keys || keys>tested || tested>(p.candidates ?? tested) ||
+       (supported==0 && (enough || dominant)) || (spread && supported<2) ||
+       sent!=(spread && enough && dominant && supported>shared) || (applied && !sent) ||
+       p.revisit_links!=(if applied {supported-shared} else {0u64}) {return .Inconsistent}
+    if applied {.Accepted} else if sent {.Declined} else {.Skipped}
+}
+
+priv fn skipped_return(c:PairReturn) -> str {
+    if c.tested==.Some(0) {return "No links qualified on independent three-view tracks."}
+    if c.keys==.Some(0) {return "No link passed both keyframe checks."}
+    if c.supported==.Some(0) && (c.conflicts ?? 0)>0 {return "The matches disagreed on landmark identities."}
+    if c.supported==.Some(0) {return "No unique link passed every ray check."}
+    if c.shared==c.supported {return "Another return already uses all of these landmarks."}
+    let reasons=Vec.new<str>()
+    if c.enough==.Some(false) {reasons.push("Too few links")}
+    if c.dominant==.Some(false) {reasons.push("Low support ratio")}
+    if c.spread==.Some(false) {reasons.push("Limited angular spread")}
+    std.text.join(reasons,"  ·  ")
+}
+
+priv fn pair_return_panel(p:Pair,y:f64,w:f64) -> f64 needs {Desktop} {
+    let .Some(c)=p.return_check else {
+        if p.revisit_links==0 {return y}
+        metric("Revisit links",number(p.revisit_links),y,w)
+        return wrapped("These links alone do not establish a camera path correction.",y+24.0,w,DIM)
+    }
+    let fit=local_fit(p)
+    heading("Strongest local return check",y+18.0,w)
+    if fit==.Inconsistent {
+        return wrapped("Local result unavailable. The saved checks are inconsistent.",y+48.0,w,GOLD)
+    }
+    metric("3-view links tested",match_count(c.tested),y+48.0,w)
+    metric("Both directions",match_count(c.keys),y+72.0,w)
+    metric("Unique, all rays",match_count(c.supported),y+96.0,w)
+    let state=if fit==.Accepted {"Accepted"} else if fit==.Declined {"Declined"} else {"Not submitted"}
+    metric("Local adjustment",state,y+120.0,w)
+    let detail=if fit==.Accepted && (c.shared ?? 0)>0 {"The fit added ${number(p.revisit_links)} links. Another return already used ${match_count(c.shared)}."}
+                else if fit==.Accepted {"The local fit used ${number(p.revisit_links)} revisit links. Final shared points are counted separately."}
+                else if fit==.Declined {"The optimizer declined the submitted fit."}
+                else {skipped_return(c)}
+    wrapped(detail,y+144.0,w,DIM)
+}
+
+// Only the two selected frames are inspected. The reader supplies their
+// observations in point-ID order, with the original zero-based sensor IDs.
+priv struct LensGrid { shared:u64=0, cells:[u64;4]=[0;4] }
+
+priv fn source_index(clocks:[spatial.session.Clock]) -> Option<u64> {
+    if clocks.len!=2 || clocks[0].frame!=clocks[1].frame {return .None}
+    clocks[0].frame
+}
+
+priv fn point_lenses(hits:[spatial.inspection.Hit],first:u64) -> (u64,u64) {
+    let i=first
+    let mask=0u64
+    while i<hits.len && hits[i].point==hits[first].point {
+        if hits[i].sensor<2 {mask|=1u64<<hits[i].sensor}
+        i+=1
+    }
+    (i,mask)
+}
+
+priv fn shared_lenses(first:[spatial.inspection.Hit],second:[spatial.inspection.Hit]) -> LensGrid {
+    let grid=LensGrid {}
+    let i=0u64
+    let j=0u64
+    while i<first.len && j<second.len {
+        if first[i].point<second[j].point {i+=1;continue}
+        if first[i].point>second[j].point {j+=1;continue}
+        let (next_i,left)=point_lenses(first,i)
+        let (next_j,right)=point_lenses(second,j)
+        grid.shared+=1
+        for row in 0..2u64 {
+            for col in 0..2u64 {
+                if (left&(1u64<<row))!=0 && (right&(1u64<<col))!=0 {grid.cells[2*row+col]+=1}
+            }
+        }
+        i=next_i
+        j=next_j
+    }
+    move grid
+}
+
+priv fn lens_grid(a:App,p:Pair,y:f64,w:f64) -> f64 needs {Desktop} {
+    let view=a.pair_view
+    if a.session.lenses!=2 || view.first!=p.a || view.second!=p.b {return y}
+    let .Some(g)=view.grid else {return y}
+    heading("Shared 3D points by lens",y,w)
+    let side=(w-44.0)/3.0
+    let x=22.0
+    let total=0u64
+    let peak=1u64
+    for n in g.cells {peak=std.num.max(peak,n);total+=n}
+    label("Rows  #${number(p.a+1)}    ·    Columns  #${number(p.b+1)}",x,y+33.0,w-44.0,11.5,DIM)
+    for k in 0..2u64 {
+        let left=x+side*(k+1).to_f64()
+        label("L${k+1}",left,y+58.0,side-3.0,12.0,INK,5)
+        let top=y+72.0+k.to_f64()*30.0
+        label("L${k+1}",x,top+13.5,side-3.0,12.0,INK,5)
+        for col in 0..2u64 {
+            let n=g.cells[k*2+col]
+            let px=x+side*(col+1).to_f64()
+            rect(px,top,side-3.0,27.0,match_color(.Some(n),peak),4.0)
+            let ink=if n.to_f64()>peak.to_f64()*0.65 {BASE} else {INK}
+            label(number(n),px,top+13.5,side-3.0,12.0,ink,5)
+        }
+    }
+    let end=y+148.0
+    if p.shared_tracks is .Some(n) && n!=g.shared {
+        end=wrapped("The saved pair count differs from the ${number(g.shared)} shared points in this result.",end,w,GOLD)
+    }
+    if total>g.shared {end=wrapped("A point seen by both lenses can appear in several cells.",end,w,DIM)}
+    end+15.0
+}

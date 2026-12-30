@@ -66,18 +66,18 @@ priv fn loop_independent(mut solver: LoopSolver, mut r: Walk, poses: [spatial.ge
     true
 }
 
-priv fn loop_visual(r: Walk, graph: spatial.walk.Alignment, visit: spatial.walk.Control, mut trial: LoopTrial)
+priv fn loop_visual(r: Walk, graph: spatial.walk.Alignment, visits: [spatial.walk.Control], mut trials: Vec<LoopTrial>)
     -> spatial.walk.Alignment needs { std.sys.Fs } fails { std.json.Bad, spatial.walk.Invalid } {
-    let updated = spatial.walk.align(r.local,r.anchors,r.bridges,.Some(visit.clone()),.None)?
+    let visit = visits[visits.len-1]
+    let updated = spatial.walk.align_visits(r.local,r.anchors,r.bridges,visits,r.motion)?
     let index = graph.controls.len()
     spatial.walk.require(updated.controls.len() == index+1,"Missing loop constraint")?
-    trial.constraint = .Some(std.json.Cursor.new(updated.evidence).field("constraints")?.index(index)?.decode<std.json.Value>()?)
+    trials[visit.trial].constraint = .Some(std.json.Cursor.new(updated.evidence).field("constraints")?.index(index)?.decode<std.json.Value>()?)
     // Two links in overlapping windows can constrain just one arm.
-    let half = visit.slots.len()/2
-    for start in [visit.slots[0],visit.slots[half]] {
+    for slot in visit.slots {
         let seen = for i in updated.controls[index] {
             let s = r.local[i]
-            if s.start <= start && start+half <= s.start+s.views.len() { break true }
+            if s.start <= slot && slot-s.start < s.views.len() { break true }
         } else { false }
         spatial.walk.require(seen,"Global fit lost a loop visit")?
     }
@@ -86,12 +86,43 @@ priv fn loop_visual(r: Walk, graph: spatial.walk.Alignment, visit: spatial.walk.
             spatial.walk.require(updated.controls[i].contains(j),"Loop displaced an existing graph constraint")?
         }
     }
-    let check = spatial.walk.verify_visit(r.scene,visit,r.local,updated.poses,false)
-    spatial.walk.require(check.geometry.accepted,"Adjusted graph disagrees with the independent model")?
-    trial.final_cycle = .Some(move check.geometry)
-    trial.accepted = true
-    trial.reason = "Both visits retained by the section graph"
+    let checked = Vec.new<spatial.walk.Cycle>()
+    for v in visits {
+        let check = spatial.walk.verify_visit(r.scene,v,r.local,updated.poses,false)
+        spatial.walk.require(check.geometry.accepted,"Adjusted graph disagrees with the independent model")?
+        checked.push(move check.geometry)
+    }
+    for i in 0..visits.len {
+        let k = visits[i].trial
+        trials[k].final_cycle = .Some(checked[i].clone())
+        trials[k].accepted = true
+        trials[k].reason = "Both visits retained by the section graph"
+    }
     move updated
+}
+
+// Only the bounded, fully corroborated primary proposals add dense
+// section controls. Later witnesses can still supply sparse tracks.
+priv fn loop_visual_fit(mut r: Walk, mut graph: spatial.walk.Alignment, primary: [spatial.walk.Control],
+                        mut trials: Vec<LoopTrial>) -> Vec<spatial.walk.Control>
+    needs { std.sys.Fs } fails { std.json.Bad } {
+    let retained = Vec.new<spatial.walk.Control>()
+    if r.local.len() < 2 { return move retained }
+    for v in primary {
+        let n = retained.len()
+        retained.push(v.clone())
+        let candidate = loop_visual(r,graph,retained,mut trials) catch {
+            spatial.walk.Invalid { message } => {
+                trials[v.trial].reason = move message
+                retained.truncate(n)
+                continue
+            },
+            _ => ?,
+        }
+        graph = move candidate
+        r.evidence.graph = graph.evidence.clone()
+    }
+    move retained
 }
 
 priv struct LoopBatch {
@@ -118,13 +149,9 @@ priv fn loop_collect(mut solver: LoopSolver, mut r: Walk, mut graph: spatial.wal
             if !loop_independent(mut solver,mut r,graph.poses,visit,check,mut trials[i])? {
                 trials[i].reason = "Insufficient independent confirmation"
                 if width == 8 { batch.fixed.push(move visit) }
-            } else if r.motion.is_some() {
-                trials[i].reason = "Corroborated, awaiting joint fit"
-                batch.confirmed.push(move visit)
             } else {
-                graph = loop_visual(r,graph,visit,mut trials[i])?
-                r.evidence.graph = graph.evidence.clone()
-                break
+                trials[i].reason = "Corroborated for fixed cameras"
+                batch.confirmed.push(move visit)
             }
         } catch {
             spatial.walk.Invalid { message } => { trials[i].reason = message.clone() },

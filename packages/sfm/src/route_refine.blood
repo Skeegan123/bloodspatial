@@ -1,0 +1,111 @@
+namespace spatial.sfm
+
+// Each LM attempt consumes one normal solve, including a rejected step.
+// Let a moving training fit use the available budget before materializing
+// tracks again. Keep a full polish-length fit for the restored measurements.
+priv const ROUTE_STEPS: u64 = 28
+priv const MAX_ROUTE_FIT: u64 = 20
+priv const POLISH_STEPS: u64 = 10
+
+/// Counts refer to solves on a fixed collection of bearings. An accepted
+/// step can still leave significant motion when a stage reaches its limit.
+@derive(Copy,std.Json)
+pub struct BearingEffort {
+    pub limit: u64 = 0, pub attempted: u64 = 0, pub accepted: u64 = 0
+    pub converged: bool = false, pub deferred: bool = false
+    pub gain: Option<f64> = .None
+}
+
+priv fn route_remainder(training: BearingEffort) -> u64 {
+    std.num.min(MAX_ROUTE_FIT,ROUTE_STEPS.saturating_sub(training.attempted))
+}
+
+// Track membership changes after a large rotation or displacement. Count
+// actual (shutter, compact detector index) identities in each fit, before
+// reserved tracks enter either population. One bit per detector sample.
+@derive(Copy,std.Json)
+pub struct RouteRefresh {
+    pub original: u64 = 0, pub retained: u64 = 0, pub gained: u64 = 0, pub lost: u64 = 0
+}
+
+priv fn refresh_training(mut tracks: Vec<RigTrack>, groups: [Vec<spatial.vision.Link>],
+                         rays: [Vec<spatial.geometry.Ray>], frames: [Frame], width: f64)
+    -> RouteRefresh needs { std.tasks.Tasks } {
+    let known = [Vec.filled((f.len()+63)/64,0u64) for f in rays]
+    let q = RouteRefresh {}
+    for t in tracks {
+        if t.obs.len() < 3 { continue }
+        for o in t.obs {
+            known[o.a][o.b/64] |= 1u64 << (o.b%64)
+            q.original += 1
+        }
+    }
+    tracks.clear()
+    tracks = collect_tracks(groups,rays,frames,width)
+    for t in tracks {
+        if t.obs.len() < 3 { continue }
+        for o in t.obs {
+            if (known[o.a][o.b/64] & (1u64 << (o.b%64))) != 0 { q.retained += 1 }
+            else { q.gained += 1 }
+        }
+    }
+    q.lost = q.original-q.retained
+    q
+}
+
+/// Candidate landmarks and actual support for the adjustment after the
+/// withheld check. Short and shallow tracks rejoin the fixed-pose refit.
+@derive(Copy,std.Json)
+pub struct RouteFit {
+    pub offered: u64, pub short: u64 = 0, pub shallow: u64 = 0, pub active: u64 = 0
+    pub support: RouteSupport = RouteSupport {}
+    pub effort: BearingEffort = BearingEffort {}
+    pub attempted: bool = false, pub accepted: bool = false
+}
+
+// On a weak baseline many pairs can lower their residual by changing
+// range together. Estimate the poses from observable multiview structure,
+// then give every original landmark a chance at the resulting poses.
+priv fn refine_relative(mut model: RigSolution, rays: [Vec<spatial.geometry.Ray>], width: f64,
+                        observe: RigEvent -> (),
+                        preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> (),
+                        steps: u64 = MAX_ROUTE_FIT)
+    -> RouteFit needs { std.tasks.Tasks } {
+    let fit = RouteFit { offered:model.tracks.len() }
+    let active = Vec.new<RigTrack>()
+    let owners = Vec.new<u64>()
+    let origins = Vec.new<spatial.geometry.V3>()
+    for i in 0..model.tracks.len() {
+        let t = model.tracks[i]
+        if t.obs.len() < 3 { fit.short += 1; continue }
+        origins.clear()
+        for l in t.obs { origins.push(world_ray(model.frames[l.a].pose,rays[l.a][l.b]).origin) }
+        if !supported_landmark(t.xyz,origins,0.0) { fit.shallow += 1; continue }
+        let xyz = t.xyz
+        owners.push(i)
+        active.push(RigTrack { xyz,obs:std.mem.take(mut model.tracks[i].obs) })
+    }
+    fit.active = active.len()
+    fit.support = route_profile(rays,model.frames,active,width)
+    let depth = support_minima(depth_support(rays,model.frames,active,width))
+    fit.support.depth = .Some(depth)
+    // Two well-observed runs meeting at just one camera can still swivel
+    // freely around it. Check the intervening observations before fitting.
+    if fit.support.views == model.frames.len() && depth.min_view >= POLISH_SUPPORT && depth.min_through >= 3 {
+        fit.attempted = true
+        fit.accepted = refine_counted(mut model.frames,rays,mut active,model.anchor,model.second,width,steps,
+                                      [],[],[],1e-6,observe,preview,mut fit.effort)
+    }
+    // The fit changes both cameras and points. Retain their common frame
+    // for the fixed-pose refit and restore observation order even on failure.
+    for j in 0..owners.len() {
+        let owner = owners[j]
+        if fit.accepted { model.tracks[owner].xyz = active[j].xyz }
+        model.tracks[owner].obs = std.mem.take(mut active[j].obs)
+    }
+    if fit.accepted {
+        refit_multiview(mut model,rays,[],width)
+        refit_pairs(mut model,rays)
+    }
+    fit
+}
