@@ -24,6 +24,7 @@ priv fn pair_rows(mut w: std.json.Writer, pairs: [WalkPair]) {
         w.field("shared_tracks",p.shared_tracks)
         w.field("candidates",p.candidates)
         w.field("revisit_links",p.revisit_links)
+        if p.return_check is .Some(check) { w.field("return_check",check) }
         w.field("verified_inliers",p.verified_inliers)
         w.field_opt("first_candidates",p.first_candidates)
         w.end_object()
@@ -41,7 +42,7 @@ priv fn walk_algorithm(r: Walk) -> str {
     move name
 }
 
-priv fn walk_evidence(r: Walk, pairs: [WalkPair], error: str) -> str
+priv fn walk_evidence(r: Walk, pairs: [WalkPair], error: str, published: [FusionPose] = []) -> str
     fails { std.json.Bad, spatial.storage.Invalid } {
     let w = std.json.Writer.new()
     let e = r.evidence
@@ -49,8 +50,45 @@ priv fn walk_evidence(r: Walk, pairs: [WalkPair], error: str) -> str
     w.field("algorithm",walk_algorithm(r))
     w.field("algorithm_sha256",r.job.hash)
     w.field("count",r.indices.len())
+    if !r.motion_gaps.is_empty() { w.field("motion_gaps",r.motion_gaps) }
+    if !r.motion_runs.is_empty() {
+        w.key("motion_runs")
+        w.begin_array()
+        for run in r.motion_runs {
+            w.begin_object()
+            w.field("first_slot",run.first)
+            w.field("end_slot",run.end)
+            w.field("first_frame",run.ids[0])
+            w.field("last_frame",run.ids[run.ids.len()-1])
+            w.field("force_keys",run.motion.keyframes.len())
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if !published.is_empty() && (r.motion.is_some() || !r.motion_runs.is_empty()) {
+        w.field("final_gyro",final_gyro(published,r.indices,r.motion,r.motion_runs)?)
+    }
     w.field("sections",e.sections)
+    if !e.local_gaps.is_empty() { w.field("section_gaps",e.local_gaps) }
+    // Report unique rig exposures separately from repeated section work.
+    let covered = Set.new<u64>()
+    let slots = 0u64
+    let reused = 0u64
+    let peak = 0u64
+    for s in e.sections {
+        x5_require(s.start <= r.indices.len() && s.count <= r.indices.len()-s.start,"Invalid section extent")?
+        for i in s.start..s.start+s.count { let _ = covered.insert(r.indices[i]) }
+        slots += s.count
+        if s.cached_section { reused += s.count }
+        peak = std.num.max(peak,s.count)
+    }
+    w.field("section_positions",covered.len())
+    w.field("section_slots",slots)
+    w.field("cached_section_slots",reused)
+    w.field("peak_section_slots",peak)
     w.field("sparse",e.sparse)
+    w.field("backbone",backbone_status(r.local.len(),e.overlaps))
+    if !e.overlaps.is_empty() { w.field("overlap_checks",e.overlaps) }
     w.field("retries",e.retries)
     w.field("omitted",r.history.omitted)
     if !e.insertions.is_empty() { w.field("insertion_support",e.insertions) }
@@ -61,12 +99,14 @@ priv fn walk_evidence(r: Walk, pairs: [WalkPair], error: str) -> str
         w.key("inertial")
         w.begin_object()
         walk_fields(mut w,imu,["bundle","backbone"])?
-        w.field("backbone",if sparse_timing(r) { "sparse timing" } else { "attempted" })
+        w.field("backbone",backbone_status(r.local.len(),e.overlaps))
         if !e.bundle.is_empty() { w.field_raw("bundle",e.bundle)? }
         w.end_object()
     }
     if !e.loops.is_empty() { w.field_raw("loops",e.loops)? }
     if !e.tracks.is_empty() { w.field_raw("track_graph",e.tracks)? }
+    if !e.discarded_returns.is_empty() { w.field_raw("discarded_returns",e.discarded_returns)? }
+    w.field_opt("turns",e.turns)
     if !e.fusion.is_empty() { w.field_raw("fusion",e.fusion)? }
     if !e.fusion.is_empty() || e.fusion_seconds > 0.0 { w.field("fusion_seconds",e.fusion_seconds) }
     if !error.is_empty() {
@@ -115,10 +155,14 @@ priv fn worker_totals(mut h: RigReport, row: Attempt) {
 }
 
 priv fn walk_header(r: Walk, poses: [FusionPose], pairs: [WalkPair], counts: [Vec<u64>], median: f64)
-    -> str fails { std.json.Bad, spatial.storage.Invalid } {
+    -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let h = r.reports[0].clone()
+    h.cut_support = .None
     h.views.clear()
     h.pairs.clear()
+    // Local polish checks use the worker's own slot numbering. The same
+    // step can occur in two sections. Re-check the published path below.
+    h.gyro_checks.clear()
     let hits = r.row.native_reuse
     h.recovered_tail = 0
     h.recovered_by_view.clear()
@@ -140,6 +184,8 @@ priv fn walk_header(r: Walk, poses: [FusionPose], pairs: [WalkPair], counts: [Ve
         if i > 0 {
             h.aligned += part.aligned
             h.recovered += part.recovered
+            h.cross_lens_deferred += part.cross_lens_deferred
+            h.cross_lens_recovered += part.cross_lens_recovered
             h.pose_tracks += part.pose_tracks
             h.patch_rejected_tracks += part.patch_rejected_tracks
             h.projection_rejected_tracks += part.projection_rejected_tracks
@@ -167,9 +213,19 @@ priv fn walk_header(r: Walk, poses: [FusionPose], pairs: [WalkPair], counts: [Ve
     let w = std.json.Writer.new()
     let text = std.json.encode(h)
     w.begin_object()
+    // Route pair codes use section-local slots. Only a single full section
+    // has the published indexing. Read its chosen result, including retries
+    // that may have discarded the guidance altogether.
+    if !r.route.is_empty() && r.local.len() == 1 && r.local[0].start == 0 && r.local[0].views.len() == r.indices.len() {
+        let header = spatial.storage.section_header(r.local[0].path)?
+        if std.json.decode<RouteHeader>(header)?.slam_route is .Some(use) {
+            x5_require(use.frames == r.indices,"Section route does not match the published exposures")?
+            w.field("slam_route",use)
+        }
+    }
     walk_fields(mut w,std.json.Cursor.new(text),["points","pairs","repair"])?
     pair_rows(mut w,pairs)
-    w.field_raw("walk",walk_evidence(r,pairs,"")?)?
+    w.field_raw("walk",walk_evidence(r,pairs,"",poses)?)?
     w.end_object()
     w.finish()
 }
@@ -186,7 +242,9 @@ priv fn walk_lineage(r: Walk, guidance: str, poses: str) -> str {
     w.field("backend",r.options.backend)
     w.field("threads",r.options.threads)
     w.field("window",r.options.window)
+    w.field("fixed_window",r.options.fixed_window)
     w.field("detector",r.options.detector)
+    w.field("effective_detector",if r.rig.high_detail { "detail" } else if r.rig.adaptive ?? false { "adaptive" } else { "standard" })
     w.field("loops",r.loops)
     if !r.evidence.previous.is_empty() { w.field("windows_from_sha256",r.evidence.previous) }
     w.end_object()

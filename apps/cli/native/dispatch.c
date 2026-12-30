@@ -77,3 +77,10 @@ int bsfm_gpu_batch(uint32_t backend, const uint8_t *input, size_t len_input,
     return 0;
 #endif
 }
+
+#ifndef __APPLE__
+int bsfm_track_rank(const float *a, size_t la, const float *b, size_t lb,
+                    const uint32_t *jobs, size_t len, uint32_t *out, size_t words) {
+    return 0;
+}
+#endif

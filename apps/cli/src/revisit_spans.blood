@@ -1,0 +1,149 @@
+namespace bsfm
+
+// Both endpoints are inclusive source exposure IDs. A local interval has
+// its own metric origin. It never replaces poses of the enclosing raw map.
+@derive(Copy,std.Json)
+priv struct RevisitRange {
+    first: u64, last: u64, map: u64, local: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct RevisitSpan {
+    range: RevisitRange, anchor: u64, samples: u64 = 0, probes: u64 = 0
+    first_witness: u64 = 0, witnesses: u64 = 0, before_index: Option<u64> = .None
+    verdict: spatial.adjust.ReturnReport = spatial.adjust.ReturnReport {}
+}
+
+@derive(std.Json)
+priv struct RevisitGap { first: u64, last: u64, reason: str }
+
+priv struct RevisitPiece { span: u64, range: RevisitRange, model: spatial.adjust.ReturnCorrection }
+
+priv fn revisit_regions(plan: Selection, mut log: RevisitLog) -> Option<Vec<RevisitRange>> {
+    metric_regions(plan,mut log.unsupported)
+}
+
+// Every whole-map pose shares a metric origin with its interval. Local
+// estimates have separate origins and do not change the enclosing map.
+priv fn metric_regions(plan: Selection, mut unsupported: Vec<RevisitGap>) -> Option<Vec<RevisitRange>> {
+    let n = plan.views.len()
+    if plan.poses < 2 || plan.poses > n || plan.start > std.u64.MAX-n { return .None }
+    let maps = Map.new<u64,u64>()
+    let next = Vec.filled(plan.submaps.len(),0u64)
+    let counts = Vec.filled(plan.submaps.len(),0u64)
+    for k in 0..plan.submaps.len() {
+        let id = plan.submaps[k].anchor
+        if maps.lookup(id).is_some() { return .None }
+        maps.insert(id,k)
+    }
+    let ranges = Vec.new<RevisitRange>()
+    let spans = 0u64
+    let missing = 0u64
+    let poses = 0u64
+    let i = 0u64
+    while i < n {
+        let first = plan.start+i
+        let .Some(id) = plan.views[i].submap else {
+            while i < n && plan.views[i].submap.is_none() {
+                let v = plan.views[i]
+                if v.span.is_some() || !v.r.is_empty() || !v.t.is_empty() { return .None }
+                if poses > 0 { missing += 1 }
+                i += 1
+            }
+            unsupported.push(RevisitGap { first,last:plan.start+i-1,reason:"unposed" })
+            continue
+        }
+        let k = maps.lookup(id)?
+        let map = plan.submaps[k]
+        let start = i
+        while i < n && plan.views[i].span == .Some(first) {
+            let v = plan.views[i]
+            if v.frame != plan.start+i || v.submap != .Some(id) || fusion_pose(v.r,v.t).is_none() { return .None }
+            i += 1
+        }
+        if i == start { return .None }
+        spans += 1
+        poses += i-start
+        counts[k] += i-start
+        let last = plan.start+i-1
+        if map.scale_source == "visual-inertial" {
+            if map.calibration_units_per_unit != .Some(1.0) || map.poses != i-start ||
+               (k == 0 && plan.calibration_units_per_unit != .Some(1.0)) { return .None }
+            for j in start..i {
+                if fusion_pose(plan.views[j].visual_r,plan.views[j].visual_t).is_none() { return .None }
+            }
+            ranges.push(RevisitRange { first,last,map:k })
+            continue
+        }
+        let cursor = first
+        while next[k] < map.metric_spans.len() {
+            let j = next[k]
+            let local = map.metric_spans[j]
+            if local.first > last { break }
+            if map.scale_source != "span-local" || local.first < cursor || local.last <= local.first ||
+               local.last > last || local.poses.len() != local.last-local.first+1 { return .None }
+            for p in local.poses { if fusion_pose(p.r,p.t).is_none() { return .None } }
+            if local.first > cursor {
+                unsupported.push(RevisitGap { first:cursor,last:local.first-1,reason:"no measured scale" })
+            }
+            ranges.push(RevisitRange { first:local.first,last:local.last,map:k,local:.Some(j) })
+            cursor = local.last+1
+            next[k] += 1
+        }
+        if cursor <= last { unsupported.push(RevisitGap { first:cursor,last,reason:"no measured scale" }) }
+    }
+    for k in 0..plan.submaps.len() {
+        if next[k] != plan.submaps[k].metric_spans.len() || counts[k] != plan.submaps[k].poses { return .None }
+    }
+    if poses != plan.poses || missing != plan.post_bootstrap_missing || spans != plan.spans ||
+       plan.continuous != (spans == 1 && missing == 0) { return .None }
+    .Some(move ranges)
+}
+
+// Stabilization uses the first supported window's measured gravity.
+// Scale windows arrive in exposure order, independent of submap identity.
+priv fn revisit_axis(plan: Selection, range: RevisitRange) -> Option<spatial.geometry.V3> {
+    let k = plan.scale_windows.view_of().partition_point({ w => w.first < range.first })
+    for j in k..plan.scale_windows.len() {
+        let w = plan.scale_windows[j]
+        if w.first > range.last { break }
+        if w.submap != plan.submaps[range.map].anchor { continue }
+        let .Some(s) = preview_scale_sample(w,range.first,range.last) else { continue }
+        if !valid_preview_scale(s) || !(w.excitation > 0.0 && w.excitation.is_finite()) { return .None }
+        return .Some(s.vertical)
+    }
+    .None
+}
+
+priv fn revisit_pose(plan: Selection, range: RevisitRange, i: u64) -> spatial.geometry.Pose {
+    if range.local is .Some(j) {
+        let p = plan.submaps[range.map].metric_spans[j].poses[i]
+        return spatial.geometry.Pose {
+            r:spatial.geometry.M3 { x:triple(p.r,0),y:triple(p.r,3),z:triple(p.r,6) },t:triple(p.t,0) }
+    }
+    let v = plan.views[range.first-plan.start+i]
+    spatial.geometry.Pose { r:spatial.geometry.M3 { x:triple(v.r,0),y:triple(v.r,3),z:triple(v.r,6) },t:triple(v.t,0) }
+}
+
+priv fn revisit_time(plan: Selection, frame: u64, zero: f64) -> f64 {
+    (plan.views[frame-plan.start].lenses[0].seconds_at(plan.source,frame,0) ?? std.f64.NAN)-zero
+}
+
+priv fn revisit_path(plan: Selection, range: RevisitRange, slots: [u64], zero: f64) -> RevisitPath {
+    let path = RevisitPath {}
+    let slot = 0u64
+    let previous = spatial.geometry.v(0.0,0.0,0.0)
+    let length = 0.0
+    for i in 0..range.last-range.first+1 {
+        let p = revisit_pose(plan,range,i)
+        if i > 0 { length += p.center().sub(previous).norm() }
+        previous = p.center()
+        if slot < slots.len && slots[slot] == range.first+i {
+            path.poses.push(p)
+            path.times.push(revisit_time(plan,range.first+i,zero))
+            path.arc.push(length)
+            slot += 1
+        }
+    }
+    move path
+}

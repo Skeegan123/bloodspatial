@@ -11,31 +11,33 @@ priv struct RevisitWitness {
 
 priv struct RevisitSample { index: u64, paths: Vec<str>, hashes: Vec<str> }
 
+// Poses at archived samples, with arc length accumulated over *every*
+// intervening measured step. Sample.index remains the original pose index.
+priv struct RevisitPath {
+    poses: Vec<spatial.geometry.Pose> = [], times: Vec<f64> = [], arc: Vec<f64> = []
+}
+
 priv fn revisit_clock(plan: Selection, index: RevisitCapture) -> bool {
     if plan.version != 2 || plan.side != PREVIEW_SIDE || plan.track_step != 4 ||
-       plan.views.len() != index.seconds.len() || plan.views.is_empty() ||
-       index.records.len() > REVISIT_ROWS || plan.start > std.u64.MAX-plan.views.len() { return false }
-    let zero = 0.0
-    let next = 0.0
-    let n = 0u64
+       plan.views.len() != index.exposures || plan.views.is_empty() || index.first != plan.start ||
+       index.records.len() > revisit_capacity(index.max_bytes) || plan.start > std.u64.MAX-plan.views.len() { return false }
     for i in 0..plan.views.len() {
         let v = plan.views[i]
-        let t = index.seconds[i]
-        if v.frame != plan.start+i || v.lenses.len() != 2 || !(t >= 0.0 && t < 2048.0) ||
-           (i > 0 && t <= index.seconds[i-1]) { return false }
-        for j in 0..2u64 {
-            let .Some(stamp) = v.lenses[j].seconds_at(plan.source,v.frame,j) else { return false }
-            if i == 0 && j == 0 { zero = stamp }
-            if !((stamp-zero-t).abs() < 1e-6) { return false }
-        }
-        if i%plan.track_step == 0 && t >= next {
-            if n >= index.records.len() || index.records[n].frame != v.frame ||
-               index.records[n].hashes.len() != 2 || !v.mapping { return false }
-            next = revisit_next(t)
-            n += 1
-        }
+        if v.frame != plan.start+i || v.lenses.len() != 2 { return false }
     }
-    n == index.records.len()
+    let expected = revisit_calendar(plan.start,plan.views.len(),index.max_bytes,{ i =>
+        let v = plan.views[i]
+        (v.lenses[0].seconds_at(plan.source,v.frame,0) ?? std.f64.NAN,
+         v.lenses[1].seconds_at(plan.source,v.frame,1) ?? std.f64.NAN)
+    })
+    if !expected.skipped.is_empty() || expected.zero != index.zero || expected.clocks != index.clocks ||
+       expected.slots != index.slots || expected.slots.len() != index.records.len() { return false }
+    for i in 0..index.records.len() {
+        let frame = expected.slots[i]
+        if index.records[i].frame != frame || index.records[i].hashes.len() != 2 ||
+           !plan.views[frame-plan.start].mapping { return false }
+    }
+    true
 }
 
 // The manifest stays in memory. Recheck every payload on cache fill.
@@ -82,16 +84,14 @@ priv struct RevisitNear { slot: u64, distance: f64 }
 
 // Use the measured detour only for retrieval. Never feed a guessed
 // return pose or zero baseline into image verification.
-priv fn revisit_near(samples: [RevisitSample], j: u64, poses: [spatial.geometry.Pose], times: [f64],
-                    arc: [f64], used: [bool]) -> Vec<RevisitNear> {
-    let b = samples[j].index
+priv fn revisit_near(path: RevisitPath, j: u64, used: [bool]) -> Vec<RevisitNear> {
     let near = Vec.new<RevisitNear>()
-    let center = poses[b].center()
+    let center = path.poses[j].center()
     for i in 0..j {
-        let a = samples[i].index
-        if used[i] || times[b]-times[a] < 60.0 || times[a].floor().to_u64()%2 != times[b].floor().to_u64()%2 { continue }
-        let d = poses[a].center().sub(center).norm()
-        if d <= 5.0 && arc[b]-arc[a] >= 5.0*std.num.max(d,1.0) {
+        if used[i] || path.times[j]-path.times[i] < 60.0 ||
+           path.times[i].floor().to_u64()%2 != path.times[j].floor().to_u64()%2 { continue }
+        let d = path.poses[i].center().sub(center).norm()
+        if d <= 5.0 && path.arc[j]-path.arc[i] >= 5.0*std.num.max(d,1.0) {
             near.push(RevisitNear { slot:i,distance:d })
         }
     }
@@ -136,7 +136,7 @@ priv fn revisit_ready(slot: u64, samples: [RevisitSample], sensors: [spatial.cam
     let sample = samples[slot]
     let pair = revisit_image(sample,sensors)?
     let bearings = spatial.vision.BearingIndex.new()
-    let rig = poses[sample.index].r
+    let rig = poses[slot].r
     let n = 0u64
     for lens in 0..2u64 {
         let channel = pair.image.key.channels[lens]
@@ -230,46 +230,58 @@ priv fn revisit_measure(a: RevisitReady, b: RevisitReady, move pair: spatial.sfm
     .None
 }
 
-priv fn revisit_matches(samples: [RevisitSample], sensors: [spatial.camera.Sensor], poses: [spatial.geometry.Pose],
-                       times: [f64], start: u64, up: spatial.geometry.V3, backend: u32, mut log: RevisitLog) -> Vec<spatial.adjust.ReturnLine>
+priv fn revisit_matches(samples: [RevisitSample], sensors: [spatial.camera.Sensor], path: RevisitPath,
+                       start: u64, up: spatial.geometry.V3, backend: u32, mut log: RevisitLog,
+                       earlier: u64 = 0, eligible: u64 = 0, elapsed_ns: u64 = 0) -> Vec<spatial.adjust.ReturnLine>
     needs { std.sys.Fs, NativeMatcher } fails { spatial.storage.Invalid,std.sys.IoError } {
     let started = std.perf.now_ns()
-    let arc: Vec<f64> = [0.0]
-    for i in 1..poses.len { arc.push(arc[i-1]+poses[i].center().sub(poses[i-1].center()).norm()) }
+    x5_require(samples.len == path.poses.len() && samples.len == path.times.len() && samples.len == path.arc.len(),
+               "Incomplete revisit trajectory")?
+    let max_probes = std.num.min(REVISIT_PROBES,log.max_probes)
+    let max_lines = std.num.min(REVISIT_LINES,log.max_lines)
+    let max_ns = std.num.min(REVISIT_MATCH_NS,log.max_match_ns).saturating_sub(elapsed_ns)
+    let total = if eligible == 0 { samples.len } else { eligible }
+    x5_require(earlier <= total && samples.len <= total-earlier && total <= REVISIT_ROWS,"Invalid revisit budget")?
     let used = Vec.filled(samples.len,false)
     let lines = Vec.new<spatial.adjust.ReturnLine>()
     let stats = MatchStats {}
     let cache = RevisitCache {}
     for j in 0..samples.len {
         x5_require(!std.tasks.scope_cancelled(),"Return search cancelled")?
-        if std.perf.now_ns()-started >= REVISIT_MATCH_NS { log.exhausted = true; break }
+        if std.perf.now_ns()-started >= max_ns { log.exhausted = true; break }
         if log.exhausted { break }
-        let near = revisit_near(samples,j,poses,times,arc,used)
+        let near = revisit_near(path,j,used)
         if near.is_empty() { continue }
-        let (current,right) = revisit_ready(j,samples,sensors,poses,up)?
-        let limit = std.num.min(4u64,near.len())
+        // Release each share in chronological order. Unused early work
+        // rolls forward, while a difficult prefix cannot starve the end.
+        let available = (max_probes*(earlier+j+1)/total).saturating_sub(log.probes)
+        if log.witnesses.len() >= max_lines*(earlier+j+1)/total { log.witness_limited += 1; continue }
+        let wanted = std.num.min(4u64,near.len())
+        let limit = std.num.min(wanted,available)
+        if limit < wanted { log.probe_limited += 1 }
+        if limit == 0 { continue }
+        let (current,right) = revisit_ready(j,samples,sensors,path.poses,up)?
         let refs = [0u64;4]
         for k in 0..limit { refs[k] = samples[near[k].slot].index }
         let pending = Vec.new<spatial.sfm.RigPair>()
         for k in 0..limit {
-            if log.probes >= REVISIT_PROBES || lines.len() >= 1024 { log.exhausted = true; break }
+            if std.perf.now_ns()-started >= max_ns { log.exhausted = true; break }
             let i = near[k].slot
             let slot = revisit_slot(cache.keys,refs[k])
             if slot == cache.keys.len() {
-                let (key,ready) = revisit_ready(i,samples,sensors,poses,up)?
+                let (key,ready) = revisit_ready(i,samples,sensors,path.poses,up)?
                 slot = cache.insert(move key,move ready)
             }
-            let end = k+std.num.min(limit-k,REVISIT_PROBES-log.probes)
-            let pair = revisit_links(cache.keys,current,slot,refs[k..end],backend,mut pending,mut stats)
+            let pair = revisit_links(cache.keys,current,slot,refs[k..limit],backend,mut pending,mut stats)
             let .Some((measurement,count)) = revisit_measure(cache.ready[slot],right,move pair,mut log) else { continue }
             let a = samples[i].index
             let b = samples[j].index
             let t = measurement.turn
             lines.push(spatial.adjust.ReturnLine { a,b,r:t.r,direction:measurement.direction,
                 origin_a:measurement.origin_a,origin_b:measurement.origin_b })
-            log.witnesses.push(RevisitWitness { a:a+start,b:b+start,reserved:times[a].floor().to_u64()%2 == 1,
-                seconds_a:times[a],seconds_b:times[b],hashes_a:samples[i].hashes.clone(),hashes_b:samples[j].hashes.clone(),
-                original_r:rows(poses[b].r.mul(poses[a].r.transpose())),
+            log.witnesses.push(RevisitWitness { a:a+start,b:b+start,reserved:path.times[i].floor().to_u64()%2 == 1,
+                seconds_a:path.times[i],seconds_b:path.times[j],hashes_a:samples[i].hashes.clone(),hashes_b:samples[j].hashes.clone(),
+                original_r:rows(path.poses[j].r.mul(path.poses[i].r.transpose())),
                 links:count,fitted:t.fitted,held:t.held,confirmed:t.confirmed,parallax:t.parallax,
                 r:rows(t.r),direction:coords(measurement.direction),origin_a:coords(measurement.origin_a),origin_b:coords(measurement.origin_b) })
             used[i] = true
@@ -277,7 +289,7 @@ priv fn revisit_matches(samples: [RevisitSample], sensors: [spatial.camera.Senso
             break
         }
     }
-    log.gpu_pairs = stats.gpu
-    log.gpu_fallbacks = stats.fallbacks
+    log.gpu_pairs += stats.gpu
+    log.gpu_fallbacks += stats.fallbacks
     move lines
 }

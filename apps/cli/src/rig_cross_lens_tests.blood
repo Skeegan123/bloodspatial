@@ -1,0 +1,221 @@
+namespace bsfm
+
+priv struct LensTurn {
+    sensors: Vec<spatial.camera.Sensor>, fit: spatial.sfm.RigSolution
+    patches: Vec<Patches>, samples: Vec<Vec<Detection>>, rays: Vec<Vec<spatial.geometry.Ray>>
+}
+
+// Render a textured wall at world Z = 5 m by intersecting calibrated
+// pixel-center rays with the plane. No estimated patch warp enters it.
+priv fn turn_texture(s: spatial.camera.Sensor, pose: spatial.geometry.Pose, center: spatial.geometry.Pixel,
+                     light: f64) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(289)
+    for j in 0..17u64 {
+        for i in 0..17u64 {
+            let p = spatial.geometry.Pixel { x:center.x.floor()-7.5+i.to_f64(),y:center.y.floor()-7.5+j.to_f64() }
+            let r = world_measurement(pose,s.ray(p)?)
+            let hit = r.origin.add(r.direction.scale((5.0-r.origin.z)/r.direction.z))
+            let x = hit.x*56.0
+            let y = hit.y*56.0
+            let value = 119.0+light+45.0*(0.6*x).sin()+36.0*(0.81*y).cos()+
+                        19.0*(0.35*x+0.44*y).cos()+14.0*(1.1*x-0.32*y).sin()
+            out.push(value.to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+// Front and rear pupils are 32 mm apart. Frame 2 sees the same wall
+// after a heading reversal. Frame 0 also has a 90-degree roll. Frame 1
+// supplies a raw witness with no admissible texture cutout.
+priv fn lens_turn(front: u64, baseline: f64 = 32.0, side: u64 = 1024) -> Option<LensTurn> needs { std.tasks.Tasks } {
+    let sensors = Vec.new<spatial.camera.Sensor>()
+    let focal = [280.0f64,300.0]
+    let c = side.to_f64()*0.5+0.5
+    for i in 0..2u64 {
+        let r = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,std.f64.PI*i.to_f64(),0.0))
+        let mount = spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,-0.016) }
+        sensors.push(spatial.camera.Sensor { width:side,height:side,sensor_from_rig:mount,
+            lens:.Equidistant { f:focal[i],cx:c,cy:c,max_angle:1.65 } })
+    }
+    let frames = Vec.new<spatial.sfm.Frame>()
+    let samples = Vec.new<Vec<Detection>>()
+    let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+    let patches = Vec.new<Patches>()
+    let xyz = spatial.geometry.v(0.0,0.0,5.0)
+    for i in 0..3u64 {
+        let sensor = if i == 2 { 1-front } else { front }
+        let mount = sensors[sensor].sensor_from_rig
+        let roll = if i == 0 { std.f64.PI*0.5 } else { 0.0 }
+        let r = mount.r.transpose().mul(spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.0,roll)))
+        let angle = (if i == 0 { baseline } else if i == 1 { -baseline } else { 0.0 })/focal[sensor]
+        let center = spatial.geometry.v(5.0*angle.sin()/angle.cos(),0.0,0.0)
+        let pose = spatial.geometry.Pose { r,t:mount.center().sub(r.apply(center)) }
+        frames.push(spatial.sfm.Frame { registered:true,pose })
+        let pixel = sensors[sensor].project(pose.apply(xyz))?
+        if i == 0 { pixel.y += 0.25 }
+        samples.push([Detection { sensor,pixel,feature:0,rgb:[0,0,0] }])
+        rays.push([sensors[sensor].ray(pixel)?])
+        if i == 1 { patches.push(Patches { offsets:[std.u64.MAX],pixels:[] }) }
+        else {
+            let light = if i == 0 { 12.0f64 } else { 0.0 }
+            patches.push(Patches { offsets:[0],pixels:turn_texture(sensors[sensor],pose,pixel,light)?,clear:[true] })
+        }
+    }
+    let fit = spatial.sfm.solve_rig_parallel(rays,[],0.01,1)
+    fit.frames = move frames
+    fit.tracks.push(spatial.sfm.RigTrack { xyz,obs:[spatial.vision.Link { a:i,b:0 } for i in 0..3u64] })
+    .Some(LensTurn { sensors:move sensors,fit:move fit,patches:move patches,samples:move samples,rays:move rays })
+}
+
+test "A matching cross-lens repeat at a different depth fails the raw third view" {
+    let .Some(d) = provide { std.tasks.PoolTasks } { lens_turn(0) } else { assert false; return }
+    // A second copy one pixel below the true motif also passes forward
+    // and reverse texture checks. Only the independent bearing rejects it.
+    let pixels = d.patches[0].pixels.clone()
+    for k in 17..289u64 { d.patches[0].pixels[k] = pixels[k-17] }
+    let updates = align_tracks(d.fit.frames,d.fit.tracks,[0],d.sensors,d.patches,d.samples,2,[],false,2)
+    assert updates.len() == 1 && updates[0].retry == .Some(0)
+    assert recover_patches(updates,mut d.fit,d.sensors,mut d.samples,mut d.rays) == 0
+    assert cross_lens_counts(updates,d.samples) == (1u64,0u64)
+    assert d.fit.tracks[0].xyz.z == 5.0 && d.samples[0][0].pixel.y == 480.75
+    for row in d.samples { assert row[0].precision == 0 && !row[0].recovered }
+}
+
+test "Cross-lens recovery requires independent support, visible calibrated geometry and clear texture" {
+    provide { std.tasks.PoolTasks } {
+        for trial in 0..11u64 {
+            let baseline = if trial == 0 { 2.0f64 } else { 32.0 }
+            let .Some(d) = lens_turn(0,baseline) else { assert false; return }
+            if trial == 1 { d.fit.tracks[0].obs = [d.fit.tracks[0].obs[0],d.fit.tracks[0].obs[2]] }
+            if trial == 2 { d.fit.frames[1].registered = false }
+            if trial == 3 { d.patches[0].pixels = review_pattern(0.0,true) }
+            if trial == 4 { d.patches[2].pixels = Vec.filled(289,128u8) }
+            if trial == 5 { d.patches[0].clear[0] = false }
+            if trial == 6 { d.fit.frames[2].pose.r = spatial.geometry.identity() }
+            if trial == 7 {
+                // Center projects, but part of the cutout leaves the lens.
+                d.sensors[0].lens = .Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:0.12 }
+                assert d.sensors[0].ray(d.samples[0][0].pixel).is_some()
+            }
+            if trial >= 9 {
+                // Both identical textures would pass a translation fit.
+                // The true map is unavailable or too large for the patch.
+                if trial == 9 {
+                    d.sensors[1].lens = .Equirectangular
+                    d.samples[2][0].pixel = spatial.geometry.Pixel { x:512.0,y:512.0 }
+                } else {
+                    d.sensors[1].lens = .Equidistant { f:900.0,cx:512.5,cy:512.5,max_angle:1.65 }
+                }
+                d.patches[0].pixels = d.patches[2].pixels.clone()
+                let p = patch_center(d.samples[2][0].pixel)
+                let q = patch_center(d.samples[0][0].pixel)
+                assert spatial.vision.align_patch(d.patches[2].pixels,d.patches[0].pixels,17,17,p,q).is_some()
+            }
+            let partition = if trial == 8 { 3u64 } else { 2u64 }
+            let updates = align_tracks(d.fit.frames,d.fit.tracks,[0],d.sensors,d.patches,d.samples,2,[],false,partition)
+            assert updates.is_empty()
+        }
+    }
+}
+
+test "Existing same-lens alignments take priority over cross-lens recovery" {
+    let .Some(d) = provide { std.tasks.PoolTasks } { lens_turn(0) } else { assert false; return }
+    // Copy the final lens and pose to the middle exposure. A successful
+    // ordinary alignment is already available before the cross-lens pass.
+    d.fit.frames[1].pose = d.fit.frames[2].pose
+    d.samples[1] = d.samples[2].clone()
+    d.patches[1] = Patches { offsets:[0],pixels:d.patches[2].pixels.clone(),clear:[true] }
+    let ordinary = align_tracks(d.fit.frames,d.fit.tracks,[0],d.sensors,d.patches,d.samples,2,[],false)
+    let enabled = align_tracks(d.fit.frames,d.fit.tracks,[0],d.sensors,d.patches,d.samples,2,[],true,1)
+    assert ordinary.len() == 1 && enabled.len() == 1
+    assert enabled[0].retry.is_none() && enabled[0].precision == ordinary[0].precision
+    assert enabled[0].frame == ordinary[0].frame && enabled[0].ref.a == ordinary[0].ref.a
+}
+
+test "A reversed visit can defer a mixed track without coverage edits and checks its complete mask" {
+    provide { std.sys.MemFs,std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("/turn")?
+        let media = RigMedia { images:"/turn",masks:"/turn" }
+        let spec = SensorSpec { model:"equidistant",f:280.0,cx:64.5,cy:64.5,max_angle_deg:94.0 }
+        let rig = RigInput { width:128,height:128,sensors:[spec.clone(),spec.clone()],frames:[],walk_swap_after:2 }
+        let .Some(d) = lens_turn(0,32.0,128) else { assert false; return }
+        d.fit.frames.push(spatial.sfm.Frame { registered:true,pose:d.fit.frames[2].pose })
+        d.samples.push([])
+        d.rays.push([])
+        let checksums = Vec.new<u64>()
+        let white = Vec.filled(128*128,255u8)
+        for i in 0..4u64 {
+            let image = Vec.filled(128*128,127u8)
+            let mask = white.clone()
+            if i < 3 {
+                let p = d.samples[i][0].pixel
+                let at = p.y.to_u64()*128+p.x.to_u64()
+                if i == 1 { mask[at+2] = 0 }
+                else {
+                    for j in 0..289u64 {
+                        image[at-8*128-8+(j/17)*128+j%17] = d.patches[i].pixels[j]
+                    }
+                }
+            }
+            std.sys.Fs.write_atomic("/turn/$i.png",spatial.storage.mask_png(128,128,image))?
+            std.sys.Fs.write_atomic("/turn/m$i.png",spatial.storage.mask_png(128,128,mask))?
+            rig.frames.push(Capture { name:"$i",images:["$i.png","$i.png"],masks:["m$i.png","m$i.png"] })
+            let .Ok(lenses) = load_frame(rig,media,"",i,0) else { assert false; return }
+            checksums.push(frame_checksum(lenses))
+        }
+        assert !rig.walk_patch_retry
+        let deferred = Vec.new<Adjustment>()
+        for batch in [1u64,4] {
+            deferred.clear()
+            let .Ok(early) = align_rig(rig,media,batch,checksums,d.sensors,d.fit.frames,d.fit.tracks,
+                                       mut d.samples,mut d.rays,mut deferred) else { assert false; return }
+            assert early == 0 && cross_lens_counts(deferred,d.samples) == (1u64,0u64)
+        }
+        // Only the outer halo changes, beyond the ordinary center mask.
+        white[32*128+64+7] = 0
+        std.sys.Fs.write_atomic("/turn/m0.png",spatial.storage.mask_png(128,128,white))?
+        deferred.clear()
+        assert align_rig(rig,media,1,checksums,d.sensors,d.fit.frames,d.fit.tracks,
+                         mut d.samples,mut d.rays,mut deferred).is_err()
+        let .Ok(masked) = load_frame(rig,media,"",0,0) else { assert false; return }
+        checksums[0] = frame_checksum(masked)
+        let .Ok(original) = read_patches(rig,media,0,checksums[0],d.samples[0],[0]) else { assert false; return }
+        assert original.offsets[0] == 0
+        let .Ok(early) = align_rig(rig,media,1,checksums,d.sensors,d.fit.frames,d.fit.tracks,
+                                   mut d.samples,mut d.rays,mut deferred) else { assert false; return }
+        assert early == 0 && deferred.is_empty()
+    }
+}
+
+test "A reversed heading can recover measured texture on the opposite lens with an independent witness" {
+    for front in 0..2u64 {
+        let .Some(d) = provide { std.tasks.PoolTasks } { lens_turn(front) } else { assert false; return }
+        let a = d.samples[2][0]
+        let b = d.samples[0][0]
+        let p = patch_center(a.pixel)
+        let q = patch_center(b.pixel)
+        let .Some(m) = spatial.sfm.reciprocal_patch(d.sensors[a.sensor],d.fit.frames[2].pose,d.sensors[b.sensor],
+                                                   d.fit.frames[0].pose,d.fit.tracks[0].xyz) else { assert false; return }
+        let .Some(q1) = spatial.vision.align_mapped(d.patches[2].pixels,d.patches[0].pixels,17,17,p,q,m)
+            else { assert false; return }
+        assert (q1.y-q.y+0.25).abs() < 0.05
+        assert spatial.vision.patch_context(d.patches[2].pixels,d.patches[0].pixels,17,17,p,q1,m)
+        let before = RigReport { layout:"separate",width:1024,height:1024,sensors:[],threshold_deg:0.5,
+                                 high_detail:false,adaptive:false,pair_window:2,threads:1 }
+        let _ = measure_solution(d.fit,d.sensors,d.rays,d.samples,mut before)
+        assert before.patch_rejected_tracks == 1 && before.points.is_empty()
+        let updates = align_tracks(d.fit.frames,d.fit.tracks,[0],d.sensors,d.patches,d.samples,2,[],true)
+        assert updates.len() == 1
+        assert updates[0].retry == .Some(0) && updates[0].ref.a == 2 && updates[0].frame == 0
+        assert cross_lens_counts(updates,d.samples) == (1u64,0u64)
+        assert recover_patches(updates,mut d.fit,d.sensors,mut d.samples,mut d.rays) == 1
+        assert cross_lens_counts(updates,d.samples) == (1u64,1u64)
+        assert (d.samples[0][0].pixel.y-480.5).abs() < 0.05 && d.samples[1][0].precision == 0
+        assert d.fit.tracks[0].xyz.sub(spatial.geometry.v(0.0,0.0,5.0)).norm() < 0.01
+        let after = RigReport { layout:"separate",width:1024,height:1024,sensors:[],threshold_deg:0.5,
+                                high_detail:false,adaptive:false,pair_window:2,threads:1 }
+        let _ = measure_solution(d.fit,d.sensors,d.rays,d.samples,mut after)
+        assert after.points.len() == 1 && after.recovered_tail == 1 && after.points[0].obs.len() == 3
+    }
+}

@@ -1,0 +1,139 @@
+namespace bsfm
+
+priv const SAM_SIDE: u64 = 1024
+priv const DETECTOR_SIDE: u64 = 640
+priv const DETECTOR_VALUES: u64 = 8400*85
+priv const SAM_AREA: u64 = 256*256
+
+@derive(Copy)
+priv struct PersonBox { score: f32, index: u64, xyxy: [f32;4] }
+
+priv fn duplicate_person(a: [f32;4], b: [f32;4]) -> bool {
+    let w = std.num.min(a[2],b[2])-std.num.max(a[0],b[0])
+    let h = std.num.min(a[3],b[3])-std.num.max(a[1],b[1])
+    if w <= 0.0 || h <= 0.0 { return false }
+    let area = (a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])
+    w*h > 0.45*(area-w*h)
+}
+
+// YOLOX-S exports the raw, stride-major COCO head. Class zero is person.
+// Both images are square. Map continuous box edges directly to SAM pixels.
+priv fn person_boxes(head: [f32]) -> Vec<PersonBox> fails { spatial.storage.Invalid } {
+    x5_require(head.len == DETECTOR_VALUES,"Invalid detector tensor")?
+    let candidates = Vec.new<PersonBox>()
+    let first = 0u64
+    for stride in [8u64,16,32] {
+        let width = DETECTOR_SIDE/stride
+        let scale = SAM_SIDE.to_f64()/width.to_f64()
+        for cell in 0..width*width {
+            let index = first+cell
+            let i = 85*index
+            let object = head[i+4]
+            let person = head[i+5]
+            if !(object >= 0.0 && object <= 1.0 && person >= 0.0 && person <= 1.0) {
+                fail spatial.storage.Invalid { message:"Invalid detector probability" }
+            }
+            let score = object*person
+            if score < 0.30 { continue }
+            let x = ((cell%width).to_f64()+head[i].to_f64())*scale
+            let y = ((cell/width).to_f64()+head[i+1].to_f64())*scale
+            let w = head[i+2].to_f64().exp()*scale*0.5
+            let h = head[i+3].to_f64().exp()*scale*0.5
+            x5_require(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite(),"Invalid detector box")?
+            let box = [std.num.clamp(x-w,0.0,1024.0).to_f32(),std.num.clamp(y-h,0.0,1024.0).to_f32(),
+                       std.num.clamp(x+w,0.0,1024.0).to_f32(),std.num.clamp(y+h,0.0,1024.0).to_f32()]
+            // A weak, near-full-frame proposal can make SAM segment the
+            // circular lens itself and erase most of the scene's features.
+            let area = (box[2]-box[0])*(box[3]-box[1])
+            if area > 0.5*SAM_SIDE.to_f32()*SAM_SIDE.to_f32() && score < 0.50 { continue }
+            if box[0] < box[2] && box[1] < box[3] { candidates.push(PersonBox { score,index,xyxy:box }) }
+        }
+        first += width*width
+    }
+    candidates.sort_by { a,b => if a.score == b.score { a.index.cmp(b.index) } else { b.score.cmp(a.score) } }
+    let keep = Vec.new<PersonBox>()
+    for candidate in candidates {
+        let duplicate = for other in keep {
+            if duplicate_person(candidate.xyxy,other.xyxy) { break true }
+        } else { false }
+        if !duplicate {
+            x5_require(keep.len() < 64,"Over 64 people detected in one lens. Review this frame.")?
+            keep.push(candidate)
+        }
+    }
+    move keep
+}
+
+// If a fisheye lens has a weak person candidate but no accepted boxes,
+// try a quarter turn at detector resolution. The head is dead until the
+// next inference, so one plane of it can serve as rotation scratch.
+priv fn retry_fisheye(head: [f32]) -> bool {
+    for i in 0..head.len/85 {
+        if head[i*85+4]*head[i*85+5] >= 0.10 { return true }
+    }
+    false
+}
+
+priv fn turn_detector(side: u64, mut input: [f32], mut tmp: [f32])
+    requires side > 0 && side <= 640 && input.len == 3*side*side && tmp.len >= side*side {
+    let area = side*side
+    for c in 0..3u64 {
+        for y in 0..side {
+            for x in 0..side { tmp[x*side+side-1-y] = input[c*area+y*side+x] }
+        }
+        for i in 0..area { input[c*area+i] = tmp[i] }
+    }
+}
+
+// Coordinates are continuous edges in the 1024-square SAM input.
+priv fn restore_box(b: [f32;4]) -> [f32;4] { [b[1],1024.0-b[2],b[3],1024.0-b[0]] }
+
+// Choose the highest predicted IoU for this box. Interpolate its signed
+// logits at working pixel centers before thresholding and unioning people.
+priv fn sam_union(scores: [f32], masks: [f32], axis: [SemanticTap], mut pixels: [u8]) -> bool
+    fails { spatial.storage.Invalid } {
+    let side = axis.len
+    x5_require(scores.len == 4 && masks.len == 3*SAM_AREA && pixels.len == side*side,"Invalid SAM output size")?
+    for score in scores { x5_require(score.is_finite(),"Nonfinite SAM score")? }
+    if scores[3] <= 0.0 { return false }
+    let best = 0u64
+    for i in 1..3u64 { if scores[i] > scores[best] { best = i } }
+    let logits = masks[best*SAM_AREA..(best+1)*SAM_AREA]
+    // Bilinear weights are nonnegative. A result outside the positive
+    // footprint, including the taps just beyond its edges, cannot be positive.
+    let lo_x = 256u64
+    let hi_x = 0u64
+    let lo_y = 256u64
+    let hi_y = 0u64
+    for i in 0..SAM_AREA {
+        if !logits[i].is_finite() { fail spatial.storage.Invalid { message:"Nonfinite SAM mask" } }
+        if logits[i] > 0.0 {
+            lo_x = std.num.min(lo_x,i%256)
+            hi_x = std.num.max(hi_x,i%256)
+            lo_y = std.num.min(lo_y,i/256)
+            hi_y = std.num.max(hi_y,i/256)
+        }
+    }
+    if lo_x == 256 { return false }
+    let excluded = false
+    let first = 0u64
+    let end = side
+    while first < end && axis[first].hi < lo_x { first += 1 }
+    while first < end && axis[end-1].lo > hi_x { end -= 1 }
+    for y in 0..side {
+        let v = axis[y]
+        if v.hi < lo_y || v.lo > hi_y { continue }
+        let a = logits[v.lo*256..(v.lo+1)*256]
+        let b = logits[v.hi*256..(v.hi+1)*256]
+        for x in first..end {
+            let u = axis[x]
+            let top = a[u.lo]+u.weight*(a[u.hi]-a[u.lo])
+            let bottom = b[u.lo]+u.weight*(b[u.hi]-b[u.lo])
+            if top+v.weight*(bottom-top) > 0.0 {
+                pixels[y*side+x] = 0
+                excluded = true
+            }
+        }
+    }
+    excluded
+}

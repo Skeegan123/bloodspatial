@@ -1,0 +1,204 @@
+namespace bsfm
+
+// Keep this diagnostic aligned with the final fused_header local floor.
+priv const SECTION_MIN_LOCAL3: u64 = 20
+
+// Index k-1 describes the cut before section-local view k. The worker
+// knows only local order. The parent binds the actual slots on import.
+@derive(std.Json)
+priv struct SectionSupport {
+    // Missing legacy fields must remain distinguishable from a measured zero.
+    positions: u64 = 0, points: u64 = std.u64.MAX, recovered_tail: u64 = std.u64.MAX
+    tracks3: u64 = std.u64.MAX, primary3: u64 = std.u64.MAX
+    crossing3: Vec<u64> = [], local3: Vec<u64> = []
+    @std.Json(omit_empty)
+    start: Option<u64> = .None
+}
+
+priv struct SectionCounter {
+    valid: bool = false, points: u64 = 0, primary: u64 = 0, seen: u64 = 0
+    remaining: u64 = 0, previous: u64 = 0, counting: bool = false
+    tracks3: u64 = 0, primary3: u64 = 0
+    crossing: Vec<i64> = [], local: Vec<i64> = []
+}
+
+priv fn section_counter(positions: u64, points: u64, recovered_tail: u64) -> SectionCounter {
+    if positions < 2 || positions > 256 || recovered_tail > points || points > std.i64.MAX.to_u64() {
+        return SectionCounter {}
+    }
+    SectionCounter { valid:true,points,primary:points-recovered_tail,
+                     crossing:Vec.filled(positions,0i64),local:Vec.filled(positions,0i64) }
+}
+
+// Stream the final published associations once, including the tail for
+// accounting. Only unrecovered three-view or longer tracks can vote.
+priv fn section_begin(mut c: SectionCounter, observations: u64) {
+    if !c.valid { return }
+    if c.remaining != 0 || c.seen >= c.points || observations < 2 || observations > c.local.len() {
+        c.valid = false
+        return
+    }
+    c.counting = c.seen < c.primary && observations >= 3
+    if observations >= 3 { c.tracks3 += 1 }
+    if c.counting { c.primary3 += 1 }
+    c.seen += 1
+    c.remaining = observations
+    c.previous = c.local.len()
+}
+
+priv fn section_sighting(mut c: SectionCounter, slot: u64) {
+    if !c.valid { return }
+    let n = c.local.len()
+    if c.remaining == 0 || slot >= n || (c.previous < n && slot <= c.previous) {
+        c.valid = false
+        return
+    }
+    c.remaining -= 1
+    if c.counting {
+        if c.previous == n { c.crossing[slot] += 1 }
+        else { count_local_step(mut c.local,c.previous,slot) }
+        if c.remaining == 0 { c.crossing[slot] -= 1 }
+    }
+    c.previous = slot
+}
+
+priv fn section_support(c: SectionCounter, tracks3: u64) -> Option<SectionSupport> {
+    if !c.valid || c.seen != c.points || c.remaining != 0 || c.tracks3 != tracks3 { return .None }
+    let n = c.local.len()
+    let s = SectionSupport { positions:n,points:c.points,recovered_tail:c.points-c.primary,tracks3,
+                             primary3:c.primary3,crossing3:Vec.with_capacity<u64>(n-1),local3:Vec.with_capacity<u64>(n-1) }
+    let all = 0i64
+    let local = 0i64
+    for k in 1..n {
+        all += c.crossing[k-1]
+        local += c.local[k-1]
+        s.crossing3.push(all.to_u64())
+        s.local3.push(local.to_u64())
+    }
+    .Some(move s)
+}
+
+priv fn complete_support(s: SectionSupport, n: u64) -> bool {
+    if n < 2 || n > 256 || s.positions != n || s.crossing3.len() != n-1 || s.local3.len() != n-1 ||
+       s.points > std.i64.MAX.to_u64() || s.recovered_tail > s.points || s.tracks3 > s.points ||
+       s.primary3 > s.points-s.recovered_tail ||
+       s.primary3 > s.tracks3 || s.tracks3-s.primary3 > s.recovered_tail { return false }
+    // Each primary track spans at least two cuts and has only one start.
+    let missing = 2*s.primary3
+    let starts = s.primary3
+    let previous = 0u64
+    for j in 0..n-1 {
+        let count = s.crossing3[j]
+        if s.local3[j] > count || count > s.primary3 { return false }
+        missing -= std.num.min(missing,count)
+        if count > previous {
+            if count-previous > starts { return false }
+            starts -= count-previous
+        }
+        previous = count
+    }
+    missing == 0
+}
+
+// Validate every actual walk slot. A unit first stride alone does not
+// establish that a sparse control used a contiguous window.
+priv fn section_record(record: Option<SectionSupport>, slots: [u64], tracks3: u64, recovered_tail: u64)
+    -> Option<SectionSupport> {
+    let .Some(s) = record else { return .None }
+    if !complete_support(s,slots.len) || s.tracks3 != tracks3 || s.recovered_tail != recovered_tail { return .None }
+    for i in 1..slots.len {
+        if slots[i] <= slots[i-1] || slots[i]-slots[i-1] != 1 { return .None }
+    }
+    if s.start.is_some() && s.start != .Some(slots[0]) { return .None }
+    let bound = s.clone()
+    bound.start = .Some(slots[0])
+    .Some(move bound)
+}
+
+// Cut numbers refer to walk slots, regardless of the local origin.
+@derive(Copy,std.Json)
+priv struct SectionFloor {
+    tracks3: u64, local3: u64, local_cut: u64, crossing3: u64, crossing_cut: u64
+}
+
+priv fn section_floor(support: Option<SectionSupport>) -> Option<SectionFloor> {
+    let .Some(s) = support else { return .None }
+    let start = s.start?
+    if !complete_support(s,s.positions) { return .None }
+    let local = 0u64
+    let all = 0u64
+    for i in 1..s.local3.len() {
+        if s.local3[i] < s.local3[local] { local = i }
+        if s.crossing3[i] < s.crossing3[all] { all = i }
+    }
+    .Some(SectionFloor { tracks3:s.primary3,local3:s.local3[local],local_cut:start+local+1,
+                         crossing3:s.crossing3[all],crossing_cut:start+all+1 })
+}
+
+// Max and sum bound the union of existing track identities. Distinct
+// local charts may share any subset. Fusion can also grow or lose tracks,
+// so neither bound predicts a guaranteed final support count.
+@derive(std.Json)
+priv struct SectionGap {
+    section: u64, cut: u64, covering: u64, reason: str
+    local3: u64, local3_upper: u64, crossing3: u64, crossing3_upper: u64
+}
+
+@derive(Copy)
+priv struct SectionTally {
+    blocked: bool = false, section: u64 = 0, covering: u64 = 0
+    local3: u64 = 0, local3_upper: u64 = 0, crossing3: u64 = 0, crossing3_upper: u64 = 0
+}
+
+priv fn section_gap_reason(t: SectionTally) -> str {
+    if t.crossing3 == 0 { return "no crossing" }
+    if t.local3 == 0 { return "remote only" }
+    if t.crossing3_upper < SECTION_MIN_LOCAL3 { return "sparse crossing" }
+    if t.local3_upper < SECTION_MIN_LOCAL3 { return "sparse local" }
+    "uncertain overlap"
+}
+
+// A cut belongs only to sections containing both adjacent slots. A
+// missing record or a strong section vetoes a warning throughout its
+// affected interior. Uncovered positions supply no evidence either way.
+priv fn section_gaps(positions: u64, plan: [Span], sections: [SectionLog],
+                     records: [Option<SectionSupport>]) -> Vec<SectionGap> {
+    if sections.len != plan.len || records.len != plan.len { return [] }
+    let cuts = Map.new<u64,SectionTally>()
+    for i in 0..plan.len {
+        let w = plan[i]
+        if w.start >= w.end || w.end > positions || w.end-w.start < 2 || w.end-w.start > 256 { return [] }
+        let row = sections[i]
+        if row.start != w.start || row.count != w.end-w.start { return [] }
+        if records[i] is .Some(s) {
+            if row.accepted && row.registered == row.count && !row.suspect_scale && row.missing.is_empty() &&
+               row.stride == .Some(1) && s.start == .Some(w.start) && complete_support(s,row.count) {
+                for j in 0..s.local3.len() {
+                    let k = w.start+j+1
+                    let t = cuts.lookup(k) ?? SectionTally {}
+                    if t.blocked { continue }
+                    if s.local3[j] >= SECTION_MIN_LOCAL3 { t.blocked = true }
+                    if t.covering == 0 || s.local3[j] > t.local3 { t.section = i }
+                    t.covering += 1
+                    t.local3 = std.num.max(t.local3,s.local3[j])
+                    t.crossing3 = std.num.max(t.crossing3,s.crossing3[j])
+                    t.local3_upper += std.num.min(std.u64.MAX-t.local3_upper,s.local3[j])
+                    t.crossing3_upper += std.num.min(std.u64.MAX-t.crossing3_upper,s.crossing3[j])
+                    cuts.insert(k,t)
+                }
+                continue
+            }
+        }
+        for k in w.start+1..w.end { cuts.insert(k,SectionTally { blocked:true }) }
+    }
+    let gaps = Vec.new<SectionGap>()
+    for cut in cuts.keys_view() {
+        let .Some(t) = cuts.lookup(cut) else { continue }
+        if t.blocked { continue }
+        gaps.push(SectionGap { section:t.section,cut,covering:t.covering,reason:section_gap_reason(t),
+                              local3:t.local3,local3_upper:t.local3_upper,
+                              crossing3:t.crossing3,crossing3_upper:t.crossing3_upper })
+    }
+    gaps.sort_by { a,b => a.cut.cmp(b.cut) }
+    move gaps
+}

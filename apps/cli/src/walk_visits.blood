@@ -10,11 +10,16 @@ priv fn loop_eligible(r: Walk, poses: [spatial.geometry.Pose], mut trials: Vec<L
         let i = c.trial
         if !trials[i].accepted {
             let check = spatial.walk.verify_visit(r.scene,c,r.local,poses,false)
-            if !check.geometry.accepted { continue }
+            if !check.geometry.accepted {
+                trials[i].reason = "Final trajectory disagrees with the independent visit"
+                continue
+            }
             trials[i].final_cycle = .Some(move check.geometry)
         }
         trials[i].fusion_index = .Some(visits.len())
-        visits.push(FusionVisit { path:move c.path,slots:move c.slots })
+        let confirmed = trials[i].agreement.is_some() ||
+            (if trials[i].section_support is .Some(s) { s.accepted } else { false })
+        visits.push(FusionVisit { path:move c.path,slots:move c.slots,corroborated:confirmed })
     }
     move visits
 }
@@ -23,6 +28,9 @@ priv fn loop_extend(mut solver: LoopSolver, mut r: Walk, poses: [spatial.geometr
                     mut visits: Vec<FusionVisit>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    // Widening is optional. Keep the verified visit if two wider arms cannot fit.
+    let width = 16u64
+    if poses.len() < 2*width { return }
     let count = trials.len()
     for i in 0..count {
         if !trials[i].fusion_index.is_some() || trials[i].slots.len() != 16 { continue }
@@ -30,8 +38,8 @@ priv fn loop_extend(mut solver: LoopSolver, mut r: Walk, poses: [spatial.geometr
         if check.strict_crossing < 80 || check.cycle_shift_over_span > 0.01 ||
            check.cycle_angle_deg > 0.5 || check.scale_ratio > 1.05 { continue }
         let p = trials[i].proposal.clone()
-        let slots = loop_slots(p,poses.len(),16)?
-        if slots[16] < slots[0]+28 { continue }
+        let slots = loop_slots(p,poses.len(),width)?
+        if slots[width] < slots[0]+28 { continue }
         let c = solve_candidate(mut solver,mut r,slots,"loop-$i-wide",false,false,true,p.swapped)?
         let trial = LoopTrial { proposal:move p,slots:slots.clone(),solve:c.info.clone(),expanded_from:.Some(i),
                                 reason:"Incomplete extended visit" }
@@ -50,22 +58,35 @@ priv fn loop_extend(mut solver: LoopSolver, mut r: Walk, poses: [spatial.geometr
     }
 }
 
-priv fn loop_adjust(mut solver: LoopSolver, mut r: Walk, mut graph: spatial.walk.Alignment, sample: spatial.walk.InertialSample,
-                    motion: spatial.adjust.Motion, mut log: LoopReport, move returns: Vec<spatial.walk.Control>)
+priv fn loop_adjust(mut solver: LoopSolver, mut r: Walk, mut graph: spatial.walk.Alignment,
+                    sample: Option<spatial.walk.InertialSample>, clock: VisitClock,
+                    mut log: LoopReport, move returns: Vec<spatial.walk.Control>)
     -> Vec<FusionVisit> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
     let joint = LoopJoint { initial:graph.poses.clone() }
-    let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,returns,"bundle")?
-    let proposals = loop_distributed(r,graph.poses,motion.times,joint.retained,mut log)?
-    let added = loop_collect(mut solver,mut r,mut graph,proposals,8,mut log.attempts)?
-    let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,added.confirmed,"distributed_bundle")?
-    let extra = loop_sections(r,added.fixed,mut log)?
-    let rejected = loop_apply(r,sample,motion,mut graph,mut joint,mut log,extra,"section_bundle")?
-    if !rejected.is_empty() {
-        extra.retain { v => !rejected.contains(v.trial) }
-        let _ = loop_apply(r,sample,motion,mut graph,mut joint,mut log,extra,"section_retry")?
+    if r.motion is .Some(motion) && sample is .Some(rows) {
+        let _ = loop_apply(r,rows,motion,mut graph,mut joint,mut log,returns,"bundle")?
+    } else {
+        joint.retained = loop_visual_fit(mut r,mut graph,returns,mut log.attempts)?
     }
-    if !joint.retained.is_empty() { r.evidence.sensor_scale = joint.metres_per_unit }
+    let proposals = if clock.times.is_empty() { [] }
+                    else { loop_distributed(r,graph.poses,clock.times,joint.retained,mut log)? }
+    let added = loop_collect(mut solver,mut r,mut graph,proposals,8,mut log.attempts)?
+    if r.motion is .Some(motion) && sample is .Some(rows) {
+        let _ = loop_apply(r,rows,motion,mut graph,mut joint,mut log,added.confirmed,"distributed_bundle")?
+    }
+    let extra = loop_sections(r,added.fixed,mut log)?
+    if r.motion is .Some(motion) && sample is .Some(rows) {
+        let rejected = loop_apply(r,rows,motion,mut graph,mut joint,mut log,extra,"section_bundle")?
+        if !rejected.is_empty() {
+            extra.retain { v => !rejected.contains(v.trial) }
+            let _ = loop_apply(r,rows,motion,mut graph,mut joint,mut log,extra,"section_retry")?
+        }
+        if !joint.retained.is_empty() { r.evidence.sensor_scale = joint.metres_per_unit }
+        else if r.evidence.sensor_scale.is_none() {
+            let _ = loop_visual_fit(mut r,mut graph,returns,mut log.attempts)?
+        }
+    }
     for v in move added.confirmed { returns.push(move v) }
     for v in move added.fixed { returns.push(move v) }
     let visits = loop_eligible(r,graph.poses,mut log.attempts,move returns)
@@ -73,18 +94,16 @@ priv fn loop_adjust(mut solver: LoopSolver, mut r: Walk, mut graph: spatial.walk
     move visits
 }
 
-priv fn walk_visits(mut r: Walk, mut graph: spatial.walk.Alignment, sample: Option<spatial.walk.InertialSample>)
+priv fn walk_visits(mut r: Walk, mut graph: spatial.walk.Alignment, sample: Option<spatial.walk.InertialSample>, clock: VisitClock)
     -> Vec<FusionVisit>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
     let start = std.perf.now_ns()
-    let log = LoopReport {}
+    let log = LoopReport { clock:clock.source.clone() }
     defer { r.evidence.loops = loop_report(log,seconds(start)) }
     log.search = spatial.walk.scout(r.scene,r.local)?
     log.search_seconds = seconds(start)
     let solver = LoopSolver {}
     let primary = loop_collect(mut solver,mut r,mut graph,log.search.proposals,16,mut log.attempts)?
-    let .Some(motion) = r.motion.clone() else { return [] }
-    let .Some(rows) = sample else { fail spatial.walk.Invalid { message:"Missing inertial sample" } }
-    loop_adjust(mut solver,mut r,mut graph,rows,motion,mut log,move primary.confirmed)?
+    loop_adjust(mut solver,mut r,mut graph,sample,clock,mut log,move primary.confirmed)?
 }
