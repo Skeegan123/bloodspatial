@@ -1,0 +1,130 @@
+namespace bsfm
+
+test "Section caches depend on local measured turns and never bridge a changed IMU seam" {
+    provide { std.sys.MemFs } {
+        let r = rotation_fixture()?
+        let n = r.indices.len()
+        let q = spatial.geometry.exp_rotation(spatial.geometry.v(0.01,-0.02,0.03))
+        for k in [0u64,12] {
+            let ids = [i for i in k..k+12]
+            let m = no_ramp_motion()
+            let step = spatial.geometry.identity()
+            for i in ids {
+                m.rotations.push(step)
+                m.times.push(i.to_f64()/30.0)
+                step = q.mul(step)
+            }
+            r.motion_runs.push(WalkMotionRun {first:k,end:k+12,motion:move m,ids:move ids,slots:n})
+        }
+        let early = [0u64,1,5,8]
+        let seam = [6u64,7,10,11,12,14,16,17,19,23,24]
+        for i in 0..n { r.route[i].metric_t = [0.0,0.0,i.to_f64()*0.05] }
+        let control = section_request(r,early,false,false,false,false,false)?
+        let mixed = section_request(r,seam,false,false,false,false,false)?
+        let local = std.json.decode<RigInput>(control.config)?
+        assert local.walk_rotations.len() == early.len() && local.walk_gyro_blocks.is_empty()
+        for row in std.json.decode<Vec<RoutePose>>(control.route)? { assert row.metric_t.len() == 3 }
+        for row in std.json.decode<Vec<RoutePose>>(mixed.route)? { assert row.metric_t.is_empty() }
+        r.history.windows.push(Span {start:10,end:50})
+        assert section_request(r,early,false,false,false,false,false)?.key == control.key
+        let spec = std.json.decode<RigInput>(mixed.config)?
+        assert spec.walk_rotations.is_empty() && spec.walk_gyro_ba && spec.walk_gyro_blocks.len() == 2
+        assert spec.walk_gyro_blocks[0].rotations.len() == 4 && spec.walk_gyro_blocks[1].first == 4
+        assert spec.walk_gyro_blocks[1].rotations.len() == 6
+        let cross = section_request(r,seam,false,false,true,false,false)?
+        let visit = std.json.decode<RigInput>(cross.config)?
+        assert visit.walk_gyro_blocks.is_empty() && !visit.walk_gyro_ba
+        r.motion_runs[1].motion.rotations[2] = q
+        assert section_request(r,early,false,false,false,false,false)?.key == control.key
+        assert section_request(r,seam,false,false,false,false,false)?.key != mixed.key
+        assert section_request(r,seam,false,false,true,false,false)?.key == cross.key
+        let plan = record_plan(r,"")
+        assert plan.imu
+    }
+}
+
+test "A gap leaves shutter-backed turns on each side, with strict and fixed selection independent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/gap",walk_run_fixture(605,755))?
+        let frames = walk_slots(0,72,1)
+        let full = sensors_for_ids("/gap",72,frames,4,"auto")?
+        assert full.full.is_none() && full.runs.len() == 2 && full.gaps.len() == 1
+        assert full.gaps[0].first == 18 && full.gaps[0].end == 23
+        let strict = try { let _ = sensors_for_ids("/gap",72,frames,4,"require")?; true }
+                     catch { spatial.storage.Invalid {..} => false, _ => ? }
+        assert !strict
+        assert !walk_sensors_present(sensors_for_ids("/missing",72,frames,4,"off")?)
+        let report = Measurements { start:0,source_frames:72,binary_sha256:"",keyframes:true,
+                                    options:WalkOptions {step:8,imu:"auto"} }
+        let cropped = walk_candidates(mut report,"/gap",3,65)?
+        assert cropped.full.is_none() && cropped.runs.len() == 2
+        assert report.motion.contains("continuous_rejected") && report.imu_rejected.is_empty()
+        assert cropped.runs[1].ids[0] == 23 && cropped.runs[1].first == 20
+        let time = Timeline {map:Selection {}}
+        temporal_sensors(mut time,cropped)
+        assert time.motion.len() == 2
+        for i in 1..62u64 {
+            advance_motion(mut time,i)
+            let observed = temporal_delta(time,i-1,i)
+            let expected = walk_run_turn(full.runs,frames,i+2,i+3)
+            assert observed.is_some() == expected.is_some()
+            if observed is .Some(a) && expected is .Some(b) { assert rows(a) == rows(b) }
+        }
+        assert temporal_delta(time,14,21).is_none() && temporal_delta(time,20,21).is_some()
+        assert time.motion[1].profile.keys[0] == 21
+        report.keyframes = false
+        report.options.fixed_interval = true
+        let _ = walk_candidates(mut report,"/gap",0,72)?
+        assert report.selected == walk_slots(0,72,8)
+        report.options.imu = "require"
+        let fixed = try { let _ = walk_candidates(mut report,"/gap",0,72)?; true }
+                    catch { spatial.x5.Invalid {..} => false, _ => ? }
+        assert !fixed
+    }
+}
+
+test "Gyro section requests bind turns only to covered shutters after skipped or stale IDs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/gap",walk_run_fixture(615,616))?
+        let ids = [0u64,4,8,10,17,18,19,21,22,24,30,45,51,66]
+        let sensors = sensors_for_ids("/gap",72,ids,4,"auto")?
+        let slots = [0u64,3,4,5,6,8,13]
+        let rows = section_gyro_rows(sensors.runs,ids,slots)
+        assert rows.len() == 2 && rows[0].first == 0 && rows[1].first == 4
+        let .Some(blocks) = section_gyro_blocks(rows,slots.len()) else { assert false; return }
+        assert blocks[0].rotations.len() == 4 && blocks[1].rotations.len() == 3
+        assert section_gyro_rows(sensors.runs,ids,[5,6]).is_empty()
+        rows[1].first -= 1
+        assert section_gyro_blocks(rows,slots.len()).is_none()
+        rows[1].first += 1
+        rows[1].rotations[0] = [1.0]
+        assert section_gyro_blocks(rows,slots.len()).is_none()
+        ids[8] = 23
+        let stale = section_gyro_rows(sensors.runs,ids,slots)
+        assert stale.len() == 1 && stale[0].rotations.len() == 4
+        let fresh = sensors_for_ids("/gap",72,ids,4,"auto")?
+        let edited = section_gyro_rows(fresh.runs,ids,slots)
+        assert edited.len() == 2 && edited[0].rotations == stale[0].rotations
+        std.sys.Fs.write("/whole",walk_run_fixture())?
+        let tiny = sensors_for_ids("/whole",72,[4,11,17,25],19,"require")?
+        assert tiny.full.is_none() && tiny.runs.len() == 1 && tiny.runs[0].motion.keyframes.is_empty()
+        assert tiny.runs[0].motion.rotations.len() == 4
+    }
+}
+
+test "A sensor reference change splits a continuously tracked map into local metric intervals" {
+    let plan = scale_preview(1536)
+    scale_observations(mut plan,0,5,0.1)
+    scale_observations(mut plan,768,5,0.1)
+    plan.motion_gaps = [spatial.x5.MotionGap { first:848,end:848,reason:"independent sensor clocks" }]
+    let raw = plan.views[900].t.clone()
+    let saved = std.mem.take(mut plan.submaps)
+    assert live_fit(plan,.None,0).poses.is_empty()
+    plan.submaps = move saved
+    stabilize_preview(mut plan,no_ramp_motion(),0,.Some(768))
+    stabilize_preview(mut plan,no_ramp_motion(),768,.Some(1536))
+    let map = plan.submaps[0]
+    assert map.metric_spans.len() == 2 && map.scale_source == "span-local"
+    assert map.metric_spans[0].last < map.metric_spans[1].first
+    assert plan.views[900].t == raw && plan.calibration_units_per_unit.is_none()
+}

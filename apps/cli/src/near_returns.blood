@@ -1,0 +1,119 @@
+namespace bsfm
+
+// Only an unresolved comparison can request full descriptors. Keep
+// rejected probe identities separate from the published graph.
+@derive(std.Json)
+priv struct ReturnNeighborhood {
+    jobs: Vec<ProbePair> = []
+    a: u64, b: u64, matches: u64
+    votes: u64 = 0, score: f64 = 0.0
+    retrieval: spatial.vision.RetrievalStats = spatial.vision.RetrievalStats {}
+    reloaded: u64 = 0, cached_lenses: u64 = 0
+    proposed: u64 = 0, descriptors: u64 = 0, retained: bool = false
+}
+
+@derive(Copy,std.Json)
+priv struct ProbePair { a: u64, b: u64, matches: u64 }
+
+priv fn return_anchor(pairs: [spatial.sfm.RigPair], n: u64, cut: u64) -> Option<ReturnNeighborhood> {
+    if cut == 0 || cut >= n { return .None }
+    let best = ReturnNeighborhood { a:n,b:n,matches:0 }
+    for p in pairs {
+        if p.a >= cut || p.b < cut || p.b >= n || p.links.is_empty() { continue }
+        if p.links.len() < best.matches { continue }
+        if p.links.len() == best.matches && (p.a > best.a || (p.a == best.a && p.b >= best.b)) { continue }
+        best = ReturnNeighborhood { a:p.a,b:p.b,matches:p.links.len() }
+    }
+    if best.a == n { return .None }
+    .Some(move best)
+}
+
+priv fn nearby_returns(anchor: ReturnNeighborhood, pairs: [spatial.sfm.RigPair], n: u64, cut: u64,
+                       window: u64, gaps: [u64]) -> Vec<spatial.vision.Link> {
+    let jobs = Vec.new<spatial.vision.Link>()
+    for a in anchor.a.saturating_sub(1)..std.num.min(anchor.a+2,cut) {
+        for b in std.num.max(anchor.b.saturating_sub(1),cut)..std.num.min(anchor.b+2,n) {
+            let local = for gap in gaps { if b-a == gap { break true } } else { false }
+            if b-a <= window || local { continue }
+            let seen = for p in pairs { if p.a == a && p.b == b { break true } } else { false }
+            if !seen { jobs.push(spatial.vision.Link { a,b }) }
+        }
+    }
+    move jobs
+}
+
+// Detector numbers refer to the original calibrated ray array. Recreate
+// the exact same subset and order as compact_frame, including pending
+// links and any gaps near a lens boundary.
+priv fn restored_key(i: u64, f: FrameFeatures, samples: [Detection], expected: u64,
+                     identity: str) -> Option<Keyframe> {
+    if f.checksum != expected || f.key != identity { return .None }
+    let ids = Vec.filled(f.obs.len(),std.u64.MAX)
+    for j in 0..samples.len {
+        let wanted = samples[j]
+        let index = wanted.feature.to_u64()
+        if index >= f.obs.len() || (j > 0 && wanted.feature <= samples[j-1].feature) { return .None }
+        let got = f.obs[index]
+        if got.sensor != wanted.sensor || got.feature != wanted.feature ||
+           got.pixel.x != wanted.pixel.x || got.pixel.y != wanted.pixel.y { return .None }
+        ids[index] = j
+    }
+    let key = tracked_keyframe(i,f.channels,ids)
+    if key.channels.len() != f.channels.len() { return .None }
+    .Some(move key)
+}
+
+priv fn probe_features(input: RigInput, media: RigMedia, sensors: [spatial.camera.Sensor],
+                       i: u64, adaptive: bool, cache: str, domain: str) -> Result<FrameFeatures,FrameError>
+    needs { std.sys.Fs } {
+    if adaptive && cached_colors(input,media,i,domain,sensors,cache) is .Some(hit) { return .Ok(move hit) }
+    let lenses = load_frame(input,media,"",i,0)?
+    .Ok(frame_features(sensors,lenses,input.high_detail,adaptive,cache,domain))
+}
+
+priv fn probe_neighbors(mut pairs: Vec<spatial.sfm.RigPair>, cut: u64, mut keys: Vec<Keyframe>, gaps: [u64],
+                        mut report: RigReport, backend: u32, mut extra: MatchStats, checksums: [u64],
+                        samples: [Vec<Detection>], ranked: [spatial.vision.ReturnVote],
+                        stats: spatial.vision.RetrievalStats, reload: u64 -> Result<FrameFeatures,FrameError>)
+    -> Result<(),FrameError> needs { std.sys.Fs, std.tasks.Tasks, NativeMatcher } {
+    let n = samples.len
+    let slots = Vec.filled(n,std.u64.MAX)
+    for j in 0..keys.len() { slots[keys[j].index] = j }
+    let jobs = ranked_returns(ranked,[i < keys.len() for i in slots],pairs,cut)
+    let plan = if jobs.is_empty() {
+        let .Some(anchor) = return_anchor(pairs,n,cut) else { return .Ok(()) }
+        jobs = nearby_returns(anchor,pairs,n,cut,report.pair_window,gaps)
+        anchor
+    } else {
+        let top = ranked[0]
+        ReturnNeighborhood { a:top.a,b:top.b,votes:top.votes,score:top.score,matches:0 }
+    }
+    plan.retrieval = stats
+    for p in pairs { if p.a == plan.a && p.b == plan.b { plan.matches = p.links.len() } }
+    for p in jobs {
+        for i in [p.a,p.b] {
+            if slots[i] < keys.len() { continue }
+            let f = reload(i)?
+            let .Some(key) = restored_key(i,f,samples[i],checksums[i],report.views[i].feature_key) else {
+                return .Err(FrameError { code:2,message:"Image, mask or feature identity changed at frame $i." })
+            }
+            report.cache_written_bytes += f.written
+            report.cache_write_failures += f.failures
+            plan.cached_lenses += f.hits
+            plan.reloaded += 1
+            slots[i] = keys.len()
+            keys.push(move key)
+        }
+    }
+    let found = std.tasks.par_map_dynamic(jobs,1) { p => revisit_pair(keys[slots[p.a]],keys[slots[p.b]],backend) }
+    for result in move found {
+        add_stats(mut extra,result.stats)
+        plan.proposed += 1
+        plan.descriptors += result.pair.links.len()
+        plan.jobs.push(ProbePair { a:result.pair.a,b:result.pair.b,matches:result.pair.links.len() })
+        if result.pair.a == plan.a && result.pair.b == plan.b { plan.matches = result.pair.links.len() }
+        pairs.push(move result.pair)
+    }
+    report.near_returns = .Some(move plan)
+    .Ok(())
+}

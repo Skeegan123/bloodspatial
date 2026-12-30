@@ -13,12 +13,12 @@ priv struct SlamLink { a: u64, b: u64 }
 priv struct SlamEdge { a: u64, b: u64, left: str, right: str, links: Vec<SlamLink> }
 
 @derive(std.Json)
-priv struct SlamCheck { key: u64, candidates: u64, ties: u64, inliers: u64, accepted: u64, reason: str }
+priv struct SlamCheck { key: u64, candidates: u64, ties: u64, inliers: u64, accepted: u64, reason: spatial.sfm.SlamMatch }
 
 @derive(std.Json)
 priv struct SlamView {
     index: u64, name: str, lenses: Vec<std.json.Value>, masks: Vec<str>, key: str
-    scale_trials: Vec<spatial.sfm.ScaleTrial>, state: str, reason: str, reference: Option<u64>, keyframe: bool
+    scale_trials: Vec<spatial.sfm.ScaleTrial>, state: spatial.sfm.SlamState, reason: str, reference: Option<u64>, keyframe: bool
     r: Vec<f64> = [], t: Vec<f64> = [], inliers: u64
     added: u64, updated: u64, adjusted: u64, landmarks: u64, keys: Vec<u64>, checks: Vec<SlamCheck> = []
 }
@@ -29,9 +29,20 @@ priv struct SlamUse {
     verified: Option<u64> = .None, shared_tracks: Option<u64> = .None
 }
 
+@derive(Copy,Eq,std.Json)
+priv enum TraceStatus {
+    @std.Json(rename: "tracking") Tracking,
+    @std.Json(rename: "insufficient visual tracking") InsufficientTracking,
+    @std.Json(rename: "awaiting reconstruction") AwaitingReconstruction,
+    @std.Json(rename: "tracking only") TrackingOnly,
+    @std.Json(rename: "reconstruction rejected") Rejected,
+    @std.Json(rename: "local solve only") LocalOnly,
+    @std.Json(rename: "map constraints verified") Verified,
+}
+
 @derive(std.Json)
 priv struct SlamTrace {
-    version: u64 = 1, mode: str = "visual", status: str = "tracking"
+    version: u64 = 1, mode: str = "visual", status: TraceStatus = .Tracking
     backend: str, binary_sha256: str, capture_sha256: str
     key_limit: u64 = spatial.sfm.SLAM_KEYS, ray_limit: u64 = spatial.sfm.SLAM_RAYS
     calibrated_scale: bool = false, calibration_units_per_unit: Option<f64> = .None
@@ -72,22 +83,22 @@ priv fn slam_match(a: SlamImage, b: SlamImage, backend: u32, mut stats: MatchSta
 priv fn slam_observation(mut pass: SlamPass, step: spatial.sfm.SlamStep, keys: [SlamImage], image: SlamImage,
                          frame: Capture, lenses: [std.json.Value], move active: Vec<u64>) {
     let view = SlamView { index:step.index,name:frame.name.clone(),lenses:[l.clone() for l in lenses],
-        masks:frame.masks.clone(),key:image.hash.clone(),state:step.state.clone(),reason:step.reason.clone(),
+        masks:frame.masks.clone(),key:image.hash.clone(),state:step.state,reason:step.reason.label(),
         scale_trials:step.scale_trials.clone(),reference:step.reference,keyframe:step.keyframe,inliers:step.inliers,added:step.added,updated:step.updated,adjusted:step.adjusted,
         landmarks:step.active,keys:move active }
-    if step.state == "bootstrap" { pass.trace.anchor = step.reference }
+    if step.state == .Bootstrap { pass.trace.anchor = step.reference }
     pass.trace.calibrated_scale = step.units.is_some()
     pass.trace.calibration_units_per_unit = step.units
-    if step.state == "lost" { pass.trace.lost += 1 }
-    if step.state == "recovered" { pass.trace.recovered += 1 }
+    if step.state == .Lost { pass.trace.lost += 1 }
+    if step.state == .Recovered { pass.trace.recovered += 1 }
     if step.pose is .Some(p) {
         view.r = rows(p.r)
         view.t = coords(p.t)
-        if step.state != "bootstrap" { pass.trace.localized += 1 }
+        if step.state != .Bootstrap { pass.trace.localized += 1 }
     }
     for trial in step.tests {
         view.checks.push(SlamCheck { key:trial.key,candidates:trial.candidates,ties:trial.ties,inliers:trial.inliers,
-                                     accepted:trial.links.len(),reason:trial.reason.clone() })
+                                     accepted:trial.links.len(),reason:trial.reason })
         if trial.links.len() < 16 || step.index-trial.key <= 5 { continue }
         for old in keys {
             if old.key.index != trial.key { continue }
@@ -120,7 +131,7 @@ priv fn slam_track(job: spatial.storage.WalkJob, requested: str, out: str) -> Sl
     let lenses = std.json.Cursor.new(job.capture).field("lenses")?.decode<Vec<Vec<std.json.Value>>>()?
     let source = std.json.decode<WalkCapture>(job.capture)?
     let media = RigMedia { images:job.images.clone(),masks:"${job.root}/masks" }
-    let adaptive = !input.high_detail && (input.adaptive ?? (input.frames.len() > 64))
+    let (_,adaptive) = spatial.storage.rig_detector("default",input.high_detail,input.adaptive,input.raw_tracks)
     let domain = rig_domain(input.width,input.height,adaptive,input.high_detail,input.sensors)
     let pass = SlamPass { trace:SlamTrace { backend:backend_name(backend),binary_sha256:job.hash.clone(),
                                            capture_sha256:spatial.storage.digest(job.capture) } }
@@ -153,13 +164,13 @@ priv fn slam_track(job: spatial.storage.WalkJob, requested: str, out: str) -> Sl
         slam_observation(mut pass,step,keys,image,input.frames[i],lenses[i],active.clone())
         keys.retain { key => active.contains(key.key.index) }
         if step.keyframe { keys.push(move image) }
-        std.sys.Stdio.eprintln("SLAM $i ${step.state} · ${step.inliers} inliers · ${step.active} landmarks")
+        std.sys.Stdio.eprintln("SLAM $i ${step.state.label()} · ${step.inliers} inliers · ${step.active} landmarks")
     }
     pass.trace.links_sha256 = spatial.storage.digest(std.json.encode(pass.edges))
     pass.trace.gpu_pairs = stats.gpu
     pass.trace.gpu_fallbacks = stats.fallbacks
     pass.trace.tracking_s = seconds(start)
-    pass.trace.status = if pass.trace.localized == 0 { "insufficient visual tracking" } else { "awaiting reconstruction" }
+    pass.trace.status = if pass.trace.localized == 0 { .InsufficientTracking } else { .AwaitingReconstruction }
     std.sys.Fs.write_atomic("$out/slam.json",std.json.encode(pass.trace))?
     x5_require(pass.trace.localized > 0,"SLAM needs a translating baseline and a visually localized third pose. See slam.json")?
     move pass

@@ -8,7 +8,7 @@ priv struct Follow {
     timer:StageTimer=StageTimer {}, track:Box=Box{x:0.0,y:0.0,w:0.0,h:0.0}
     solving:Vec<spatial.inspection.SolvingPreview>=[], solved_stamp:Option<std.sys.Stat>=.None
     solve_orbit:Option<spatial.viewport.Orbit>=.None, auto_solve:bool=true, movement:u64=0
-    last_solve:u64=0, section_seen:u64=0, masks_done:u64=0, fitted:u64=0
+    last_solve:u64=0, reconstruction_seen:bool=false, masks_done:u64=0
     prep_stamp:Option<std.sys.Stat>=.None, multiple_maps:bool=false
     latest_photo:Option<u64>=.None, decoded:u64=0, decoding:bool=false
     // Only the in-app recorder owns a process. A --follow-walk observer cannot stop it.
@@ -18,9 +18,12 @@ priv struct Follow {
     plan:Vec<spatial.inspection.WalkPreview> = [], files:WalkStamp = WalkStamp {}
     pair:LensPair = LensPair {}, past:Vec<LensPair> = [], path_dirty:bool = true
     counter:spatial.session.Counter = spatial.session.Counter {name:"",done:0,total:0}
+    preparation:spatial.session.Counter = spatial.session.Counter {name:"",done:0,total:0}
+    preparation_total:u64=0
     section:str = "", started:u64 = 0, seconds:u64 = 0
     breaks:Vec<bool> = []
-    cameras:Vec<spatial.inspection.Camera> = [], origin:Option<u64> = .None
+    cameras:Vec<spatial.inspection.Camera> = [], origin:Option<u64> = .None, local:Option<u64> = .None
+    estimate:Option<spatial.inspection.WalkEstimate> = .None
     live:bool = true, selected:u64 = 0, lens:u64 = 0
     media:bool = false, show_mask:bool = true, picture:Photos = Photos {}
     pw:u64 = 0, ph:u64 = 0, lens_note:str = "", stage:str = "Waiting for tracking"
@@ -42,6 +45,12 @@ priv fn forget_samples(mut w:Follow) {
     w.past.clear()
 }
 
+priv fn clear_section_progress(mut w:Follow) {
+    w.reconstruction_seen=false
+    w.counter=spatial.session.Counter {name:"",done:0,total:0}
+    w.section=""
+}
+
 // A replacement recording or different executable invalidates every
 // derived image and pose together. In particular a pinned review must
 // never keep an old original or a partially published model on screen.
@@ -50,9 +59,14 @@ priv fn clear_walk_snapshot(mut w:Follow) {
     clear_lens(mut w)
     w.plan.clear()
     w.solving.clear()
+    if w.reconstruction_seen {clear_section_progress(mut w)}
     w.solved_stamp=.None;w.prep_stamp=.None;w.latest_photo=.None
     w.masks_done=0;w.decoded=0;w.decoding=false
+    w.preparation=spatial.session.Counter {name:"",done:0,total:0}
+    w.preparation_total=0
     w.origin=.None
+    w.local=.None
+    w.estimate=.None
     w.solve_orbit=.None
     w.cameras.clear()
     w.breaks.clear()
@@ -73,11 +87,20 @@ priv fn retire_walk(mut w:Follow) {
 }
 
 priv fn follow_home(mut w:Follow) {
-    w.orbit=spatial.viewport.frame([],w.cameras,.None,true)
+    let up:Option<spatial.geometry.V3>=if w.estimate is .Some(m) {m.gravity} else {.None}
+    w.orbit=spatial.viewport.frame_path(w.cameras,0,up)
     if w.home {w.orbit=spatial.viewport.top(w.orbit,[],w.cameras)}
     w.path_dirty=true
     w.framed=true
     w.dirty=true
+}
+
+priv fn same_reference(a:Option<spatial.inspection.WalkEstimate>,b:Option<spatial.inspection.WalkEstimate>) -> bool {
+    if a is .Some(old) && b is .Some(now) {
+        if old.gravity is .Some(x) && now.gravity is .Some(y) {return x.sub(y).norm()<1e-6}
+        return old.gravity.is_none() && now.gravity.is_none()
+    }
+    a.is_none() && b.is_none()
 }
 
 priv fn clear_lens(mut w:Follow) {
@@ -93,27 +116,35 @@ priv fn follow_select(mut w:Follow,row:u64,refresh:bool=false) {
     let plan=w.plan[0]
     let id=std.num.min(row,plan.frames.len()-1)
     if !refresh && id==w.selected {return}
-    let origin=plan.frames[id].submap
-    if origin.is_none() && !w.fixed {
+    let reference=id
+    if !w.fixed && plan.frames[id].submap.is_none() {
         // An unlocalized exposure has no center. Leave it off the path,
-        // showing the last occupied submap or the next available one.
-        let i=id
-        while i>0 && origin.is_none() {i-=1;origin=plan.frames[i].submap}
-        i=id
-        while i+1<plan.frames.len() && origin.is_none() {i+=1;origin=plan.frames[i].submap}
+        // showing the last occupied origin or the next available one.
+        while reference>0 && plan.frames[reference].submap.is_none() {reference-=1}
+        if plan.frames[reference].submap.is_none() {
+            reference=id
+            while reference+1<plan.frames.len() && plan.frames[reference].submap.is_none() {reference+=1}
+        }
     }
-    let reset=origin!=w.origin
+    let origin=plan.frames[reference].submap
+    let local=plan.frames[reference].local
+    let estimate:Option<spatial.inspection.WalkEstimate>=if local is .Some(first) {plan.local_estimates.lookup(first)}
+        else if origin is .Some(map) {plan.estimates.lookup(map)} else {.None}
+    let reset=origin!=w.origin || local!=w.local || !same_reference(w.estimate,estimate)
     if refresh || reset {
         w.origin=origin
+        w.local=local
+        w.estimate=estimate
         w.cameras=plan.cameras.clone()
         w.breaks=Vec.filled(w.cameras.len(),false)
         for i in 0..w.cameras.len() {
             // Relocalization can begin a new continuous span even if no
             // intermediate lost exposure was published.
-            if i>0 && (plan.frames[i].span!=plan.frames[i-1].span || plan.frames[i].state=="recovered") {
+            if i>0 && (plan.frames[i].span!=plan.frames[i-1].span || plan.frames[i].local!=plan.frames[i-1].local ||
+                       plan.frames[i].state=="recovered") {
                 w.breaks[i]=true
             }
-            if plan.frames[i].submap!=origin {w.cameras[i].registered=false}
+            if plan.frames[i].submap!=origin || plan.frames[i].local!=local {w.cameras[i].registered=false}
         }
     }
     w.selected=id
@@ -197,7 +228,14 @@ priv fn apply_walk(mut w:Follow,move u:WalkUpdate) {
     }
     if p.total>0 {w.total=p.total}
     else if w.total==0 {w.total=p.frames[p.frames.len()-1].frame+1}
-    w.solving.clear()
+    if p.status=="retry" || p.status=="rejected" || u.stage.contains("rejected") || (!first && p.attempts!=w.plan[0].attempts) {
+        clear_section_progress(mut w)
+        w.preparation=spatial.session.Counter {name:"",done:0,total:0}
+    }
+    if !w.solving.is_empty() && (!preview_matches(p,w.solving[0]) || u.stage.starts_with("Waiting")) {
+        w.solving.clear()
+        w.solve_orbit=.None
+    }
     w.solved_stamp=.None
     w.last_solve=0
     if p.status=="tracking" && w.live {
@@ -237,6 +275,10 @@ priv fn apply_walk(mut w:Follow,move u:WalkUpdate) {
         }
     }
     w.picks=p.selected.len()
+    w.preparation_total=if w.picks>0 {w.picks} else {u.preparation_total}
+    if w.preparation_total>0 && w.preparation.name!="import" && w.preparation.total!=w.preparation_total {
+        w.preparation=spatial.session.Counter {name:"",done:0,total:0}
+    }
     // Only check_capture can confirm the revision of our own solve.
     w.stage=if w.owned && p.status=="accepted" {"Finalizing"} else {u.stage.clone()}
     w.media=u.media
