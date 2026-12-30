@@ -1,0 +1,99 @@
+namespace bsfm
+
+@derive(Copy)
+priv struct BridgeRequest {
+    unverified: bool = false
+    parts: u64 = 1
+}
+
+// Each triple follows the same landmarks across three measured candidates.
+// Estimate the middle interval's share of its median
+// rotation-compensated sine from elapsed time. This schedules another
+// measurement only. It cannot infer a translation or justify a join.
+priv fn bridge_motion(v: Preview, elapsed: f64, span: f64) -> f64 {
+    if v.bridge_front == 0 || v.bridge_rear == 0 || v.bridge_front+v.bridge_rear < 12 ||
+       turn_overlap(v) || !(v.bridge_parallax > 0.0 && v.bridge_parallax <= 1.0) { return 0.0 }
+    v.bridge_parallax*(elapsed/span)
+}
+
+priv fn pressure_request(plan: Selection, a: Preview,b: Preview,c: Preview,d: Preview, ticks: [i64])
+    -> BridgeRequest {
+    let skip = BridgeRequest {}
+    if c.frame-b.frame < 6 || b.span.is_none() || b.submap.is_none() { return skip }
+    let missing = 0u64
+    for f in [a.frame,b.frame,c.frame,d.frame] {
+        let v = plan.views[f-plan.start]
+        if !v.keep || v.span != b.span || v.submap != b.submap || v.state != .Tracked ||
+           turn_rotation(v).is_none() { return skip }
+        if f != a.frame && (v.direct.is_none() || conflicting_turn(v)) { missing += 1 }
+    }
+    if missing < 2 || turn_keys(plan,a,b,c,d) { return skip }
+    let dt = ticks[c.frame].to_u64().wrapping_sub(ticks[b.frame].to_u64()).to_f64()
+    let left = ticks[c.frame].to_u64().wrapping_sub(ticks[a.frame].to_u64()).to_f64()
+    let right = ticks[d.frame].to_u64().wrapping_sub(ticks[b.frame].to_u64()).to_f64()
+    let sweep = std.num.min(bridge_motion(b,dt,left),bridge_motion(c,dt,right))
+    if !(sweep > BRIDGE_SINE) { return skip }
+    for k in b.frame+1..c.frame {
+        let v = plan.views[k-plan.start]
+        if v.candidate || v.state != .Tracked || v.span != b.span || v.submap != b.submap { return skip }
+    }
+    // Two thirds replace a midpoint only when even a half interval
+    // exceeds the selector's baseline budget. Never add both schedules.
+    let parts = if sweep > 2.0*BRIDGE_SINE && c.frame-b.frame >= 9 { 3u64 } else { 2u64 }
+    BridgeRequest { unverified:missing == 3,parts }
+}
+
+// A single missed direct fit is common. Require a sustained deficit on
+// overlapping triples with at least one wholly unsupported direct chain.
+// The grid is frozen throughout. No new sample can trigger another split.
+priv fn bridge_requests(plan: Selection, grid: [u64], ticks: [i64]) -> Vec<u64> {
+    let requests = Vec.filled(grid.len,1u64)
+    let group = Vec.new<BridgeRequest>()
+    let unverified = false
+    for i in 1..grid.len-1 {
+        let row = if i+2 == grid.len { BridgeRequest {} } else {
+            pressure_request(plan,plan.views[grid[i-1]-plan.start],plan.views[grid[i]-plan.start],
+                             plan.views[grid[i+1]-plan.start],plan.views[grid[i+2]-plan.start],ticks)
+        }
+        if row.parts > 1 {
+            group.push(row)
+            unverified = unverified || row.unverified
+            continue
+        }
+        if unverified && group.len() >= 3 {
+            for j in 0..group.len() { requests[i-group.len()+j] = group[j].parts }
+        }
+        group.clear()
+        unverified = false
+    }
+    move requests
+}
+
+// Pick actual displays close to the desired fractions of presentation
+// time. Require checked poses, two intervening observations at each end
+// and no increase in the longest time gap if a fraction is unavailable.
+priv fn bridge_exposures(plan: Selection, a: u64, b: u64, parts: u64, ticks: [i64]) -> Vec<u64> {
+    if parts < 2 || parts > 3 || a >= b || b-a < 3*parts { return [] }
+    let start = ticks[a].to_u64()
+    let duration = ticks[b].to_u64().wrapping_sub(start).to_f64()
+    let chosen = Vec.new<u64>()
+    let last = a
+    for i in 1..parts {
+        let best = 0.5
+        let id = last
+        for j in last+3..=b-3*(parts-i) {
+            let v = plan.views[j-plan.start]
+            if !reliable_preview(v) || turn_rotation(v).is_none() || (v.held > 0 && v.confirmed*2 < v.held) { continue }
+            let elapsed = ticks[j].to_u64().wrapping_sub(start).to_f64()
+            let error = (elapsed/duration*parts.to_f64()-i.to_f64()).abs()
+            if error < best { best = error; id = j }
+        }
+        if id == last {
+            if parts == 3 { return bridge_exposures(plan,a,b,2,ticks) }
+            return []
+        }
+        chosen.push(id)
+        last = id
+    }
+    move chosen
+}

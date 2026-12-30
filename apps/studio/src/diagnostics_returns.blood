@@ -1,0 +1,162 @@
+namespace studio
+
+@derive(std.Json)
+priv struct ReturnCounts {
+    attempted:Option<u64> = .None, verified:Option<u64> = .None
+    corroborated:Option<u64> = .None, fused_visits:Option<u64> = .None
+    applied_to_poses:Option<u64> = .None, submitted_to_fusion:Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ReturnCheck {
+    accepted:Option<bool> = .None, fusion_index:Option<u64> = .None, reason:str=""
+    fused:Option<bool> = .None
+}
+
+@derive(Copy,std.Eq)
+priv enum ReturnHistory { Missing, Saved, RolledBack, Inconsistent }
+
+priv struct SavedReturns {
+    history:ReturnHistory = .Missing
+    proposals:Option<u64> = .None, counts:ReturnCounts = ReturnCounts {}
+    rejected:bool=false
+    rollback:str="", unused:str=""
+}
+
+priv fn short_reason(s:str) -> str {
+    let prefix=s[0..s.floor_char_boundary(std.num.min(s.len(),160u64))].clone()
+    let text=prefix.replace("\n"," ").replace("\r"," ")
+    if s.len()>160 {text.push("…")}
+    move text
+}
+
+// A published result embeds its walk. A rejected attempt has the same
+// evidence at the root and cannot establish an applied pose correction.
+priv fn diagnostic_walk(root:std.json.Cursor) -> Option<std.json.Cursor> fails {std.json.Bad} {
+    if root.opt_field("walk")? is .Some(walk) {return .Some(walk)}
+    if rejected_walk(root)? {return .Some(root)}
+    .None
+}
+
+priv fn rejected_walk(walk:std.json.Cursor) -> bool fails {std.json.Bad} {
+    if walk.opt_field("status")? is .Some(status) {return (status.as_str() ?? "")=="rejected"}
+    false
+}
+
+// Read only the selected solution header. A return is a multi-frame
+// proposal, so its endpoints cannot supply a link to the frame-pair map.
+priv fn saved_returns(header:str) -> SavedReturns fails {std.json.Bad,spatial.storage.Invalid} {
+    let .Some(walk)=diagnostic_walk(std.json.Cursor.new(header))? else {return SavedReturns {}}
+    let result=SavedReturns {rejected:rejected_walk(walk)?}
+    let active=walk.opt_field("loops")?
+    let report=if walk.opt_field("discarded_returns")? is .Some(old) {
+        need(active.is_none() && !old.field("applied")?.as_bool()?,"Inconsistent return history")?
+        result.history=.RolledBack
+        if old.opt_field("reason")? is .Some(reason) {result.rollback=short_reason(reason.as_str()?)}
+        old.opt_field("loops")?
+    } else {active}
+    let .Some(loops)=report else {return move result}
+    if result.history==.Missing {result.history=.Saved}
+    result.counts=loops.decode<ReturnCounts>()?
+    // Keep a single example. Larger histories still use their saved
+    // totals without retaining proposal arrays, reports or camera paths.
+    let limit=256u64
+    if loops.opt_field("proposals")? is .Some(rows) {
+        let iter=rows
+        let n=0u64
+        while n<=limit && iter.next_elem()?.is_some() {n+=1}
+        if n<=limit {result.proposals=.Some(n)}
+    }
+    if loops.opt_field("attempts")? is .Some(rows) {
+        let iter=rows
+        let n=0u64
+        let outcomes=0u64
+        let fused=0u64
+        let submitted=Set.new<u64>()
+        while n<=limit && iter.next_elem()? is .Some(item) {
+            n+=1
+            if n>limit {break}
+            let trial=item.decode<ReturnCheck>()?
+            // A zero fusion index is a real submission, including when
+            // cameras were held fixed and the pose fit was not accepted.
+            if trial.fusion_index is .Some(i) {
+                need(i<(result.counts.submitted_to_fusion ?? std.u64.MAX),"Unknown fusion index")?
+                need(submitted.insert(i),"Duplicate fusion index")?
+                if trial.fused is .Some(kept) {
+                    outcomes+=1
+                    if kept {fused+=1}
+                }
+            } else if result.unused.is_empty() && trial.accepted==.Some(false) && !trial.reason.is_empty() {
+                result.unused="Unused check $n  ·  ${short_reason(trial.reason)}"
+            }
+        }
+        if n<=limit {
+            need((result.counts.attempted ?? n)==n,"Inconsistent return checks")?
+            result.counts.attempted=.Some(n)
+            // A submission is not an outcome. Derive a missing total
+            // only from a complete set of explicit fusion decisions.
+            if outcomes>0 && outcomes==submitted.len() && (result.counts.submitted_to_fusion ?? outcomes)==outcomes {
+                for i in 0..outcomes {need(submitted.contains(i),"Missing fusion index")?}
+                need((result.counts.fused_visits ?? fused)==fused,"Inconsistent fusion outcome")?
+                result.counts.submitted_to_fusion=.Some(outcomes)
+                result.counts.fused_visits=.Some(fused)
+            }
+        } else {need((result.counts.attempted ?? n)>=n,"Inconsistent return checks")?}
+    }
+    let c=result.counts
+    let attempted=c.attempted ?? std.u64.MAX
+    let verified=c.verified ?? attempted
+    let sent=c.submitted_to_fusion ?? verified
+    need(verified<=attempted && (c.corroborated ?? 0)<=verified && (c.applied_to_poses ?? 0)<=verified &&
+         sent<=verified && (c.fused_visits ?? 0)<=sent,"Impossible return totals")?
+    if result.history==.Saved && result.proposals.is_none() && c.attempted.is_none() && c.verified.is_none() &&
+       c.corroborated.is_none() && c.applied_to_poses.is_none() && c.submitted_to_fusion.is_none() && c.fused_visits.is_none() {
+        result.history=.Missing
+    }
+    move result
+}
+
+priv fn return_panel(a:App,y:f64,w:f64) -> f64 needs {Desktop} {
+    let .Some(saved)=a.diagnostics.returns else {return y}
+    return_details(saved,y,w)
+}
+
+priv fn return_details(saved:SavedReturns,y:f64,w:f64) -> f64 needs {Desktop} {
+    if saved.history==.Missing {return y}
+    let rollback=saved.history==.RolledBack
+    let trial=rollback || saved.rejected
+    let title=if rollback && saved.counts.attempted.is_none() {"Discarded trial"}
+              else if rollback {"Returns  ·  Discarded trial"}
+              else if trial {"Returns  ·  Rejected trial"} else {"Visual returns  ·  Whole walk"}
+    heading(title,y,w)
+    let top=y+35.0
+    if saved.history==.Inconsistent {
+        return wrapped("Return status unavailable. The saved checks are inconsistent.",top,w,GOLD)+21.0
+    }
+    if rollback {
+        top=wrapped(if saved.rejected {"The trial and the retry were both rejected."}
+                    else {"The earlier alignment was restored."},top,w,GOLD)
+        if !saved.rollback.is_empty() {top=wrapped(saved.rollback,top,w,DIM)}
+    }
+    let c=saved.counts
+    if saved.proposals is .Some(n) {metric("Initial proposals",number(n),top,w);top+=26.0}
+    if c.attempted is .Some(n) {metric("Checks",number(n),top,w);top+=26.0}
+    if c.verified is .Some(n) {metric("Geometry passed",number(n),top,w);top+=26.0}
+    if c.corroborated is .Some(n) {metric("Corroborated",number(n),top,w);top+=26.0}
+    if c.applied_to_poses is .Some(n) {
+        metric(if trial {"Applied in trial"} else {"Applied to poses"},number(n),top,w)
+        top+=26.0
+    }
+    if c.fused_visits is .Some(n) && c.submitted_to_fusion is .Some(total) {
+        metric(if trial {"Trial fused / sent"} else {"Fused / sent"},"${number(n)} / ${number(total)}",top,w)
+        top+=26.0
+    } else if c.submitted_to_fusion is .Some(n) {
+        metric(if trial {"Sent to trial fusion"} else {"Sent to fusion"},number(n),top,w)
+        top+=26.0
+    } else if c.fused_visits is .Some(n) {
+        metric(if trial {"Fused in trial"} else {"Fused visits"},number(n),top,w)
+        top+=26.0
+    }
+    if !saved.unused.is_empty() {top=wrapped(saved.unused,top,w,DIM)}
+    top+20.0
+}

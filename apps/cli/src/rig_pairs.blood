@@ -1,0 +1,103 @@
+namespace bsfm
+
+priv enum RigMatches {
+    Candidates { pairs: Vec<spatial.sfm.RigPair> }
+    Verified { edges: Vec<spatial.sfm.Edge>, gyro: u64 }
+}
+
+priv fn match_rig_rows(scene: RigScene, options: RigRequest, plan: RigPlan, motion: RigMotion, window: RigWindow,
+                       limit: u64, rays: [Vec<spatial.geometry.Ray>], mut report: RigReport) -> RigMatches
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { RigStop } {
+    let base = window.base
+    let end = report.views.len()
+    let backend = options.device.id
+    let input = scene.input
+    let expected_pairs = plan.expected_pairs
+    let matching = std.perf.now_ns()
+    let rows: Vec<RigPairRow> = []
+    for a in base..limit {
+        for delta in plan.gaps {
+            let b = a+delta
+            if b >= end { break }
+            rows.push(RigPairRow { a, b, candidates: 0 })
+        }
+    }
+    if base == 0 { std.sys.Stdio.eprintln("Progress match 0/$expected_pairs") }
+    let pairs = Vec.with_capacity<spatial.sfm.RigPair>(rows.len())
+    // Revisit jobs have all their rays ready. Verify each match while
+    // other workers wait on Metal's three slots. Collect in input order
+    // and retire the original candidate buffers before the next job.
+    let fused = options.inline_check && backend == 1 && report.threads >= 4 && motion.priors.is_empty() && !options.profiling
+    let fused_edges: Vec<spatial.sfm.Edge> = []
+    let fused_gyro = 0u64
+    let seed = report.seed
+    let found_pairs = std.tasks.par_map_dynamic(rows, 1) { p =>
+        let found = rig_candidates(options.cache,report.views,p.a,p.b,window.channels[p.a-base],window.channels[p.b-base],backend,
+                                   input.walk_roll && p.b-p.a <= 3, p.a < input.walk_swap_after && p.b >= input.walk_swap_after)
+        let count = found.pair.links.len()
+        let (checked,retry) = if fused {
+            spatial.sfm.verify_rig_assisted_pair(rays,found.pair,scene.threshold,seed,motion.rotations,motion.blocks)
+        } else { (Option<spatial.sfm.Edge>.None,false) }
+        if fused { found.pair.links = [] }
+        (move found,count,move checked,retry)
+    }
+    for item in move found_pairs {
+        let (result,count,checked,retry) = move item
+        report.lens_pairs_reused += result.hits
+        report.roll_requests += result.roll_requests
+        report.roll_reused += result.roll_hits
+        if result.hits == scene.sensors.len() && result.roll_hits == result.roll_requests { report.pairs_reused += 1 }
+        report.gpu_pairs += result.stats.gpu
+        report.gpu_expanded += result.stats.expanded
+        report.gpu_fallbacks += result.stats.fallbacks
+        if !allow_fallbacks(options.device.requested,result.stats.fallbacks) { fail RigStop.Backend }
+        report.cache_write_failures += result.failures
+        report.cache_written_bytes += result.written
+        report.pairs.push(RigPairRow { a: result.pair.a, b: result.pair.b, candidates: count })
+        if fused {
+            if checked is .Some(edge) {
+                fused_edges.push(move edge)
+                if retry { fused_gyro += 1 }
+            }
+        } else { pairs.push(move result.pair) }
+    }
+    let done = report.pairs.len()
+    if fused { report.match_verify_ms += elapsed(matching) }
+    else { report.match_ms += elapsed(matching) }
+    profile_stage(options.profiling,"match",limit)
+    std.sys.Stdio.eprintln("Progress match $done/$expected_pairs")
+    if fused { .Verified { edges:move fused_edges,gyro:fused_gyro } } else { .Candidates { pairs:move pairs } }
+}
+
+priv fn verify_rig_rows(move matches: RigMatches, rays: [Vec<spatial.geometry.Ray>], threshold: f64,
+                        mut motion: RigMotion, begin: u64, mut report: RigReport) -> Vec<spatial.sfm.Edge>
+    needs { std.tasks.Tasks } {
+    let (verified,assisted) = match move matches {
+        .Verified { edges,gyro } => (move edges,gyro),
+        .Candidates { pairs } => if motion.priors.is_empty() {
+            spatial.sfm.verify_rig_assisted(rays,pairs,threshold,report.seed,motion.rotations,motion.blocks)
+        } else {
+            let fit = spatial.sfm.verify_from_spans(rays,pairs,threshold,report.seed,motion.rotations,motion.priors,motion.blocks)
+            motion.guidance.attempted += fit.attempted
+            motion.guidance.pairs += pairs.len()
+            motion.guidance.direct.append_move(move fit.direct)
+            motion.guidance.seeded.append_move(move fit.seeded)
+            (move fit.edges,fit.gyro)
+        },
+    }
+    report.gyro_pairs += assisted
+    // Verification returns an ordered subsequence of the submitted
+    // pairs. A rejected pair has zero inliers. Legacy rows and later
+    // revisit searches don't have this measurement.
+    let j: u64 = 0
+    for i in begin..report.pairs.len() {
+        let row = report.pairs[i]
+        let count: u64 = 0
+        if j < verified.len() && verified[j].a == row.a && verified[j].b == row.b {
+            count = verified[j].links.len()
+            j += 1
+        }
+        report.pairs[i].verified_inliers = .Some(count)
+    }
+    move verified
+}

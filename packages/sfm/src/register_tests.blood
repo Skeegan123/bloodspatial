@@ -1,0 +1,98 @@
+namespace spatial.sfm
+
+priv fn photo_pose(x: f64) -> spatial.geometry.Pose {
+    spatial.geometry.Pose { r: spatial.geometry.identity(), t: spatial.geometry.v(-x,0.0,0.0) }
+}
+
+priv fn check_photo_track(group: [Observation], frames: [Frame], k: spatial.camera.Pinhole) {
+    let actual = registration_track(group, frames, k)
+    let .Some(expected) = locate(group, frames, k, 4.0) else {
+        assert actual.is_none()
+        return
+    }
+    let .Some(track) = actual else { assert false; return }
+    assert track.xyz.x.to_bits() == expected.xyz.x.to_bits()
+    assert track.xyz.y.to_bits() == expected.xyz.y.to_bits()
+    assert track.xyz.z.to_bits() == expected.xyz.z.to_bits()
+    assert track.obs.len() == expected.obs.len()
+    for i in 0..track.obs.len() {
+        let a = track.obs[i]
+        let b = expected.obs[i]
+        assert a.view_id == b.view_id && a.feature == b.feature
+        assert a.pixel.x.to_bits() == b.pixel.x.to_bits() && a.pixel.y.to_bits() == b.pixel.y.to_bits()
+    }
+}
+
+test "photo registration keeps the first widest pair and falls back on incomplete support" {
+    let k = spatial.camera.Pinhole { fx: 1000.0, fy: 1000.0, cx: 512.0, cy: 512.0 }
+    // The last ray repeats the second direction from a different center.
+    // Both pairs fit every view but give different depths. The middle
+    // observation is exactly four pixels above the first pair's projection.
+    let centers = [0.0f64,1.0,0.5,1.01]
+    let frames = [Frame { pose: photo_pose(x), registered: true } for x in centers]
+    let group: Vec<Observation> = []
+    for x in [512.0f64,412.0,462.0,412.0] {
+        check_photo_track(group, frames, k)
+        let i = group.len()
+        group.push(Observation { view_id: i, feature: 10+i, pixel: spatial.geometry.Pixel { x, y: 512.0 } })
+    }
+    group[2].pixel.y = 508.0
+    let .Some(p) = full_location(group, frames, k) else { assert false; return }
+    assert (p.z-10.0).abs() < 1e-10
+    check_photo_track(group, frames, k)
+    group[2].pixel.y = 512.0
+    for y in [530.0f64,std.f64.NAN,std.f64.INFINITY] {
+        group[3].pixel.y = y
+        assert full_location(group, frames, k).is_none()
+        check_photo_track(group, frames, k)
+        frames[3].registered = false
+        assert full_location(group, frames, k).is_some()
+        check_photo_track(group, frames, k)
+        frames[3].registered = true
+    }
+    group[3].pixel.y = 512.0
+    // Coincident centers on the first widest pair leave other pairs viable.
+    frames[1].pose = photo_pose(0.0)
+    assert full_location(group, frames, k).is_none()
+    check_photo_track(group, frames, k)
+    for scale in [0.0f64,-1.0] {
+        for i in 0..frames.len() { frames[i].pose = photo_pose(scale*centers[i]) }
+        assert registration_track(group, frames, k).is_none()
+    }
+    for i in 0..frames.len() {
+        frames[i].pose = photo_pose(centers[i])
+        group[i].pixel.x = 512.0-centers[i]
+    }
+    assert registration_track(group, frames, k).is_none()
+}
+
+test "photo registration uses view 63 and newly registered views to connect successive tracks" {
+    let k = spatial.camera.Pinhole { fx: 800.0, fy: 800.0, cx: 512.0, cy: 512.0 }
+    let features = [spatial.vision.extract([],0,0,[]) for _ in 0..64u64]
+    // World-to-camera translation is -x in seed baseline units.
+    for (id,x) in [(0u64,0.0f64),(63,1.0),(1,2.0),(2,3.0)] {
+        for i in 0..24u64 {
+            let z = 6.0+(i%5).to_f64()
+            features[id].pixels.push(spatial.geometry.Pixel {
+                x: 512.0+800.0*((i%6).to_f64()*0.4-x)/z,
+                y: 512.0+800.0*((i/6).to_f64()-1.5)/z
+            })
+        }
+    }
+    let edges: Vec<Edge> = []
+    for (a,b,start) in [(0u64,63u64,0u64),(0,1,0),(63,1,12),(1,2,12)] {
+        let links = [spatial.vision.Link { a: i, b: i } for i in start..(start+12)]
+        edges.push(Edge { a, b, links: move links, pose: photo_pose(1.0), parallax: 0.1 })
+    }
+    let model = reconstruct(features, edges, k)
+    assert model.anchor == 0 && model.second == 63
+    for i in 0..64u64 { assert model.frames[i].registered == (i < 3 || i == 63) }
+    assert model.frames[2].pose.center().sub(spatial.geometry.v(3.0,0.0,0.0)).norm() < 1e-8
+    assert model.tracks.len() == 24
+    for i in 0..24u64 {
+        let t = model.tracks[i]
+        assert t.obs.len() == 3
+        assert t.obs[0].view_id == (if i < 12 { 0 } else { 1 }) && t.obs[2].view_id == 63
+        for o in t.obs { assert o.feature == i }
+    }
+}

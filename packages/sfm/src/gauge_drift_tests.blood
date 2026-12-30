@@ -1,0 +1,94 @@
+namespace spatial.sfm
+
+// Two lenses observe a static scene. A short-baseline range underestimate
+// biases the strongest key's single-pose fit towards the previous rig center.
+priv fn range_bias_case(all: bool, adjusted: bool, conflict: bool, units: Option<f64>) {
+    let width = 0.014
+    let identity = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let center = spatial.geometry.v(0.4,0.0,0.0)
+    let rotation = yaw_turn(0.003)
+    let joint = spatial.geometry.Pose { r:rotation,t:rotation.apply(center).scale(-1.0) }
+    let key = SlamKey { index:1,pose:identity,rays:slam_fixture(0.0,0.0),points:[] }
+    let frame = SlamKey { index:2,pose:joint,rays:slam_fixture(center.x,0.0),points:[] }
+    for i in 0..key.rays.len() {
+        let ray = key.rays[i]
+        let depth = 2.1+(i%7).to_f64()*0.6-ray.origin.z.abs()
+        let bias = if all || i%4 != (i/4)%4 { 0.96 } else { 1.0 }
+        let xyz = ray.origin.add(ray.direction.scale(bias*depth/ray.direction.z.abs()))
+        key.points.push(.Some(Mapped { id:i,xyz,other:ray }))
+    }
+    let pairs: Vec<RigPair> = [slam_links(1,2)]
+    let ties = slam_ties(key,frame,pairs[0])
+    let .Some(single) = refine_rig_attitude(joint,ties,width*0.35,.Some(identity.r)) else { assert false; return }
+    assert single.center().x < center.x && slam_inliers(single,ties,width) == ties.len()
+    let step = SlamStep { index:2,state:.Tracked,reason:.InsufficientParallaxOrMatches,reference:.Some(1),inliers:ties.len(),
+                          adjusted:if adjusted { ties.len() } else { 0u64 } }
+    let .Some(held) = check_local(key,frame,pairs[0],identity,joint,width,mut step) else { assert false; return }
+    let confirmed = step.confirmed
+    assert step.joint_center.is_empty()
+    let map = SlamMap { preview:true,units }
+    if conflict {
+        // A second key supports the single-key solution, but its nearest
+        // landmark falls outside the gate with the joint center.
+        let second = key.clone()
+        second.index = 0
+        let .Some(point) = second.points[7] else { assert false; return }
+        point.xyz = point.xyz.sub(spatial.geometry.v(0.022,0.0,0.0))
+        second.points[7] = .Some(point)
+        let other = slam_ties(second,frame,pairs[0])
+        let candidate = spatial.geometry.Pose { r:single.r,t:single.r.apply(center).scale(-1.0) }
+        assert slam_inliers(single,other,width) > slam_inliers(candidate,other,width)
+        pairs.push(slam_links(0,2))
+        map.keys.push(move second)
+    }
+    for pair in pairs { step.tests.push(SlamTest { key:pair.a,candidates:ties.len(),inliers:ties.len(),reason:.PoseSupport }) }
+    map.keys.push(move key)
+    let pose = constrain_attitude(map,frame,pairs,held,identity.r,width,mut step)
+    assert step.gyro_used && step.confirmed == confirmed && step.inliers == ties.len()
+    assert spatial.geometry.log_rotation(pose.r.mul(single.r.transpose())).norm() < 1e-9
+    let expected = if !adjusted || all || conflict { single.center() } else { center }
+    assert pose.center().sub(expected).norm() < 1e-9
+    let reason = if !adjusted { "missing joint adjustment" } else if all { "no bearing cost improvement" }
+                 else if conflict { "weaker reference support" } else { "accepted" }
+    assert step.joint_center == reason
+}
+
+test "a gyro correction retains the jointly measured center when local bearings support it" {
+    range_bias_case(false,true,false,.None)
+    range_bias_case(false,true,false,.Some(2.0))
+}
+
+test "a gyro correction falls back on absent adjustment, higher bearing cost or weaker key support" {
+    range_bias_case(false,false,false,.None)
+    range_bias_case(true,true,false,.None)
+    range_bias_case(false,true,true,.None)
+}
+
+test "a gyro correction cannot trade checked bearings for training inliers" {
+    let width = 0.014
+    let center = spatial.geometry.v(0.4,0.0,0.0)
+    let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:center.scale(-1.0) }
+    let single = spatial.geometry.Pose { r:pose.r,t:spatial.geometry.v(-0.38,0.0,0.0) }
+    let frame = SlamKey { index:2,pose,rays:slam_fixture(center.x,0.0),points:[] }
+    let ties = Vec.new<RigTie>()
+    for i in 0..frame.rays.len() {
+        let ray = frame.rays[i]
+        let (x,y) = tangent_rows(ray.direction)
+        // Two estimates straddle opposite sides of the bearing gate. The
+        // center with lower cost gains one training inlier but loses one
+        // checked inlier, keeping overall support exactly equal.
+        let dx = if i == 5 { -0.035 } else if i == 33 { 0.02 } else { 0.0 }
+        let xyz = center.add(ray.origin).add(ray.direction.scale(2.0)).add(spatial.geometry.v(dx,0.0,0.0))
+        ties.push(RigTie { xyz,ray,x,y })
+    }
+    let checked = [ties[i].clone() for i in 0..ties.len() if i%4 == (i/4)%4]
+    let step = SlamStep { index:2,state:.Tracked,reason:.InsufficientParallaxOrMatches,adjusted:ties.len(),held:checked.len(),
+                          inliers:slam_inliers(single,ties,width),confirmed:slam_inliers(single,checked,width) }
+    assert step.inliers == slam_inliers(pose,ties,width) && step.confirmed == slam_inliers(pose,checked,width)+1
+    let map = SlamMap.preview(0)
+    assert joint_center(map,frame,[],checked,ties,single,width,mut step).is_none()
+    assert step.joint_center == "weaker checked support"
+    step.confirmed -= 1
+    assert joint_center(map,frame,[],checked,ties,single,width,mut step).is_some()
+    assert step.joint_center == "accepted"
+}

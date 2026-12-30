@@ -1,0 +1,67 @@
+namespace bsfm
+
+// Only the first narrow local request may ask for one roll search.
+// Wide requests already probe roll. Joins, loops and controls never recurse.
+@derive(Copy,std.Eq)
+priv enum LocalRoll { Ordinary, Check, Compensate }
+
+// Both orientations take the same reference into rig coordinates. Never
+// compose independent preview maps or use an edge across an inserted slot.
+priv fn measured_turn(motion: Option<spatial.adjust.Motion>, route: [RoutePose], ids: [u64], a: u64, b: u64)
+    -> Option<spatial.geometry.M3> {
+    if a >= b || b >= ids.len { return .None }
+    if motion is .Some(m) {
+        if m.rotations.len() != ids.len { return .None }
+        let delta=m.rotations[b].mul(m.rotations[a].transpose())
+        if !spatial.geometry.valid_rotation(delta) { return .None }
+        return .Some(delta)
+    }
+    if route.len != ids.len || route[a].span.is_none() { return .None }
+    for i in a..b+1 {
+        if route[i].frame != ids[i] || route[i].span != route[a].span { return .None }
+    }
+    let left=fusion_pose(route[a].r,[0.0,0.0,0.0])?
+    let right=fusion_pose(route[b].r,[0.0,0.0,0.0])?
+    .Some(right.r.mul(left.r.transpose()))
+}
+
+// Project the relative turn into this lens. The closest 2D rotation
+// has angle atan2(R21-R12,R11+R22). match_roll probes relative rolls
+// of 15, 30 and 45 degrees in either direction, within half a step.
+priv fn recoverable_roll(turn: spatial.geometry.M3, sensor: spatial.camera.Sensor) -> bool {
+    let mount=sensor.sensor_from_rig.r
+    let lens=mount.mul(turn).mul(mount.transpose())
+    if lens.z.z <= 0.0 { return false }
+    let angle=(lens.y.x-lens.x.y).abs().atan2(lens.x.x+lens.y.y)*180.0/std.f64.PI
+    angle >= 7.5 && angle <= 52.5
+}
+
+priv fn local_roll_check(h: RigReport, slots: [u64], sensors: [spatial.camera.Sensor],
+                         motion: Option<spatial.adjust.Motion>, route: [RoutePose], ids: [u64],
+                         runs: [WalkMotionRun] = []) -> (bool,str) {
+    if h.views.len() != slots.len { return (false,"Missing local camera measurements") }
+    if h.suspect_scale { return (false,"Rejected section scale") }
+    if h.registered < 2 { return (false,"Too few registered cameras to locate a failed turn") }
+    if h.registered >= slots.len { return (false,"Section failed despite complete registration") }
+    for p in h.pairs {
+        // Only ordinary failed matches straddling the registered part can
+        // motivate a retry. Revisit links have no local verification count.
+        if p.a >= p.b || p.b >= slots.len || p.b-p.a > 3 || p.revisit_links != 0 ||
+           p.verified_inliers != .Some(0) || p.candidates >= 400*sensors.len { continue }
+        let left=h.views[p.a]
+        let right=h.views[p.b]
+        if left.registered == right.registered || left.features_per_sensor.len() != sensors.len ||
+           right.features_per_sensor.len() != sensors.len { continue }
+        let a=slots[p.a]
+        let b=slots[p.b]
+        let gyro = walk_run_turn(runs,ids,a,b)
+        let turn = if gyro.is_some() { gyro } else { measured_turn(motion,route,ids,a,b) }
+        let .Some(delta) = turn else { continue }
+        for k in 0..sensors.len {
+            if left.features_per_sensor[k]>=8 && right.features_per_sensor[k]>=8 && recoverable_roll(delta,sensors[k]) {
+                return (true,"Unverified pair at measured lens roll on exposures ${ids[a]}/${ids[b]}")
+            }
+        }
+    }
+    (false,"No failed short match spans a supported lens roll")
+}
