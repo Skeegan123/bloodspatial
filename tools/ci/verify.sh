@@ -102,12 +102,15 @@ if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
 fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ "${1:-}" = --unit ]; then
+    # Keep both release builds in manual runs. CI shards only probe devices.
+    mode=--dev
+    if [ "$unit" = all ]; then mode=--release; fi
     if [ "$unit" = all ] || [ "$unit" = bsfm ]; then
-        blood --db "$work/store" --frozen build bsfm.main -o "$work/bsfm"
+        blood --db "$work/store" --frozen build "$mode" bsfm.main -o "$work/bsfm"
         BSFM_VULKAN_LIBRARY='' "$work/bsfm" --devices
     fi
     if [ "$unit" = all ] || [ "$unit" = bsplat ]; then
-        blood --db "$work/store" --frozen build bsplat.main -o "$work/bsplat"
+        blood --db "$work/store" --frozen build "$mode" bsplat.main -o "$work/bsplat"
         BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
     fi
     if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
