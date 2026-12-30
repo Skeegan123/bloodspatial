@@ -1,0 +1,216 @@
+namespace spatial.sfm
+
+test "a paused shutter and a persistent change of scale have different displacement signatures" {
+    for n in [37u64,123] {
+        let mid = n/2
+        let r = spatial.geometry.identity()
+        let source = Vec.new<Frame>()
+        for i in 0..n {
+            let x = 0.135*i.to_f64()-(if i >= mid { 0.132 } else { 0.0 })
+            let pose = spatial.geometry.Pose { r,t:spatial.geometry.v(-x,0.0,0.0) }
+            source.push(Frame { registered:true,pose })
+        }
+        for unit in [0.16f64,6.3] {
+            let fitted = source.clone()
+            for f in mut fitted { f.pose.t = f.pose.t.scale(unit) }
+            fitted[mid].pose.t.x -= 0.001*unit
+            let ids = [i for i in 0..n]
+            let .Some(noisy) = route_chords(source,fitted,ids) else { assert false; return }
+            assert (noisy.scale-unit).abs() < 1e-8
+            assert noisy.largest-noisy.smallest < 0.001 && noisy.step_error < 0.01
+            let failure = Option<RouteStepFailure>.None
+            let estimate = Option<f64>.None
+            assert relative_distances(source,fitted,ids,mut estimate,mut failure)
+            assert ((estimate ?? 0.0)-unit).abs() < 1e-8
+            let split = [0u64,1,2,n-2,n-1]
+            let .Some(blind) = route_chords(source,fitted,split,[mid]) else { assert false;return }
+            assert blind.uncovered == .Some(mid)
+            let .Some(local) = route_chords(source,fitted,split,[1,n-1]) else { assert false;return }
+            assert local.uncovered.is_none()
+            let jumped = fitted.clone()
+            jumped[mid].pose.t.x -= 0.08*unit
+            assert !relative_distances(source,jumped,ids,mut estimate,mut failure)
+            let origin = fitted[mid].pose.t
+            for i in (mid+1)..n {
+                fitted[i].pose.t = origin.add(fitted[i].pose.t.sub(origin).scale(1.25))
+            }
+            let .Some(changed) = route_chords(source,fitted,ids) else { assert false; return }
+            assert changed.largest_cut > mid && changed.smallest_cut <= mid
+            assert (changed.largest/changed.smallest-1.25).abs() < 0.002
+        }
+        let stationary = Vec.filled(n,source[0])
+        assert route_chords(stationary,source,[i for i in 0..n]).is_none()
+    }
+}
+
+test "withheld positions can check an unseeded interval but completion cannot fill a missing gauge" {
+    let r = spatial.geometry.identity()
+    for n in [39u64,81] {
+        let ids = [i for i in 0..n if i < 6 || i+6 >= n]
+        let k = n-6
+        let source = Vec.new<Frame>()
+        for i in 0..n {
+            let t = spatial.geometry.v(-0.11*i.to_f64(),0.0,0.0)
+            source.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t } })
+        }
+        let proposed = source.clone()
+        for f in mut proposed { f.pose.t = f.pose.t.scale(3.0) }
+        let result = source.clone()
+        for f in mut result { f.pose.t = f.pose.t.scale(1.7) }
+        // The resected poses in the middle need not agree with the
+        // original measurements. Neither their values nor their order
+        // may enter the check as a substitute for the independent path.
+        for i in 6..k { source[i].pose.t.y -= 0.8 }
+        let expected = route_chords(source,result,ids,[k,k+1],proposed,1.0/3.0)
+        let .Some(check) = expected else { assert false; return }
+        assert check.uncovered.is_none() && check.contradicted.is_none()
+        assert check.predicted_cuts > 0 && check.predictions > 1
+        assert (check.scale-1.7).abs() < 1e-8 && (check.smallest-1.0).abs() < 1e-8
+        let missing = proposed.clone()
+        missing[n/2].registered = false
+        let .Some(blind) = route_chords(source,result,ids,[k],missing,1.0/3.0) else { assert false; return }
+        assert blind.uncovered == .Some(k) && blind.predicted_cuts == 0
+        for i in 6..k { proposed[i].pose.t.z += 9.0 }
+        let .Some(wrong) = route_chords(source,result,ids,[k],proposed,1.0/3.0) else { assert false; return }
+        assert wrong.contradicted == .Some(k) && wrong.smallest < 0.5
+        assert (wrong.scale-check.scale).abs() < 1e-8
+    }
+}
+
+test "repeated stop jitter has little leverage on moving scale and cannot hide an isolated jump" {
+    let r = spatial.geometry.identity()
+    let origin = Frame { registered:true,pose:spatial.geometry.Pose { r,t:spatial.geometry.v(0.0,0.0,0.0) } }
+    for start in [true,false] {
+        for count in [13u64,47] {
+            let first = Vec.filled(1,origin)
+            let next = Vec.filled(1,origin)
+            for i in 0..(count+9) {
+                let paused = if start { i < count } else { i >= 9 }
+                let a = first[i]
+                let b = next[i]
+                a.pose.t.x += if paused { 0.001 } else { 0.5 }
+                b.pose.t.x += 2.5*(if paused { 0.0006 } else { 0.5 })
+                first.push(a)
+                next.push(b)
+            }
+            let ids = [i for i in 0..first.len()]
+            let failure = Option<RouteStepFailure>.None
+            let ratio = Option<f64>.None
+            assert relative_distances(first,next,ids,mut ratio,mut failure)
+            assert ((ratio ?? 0.0)-2.5).abs() < 1e-8
+            let .Some(d) = route_chords(first,next,ids) else { assert false; return }
+            assert (d.scale-2.5).abs() < 0.01 && d.step_error < 0.01
+            let j = if start { count/2 } else { 9+count/2 }
+            first[j].pose.t.y += 30.0
+            assert !relative_distances(first,next,ids,mut ratio,mut failure)
+            assert ((ratio ?? 0.0)-2.5).abs() < 1e-8
+        }
+    }
+}
+
+test "long strides cannot hide a stretched walking step in a denser part of the route" {
+    for short in [16u64,30,43] {
+        let k = short/2
+        let original = Vec.new<Frame>()
+        let x = 0.0f64
+        for i in 0..(short+10) {
+            if i != 0 { x += if i <= short { 0.1 } else { 0.8 } }
+            let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(-x,0.0,0.0) }
+            original.push(Frame { registered:true,pose })
+        }
+        let ids = [i for i in 0..original.len()]
+        for unit in [0.17f64,4.2] {
+            let fitted = original.clone()
+            for f in mut fitted { f.pose.t = f.pose.t.scale(unit) }
+            let failure = Option<RouteStepFailure>.None
+            let scale = Option<f64>.None
+            assert relative_distances(original,fitted,ids,mut scale,mut failure)
+            assert failure.is_none()
+            // Translate the rest of the path. Only one length changes,
+            // from 10 to 25 cm, with every orientation preserved.
+            for i in k..fitted.len() { fitted[i].pose.t.x -= 0.15*unit }
+            assert !relative_distances(original,fitted,ids,mut scale,mut failure)
+            let .Some(step) = failure else { assert false; return }
+            assert step.a+1 == k && step.b == k
+            assert (step.initial-0.10).abs() < 1e-8 && (step.normalized-0.25).abs() < 1e-8
+            assert ((scale ?? 0.0)-unit).abs() < 1e-8
+            assert !relative_distances(original,fitted,[],mut scale,mut failure)
+            assert scale.is_none() && failure.is_none()
+            let .Some(d) = route_chords(original,fitted,ids) else { assert false; return }
+            assert d.step_to == k && d.step_from+1 == k && d.step_error > 0.25
+        }
+    }
+}
+
+test "disputed bridges keep their orientation and travel even when seeds already span the gap" {
+    let r = spatial.geometry.identity()
+    for half in [10u64,26] {
+        let k = half
+        let prior = [Frame { registered:true,
+            pose:spatial.geometry.Pose { r,t:spatial.geometry.v(-0.1*i.to_f64(),0.0,0.0) } } for i in 0..(2*half)]
+        for skip in [0u64,2,half-5] {
+            let ids = [i for i in 0..prior.len() if i < k-skip || i >= k+skip]
+            let before = prior.clone()
+            for i in 0..before.len() { before[i].registered = ids.contains(i) }
+            for turn in [0.0f64,1.1,std.f64.PI] {
+                let q = exp_rotation(spatial.geometry.v(0.0,turn,0.0))
+                let origin = prior[k-1].pose.center()
+                let fitted = prior.clone()
+                for i in k..fitted.len() {
+                    let c = origin.add(q.apply(prior[i].pose.center().sub(origin)))
+                    let f = if turn == std.f64.PI { r } else { q.transpose() }
+                    fitted[i].pose = spatial.geometry.Pose { r:f,t:f.apply(c).scale(-1.0) }
+                }
+                let log = RelativeInitialization { factor:.Some(1.0),uncertain_cuts:[k] }
+                assert consistent_bridges(before,fitted,ids,prior,mut log) == (turn == 0.0)
+            }
+        }
+    }
+}
+
+test "a disputed interval must predict displacement direction in the supported chart" {
+    for n in [43u64,65] {
+        let k = n/2
+        let ids = [i for i in 0..n if i < 6 || i+6 >= n]
+        let measured = Vec.new<Frame>()
+        for i in 0..n {
+            let t = i.to_f64()
+            let r = exp_rotation(spatial.geometry.v(0.1*t,0.3*(t*0.23).cos(),-0.05*t))
+            let y = if i < 6 || i+6 >= n { 0.0 } else {
+                0.9*(2.0*std.f64.PI*(t-5.0)/(n-11).to_f64()).sin()
+            }
+            let c = spatial.geometry.v(0.1*t,y,0.0)
+            measured.push(Frame { registered:true,pose:spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) } })
+        }
+        let seeded = measured.clone()
+        for i in 0..n {
+            seeded[i].registered = ids.contains(i)
+            seeded[i].pose.t = seeded[i].pose.t.scale(0.4)
+        }
+        let world = exp_rotation(spatial.geometry.v(-1.2,0.7,0.4))
+        let shift = spatial.geometry.v(9.0,2.4,-3.7)
+        // Rotating the bend about the anchor line preserves every
+        // distance, even if the interior rigs turn along with it.
+        for twist in [0.0f64,0.08,std.f64.PI/2.0] {
+            let fitted = measured.clone()
+            for i in 0..n {
+                let q = if seeded[i].registered { world }
+                        else { world.mul(exp_rotation(spatial.geometry.v(twist,0.0,0.0))) }
+                let c = q.apply(measured[i].pose.center()).scale(1.7).add(shift)
+                let r = measured[i].pose.r.mul(q.transpose())
+                fitted[i].pose = spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) }
+            }
+            let .Some(check) = route_chords(seeded,fitted,ids,[k],measured,0.4) else { assert false; return }
+            assert check.uncovered.is_none() && check.predicted_cuts == 1
+            assert (check.largest-1.0).abs() < 1e-8 && (check.smallest-1.0).abs() < 1e-8
+            if twist > 1.0 { assert check.contradicted == .Some(k) }
+            else { assert check.contradicted.is_none() }
+            let log = RelativeInitialization { factor:.Some(0.4),uncertain_cuts:[k],weak_cuts:[1,k+1] }
+            assert consistent_bridges(seeded,fitted,ids,measured,mut log) == (twist <= 1.0)
+            fitted[k].registered = false
+            assert !consistent_bridges(seeded,fitted,ids,measured,mut log)
+            let .Some(blind) = route_chords(seeded,fitted,ids,[k],measured,0.4) else { assert false; return }
+            assert blind.uncovered == .Some(k) && blind.predicted_cuts == 0
+        }
+    }
+}

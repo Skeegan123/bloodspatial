@@ -3,17 +3,24 @@ namespace spatial.storage
 const FUSION_SHARD_LIMIT: u64 = 1536*1024*1024
 
 @derive(Copy)
-priv enum ArrayStep { Open, First, Next, Record, Separator, Done }
+priv enum ArrayStep { Open, First, Next, Record, Separator, CloseReport, Done }
+
+/// A single optimizer's unchanged cloud can be the source of both
+/// measurement checks and the archive. Pin its identity across the two.
+pub struct MeasuredSection { pub path: str, pub stamp: std.sys.Stat }
 
 /// An internal fusion shard is a single JSON array. The last one may
 /// contain tracks from every section. Carry only a split value between pages.
 pub struct FusionShard {
     priv path: str, priv before: Option<std.sys.Stat> = .None, priv offset: u64 = 0
-    priv frame: std.json.Framer, priv step: ArrayStep = .Open
+    priv frame: std.json.Framer, priv step: ArrayStep = .Open, priv report: bool = false
 }
 
-pub fn fusion_shard(folder: str, index: u64) -> FusionShard {
+pub fn fusion_shard(folder: str, index: u64, measured: Option<MeasuredSection> = .None) -> FusionShard {
     let frame = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes:.Some(FUSION_SHARD_LIMIT) })
+    if measured is .Some(s) {
+        return FusionShard { path:s.path.clone(),frame:move frame,before:.Some(s.stamp),report:true }
+    }
     FusionShard { path:"$folder/points-$index.json",frame:move frame }
 }
 
@@ -38,7 +45,10 @@ priv fn consume_page<T: std.Json>(mut s: FusionShard, data: [u8], mut rows: Vec<
         if at == data.len { break }
         let c = data[at]
         if s.step is .Open && c == '[' { s.step = .First }
-        else if (s.step is .First || s.step is .Separator) && c == ']' { s.step = .Done }
+        else if (s.step is .First || s.step is .Separator) && c == ']' {
+            s.step = if s.report { .CloseReport } else { .Done }
+        }
+        else if s.step is .CloseReport && c == '}' { s.step = .Done }
         else if (s.step is .First || s.step is .Next) && c == '{' { s.step = .Record; continue }
         else if s.step is .Separator && c == ',' { s.step = .Next }
         else { fail Invalid { message:"Invalid fusion array" } }
@@ -54,6 +64,12 @@ priv fn read_page<T: std.Json>(mut s: FusionShard, size: u64) -> Vec<T>
     require(before.kind == .File && before.len <= FUSION_SHARD_LIMIT,"Invalid or oversized fusion shard")?
     if s.before.is_none() { s.before = .Some(before) }
     require(s.before == .Some(before),"Fusion shard changed between pages")?
+    if s.report && s.offset == 0 {
+        let (_,start) = report_prefix(fd)?
+        require(start <= before.len,"Invalid measured section")?
+        s.offset = start
+        s.step = .First
+    }
     let block = std.bytes.Bytes.with_capacity(std.num.min(size,before.len-s.offset))
     let rows: Vec<T> = []
     while s.offset < before.len && rows.is_empty() {

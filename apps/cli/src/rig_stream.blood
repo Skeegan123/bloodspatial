@@ -1,0 +1,143 @@
+namespace bsfm
+
+// Channels can be retired as the window advances. The mapper still needs
+// the verified edges, their observations and the sampled revisit features.
+priv struct RigWindow { base: u64 = 0, channels: Vec<Vec<Channel>> = [] }
+
+priv struct RigMeasurements {
+    rays: Vec<Vec<spatial.geometry.Ray>> = [], samples: Vec<Vec<Detection>> = [], checksums: Vec<u64> = []
+    edges: Vec<spatial.sfm.Edge> = [], keys: Vec<Keyframe> = [], gallery: spatial.vision.ReturnIndex
+}
+
+priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut motion: RigMotion, mut report: RigReport)
+    -> RigMeasurements needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { FrameError, RigStop } {
+    let input = scene.input
+    let sensors = scene.sensors
+    let n = input.frames.len()
+    let reach = plan.gaps[plan.gaps.len()-1]
+    std.sys.Stdio.eprintln("Progress prepare 1/1")
+    std.sys.Stdio.eprintln("Progress features 0/$n")
+    // Bound both passes by decoded pixels, allowing one large panorama.
+    // After mapping, poses and landmarks stay live alongside the cutouts.
+    // Halve the pixel budget there to leave room for that extra state.
+    let batch = std.num.min(report.threads, std.num.max(1u64, (32*1024*1024)/(report.width*report.height)))
+    let colors = !options.cache.is_empty() && scene.previews.is_empty() && input.layout == "separate" &&
+                  input.width == input.height && spatial.x5.valid_prepared_size(input.height) && report.adaptive && !input.high_detail &&
+                  sensors.len() == 2 && !(sensors[0].lens is .Equirectangular) && !(sensors[1].lens is .Equirectangular)
+    // Reserve stable local slots before decoding the last batch. Pair
+    // sampling depends only on the ordered measurements.
+    let data = RigMeasurements { gallery:spatial.vision.ReturnIndex.new() }
+    for _ in 0..n { data.rays.push([]) }
+    let offered = for p in motion.priors { if p.relative_t.is_some() { break true } } else { false }
+    // Up to 16 KiB per exposure, independent of the feature count.
+    let prefix = if plan.visits.is_empty() || !offered { 0u64 } else { 128u64/sensors.len() }
+    let first: u64 = 0
+    let window = RigWindow {}
+    while first < n {
+        let end = std.num.min(n, first+batch)
+        let ready = rig_feature_batch(scene,options,first,end,colors,mut report)?
+        collect_rig_features(scene,plan.constraints,prefix,move ready,mut window,mut data,mut report)?
+        first = end
+        std.sys.Stdio.eprintln("Progress features $end/$n")
+        // Match complete rows in the original lexicographic order. Once
+        // the right edge of the window is available, retire its left frame.
+        let limit = if end == n { n } else if end > reach { end-reach } else { 0u64 }
+        if limit <= window.base { continue }
+        let begin = report.pairs.len()
+        let matches = match_rig_rows(scene,options,plan,motion,window,limit,data.rays,mut report)?
+        let start = std.perf.now_ns()
+        let verified = verify_rig_rows(move matches,data.rays,scene.threshold,mut motion,begin,mut report)
+        data.edges.append_move(move verified)
+        retire_rig_frames(scene,plan.visits,limit,!options.repair.left.is_empty(),mut plan.pending,mut window,mut data)
+        report.verify_ms += elapsed(start)
+        profile_stage(options.profiling,"verify",window.base)
+        std.sys.Stdio.eprintln("Progress verify ${report.pairs.len()}/${plan.expected_pairs}")
+    }
+    if !plan.pending.is_empty() {
+        let start = std.perf.now_ns()
+        slam_verify(plan.pending,data.rays,scene.threshold,mut report,mut data.edges)
+        report.verify_ms += elapsed(start)
+        plan.expected_pairs += plan.pending.len()
+    }
+    report.verified_pairs = data.edges.len()
+    move data
+}
+
+priv fn rig_feature_batch(scene: RigScene, options: RigRequest, first: u64, end: u64, colors: bool, mut report: RigReport)
+    -> Vec<Option<FrameFeatures>> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FrameError } {
+    let input = scene.input
+    let sensors = scene.sensors
+    let indices = [i for i in first..end]
+    let start = std.perf.now_ns()
+    let ready: Vec<Option<FrameFeatures>> = if colors {
+        std.tasks.par_map(indices) { i => cached_colors(input,scene.media,i,scene.domain,sensors,options.cache) }
+    } else { [.None for _ in first..end] }
+    let missing = [i for i in first..end if ready[i-first].is_none()]
+    report.color_frames_reused += indices.len()-missing.len()
+    // A hit includes descriptor validation and calibrated rays.
+    report.features_ms += elapsed(start)
+    let decode = std.perf.now_ns()
+    let loaded = std.tasks.par_map(missing) { i => load_frame(input,scene.media,scene.previews,i,scene.offset) }
+    let frames: Vec<Vec<LensImage>> = []
+    for result in move loaded { frames.push(result?) }
+    report.decode_ms += elapsed(decode)
+    profile_stage(options.profiling,"decode",end)
+    let detect = std.perf.now_ns()
+    let found = std.tasks.par_map(frames) { lenses =>
+        frame_features(sensors,lenses,input.high_detail,report.adaptive,options.cache,scene.domain)
+    }
+    frames.clear()
+    report.features_ms += elapsed(detect)
+    profile_stage(options.profiling,"extract",end)
+    let slot = 0u64
+    for f in move found {
+        ready[missing[slot]-first] = .Some(move f)
+        slot += 1
+    }
+    move ready
+}
+
+priv fn collect_rig_features(scene: RigScene, constraints: [SlamEdge], prefix: u64, move ready: Vec<Option<FrameFeatures>>,
+                             mut window: RigWindow, mut data: RigMeasurements, mut report: RigReport)
+    needs { std.sys.Stdio } fails { RigStop } {
+    let sensors = scene.sensors
+    for item in move ready {
+        let .Some(f) = move item else { fail RigStop.Invalid }
+        let frame = scene.input.frames[report.views.len()]
+        let count = f.bearings.len()
+        std.sys.Stdio.eprintln("${frame.name}  $count calibrated rays")
+        report.lens_features_reused += f.hits
+        if f.hits == sensors.len() { report.features_reused += 1 }
+        report.cache_write_failures += f.failures
+        report.cache_written_bytes += f.written
+        report.views.push(RigView { feature_key: move f.key, lens_feature_keys: move f.lens_keys,
+            name: frame.name.clone(), images: frame.images.clone(), masks: frame.masks.clone(),
+            features: count, features_per_sensor: move f.counts, observations_per_sensor: Vec.filled(sensors.len(), 0) })
+        let index = report.views.len()-1
+        if !slam_checked(constraints,report.views[index],index) {
+            std.sys.Stdio.eprintln("SLAM feature identity changed at $index.")
+            fail RigStop.Invalid
+        }
+        data.checksums.push(f.checksum)
+        if prefix > 0 {
+            for c in f.channels {
+                if !data.gallery.append(index,c.features,prefix) { fail RigStop.Invalid }
+            }
+        }
+        window.channels.push(move f.channels)
+        data.rays[index] = move f.bearings
+        data.samples.push(move f.obs)
+    }
+}
+
+priv fn retire_rig_frames(scene: RigScene, visits: [bool], limit: u64, repairing: bool, mut pending: Vec<spatial.sfm.RigPair>,
+                          mut window: RigWindow, mut data: RigMeasurements) {
+    for i in window.base..limit {
+        let save = !visits.is_empty() && visits[scene.offset+i]
+        if !repairing {
+            compact_frame(i,mut data.rays[i],mut data.samples[i],mut data.edges,mut data.keys,mut pending,window.channels[0],save)
+        } else if save { data.keys.push(keyframe(i,window.channels[0])) }
+        let _ = window.channels.try_remove(0)
+    }
+    window.base = limit
+}

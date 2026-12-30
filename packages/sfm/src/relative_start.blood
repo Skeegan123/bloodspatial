@@ -1,0 +1,514 @@
+namespace spatial.sfm
+
+// Translation in B and the reverse displacement in A must agree on
+// the sign. A small rotation error on its own is not a reversal. This
+// test never supplies a positive vote or authorizes a starting pose.
+priv fn opposite_step(a: spatial.geometry.Pose, b: spatial.geometry.Pose) -> bool {
+    a.t.norm()*b.t.norm() > 1e-10 && a.t.dot(b.t) < 0.0 && a.center().dot(b.center()) < 0.0
+}
+
+// No translation estimate across a weak interval is different from a
+// measured direction that contradicts the shared gauge. Only the latter
+// excludes a component. Consider larger visual components first, with
+// ties broken by their first exposure, independent of pair traversal.
+priv fn exclude_conflicts(frames: [Frame], parents: [u64], trusted: [bool], edges: [Edge],
+                          links: [u64], failed: [u64],
+                          mut counts: Vec<u64>, mut log: RelativeInitialization) {
+    if failed.is_empty() { return }
+    // A contradicted step can cost both endpoints their local majority.
+    // Use unambiguous agreeing neighbors solely to assign a failed edge
+    // to its islands. This never promotes a camera to a starting pose.
+    let n = parents.len
+    let owner = [if trusted[i] { root(parents,i) } else { n } for i in 0..n]
+    let connected = [i for i in 0..n]
+    for k in links {
+        let e = edges[k]
+        let p = root(connected,e.a)
+        let q = root(connected,e.b)
+        connected[p] = q
+        if trusted[e.a] == trusted[e.b] { continue }
+        let a = if trusted[e.a] { e.a } else { e.b }
+        let b = if trusted[e.a] { e.b } else { e.a }
+        let id = owner[a]
+        if counts[id] < 3 { continue }
+        if owner[b] == n { owner[b] = id }
+        else if owner[b] != id { owner[b] = n+1 }
+    }
+    let adjacent = [Vec.new<u64>() for _ in 0..n]
+    let unresolved = Vec.new<u64>()
+    for k in failed {
+        let e = edges[k]
+        let a = owner[e.a]
+        let b = owner[e.b]
+        if a == b || a >= n || b >= n || counts[a] < 3 || counts[b] < 3 { continue }
+        if !trusted[e.a] || !trusted[e.b] {
+            // An inferred owner cannot overrule another agreeing path.
+            if root(connected,e.a) == root(connected,e.b) { continue }
+            if !opposite_step(route_motion(frames[e.a].pose,frames[e.b].pose),e.pose) {
+                unresolved.push(k)
+                continue
+            }
+        }
+        adjacent[a].push(b)
+        adjacent[b].push(a)
+        log.conflicting_edges += 1
+    }
+    if log.conflicting_edges == 0 && unresolved.is_empty() { return }
+    let first = Vec.filled(parents.len,parents.len)
+    for i in 0..parents.len {
+        let r = root(parents,i)
+        if i < first[r] { first[r] = i }
+    }
+    let order = [i for i in 0..parents.len if !adjacent[i].is_empty()]
+    order.sort_by { a,b =>
+        if counts[a] != counts[b] { counts[b].cmp(counts[a]) }
+        else { first[a].cmp(first[b]) }
+    }
+    for i in order {
+        if counts[i] == 0 { continue }
+        for j in adjacent[i] {
+            log.excluded += counts[j]
+            counts[j] = 0
+        }
+    }
+    // With no agreeing path across the step, require observable motion
+    // between surviving seeds as well as held and adjusted geometry.
+    if unresolved.is_empty() { return }
+    let delta = Vec.filled(n+1,0i64)
+    for k in unresolved {
+        let e = edges[k]
+        if counts[owner[e.a]] == 0 || counts[owner[e.b]] == 0 { continue }
+        delta[std.num.min(e.a,e.b)+1] += 1
+        delta[std.num.max(e.a,e.b)+1] -= 1
+    }
+    let active = 0i64
+    for i in 1..n {
+        active += delta[i]
+        if active > 0 { log.uncertain_cuts.push(i) }
+    }
+}
+
+// SLAM poses can have an arbitrary common scale. A starting component
+// needs corroborating turns and directions at each camera, measured
+// within one continuous tracking span. Other cameras remain unregistered.
+priv fn relative_origin(p: RoutePrior) -> Option<u64> {
+    if p.position_origin.is_some() { p.position_origin } else { p.span }
+}
+
+priv fn relative_component(frames: [Frame], priors: [RoutePrior], edges: [Edge], keep: [bool],
+                           width: f64, mut log: RelativeInitialization) -> Option<(u64,Vec<u64>)> {
+    let origins = [relative_origin(p) for p in priors]
+    let tested = Vec.filled(frames.len,0u64)
+    let agreed = Vec.filled(frames.len,0u64)
+    let links = Vec.new<u64>()
+    let failed = Vec.new<u64>()
+    for i in 0..edges.len {
+        let e = edges[i]
+        if !keep[i] || !frames[e.a].registered || !frames[e.b].registered ||
+           origins[e.a] != origins[e.b] || e.links.len() < 40 ||
+           e.parallax < std.num.max(0.01f64,2.0*width) { continue }
+        tested[e.a] += 1
+        tested[e.b] += 1
+        log.tested += 1
+        if !agrees_with_edge(route_motion(frames[e.a].pose,frames[e.b].pose),e.pose) {
+            failed.push(i)
+            continue
+        }
+        log.agreeing += 1
+        agreed[e.a] += 1
+        agreed[e.b] += 1
+        links.push(i)
+    }
+    let trusted = [agreed[i] >= 2 && 4*agreed[i] >= 3*tested[i] for i in 0..frames.len]
+    let parents = [i for i in 0..frames.len]
+    for i in links {
+        let e = edges[i]
+        if !trusted[e.a] || !trusted[e.b] { continue }
+        let a = root(parents,e.a)
+        let b = root(parents,e.b)
+        parents[a] = b
+    }
+    let count = Vec.filled(frames.len,0u64)
+    for i in 0..frames.len {
+        if trusted[i] { count[root(parents,i)] += 1 }
+    }
+    exclude_conflicts(frames,parents,trusted,edges,links,failed,mut count,mut log)
+    // Rank exactly the poses that could initialize a map. A weak direction
+    // can split one tracking span into several corroborated components. It
+    // must not put a smaller, unrelated span in charge of the whole trial.
+    let sizes = Map.new<u64,u64>()
+    for i in 0..frames.len {
+        if count[i] < 3 { continue }
+        let .Some(id) = origins[i] else { continue }
+        let size = sizes.lookup(id) ?? 0u64
+        sizes.insert(id,size+count[i])
+    }
+    let strongest = edges.len
+    let coverage = 0u64
+    let best = 0.0
+    for i in links {
+        let e = edges[i]
+        if !trusted[e.a] || !trusted[e.b] || count[root(parents,e.a)] < 3 { continue }
+        let .Some(id) = origins[e.a] else { continue }
+        let n = sizes.lookup(id) ?? 0u64
+        let score = e.links.len().to_f64()*std.num.min(0.08f64,e.parallax)
+        if n < coverage || (n == coverage && score < best) { continue }
+        if n == coverage && score == best && strongest < edges.len {
+            let old = edges[strongest]
+            if old.a < e.a || (old.a == e.a && old.b <= e.b) { continue }
+        }
+        strongest = i
+        coverage = n
+        best = score
+    }
+    log.status = .NoConnectedVisualStart
+    if strongest == edges.len { return .None }
+    // The anchor can be anywhere in this one gauge. Training and held
+    // geometry must still cross every interval independently.
+    let span = origins[edges[strongest].a]
+    let seeded = Vec.new<u64>()
+    for i in 0..frames.len {
+        if !trusted[i] || origins[i] != span { continue }
+        let key = root(parents,i)
+        if count[key] < 3 { continue }
+        if i == key {
+            log.connected = std.num.max(log.connected,count[key])
+            log.components += 1
+        }
+        seeded.push(i)
+    }
+    // Failed edges in an unused tracking span have no bearing on this fit.
+    log.uncertain_cuts = [i for i in log.uncertain_cuts if origins[i] == span]
+    log.trusted = seeded.len()
+    .Some((strongest,move seeded))
+}
+
+// Split whole landmarks, independent of section index or pair traversal.
+// The withheld observations enter neither the scale fit nor resection
+// nor bundle adjustment. Keep their slots to restore the ordinary solve.
+priv struct Withheld {
+    slots: Vec<u64> = []
+    groups: Vec<Vec<spatial.vision.Link>> = []
+}
+
+// A selected two-view seed can have a unit translation by construction.
+// Refit independent lens baselines on the training observations only. Use
+// the same turn-weighted temporal strata as the metric estimator, but the
+// conversion between arbitrary gauges need not be close to one.
+priv fn relative_baselines(frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                           edges: [Edge], keep: [bool], held: [Vec<spatial.vision.Link>],
+                           width: f64, mut log: RelativeInitialization) -> Option<f64> needs { std.tasks.Tasks } {
+    let probes = baseline_probes(frames.len,edges.len)
+    for i in 0..edges.len {
+        let e = edges[i]
+        if !keep[i] || !frames[e.a].registered || !frames[e.b].registered ||
+           e.links.len() < 40 || e.parallax < std.num.max(0.01f64,2.0*width) { continue }
+        let motion = route_motion(frames[e.a].pose,frames[e.b].pose)
+        if !agrees_with_edge(motion,e.pose) { continue }
+        let _ = baseline_probe(mut probes,i,e,motion)
+    }
+    let reserved = [Vec.filled(v.len(),false) for v in rays]
+    for group in held { for o in group { reserved[o.a][o.b] = true } }
+    let ratios = baseline_estimates(probes,frames,rays,edges,width,reserved)
+    log.baselines = ratios.len()
+    if ratios.len() < 3 { return .None }
+    let ratio = std.perf.stats.median_sorted(ratios)
+    log.baseline_ratio = .Some(ratio)
+    log.consistent_baselines = consistent_scale(ratios,ratio)
+    if log.consistent_baselines < 3 || 2*log.consistent_baselines <= log.baselines { return .None }
+    .Some(ratio)
+}
+
+priv fn withhold_tracks(mut groups: Vec<Vec<spatial.vision.Link>>, rays: [Vec<spatial.geometry.Ray>]) -> Withheld {
+    let sample = Withheld {}
+    for i in 0..groups.len() {
+        if groups[i].len() < 3 { continue }
+        let first = groups[i][0]
+        let last = groups[i][groups[i].len()-1]
+        let key = mix_bearing(0,rays[first.a][first.b].direction)
+        let id = mix_bearing(key,rays[last.a][last.b].direction)
+        if id.wrapping_mul(0x9e3779b97f4a7c15) >> 62 != 0 { continue }
+        sample.slots.push(i)
+        sample.groups.push(std.mem.take(mut groups[i]))
+    }
+    move sample
+}
+
+priv fn relative_map(rays: [Vec<spatial.geometry.Ray>], mut groups: Vec<Vec<spatial.vision.Link>>,
+                     edges: [Edge], keep: [bool], width: f64, priors: [RoutePrior], gyro: [spatial.geometry.M3],
+                     blocks: [GyroBlock],
+                     mut log: RouteInitialization, mut trial: StartTrial, observe: RigEvent -> (),
+                     preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
+    -> Option<RigSolution> needs { std.tasks.Tasks } {
+    if priors.len != rays.len { return .None }
+    let origin = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
+    let frames = Vec.filled(rays.len,Frame { registered:false,pose:origin })
+    for i in 0..priors.len {
+        let p = priors[i]
+        let .Some(t) = p.relative_t else { continue }
+        log.relative.offered += 1
+        let rotation = if p.position_r.is_some() { p.position_r } else { p.r }
+        let .Some(r) = rotation else { continue }
+        if p.span.is_none() || !spatial.geometry.valid_rotation(r) || !t.norm().is_finite() { continue }
+        frames[i] = Frame { registered:true,pose:spatial.geometry.Pose { r,t } }
+    }
+    if log.relative.offered == 0 { return .None }
+    log.relative.metric_status = metric_status_label(log.status)
+    let (index,seeded) = relative_component(frames,priors,edges,keep,width,mut log.relative)?
+    let seed = edges[index]
+    let anchor = seed.a
+    let second = seed.b
+    let reference = frames[anchor].pose
+    let measured = frames.clone()
+    let reference_origin = relative_origin(priors[anchor])
+    for i in 0..measured.len() {
+        if relative_origin(priors[i]) != reference_origin { measured[i].registered = false }
+    }
+    for f in mut frames { f.registered = false }
+    for i in seeded {
+        frames[i].registered = true
+        frames[i].pose = route_motion(reference,frames[i].pose)
+    }
+    frames[anchor].pose = origin
+    let calibrated = priors[anchor].metric_t.is_some() && priors[second].metric_t.is_some()
+    let sample = withhold_tracks(mut groups,rays)
+    log.relative.held = sample.groups.len()
+    let result = relative_trial(mut frames,rays,groups,sample.groups,edges,keep,width,seeded,index,gyro,blocks,calibrated,trial.requested,
+                                mut log,observe,preview,measured)
+    for j in 0..sample.slots.len() {
+        groups[sample.slots[j]] = std.mem.take(mut sample.groups[j])
+    }
+    let .Some(before) = move result else { return .None }
+    // A resection proof needs the poses from before held points entered the fit.
+    let trained = frames.clone()
+    // Reserved measurements enter the fit only after their prediction test.
+    let tracks = collect_tracks(groups,rays,frames,width)
+    let candidate = RigSolution { frames:move frames,tracks:move tracks,anchor,second }
+    let remaining = route_remainder(log.relative.effort)
+    let fit = refine_relative(mut candidate,rays,width,observe,preview,remaining)
+    log.relative.fit = .Some(fit)
+    if !fit.accepted {
+        log.relative.status = if fit.attempted { .FinalAdjustmentFailed } else { .UnsupportedAdjustment }
+        return .None
+    }
+    frames = move candidate.frames
+    tracks = move candidate.tracks
+    log.relative.status = .WeakAdjustedTracks
+    let adjusted = route_profile(rays,frames,tracks,std.num.min(width,std.f64.PI/720.0))
+    let final_depth = depth_support(rays,frames,tracks,width)
+    adjusted.depth = .Some(support_minima(final_depth))
+    let weak = Vec.filled(frames.len(),false)
+    for i in log.relative.weak_cuts { weak[i] = true }
+    log.relative.weak_cuts = [i for i in 1..frames.len() if weak[i] || final_depth.cuts[i] < 90]
+    log.relative.adjusted = .Some(adjusted)
+    if joint_evidence(rays,frames,tracks,width) is .Some(joints) {
+        let proof = resected_boundary(joints,seeded,trained,frames,rays,groups,sample.slots,width)
+        joints.boundary = move proof
+        log.relative.joints = .Some(move joints)
+    }
+    // Record the actual final scale even if an earlier check vetoes this fit.
+    let distances_ok = relative_distances(before,frames,seeded,mut log.relative.adjusted_scale,mut log.relative.failed_step)
+    if !consistent_bridges(before,frames,seeded,measured,mut log.relative) { return .None }
+    if adjusted.views != frames.len() || adjusted.min_support < 60 { return .None }
+    log.relative.status = .WeakAdjustedDepth
+    let depth = adjusted.depth?
+    if depth.min_view < 60 { return .None }
+    log.relative.status = .UnverifiedJointScale
+    if !supported_joints(log.relative.joints,frames.len()) { return .None }
+    let held = log.relative.reserved?
+    let split = log.relative.split?
+    let thin_held = 8*held.min_crossing < 90 || 8*split.reserved.min_crossing < 90
+    let supported = route_adequate(adjusted,true) && !thin_held
+    if !supported && !trial.requested {
+        log.relative.status = if thin_held { .WeakHeldGeometry } else { .WeakAdjustedDepth }
+        return .None
+    }
+    log.relative.status = .InconsistentFinalDistances
+    if !distances_ok { return .None }
+    log.relative.status = .InconsistentFinalGyro
+    let final_turns = RouteInitialization {}
+    let good = route_turns(frames,gyro,mut final_turns,blocks)
+    log.relative.gyro_status = final_turns.gyro_status.clone()
+    log.relative.failed_gyro_step = final_turns.failed_gyro_step
+    if !good { return .None }
+    log.relative.gyro_steps = final_turns.gyro_steps
+    let ends = held_ends(log.relative.joints,groups,sample.slots)
+    let model = RigSolution { frames:move frames,tracks:move tracks,anchor,second,held_ends:move ends }
+    if !supported {
+        log.relative.status = if thin_held { .WeakHeldGeometry } else { .WeakAdjustedDepth }
+        trial.model = .Some(move model)
+        trial.seeds = move seeded
+        trial.cut = if depth.min_crossing < 90 { depth.cut }
+                    else if held.min_crossing < split.reserved.min_crossing { held.cut }
+                    else { split.reserved.cut }
+        return .None
+    }
+    accept_relative(mut log,adjusted,move seeded)
+    .Some(move model)
+}
+
+// Refinement can change a disputed bridge after held tracks join the fit.
+// Ask for the original disputes first so an unrelated thin cut cannot
+// mask an unsupported bridge. Weak cuts also inform the two-start check.
+priv fn consistent_bridges(before: [Frame], frames: [Frame], seeded: [u64],
+                           measured: [Frame], mut log: RelativeInitialization) -> bool {
+    let requested = log.uncertain_cuts.clone()
+    for k in log.weak_cuts { requested.push(k) }
+    log.adjusted_chords = route_chords(before,frames,seeded,requested,measured,log.factor ?? 1.0)
+    if log.adjusted_chords is .Some(check) {
+        if check.contradicted.is_some() {
+            log.status = .InconsistentFinalBridge
+            return false
+        }
+        if check.uncovered is .Some(k) && log.uncertain_cuts.contains(k) {
+            log.status = .UnobservedFinalBridge
+            return false
+        }
+    } else if !log.uncertain_cuts.is_empty() {
+        log.status = .UnobservedFinalBridge
+        return false
+    }
+    true
+}
+
+priv fn accept_relative(mut log: RouteInitialization, adjusted: RouteSupport, move seeded: Vec<u64>) {
+    log.gyro_status = log.relative.gyro_status.clone()
+    log.gyro_steps = log.relative.gyro_steps
+    log.failed_gyro_step = .None
+    log.min_support = adjusted.min_support
+    log.min_crossing = adjusted.min_crossing
+    log.relative.status = .Accepted
+    log.status = .Accepted
+    log.seeded = move seeded
+}
+
+// Refine only a visually connected core. All new poses are resected from
+// observations that did not participate in the reserved-landmark check.
+priv fn complete_start(mut frames: Vec<Frame>, before: [Frame], rays: [Vec<spatial.geometry.Ray>],
+                       groups: [Vec<spatial.vision.Link>], edges: [Edge], keep: [bool], width: f64,
+                       seeded: [u64], anchor: u64, second: u64, mut log: RelativeInitialization,
+                       observe: RigEvent -> (),
+                       preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> ())
+    -> Option<Vec<RigTrack>> needs { std.tasks.Tasks } {
+    let tracks = collect_tracks(groups,rays,frames,width)
+    log.deferred = [i for i in 0..frames.len() if !frames[i].registered]
+    if !log.deferred.is_empty() {
+        log.status = .UnplacedFrame
+        log.recovery = "weak core"
+        log.remaining = log.deferred.clone()
+        log.placed = frames.len()-log.deferred.len()
+        let core = route_profile(rays,frames,tracks,width)
+        log.core = .Some(core)
+        if !route_adequate(core) { return .None }
+        // No held landmark or unregistered pose participates. Recompute
+        // the frontier from the corrected core, never from guessed poses.
+        log.recovery = "core adjustment failed"
+        if !refine_preview(mut frames,rays,mut tracks,anchor,second,width,8,[],[],[],1e-5,observe,preview) { return .None }
+        log.recovery = "inconsistent core"
+        log.core_chords = route_chords(before,frames,seeded)
+        if !relative_distances(before,frames,seeded,mut log.core_scale,mut log.failed_step) { return .None }
+        tracks = []
+        complete_rig(mut frames,rays,groups,edges,keep,anchor,second,width,true,observe,preview)
+        // A batch requires independent majority agreement at every
+        // camera. If it stalls, let ordinary best-first growth place one
+        // view at a time. The full training and held checks still follow.
+        let missing = for f in frames { if !f.registered { break true } } else { false }
+        if missing {
+            complete_rig(mut frames,rays,groups,edges,keep,anchor,second,width,false,observe,preview)
+        }
+        log.remaining = [i for i in log.deferred if !frames[i].registered]
+        log.placed = frames.len()-log.remaining.len()
+        log.recovery = "incomplete"
+        if !log.remaining.is_empty() { return .None }
+        log.recovery = "resected"
+        tracks = collect_tracks(groups,rays,frames,width)
+    }
+    log.placed = frames.len()
+    .Some(move tracks)
+}
+
+priv fn relative_trial(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>],
+                       groups: [Vec<spatial.vision.Link>], held: [Vec<spatial.vision.Link>], edges: [Edge],
+                       keep: [bool], width: f64, seeded: [u64], index: u64, gyro: [spatial.geometry.M3],
+                       blocks: [GyroBlock], calibrated: bool, compare: bool, mut log: RouteInitialization, observe: RigEvent -> (),
+                       preview: |RigPreview, [Frame], [RigTrack], [Option<spatial.geometry.V3>]| -> (),
+                       measured: [Frame] = [])
+    -> Option<Vec<Frame>> needs { std.tasks.Tasks } {
+    log.relative.status = .InvalidGauge
+    let gauge = route_gauge(frames,rays,groups,width,1.0)?
+    log.relative.observable = gauge.observable
+    log.relative.witnesses = gauge.witnesses
+    if gauge.observable { log.relative.gauge_source = "training landmarks" }
+    else if relative_baselines(frames,rays,edges,keep,held,width,mut log.relative) is .Some(ratio) {
+        gauge.factor = ratio
+        log.relative.gauge_source = "training baselines"
+    } else if calibrated { log.relative.gauge_source = "provisional preview" }
+    else {
+        log.relative.status = .UnresolvedRigScale
+        return .None
+    }
+    log.relative.factor = .Some(gauge.factor)
+    for i in seeded { frames[i].pose.t = frames[i].pose.t.scale(gauge.factor) }
+    let seed = edges[index]
+    let anchor = seed.a
+    let second = seed.b
+    observe(RigEvent.Seed { a:anchor,b:second,links:seed.links.len(),parallax:seed.parallax })
+    if seeded.len < frames.len() {
+        complete_rig(mut frames,rays,groups,edges,keep,anchor,second,width,true,observe,preview)
+    }
+    let before = frames.clone()
+    let tracks = complete_start(mut frames,before,rays,groups,edges,keep,width,seeded,anchor,second,
+                                mut log.relative,observe,preview)?
+    let training = route_profile(rays,frames,tracks,width)
+    log.relative.training = .Some(training)
+    if !route_adequate(training) {
+        log.relative.status = .WeakStartingGeometry
+        log.relative.min_support = training.min_support
+        log.relative.min_crossing = training.min_crossing
+        return .None
+    }
+    log.relative.status = .AdjustmentFailed
+    if !refine_counted(mut frames,rays,mut tracks,anchor,second,width,ROUTE_STEPS-POLISH_STEPS,[],[],[],1e-5,
+                       observe,preview,mut log.relative.effort,ROUTE_STEPS-MAX_ROUTE_FIT) { return .None }
+    log.relative.status = .InconsistentDistances
+    log.relative.training_chords = route_chords(before,frames,seeded,log.relative.uncertain_cuts,measured,gauge.factor)
+    if !log.relative.uncertain_cuts.is_empty() {
+        log.relative.status = .UnobservedBridgeMotion
+        let chords = log.relative.training_chords?
+        if chords.uncovered.is_some() { return .None }
+        log.relative.status = .InconsistentDistances
+        if chords.contradicted.is_some() { return .None }
+    }
+    if !relative_distances(before,frames,seeded,mut log.relative.training_scale,mut log.relative.failed_step) { return .None }
+    let stats = RouteInitialization {}
+    let turns = route_turns(frames,gyro,mut stats,blocks)
+    log.relative.gyro_steps = stats.gyro_steps
+    log.relative.gyro_status = move stats.gyro_status
+    log.relative.failed_gyro_step = stats.failed_gyro_step
+    if !turns { log.relative.status = .InconsistentGyro; return .None }
+
+    // Whole tracks were reserved from fitting the poses. The earlier
+    // inlier and edge decisions used all features. This is a check on
+    // generalization across landmarks, not independent ground truth.
+    let limit = std.num.min(width,std.f64.PI/720.0)
+    let check = collect_tracks(held,rays,frames,width)
+    let (reserved,crossing) = profile_crossings(rays,frames,check,limit)
+    log.relative.reserved = .Some(reserved)
+    // Score the original groups on both sides, preserving the separate
+    // raw held check. Neither point-only fit can move a camera.
+    log.relative.refresh = .Some(refresh_training(mut tracks,groups,rays,frames,width))
+    let training_depth = prediction_depth(rays,frames,mut tracks,width)
+    let held_depth = prediction_depth(rays,frames,mut check,width)
+    log.relative.weak_cuts = [i for i in 1..frames.len() if 8*crossing[i-1] < 90 || 8*held_depth.cuts[i] < 90]
+    log.relative.split = .Some(split_rates(training_depth,possible_support(groups,frames.len()),
+                                           held_depth,possible_support(held,frames.len())))
+    log.relative.min_support = reserved.min_support
+    log.relative.min_crossing = reserved.min_crossing
+    log.relative.status = .WeakHeldGeometry
+    if 8*reserved.min_support < 60 || 8*reserved.min_crossing < 60 { return .None }
+    let split = log.relative.split?
+    if !supported_split(split) { log.relative.status = .UnsupportedSplit; return .None }
+    if 8*split.reserved.min_view < 60 || 8*split.reserved.min_crossing < 60 { return .None }
+    if !compare && (8*reserved.min_crossing < 90 || 8*split.reserved.min_crossing < 90) { return .None }
+    .Some(move before)
+}

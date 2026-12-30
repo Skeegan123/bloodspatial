@@ -3,11 +3,18 @@ namespace bsfm
 priv const TRACKING_PREVIEW_ROWS: u64 = 2048
 priv const PREVIEW_INTERVAL_NS: u64 = 125000000
 
+priv struct TrackingPhoto {
+    frame: u64 = 0, gray: Vec<str> = [], rgb: Vec<str> = []
+}
+
 priv struct TrackingPreview {
     path: str = "", total: u64 = 0, published: u64 = 0, waiting: bool = false
     scheduled: u64 = 0, last_ns: u64 = 0
     source: str = "", original: Option<std.sys.Stat> = .None
     trail: str = "", stride: u64 = 1
+    checkpoint: Option<ScaleCheckpoint> = .None, pending: TrackingPhoto = TrackingPhoto {}
+    cloud: TrackingCloud = TrackingCloud {}
+    past: PastMaps = PastMaps {}
 }
 
 // Show the first pose promptly, or a window of waiting exposures. Space
@@ -71,42 +78,85 @@ priv fn tracking_color(pixels: [u8]) -> str {
 
 priv fn update_tracking_preview(mut out: TrackingPreview, plan: Selection, flush: bool,
                                 left: [u8], right: [u8], live: PreviewTrack, rgb: [Vec<u8>],
-                                sample: Option<u64> = .None)
+                                sample: Option<u64> = .None, finalized: bool = false)
     needs { std.sys.Fs, std.sys.Stdio } {
     if out.path.is_empty() { return }
     let n = plan.views.len()
     let write = tracking_write(out,n,plan.poses,std.perf.now_ns(),flush)
     if write is .Skip { return }
+    // Every decoder update owns its sample, including a missing one.
+    // Only the final geometry flush may reuse the deferred verified pair.
+    if !finalized { out.pending = TrackingPhoto {} }
+    if left.len == PREVIEW_SIDE*PREVIEW_SIDE && right.len == left.len {
+        out.pending = TrackingPhoto { frame:sample ?? plan.views[n-1].frame,
+                                      gray:[tracking_lens(left),tracking_lens(right)] }
+        if rgb.len == 2 {
+            let color: Vec<str> = [tracking_color(rgb[0]),tracking_color(rgb[1])]
+            if !color[0].is_empty() && !color[1].is_empty() { out.pending.rgb = move color }
+        }
+    }
+    // The decoder owns the verified lens buffers. Defer the last atomic
+    // publication until scale timing has been validated on the full span.
+    if !finalized && n == out.total && !plan.scale_windows.is_empty() { return }
+    let cloud = TrackingCloud { anchor:live.anchor,map_id:live.map_id }
+    if n > 0 && live.anchor.is_some() && live.anchor == plan.views[n-1].submap {
+        cloud.points = trail_points(live.tracker.preview_landmarks())
+    }
+    publish_tracking(mut out,plan,cloud,write,false)
+    if finalized || n == out.total { out.cloud = move cloud } else { out.pending = TrackingPhoto {} }
+}
+
+// A verified return can arrive after the last exposure. Rebuild from
+// the committed poses, retaining only the bounded lens and landmark sample.
+priv fn corrected_tracking(out: TrackingPreview, plan: Selection, corrected: bool = true)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if out.path.is_empty() || out.published != plan.views.len() || out.published != out.total { return }
+    let fresh = TrackingPreview { path:out.path.clone(),source:out.source.clone(),original:out.original,
+                                  total:out.total,pending:out.pending.clone() }
+    publish_tracking(mut fresh,plan,out.cloud,.Scheduled,corrected)
+}
+
+priv fn publish_tracking(mut out: TrackingPreview, plan: Selection, live: TrackingCloud,
+                         write: TrackingWrite, corrected: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let n = plan.views.len()
     let count = std.num.min(n,TRACKING_PREVIEW_ROWS)
     let w = std.json.Writer.with_capacity(512+count*448+out.trail.len())
     w.begin_object()
-    w.field("version",plan.version)
-    w.field("status","tracking")
-    w.field("tracking","Tracking")
+    let fit = live_geometry(mut out,plan,n-count)
+    // Older live readers join all cameras in a submap. They must refuse
+    // samples that already contain more than one coordinate system.
+    w.field("version",if fit.local.is_empty() { plan.version } else { 3u64 })
+    w.field("status",RoutePhase.Tracking)
+    w.field("tracking",if corrected { "Tracking · corrected" } else { "Tracking" })
     w.field("source",plan.source)
     w.field("binary_sha256",plan.binary_sha256)
     w.field("calibration_sha256",plan.calibration_sha256)
+    // Only the complete selection can authorize requests for the original
+    // lens images. The sampled tracking stream also omits history rows.
+    w.field("selection_source","keyframes.json")
     w.field("selected",Vec.new<u64>())
     w.field("processed",n)
     w.field("total",out.total)
     w.field("posed",plan.poses)
-    tracking_geometry(mut w,mut out,plan.views,count,live)
-    if left.len == PREVIEW_SIDE*PREVIEW_SIDE && right.len == left.len {
-        w.field("sample",sample ?? plan.views[n-1].frame)
-        let pair: Vec<str> = [tracking_lens(left),tracking_lens(right)]
-        w.field("gray",pair)
-        if rgb.len == 2 {
-            let color: Vec<str> = [tracking_color(rgb[0]),tracking_color(rgb[1])]
-            if !color[0].is_empty() && !color[1].is_empty() { w.field("rgb",color) }
-        }
+    tracking_geometry(mut w,mut out,plan,count,live,fit)
+    if !out.pending.gray.is_empty() {
+        w.field("sample",out.pending.frame)
+        w.field("gray",out.pending.gray)
+        if !out.pending.rgb.is_empty() { w.field("rgb",out.pending.rgb) }
     }
     w.key("views")
     w.begin_array()
-    for v in plan.views[n-count..n] {
+    for i in n-count..n {
+        let v = plan.views[i]
         w.begin_object()
         w.field("frame",v.frame)
-        w.field("r",v.r)
-        w.field("t",v.t)
+        if display_pose(fit,out.past,i) is .Some(p) {
+            w.field("r",rows(p.r))
+            w.field("t",coords(p.t))
+        } else {
+            w.field("r",v.r)
+            w.field("t",v.t)
+        }
         w.field("submap",v.submap)
         w.field("span",v.span)
         w.field("mapping",v.mapping)

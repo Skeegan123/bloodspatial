@@ -1,0 +1,211 @@
+namespace bsfm
+
+// Compare only increments from the same two shutters. The direct fit
+// sees the two endpoint images. The tracking map also saw the intervening
+// frames, and may use the same gyro prediction. Agreement is a veto on
+// a shortcut, never a replacement orientation or a translation prior.
+@derive(std.Json)
+priv struct DirectCheck {
+    direct_gyro_deg: f64, direct_track_deg: f64, track_gyro_deg: f64
+    conflict: bool
+}
+
+priv fn check_direct(a: Preview, b: Preview, gyro: spatial.geometry.M3) -> Option<DirectCheck> {
+    let d = b.direct?
+    if d.from != a.frame || b.frame <= a.frame || a.span.is_none() || a.span != b.span ||
+       a.submap.is_none() || a.submap != b.submap || a.state != .Tracked || b.state != .Tracked ||
+       !spatial.geometry.valid_rotation(gyro) { return .None }
+    let direct = fusion_pose(d.r,[0.0,0.0,0.0])?.r
+    let track = turn_rotation(b)?.mul(turn_rotation(a)?.transpose())
+    let dg = turn_degrees(gyro,direct)
+    let dt = turn_degrees(track,direct)
+    let tg = turn_degrees(gyro,track)
+    // Use the same agreement as the checked rig gyro and the route
+    // initialization. An isolated clock or tracker disagreement alone
+    // cannot veto a measured pair.
+    .Some(DirectCheck { direct_gyro_deg:dg,direct_track_deg:dt,track_gyro_deg:tg,
+                        conflict:dg >= 1.0 && dt >= 1.0 && tg < 1.0 })
+}
+
+priv fn conflicting_turn(v: Preview) -> bool {
+    if v.direct_check is .Some(check) { check.conflict } else { false }
+}
+
+// A bridge at B follows the same landmarks through A, B and C. A high
+// count in a single lens still supplies overlap. With fewer observations
+// require support in both hemispheres and useful retention of local ties.
+priv fn turn_overlap(v: Preview) -> bool {
+    let n = v.bridge_front+v.bridge_rear
+    (n >= 40 && n*8 >= v.features) ||
+        (v.bridge_front >= 12 && v.bridge_rear >= 12 && 2*n >= v.common)
+}
+
+// Two different map keys must reach two different observations on the
+// far side. Repeated optical flow from one anchor is only one constraint.
+// B -> C itself is the adjacent pair, so it never qualifies at C.
+priv fn turn_keys(plan: Selection, a: Preview, b: Preview, c: Preview, d: Preview) -> bool {
+    let first = std.u64.MAX
+    let multiple = false
+    for id in [c.frame,d.frame] {
+        for t in plan.views[id-plan.start].checks {
+            if t.key < a.frame || t.key > b.frame || (id == c.frame && t.key == b.frame) ||
+               t.reason != .Verified || t.accepted < 24 || t.accepted > t.ties || 2*t.accepted < t.ties ||
+               4*t.accepted < 3*t.inliers || !plan.views[t.key-plan.start].key { continue }
+            if id == d.frame {
+                if multiple || first != t.key { return true }
+            } else if first == std.u64.MAX { first = t.key }
+            else if first != t.key { multiple = true }
+        }
+        if first == std.u64.MAX { return false }
+    }
+    false
+}
+
+priv fn turn_rotation(v: Preview) -> Option<spatial.geometry.M3> {
+    // Stabilization can change the world axes. Compare the original
+    // world-to-rig measurements, independent of translation and scale.
+    if !v.visual_r.is_empty() { return .Some(fusion_pose(v.visual_r,v.visual_t)?.r) }
+    .Some(fusion_pose(v.r,v.t)?.r)
+}
+
+priv fn turn_degrees(a: spatial.geometry.M3, b: spatial.geometry.M3) -> f64 {
+    spatial.geometry.log_rotation(b.mul(a.transpose())).norm()*180.0/std.f64.PI
+}
+
+// A missing direct fit supplies no baseline. A contradictory fit vetoes
+// refinement. The held-out model and map must agree within two preview
+// bearing widths. Parallax is the median sine after removing rotation.
+priv fn turn_baseline(a: Preview, b: Preview, ra: spatial.geometry.M3, rb: spatial.geometry.M3) -> Option<f64> {
+    if conflicting_turn(b) { return .Some(0.0) }
+    let .Some(pair) = b.direct else { return .Some(0.0) }
+    if pair.from != a.frame || pair.confirmed < 12 || pair.confirmed > pair.held || pair.confirmed*2 < pair.held ||
+       pair.fitted < 32 || pair.held > pair.candidates || pair.fitted > pair.candidates-pair.held ||
+       pair.fitted*2 < pair.candidates-pair.held || pair.front+pair.rear != pair.fitted+pair.confirmed ||
+       pair.front < 12 || pair.rear < 12 || !(pair.parallax >= 0.024 && pair.parallax <= 1.0) { return .None }
+    let model = fusion_pose(pair.r,[0.0,0.0,0.0])?
+    let error = model.r.mul(ra).mul(rb.transpose())
+    if spatial.geometry.log_rotation(error).norm() > 0.024 { return .None }
+    .Some(pair.parallax)
+}
+
+// Both overlapping triples must retain measured tracks in each pupil.
+// A stationary pan cannot qualify from rotation alone. The compensated
+// parallax belongs to the whole triple, so this rule only requests an
+// image when the central turn alone already consumes the turn budget.
+priv fn observed_sweep(v: Preview) -> bool {
+    v.bridge_front >= 12 && v.bridge_rear >= 12 && v.bridge_parallax > BRIDGE_SINE && v.bridge_parallax <= 1.0
+}
+
+// One pass over a four-candidate stencil. Only B -> C may gain an
+// exposure. The triples at B and C and the map links span this cut.
+priv fn turn_split(plan: Selection, a: Preview, b: Preview, c: Preview, d: Preview, ticks: [i64],
+                   isolated: bool) -> Option<u64> {
+    if !a.keep || !b.keep || !c.keep || !d.keep || c.frame-b.frame < 6 || b.span.is_none() ||
+       b.submap.is_none() || turn_overlap(b) || turn_overlap(c) || turn_keys(plan,a,b,c,d) { return .None }
+    let ra = turn_rotation(a)?
+    let rb = turn_rotation(b)?
+    let rc = turn_rotation(c)?
+    let rd = turn_rotation(d)?
+    let left = turn_baseline(a,b,ra,rb)?
+    let middle = turn_baseline(b,c,rb,rc)?
+    let right = turn_baseline(c,d,rc,rd)?
+    let angle = turn_degrees(rb,rc)
+    let turning = angle > TURN_BUDGET_DEG/2.0 && turn_degrees(ra,rc) > TURN_BUDGET_DEG &&
+                  turn_degrees(rb,rd) > TURN_BUDGET_DEG
+    // A gap in the direct fits can hide a moving turn. Check that
+    // different triples on both sides actually see through the turn.
+    let gap = middle == 0.0 && (left == 0.0 || right == 0.0) && turning && angle > TURN_BUDGET_DEG &&
+              observed_sweep(b) && observed_sweep(c)
+    if !gap {
+        // The optional search can also use two independent direct baselines.
+        if !isolated || (middle == 0.0 && (left == 0.0 || right == 0.0)) || (left == 0.0 && right == 0.0) { return .None }
+        let wide = middle > BRIDGE_SINE && std.num.max(left,right) >= 0.045
+        let diverging = middle >= 0.045 && b.bridge_parallax > BRIDGE_SINE && c.bridge_parallax > BRIDGE_SINE &&
+                        b.bridge_front+b.bridge_rear >= 12 && c.bridge_front+c.bridge_rear >= 12
+        if !turning && !wide && !diverging { return .None }
+    }
+
+    // The difference of two ordered signed ticks fits in u64 even when
+    // the edit origin is negative. Convert only elapsed ticks to f64.
+    let origin = ticks[b.frame].to_u64()
+    let duration = ticks[c.frame].to_u64().wrapping_sub(origin).to_f64()
+    let score = 1.0
+    let best: Option<u64> = .None
+    for id in a.frame..=d.frame {
+        let v = plan.views[id-plan.start]
+        if v.state != .Tracked || v.span != b.span || v.submap != b.submap ||
+           (v.held > 0 && 2*v.confirmed < v.held) { return .None }
+        let r = turn_rotation(v)?
+        if id <= b.frame || id >= c.frame { continue }
+        if v.candidate { return .None }
+        // Preserve two corroborating tracked exposures on each side.
+        if id-b.frame < 3 || c.frame-id < 3 || !reliable_preview(v) { continue }
+        let elapsed = ticks[id].to_u64().wrapping_sub(origin).to_f64()
+        let worst = std.num.max(elapsed,duration-elapsed)/duration
+        if turning { worst = std.num.max(worst,std.num.max(turn_degrees(rb,r),turn_degrees(r,rc))/angle) }
+        // Minimize the longer new interval, requiring at least a quarter
+        // reduction in both time and turn. Break ties by earlier display.
+        if worst <= 0.75 && worst < score { best = .Some(id); score = worst }
+    }
+    best
+}
+
+// Sparse chains need sustained evidence across consecutive intervals.
+// Inspect isolated turns as well only when the caller requests it.
+priv fn cover_turns(mut plan: Selection, grid: [u64], rec: spatial.storage.Recording, isolated: bool = true)
+    fails { spatial.storage.Invalid } {
+    if plan.step <= 1 || grid.len < PREVIEW_RUN || plan.views.len() <= grid.len { return }
+    x5_require(plan.source == rec.source && !rec.streams.is_empty(),"Missing temporal preview clock")?
+    for stream in rec.streams {
+        x5_require(stream.ticks.len() == rec.count && stream.num > 0 && stream.den > 0,"Incomplete temporal preview clock")?
+    }
+    let ticks = rec.streams[0].ticks
+    let next = 0u64
+    for i in 0..plan.views.len() {
+        let v = plan.views[i]
+        let kept = next < plan.selected.len() && plan.selected[next] == v.frame
+        x5_require(v.frame >= plan.start && v.frame-plan.start == i && v.frame < rec.count &&
+                   (i == 0 || ticks[v.frame] > ticks[v.frame-1]) && kept == v.keep && (!kept || v.candidate),
+                   "Selected frames disagree with temporal preview")?
+        if kept { next += 1 }
+    }
+    x5_require(next == plan.selected.len(),"Out-of-order temporal selection")?
+    for i in 0..grid.len {
+        let id = grid[i]
+        x5_require(id >= plan.start && id-plan.start < plan.views.len() && plan.views[id-plan.start].candidate &&
+                   (i == 0 || grid[i-1] < id),"Candidate grid disagrees with temporal preview")?
+    }
+    let extra = Vec.new<u64>()
+    let pressure = bridge_requests(plan,grid,ticks)
+    for i in 1..grid.len-2 {
+        let a = plan.views[grid[i-1]-plan.start]
+        let b = plan.views[grid[i]-plan.start]
+        let c = plan.views[grid[i+1]-plan.start]
+        let d = plan.views[grid[i+2]-plan.start]
+        if pressure[i] > 1 {
+            extra.append_move(bridge_exposures(plan,b.frame,c.frame,pressure[i],ticks))
+        } else if turn_split(plan,a,b,c,d,ticks,isolated) is .Some(id) {
+            extra.push(id)
+        }
+    }
+    if extra.is_empty() { return }
+    let expected = spatial.storage.exposure_rows(rec,extra)?
+    for i in 0..extra.len() {
+        x5_require(plan.views[extra[i]-plan.start].lenses == expected[i],"Supplement disagrees with source clocks")?
+    }
+    for id in extra {
+        let k = lower_frame(grid,id)
+        let i = id-plan.start
+        let reliable = plan.views[grid[k-1]-plan.start].reliable && plan.views[grid[k]-plan.start].reliable
+        plan.views[i].reliable = reliable
+        if reliable { plan.reliable_poses += 1 }
+        plan.views[i].candidate = true
+        plan.views[i].keep = true
+        plan.views[i].decision = if pressure[k-1] > 1 { "sparse landmark chain" } else { "weak turn bridge" }
+        plan.selected.push(id)
+        plan.supplement.push(id)
+    }
+    plan.candidates += extra.len()
+    plan.selected.sort()
+    plan.supplement.sort()
+}

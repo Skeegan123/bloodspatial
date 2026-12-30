@@ -1,0 +1,81 @@
+namespace bsfm
+
+// A cut is the global slot of the later exposure. Store both shutter
+// identities because adding measurements in a repair renumbers slots.
+@derive(std.Json)
+priv struct TurnConflict {
+    cut: u64, frame_a: u64, frame_b: u64
+    gyro_deg: f64, preview_deg: f64, reference_deg: f64
+    shared_tracks: Option<u64>
+}
+
+@derive(std.Json)
+priv struct TurnAudit {
+    steps: u64, measured: u64 = 0, tracked: u64 = 0, agreeing: u64 = 0
+    conflicts: Vec<TurnConflict> = []
+}
+
+priv fn turn_conflict(audit: Option<TurnAudit>) -> bool {
+    if audit is .Some(a) { return !a.conflicts.is_empty() }
+    false
+}
+
+// Only one failed interval drives repair. A complete fit can identify
+// both ends of a bad turn where a partial fit just stops registering.
+// Keep that diagnosis if no alternative actually solved the section.
+priv fn prefer_alternative(first: SectionLog, other: SectionLog, fallback: bool) -> bool {
+    if first.accepted || other.accepted { return !first.accepted }
+    let a = turn_conflict(first.turns)
+    let b = turn_conflict(other.turns)
+    if a != b { return b }
+    fallback
+}
+
+// Compare increments, never absolute orientations in different worlds.
+// Tracker poses can be aided by gyro, so their agreement cannot verify
+// a loop or replace visual support. It only locates a failed visual fit.
+// Use the sensor solver's ordinary and worst-case angular limits. A
+// smaller discrepancy requires a known weak pair in the active bundle.
+priv fn audit_turns(r: Walk, poses: [FusionPose], start: u64, checks: [spatial.sfm.GyroStep])
+    -> Option<TurnAudit> {
+    if poses.len < 2 || start > r.indices.len() || poses.len > r.indices.len()-start ||
+       (r.motion.is_none() && r.motion_runs.is_empty()) { return .None }
+    let audit = TurnAudit { steps:poses.len-1 }
+    for j in 1..poses.len {
+        let b = start+j
+        let a = b-1
+        if r.indices[a] >= r.indices[b] { continue }
+        let turn = if r.motion.is_some() { measured_turn(r.motion,[],r.indices,a,b) }
+                   else { walk_run_turn(r.motion_runs,r.indices,a,b) }
+        let .Some(g) = turn else { continue }
+        audit.measured += 1
+        let .Some(p) = measured_turn(.None,r.route,r.indices,a,b) else { continue }
+        audit.tracked += 1
+        let reference_deg = turn_degrees(g,p)
+        if !(reference_deg < 1.0) { continue }
+        audit.agreeing += 1
+        let .Some(left) = fusion_pose(poses[j-1].r,poses[j-1].t) else { continue }
+        let .Some(right) = fusion_pose(poses[j].r,poses[j].t) else { continue }
+        let actual = right.r.mul(left.r.transpose())
+        let gyro_deg = turn_degrees(actual,g)
+        let preview_deg = turn_degrees(actual,p)
+        let error = gyro_deg.min(preview_deg)
+        if error < 1.0 { continue }
+        let shared: Option<u64> = .None
+        if j <= checks.len {
+            let c = checks[j-1]
+            if c.a == j-1 && c.b == j && c.before_deg.is_some() { shared = .Some(c.support) }
+        }
+        if error < 8.0 && (shared ?? std.u64.MAX) >= 8 { continue }
+        audit.conflicts.push(TurnConflict { cut:b,frame_a:r.indices[a],frame_b:r.indices[b],
+            gyro_deg,preview_deg,reference_deg,shared_tracks:shared })
+    }
+    .Some(move audit)
+}
+
+priv fn section_turns(r: Walk, h: RigReport, slots: [u64]) -> Option<TurnAudit> {
+    if slots.len < 2 || h.views.len() != slots.len || h.registered != slots.len { return .None }
+    for i in 1..slots.len { if slots[i] != slots[i-1]+1 { return .None } }
+    let poses = [FusionPose { r:v.r.clone(),t:v.t.clone() } for v in h.views]
+    audit_turns(r,poses,slots[0],h.gyro_checks)
+}
