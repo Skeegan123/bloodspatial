@@ -5,35 +5,132 @@ namespace spatial.sfm
 @derive(Copy)
 priv struct GyroFactor { a: u64, b: u64, rotation: spatial.geometry.M3 }
 
-priv fn gyro_factors(frames: [Frame], tracks: [RigTrack], rotations: [spatial.geometry.M3]) -> Vec<GyroFactor> {
-    if rotations.is_empty() || rotations.len() != frames.len() { return [] }
+priv const GYRO_SHARED: u64 = 8
+
+/// One adjacent pair of input frame slots. Support counts shared active
+/// multi-view tracks and is zero if polish skipped track selection.
+/// Before and after are angular norms in degrees. The final signed vector
+/// is log(R_b (G R_a)^T) in rig b axes, in degrees, with world-to-rig R
+/// and G the measured a-to-b rotation. Missing poses, gaps and reference
+/// changes between blocks have no residual.
+/// Applied means the factor participated in an accepted adjustment.
+@derive(std.Json)
+pub struct GyroStep {
+    pub a: u64, pub b: u64, pub support: u64
+    pub before_deg: Option<f64> = .None, pub after_deg: Option<f64> = .None
+    pub residual_deg: Vec<f64> = []
+    pub reason: str, pub applied: bool = false
+}
+
+/// Signed error in the later rig axes, in degrees. Both rotations take
+/// the same world into that rig. The first predicts it using the gyro.
+pub fn gyro_error_deg(predicted: spatial.geometry.M3, measured: spatial.geometry.M3) -> spatial.geometry.V3 {
+    spatial.geometry.log_rotation(measured.mul(predicted.transpose())).scale(180.0/std.f64.PI)
+}
+
+priv fn gyro_residual(mut step: GyroStep, p: spatial.geometry.M3, q: spatial.geometry.M3) {
+    let r = gyro_error_deg(p,q)
+    if !r.finite() {
+        step.after_deg = .None
+        step.residual_deg.clear()
+        return
+    }
+    step.after_deg = .Some(r.norm())
+    if step.residual_deg.is_empty() { step.residual_deg = [r.x,r.y,r.z] }
+    else { for j in 0..3u64 { step.residual_deg[j] = r.at(j) } }
+}
+
+priv fn reject_gyro(mut checks: [GyroStep], reason: str) {
+    for i in 0..checks.len() {
+        if checks[i].applied {
+            checks[i].reason = reason.clone()
+            checks[i].applied = false
+        }
+    }
+}
+
+priv fn gyro_factors(frames: [Frame], tracks: [RigTrack], rotations: [spatial.geometry.M3],
+                     mut checks: Vec<GyroStep>, skip: str, blocks: [GyroBlock] = []) -> Vec<GyroFactor> {
+    if blocks.is_empty() {
+        if rotations.is_empty() || rotations.len() != frames.len() { return [] }
+    } else if !rotations.is_empty() || !valid_gyro_blocks(blocks,frames.len()) { return [] }
+    checks = [GyroStep { a:b-1,b,support:0,reason:"gyro gap" } for b in 1..frames.len()]
     // Active tracks are also used by camera_rows. Requiring the pair to
     // co-occur leaves its sparse factorization pattern valid and prevents
     // the gyro from creating a connection across a visual disconnect.
-    let support = Vec.filled(frames.len(),0u64)
     for track in tracks {
         for j in 1..track.obs.len() {
             let b = track.obs[j].a
-            if track.obs[j-1].a+1 == b { support[b] += 1 }
+            if track.obs[j-1].a+1 == b { checks[b-1].support += 1 }
         }
     }
     let result: Vec<GyroFactor> = []
+    if blocks.is_empty() {
+        gyro_run(frames,0,rotations,mut checks,mut result,skip)
+    } else {
+        for block in blocks { gyro_run(frames,block.first,block.rotations,mut checks,mut result,skip) }
+    }
+    move result
+}
+
+priv fn gyro_run(frames: [Frame], first: u64, rotations: [spatial.geometry.M3],
+                 mut checks: [GyroStep], mut result: Vec<GyroFactor>, skip: str) {
+    let start = result.len()
     let checked: u64 = 0
     let limit = 1.0+2.0*(std.f64.PI/180.0).cos()
-    for b in 1..frames.len() {
+    for j in 1..rotations.len() {
+        let b = first+j
         let a = b-1
-        if support[b] < 8 || !frames[a].registered || !frames[b].registered { continue }
-        checked += 1
-        let rotation = rotations[b].mul(rotations[a].transpose())
+        if !frames[a].registered || !frames[b].registered {
+            checks[a].reason = "unregistered"
+            continue
+        }
+        let rotation = rotations[j].mul(rotations[j-1].transpose())
         let p = rotation.mul(frames[a].pose.r)
         let q = frames[b].pose.r
+        gyro_residual(mut checks[a],p,q)
+        checks[a].before_deg = checks[a].after_deg
+        if !skip.is_empty() { checks[a].reason = skip.clone(); continue }
+        if checks[a].support < GYRO_SHARED { checks[a].reason = "insufficient shared tracks"; continue }
+        checked += 1
         if p.x.dot(q.x)+p.y.dot(q.y)+p.z.dot(q.z) > limit {
             result.push(GyroFactor { a,b,rotation })
-        }
+            checks[a].applied = true
+            checks[a].reason = "applied"
+        } else { checks[a].reason = "gyro disagreement" }
     }
-    // Repeated disagreement indicates a bad clock or sensor convention.
-    if 5*result.len() < 4*checked { return [] }
-    move result
+    // A clock or convention problem in one uninterrupted run must not
+    // reject factors in another, or be hidden by a longer clean run.
+    if 5*(result.len()-start) < 4*checked {
+        reject_gyro(mut checks[first..first+rotations.len()-1],"batch rejected")
+        result.truncate(start)
+    }
+}
+
+priv fn skipped_gyro(frames: [Frame], tracks: [RigTrack], rotations: [spatial.geometry.M3],
+                     blocks: [GyroBlock], reason: str) -> PolishStats {
+    let stats = PolishStats {}
+    let _ = gyro_factors(frames,tracks,rotations,mut stats.gyro_checks,reason,blocks)
+    move stats
+}
+
+priv fn update_gyro(mut checks: [GyroStep], frames: [Frame], rotations: [spatial.geometry.M3], blocks: [GyroBlock]) {
+    if checks.is_empty() { return }
+    if blocks.is_empty() {
+        update_gyro_run(mut checks,frames,0,rotations)
+    } else {
+        for block in blocks { update_gyro_run(mut checks,frames,block.first,block.rotations) }
+    }
+}
+
+priv fn update_gyro_run(mut checks: [GyroStep], frames: [Frame], first: u64, rotations: [spatial.geometry.M3]) {
+    for j in 1..rotations.len() {
+        let b = first+j
+        let a = b-1
+        if !frames[a].registered || !frames[b].registered { continue }
+        let rotation = rotations[j].mul(rotations[j-1].transpose())
+        gyro_residual(mut checks[a],rotation.mul(frames[a].pose.r),frames[b].pose.r)
+    }
 }
 
 // Squared chord distance, equal to angle² to second order. A gyro step

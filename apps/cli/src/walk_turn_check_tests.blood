@@ -1,0 +1,138 @@
+namespace bsfm
+
+priv fn checked_walk_turn_fixture() -> Walk needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let r = rotation_fixture()?
+    let m = no_ramp_motion()
+    let mount = spatial.geometry.exp_rotation(spatial.geometry.v(0.5,0.0,-0.2))
+    for v in r.route {
+        let .Some(pose) = fusion_pose(v.r,[0.0,0.0,0.0]) else { assert false; return move r }
+        m.rotations.push(pose.r.mul(mount))
+    }
+    r.motion = .Some(move m)
+    move r
+}
+
+test "one false turn in a complete section identifies the original cut in either coordinate frame" {
+    provide { std.sys.MemFs } {
+        let r = checked_walk_turn_fixture()?
+        for start in [0u64,3] {
+            let slots = walk_slots(start,38,1)
+            let h = rotation_report(r,slots,true)
+            let gauge = spatial.geometry.exp_rotation(spatial.geometry.v(-0.4,0.6,0.0))
+            for i in 0..slots.len() {
+                let v = h.views[i]
+                let .Some(p) = fusion_pose(v.r,v.t) else { assert false; return }
+                h.views[i].r = rows(p.r.mul(gauge))
+            }
+            // The large measured turn is real. A smaller unmeasured jump
+            // later in the same section is not.
+            assert !turn_conflict(section_turns(r,h,slots))
+            for i in 0..slots.len() {
+                if slots[i] < 21 { continue }
+                let v = h.views[i]
+                let .Some(p) = fusion_pose(v.r,v.t) else { assert false; return }
+                h.views[i].r = rows(p.r.mul(spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.29,0.0))))
+            }
+            let .Some(audit) = section_turns(r,h,slots) else { assert false; return }
+            assert audit.agreeing == slots.len()-1 && audit.conflicts.len() == 1
+            let t = audit.conflicts[0]
+            assert t.cut == 21 && t.frame_a == 20 && t.frame_b == 21 && t.gyro_deg > 16.0
+            assert (t.preview_deg-t.gyro_deg).abs() < 1e-6
+            let poses = [FusionPose { r:v.r.clone(),t:v.t.clone() } for v in h.views]
+            assert turn_conflict(audit_turns(r,poses,start,[]))
+        }
+    }
+}
+
+test "a complete cached section with a hidden turn failure must recover before a join" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Null,
+              std.tasks.Tasks.Deterministic, BackendSetup, NativeMatcher } {
+        let r = checked_walk_turn_fixture()?
+        let slots = walk_slots(2,16,1)
+        let guided = section_request(r,slots,false,false,false,false,false)?
+        let independent = section_request(r,slots,false,false,false,false,true)?
+        let correct = rotation_report(r,slots,true)
+        let collapsed = correct.clone()
+        for v in mut collapsed.views { v.r = rows(spatial.geometry.identity()) }
+        collapsed.p95_deg = .Some(0.09)
+        rotation_cache(mut r,guided,collapsed,0)?
+        rotation_cache(mut r,independent,correct,0)?
+        assert local_sections(mut r)?
+        assert r.evidence.retries.len() == 1 && r.evidence.sections.len() == 1
+        let old = r.evidence.retries[0]
+        assert old.cached_section && old.registered == old.count && !old.accepted
+        let .Some(audit) = old.turns else { assert false; return }
+        assert audit.conflicts.len() == 1 && audit.conflicts[0].frame_b == 5
+        assert r.evidence.sections[0].accepted && r.evidence.sections[0].section_key == independent.key
+        assert !turn_conflict(r.evidence.sections[0].turns)
+        assert r.local[0].views.len() == slots.len()
+    }
+}
+
+test "missing or contradictory attitude references cannot reject a measured local fit" {
+    provide { std.sys.MemFs } {
+        let r = checked_walk_turn_fixture()?
+        let slots = walk_slots(0,12,1)
+        let h = rotation_report(r,slots,true)
+        for i in 5..slots.len() { h.views[i].r = rows(spatial.geometry.identity()) }
+        assert turn_conflict(section_turns(r,h,slots))
+        let original = r.route.clone()
+        for i in 5..r.route.len() { r.route[i].span = .Some(5) }
+        assert !turn_conflict(section_turns(r,h,slots))
+        r.route = original.clone()
+        for i in 5..r.route.len() { r.route[i].r = rows(spatial.geometry.identity()) }
+        assert !turn_conflict(section_turns(r,h,slots))
+        r.route = move original
+        let .Some(m) = r.motion.take() else { assert false; return }
+        assert section_turns(r,h,slots).is_none()
+        for start in [0u64,5] {
+            let end = if start == 0 { 5u64 } else { slots.len() }
+            let motion = no_ramp_motion()
+            motion.rotations = m.rotations.slice(start,end)
+            r.motion_runs.push(WalkMotionRun { first:start,end,motion:move motion,
+                ids:r.indices.slice(start,end),slots:r.indices.len() })
+        }
+        let .Some(audit) = section_turns(r,h,slots) else { assert false; return }
+        assert audit.measured+1 == audit.steps && audit.conflicts.is_empty()
+    }
+}
+
+test "low co-visibility qualifies a smaller turn conflict without dropping the exposure" {
+    provide { std.sys.MemFs } {
+        let r = checked_walk_turn_fixture()?
+        let slots = walk_slots(0,12,1)
+        let h = rotation_report(r,slots,true)
+        let last = slots.len()-1
+        let .Some(pose) = fusion_pose(h.views[last].r,h.views[last].t) else { assert false; return }
+        h.views[last].r = rows(spatial.geometry.exp_rotation(spatial.geometry.v(0.05,0.0,0.0)).mul(pose.r))
+        h.gyro_checks = [spatial.sfm.GyroStep { a:i-1,b:i,support:48,before_deg:.Some(0.0),reason:"checked" }
+                         for i in 1..slots.len()]
+        assert !turn_conflict(section_turns(r,h,slots))
+        h.gyro_checks[last-1].support = 2
+        let turns = section_turns(r,h,slots)
+        assert turn_conflict(turns)
+        let info = SectionLog { turns:move turns,start:0,count:slots.len(),stride:.Some(1),gaps:[],roll:false,
+            wide:false,accepted:false,cached_section:true,section_key:"one",seconds:0.0,reused:Reuse {},
+            verified_pairs:0,attempted_pairs:0,registered:slots.len(),suspect_scale:false,
+            rejected_quality:0,rejected_projection:0,peak_bytes:0,p95_deg:.Some(0.12) }
+        let plan = [Span { start:0,end:slots.len() }]
+        let partial = info.clone()
+        partial.turns = .None
+        partial.registered = last
+        partial.missing = [k for k in last..slots.len()]
+        for choice in [true,false] {
+            assert !prefer_alternative(info,partial,choice)
+            assert prefer_alternative(partial,info,choice)
+        }
+        partial.missing.clear()
+        partial.registered = slots.len()
+        partial.accepted = true
+        assert prefer_alternative(info,partial,false)
+        assert !prefer_alternative(partial,info,true)
+        let cuts = Vec.filled(slots.len(),false)
+        let trimmed = Vec.new<Trimmed>()
+        let missing = collect_missing(mut plan,[move info],slots,false,mut cuts,mut trimmed)
+        assert missing.is_empty() && trimmed.is_empty()
+        for i in 0..slots.len() { assert cuts[i] == (i == last) }
+    }
+}

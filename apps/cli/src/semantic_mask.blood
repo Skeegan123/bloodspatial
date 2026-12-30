@@ -18,7 +18,7 @@ priv fn semantic_leaf(name: str) -> bool {
     true
 }
 
-priv fn semantic_names(frames: [Capture]) fails { spatial.storage.Invalid } {
+priv fn mask_names(frames: [Capture]) fails { spatial.storage.Invalid } {
     let seen = Set.new<str>()
     for f in frames {
         x5_require(semantic_leaf(f.name) && seen.insert(std.text.ascii_lower_str(f.name)),
@@ -30,56 +30,50 @@ priv fn semantic_names(frames: [Capture]) fails { spatial.storage.Invalid } {
     }
 }
 
-priv struct SemanticFiles {
+priv struct MaskFiles {
     plugin: str = "", threads: u64 = 1, files: Map<str,str> = Map.new()
 }
 
-priv fn semantic_pin(mut state: SemanticFiles, key: str, hash: str) fails { spatial.storage.Invalid } {
+priv fn mask_pin(mut state: MaskFiles, key: str, hash: str) fails { spatial.storage.Invalid } {
     if state.files.lookup(key) is .Some(previous) {
         x5_require(previous == hash,"An input changed during masking")?
     } else { state.files.insert(key.clone(),hash.clone()) }
 }
 
-priv fn semantic_model(path: str, mut state: SemanticFiles) -> std.bytes.Bytes
+priv fn semantic_model(path: str, mut state: MaskFiles) -> std.bytes.Bytes
     needs { std.sys.Fs,std.sys.Env,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
     let model = spatial.storage.absolute(path)?
     let bytes = spatial.storage.read_file(model,24139151)?
     x5_require(bytes.len() == 24139151 && spatial.storage.digest(bytes) == MOBILESEG_SHA,
                "Expected PP-MobileSeg Base ADE20K ONNX with SHA-256 $MOBILESEG_SHA")?
-    semantic_pin(mut state,model,MOBILESEG_SHA)?
+    mask_pin(mut state,model,MOBILESEG_SHA)?
     let library = std.sys.Env.var("BSFM_SEGMENT_LIBRARY") ?? ""
     x5_require(std.path.OsPath.from_str(library).is_absolute(),
                "Set BSFM_SEGMENT_LIBRARY to the absolute path of the ONNX Runtime segmentation plugin")?
     state.plugin = spatial.storage.absolute(library)?
     state.threads = std.num.clamp(std.tasks.Tasks.width(),1u64,8u64)
     let plugin = state.plugin.clone()
-    semantic_pin(mut state,plugin,spatial.storage.file_hash(plugin)?)?
+    mask_pin(mut state,plugin,spatial.storage.file_hash(plugin)?)?
     move bytes
 }
 
 // Exclude people from all stages. Preserve existing exclusions without
 // dilating them, and keep the sky in its own geometry-only layer.
 priv fn semantic_save(job: MaskJob, name: str, sky_path: str, move people: MaskPlane,
-                      move sky: MaskPlane, previous: [u8], mut state: SemanticFiles)
+                      move sky: MaskPlane, previous: [u8], mut state: MaskFiles)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let pixels = padded_mask(move people,job.side,job.padding)
-    x5_require(previous.is_empty() || previous.len() == pixels.len(),"Mask dimensions differ from lens")?
-    for i in 0..previous.len() { pixels[i] = std.num.min(pixels[i],previous[i]) }
+    preserve_exclusions(mut pixels,previous)?
     let a = spatial.storage.mask_png(job.side,job.side,pixels)
     let b = spatial.storage.mask_png(job.side,job.side,resize_mask(move sky,job.side).pixels)
     let path = "${job.dir}/masks/$name"
     for (key,data) in [(path,move a),(sky_path.clone(),move b)] {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(key),.CreateNew,0o600)?
-        {
-            errdefer std.sys.close_quiet(move fd)
-            std.sys.Fs.write_all(fd,data)?
-        }
-        std.sys.Fs.close(move fd)?
-        semantic_pin(mut state,key,spatial.storage.digest(data))?
+        write_mask_png(key,data)?
+        mask_pin(mut state,key,spatial.storage.digest(data))?
     }
 }
 
-priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut state: SemanticFiles)
+priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut state: MaskFiles)
     needs { std.sys.Fs,std.sys.Stdio,SemanticVision } fails { std.sys.IoError,spatial.storage.Invalid } {
     let area = MOBILESEG_SIDE*MOBILESEG_SIDE
     let input = Vec.filled(3*area,0.0f32)
@@ -92,7 +86,7 @@ priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut 
         for j in 0..2u64 {
             let name = f.images[j]
             let raw = mask_source(job,name)?
-            semantic_pin(mut state,"${job.dir}/$name",spatial.storage.digest(raw))?
+            mask_pin(mut state,"${job.dir}/$name",spatial.storage.digest(raw))?
             let im = image.decode(raw,spatial.storage.photo_caps(raw,job.side*job.side)) catch {
                 _ => fail spatial.storage.Invalid { message:"Cannot decode lens $name" }
             }
@@ -102,7 +96,7 @@ priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut 
             let prior = if f.masks.is_empty() { Vec.new<u8>() } else {
                 let path = "$src/masks/${f.masks[j]}"
                 let bytes = spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?
-                semantic_pin(mut state,path,spatial.storage.digest(bytes))?
+                mask_pin(mut state,path,spatial.storage.digest(bytes))?
                 spatial.storage.mask_pixels(bytes,job.side,job.side)?
             }
             semantic_save(job,name,"$layer/${f.name}-$j.png",vision_mask(MOBILESEG_SIDE,MOBILESEG_SIDE,move people),
@@ -114,7 +108,7 @@ priv fn semantic_masks(job: MaskJob, src: str, dst: str, frames: [Capture], mut 
 // Match spatial.storage.pin_lens_masks in capture and sensor order.
 // Bind the receipt to the bytes we emitted, even if a file is replaced
 // temporarily while the rest of the capture is being verified.
-priv fn semantic_layer(state: SemanticFiles, frames: [Capture], dst: str) -> str
+priv fn semantic_layer(state: MaskFiles, frames: [Capture], dst: str) -> str
     fails { spatial.storage.Invalid } {
     let files = Map.new<str,str>()
     for f in frames {
@@ -129,7 +123,7 @@ priv fn semantic_layer(state: SemanticFiles, frames: [Capture], dst: str) -> str
     spatial.storage.digest(std.json.encode(files))
 }
 
-priv fn semantic_receipt(report: X5Pipeline, state: SemanticFiles, frames: [Capture], dst: str,
+priv fn semantic_receipt(report: X5Pipeline, state: MaskFiles, frames: [Capture], dst: str,
                          setup_ms: f64, start: u64) -> str
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let layer = semantic_layer(state,frames,dst)?
