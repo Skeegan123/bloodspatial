@@ -46,7 +46,7 @@ Read `global.json` for the decision, tested lens pairs, used exposure IDs and th
 
 ### Check a return on an X5 walk
 
-Use an original X5 `.insv` with synchronized dual-fisheye streams, factory calibration and usable IMU data. The experimental `--revisits` option checks whether seeing the same place again can correct drift in the **preview**. It is off by default and requires all three flags `--slam --keyframes --track-step 4`, even when the default interval would be four. On a mapping run an explicitly requested preview correction takes precedence when verified. If it declines, the global fit still checks the prepared images. Only one correction can change the route. The separate `--loops` option searches for returns during the full solve.
+Use an original X5 `.insv` with synchronized dual-fisheye streams, factory calibration and usable IMU data. The experimental `--revisits` option checks whether seeing the same place again can correct drift in the **preview**. It is off by default and requires all three flags `--slam --keyframes --track-step 4`, even when the default interval would be four. On a mapping run an explicitly requested preview correction takes precedence when verified. If it declines, the global fit still checks the prepared images. Only one correction can change the route. A full `bsfm walk` searches for returns by default. Pass `--no-loops` to skip the full solve’s loop and track graph passes. The preview and its global alignment still run as configured. Prepared `bsfm slam` replays keep their existing matching policy.
 
 ~~~sh
 video="/path/to/walk.insv"

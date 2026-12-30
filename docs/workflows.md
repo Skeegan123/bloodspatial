@@ -168,10 +168,10 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
-To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. With usable inertial data, `--loops` searches throughout the walk for places visited more than once. It can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
+To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. Full video walks search for verified returns across the recording by default, independently of the local `--window`. Use `--no-loops` to skip the extra loop and track graph work for a faster solve. Existing commands with `--loops` still work. The search can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
 
 ~~~sh
-bin/bsfm walk /path/to/video.insv runs/new-walk --loops
+bin/bsfm walk /path/to/video.insv runs/new-walk
 bin/bsfm spatial verify runs/new-walk/project
 bin/studio runs/new-walk/project
 ~~~
