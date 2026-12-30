@@ -56,18 +56,21 @@ jobs. Four split the complete Blood test list by source path. `cli-tests`
 covers the main CLI, `solver-tests` covers SfM, adjustment, vision and walk,
 `package-tests` covers the other packages, and `app-tests` covers everything
 else, including Studio.
-Two build development versions of `bsfm` and `bsplat` and probe each with
+Two build `bsfm` and `bsplat` with `--dev` and probe each with
 `--devices` without a plugin. The last runs lint and the independent Python
 tests. Every job checks the workspace and lockfile. Replay one job with
 `sh tools/ci/verify.sh --unit package-tests`, substituting any of the seven
 task names, including `bsfm`, `bsplat` and `lint-python`. Omit the task
-name to run the entire suite locally.
+name to run all unit checks with release builds of both CLIs, as in a
+manual Linux unit run.
 
 Changes to Studio, native adapters, project storage, platform bindings, package
 manifests, the lockfile or CI also run three [Windows](docs/workflows.md#windows-x86-64)
 jobs in parallel with Linux. One runs the storage tests and then runs the
 tracking tests in release mode. The other two each build one CLI (`bsfm` or
-`bsplat`) and probe it with `--devices` without requiring a GPU.
+`bsplat`) and probe it with `--devices` without requiring a GPU. Windows uses
+`--dev` for automatic probes and `--release` for manual runs, which can also
+reconstruct a room.
 The existing required check named `macOS arm64` runs on Ubuntu and reports
 the combined result of the selected jobs.
 
