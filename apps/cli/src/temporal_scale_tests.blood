@@ -1,0 +1,173 @@
+namespace bsfm
+
+priv fn scale_preview(count: u64) -> Selection {
+    let plan = Selection { start:80,poses:count,continuous:true,spans:1,
+                           submaps:[PreviewSubmap { anchor:80,bootstrap:88,poses:count }] }
+    let r = spatial.geometry.exp_rotation(spatial.geometry.v(0.0,0.23,0.0))
+    for i in 0..count {
+        let center = spatial.geometry.v(12.0+i.to_f64(),2.0,-1.0)
+        plan.views.push(Preview { frame:80+i,span:.Some(80),submap:.Some(80),reliable:true,
+                                  r:rows(r),t:coords(r.apply(center).scale(-1.0)) })
+    }
+    move plan
+}
+
+priv fn scale_observations(mut plan: Selection, offset: u64, count: u64, scale: f64) {
+    for i in 0..count {
+        let first = plan.start+offset+128*i
+        plan.scale_windows.push(MotionScale { first,last:first+248,submap:80,metres_per_unit:scale,
+            sigma:0.012,gravity:[0.0,1.0,0.0],excitation:0.8,median_error:0.06,gyro_p95_deg:0.1 })
+    }
+}
+
+priv fn no_ramp_motion() -> spatial.adjust.Motion {
+    spatial.adjust.Motion { times:[],rotations:[],lever:spatial.geometry.v(0.0,0.0,0.0),keyframes:[],key_forces:[],returns:[] }
+}
+
+test "temporal preview keeps independent metric estimates on both sides of a force gap" {
+    let plan = scale_preview(2297)
+    scale_observations(mut plan,0,4,0.1)
+    scale_observations(mut plan,1664,4,0.3)
+    let before = plan.views[1664].t.clone()
+    stabilize_preview(mut plan,no_ramp_motion())
+    let map = plan.submaps[0]
+    assert map.scale_source == "span-local" && map.metric_spans.len() == 2
+    assert map.calibration_units_per_unit.is_none() && plan.calibration_units_per_unit.is_none()
+    assert plan.views[1664].t == before && plan.views[1664].visual_t.is_empty()
+    for i in 0..2u64 {
+        let span = map.metric_spans[i]
+        assert span.first == 80+1664*i && span.last == span.first+632 && span.poses.len() == 633
+        let .Some(a) = fusion_pose(span.poses[0].r,span.poses[0].t) else { assert false; return }
+        let .Some(b) = fusion_pose(span.poses[100].r,span.poses[100].t) else { assert false; return }
+        assert a.center().norm() < 1e-8
+        assert (b.center().x-(10.0+20.0*i.to_f64())).abs() < 1e-8
+    }
+    let ids = [80u64,240,712,713,1600,1744,1912]
+    for id in ids { plan.views[id-plan.start].state = .Tracked }
+    plan.views[1912-plan.start].reliable = false
+    plan.views[713-plan.start].direct = .Some(DirectTurn { from:712,r:rows(spatial.geometry.identity()),
+        candidates:80,fitted:52,held:20,confirmed:16,front:32,rear:36,parallax:0.05 })
+    // A local correction changes the measured coordinate frame but leaves
+    // both the adjacent turn and the visual graph in their original axes.
+    let turn = spatial.geometry.exp_rotation(spatial.geometry.v(0.06,0.0,0.0))
+    let local = plan.submaps[0].metric_spans[0].poses[632]
+    let .Some(p) = fusion_pose(local.r,local.t) else { assert false; return }
+    plan.submaps[0].metric_spans[0].poses[632].r = rows(p.r.mul(turn))
+    let route = route_for(plan,ids,true)
+    for i in 0..ids.len() {
+        let row = route[i]
+        assert row.metric_t.is_empty()
+        assert row.span == .Some(80)
+        assert row.position_origin == .Some(if i < 3 { 80u64 } else if i < 5 { 713u64 } else { 1744u64 })
+        if i == 3 || i == 4 { assert row.relative_t == plan.views[ids[i]-plan.start].t; continue }
+        let span = plan.submaps[0].metric_spans[if i < 3 { 0u64 } else { 1u64 }]
+        let pose = span.poses[row.frame-span.first]
+        assert row.relative_t == pose.t
+        assert row.position_r == pose.r
+        if row.frame == 1912 { assert row.r.is_empty() }
+        else { assert row.r == plan.views[row.frame-plan.start].r }
+    }
+    assert route[3].direct.is_some() && route[2].r != route[2].position_r
+    let .Some(visual) = measured_turn(.None,route,ids,2,3) else { assert false; return }
+    assert preview_angle(rows(visual),rows(spatial.geometry.identity())) < 1e-4
+    let log = RouteUse { sha256:"",frames:[] }
+    let priors = Vec.new<spatial.sfm.RoutePrior>()
+    let frames = [Capture { name:spatial.storage.video_name(i),images:[] } for i in ids]
+    assert route_inputs(route.clone(),frames,mut priors,mut log)
+    assert log.position_only == 1 && log.calibrated == 0
+    assert priors[2].span == priors[3].span && priors[2].position_origin != priors[3].position_origin
+    assert priors[2].position_r.is_some() && priors[3].previous.is_some()
+    let saved = SavedRoute { version:5,source:"source",imu:true,poses:route.clone() }
+    assert std.json.encode(inherited_route(saved,ids,"source",true)?) == std.json.encode(route)
+    saved.poses[2].position_origin = .Some(713)
+    assert !valid_preview_route(saved.poses.clone())
+    let invalid: Option<Vec<RoutePose>> = try inherited_route(saved,ids,"source",true)
+    assert invalid.is_none()
+    let raw = route_for(plan,ids)
+    assert raw[5].span == .Some(80) && raw[5].relative_t == before
+    assert section_route(route,[0u64,1,2,5,6]) != section_route(raw,[0u64,1,2,5,6])
+    plan.submaps[0].metric_spans[1].poses[0].r.clear()
+    assert std.json.encode(route_for(plan,ids,true)) == std.json.encode(raw)
+}
+
+test "temporal preview limits weak ends to the measured windows" {
+    let plan = scale_preview(2200)
+    scale_observations(mut plan,768,4,0.2)
+    stabilize_preview(mut plan,no_ramp_motion())
+    let map = plan.submaps[0]
+    assert map.scale_source == "span-local" && map.metric_spans.len() == 1
+    assert map.metric_spans[0].first == 848 && map.metric_spans[0].last == 1480
+    assert map.metric_spans[0].poses.len() == 633 && plan.calibration_units_per_unit.is_none()
+}
+
+test "temporal preview rejects sparse and inconsistent groups without losing a sound one" {
+    let plan = scale_preview(3961)
+    scale_observations(mut plan,0,3,0.1)
+    scale_observations(mut plan,1664,4,0.2)
+    scale_observations(mut plan,3328,4,0.3)
+    for i in 9..11u64 { plan.scale_windows[i].gravity = [1.0,0.0,0.0] }
+    stabilize_preview(mut plan,no_ramp_motion())
+    let map = plan.submaps[0]
+    assert map.metric_spans.len() == 1 && map.metric_spans[0].first == 1744
+    assert map.metric_spans[0].last == 2376 && map.scale_source == "span-local"
+}
+
+test "temporal preview never inserts missing display indices into a metric span" {
+    let plan = scale_preview(1266)
+    for i in 633..1266u64 { plan.views[i].frame += 7 }
+    scale_observations(mut plan,0,4,0.1)
+    scale_observations(mut plan,640,4,0.2)
+    stabilize_preview(mut plan,no_ramp_motion())
+    let map = plan.submaps[0]
+    assert map.scale_source == "span-local" && map.metric_spans.len() == 2
+    assert map.metric_spans[0].last == 712 && map.metric_spans[1].first == 720
+    for span in map.metric_spans { assert span.poses.len() == 633 }
+}
+
+// The IMU center follows x = 0.02 t^3 metres. Its triangularly averaged
+// acceleration on unequal shutter intervals is 0.04 (t0 + t1 + t2).
+test "temporal preview recovers a common metric scale on the original shutter clock" {
+    let plan = Selection { start:83,poses:640,continuous:true,spans:1,
+                           submaps:[PreviewSubmap { anchor:83,bootstrap:91,poses:640 }] }
+    let lever = spatial.geometry.v(0.011,0.008,-0.016)
+    let basis = spatial.geometry.exp_rotation(spatial.geometry.v(0.1,-0.2,0.3))
+    let m = spatial.adjust.Motion { times:[],rotations:[],lever,keyframes:[],key_forces:[],returns:[] }
+    let poses = Vec.new<spatial.geometry.Pose>()
+    for i in 0..plan.poses {
+        let t = i.to_f64()/29.97+0.003*(0.2*i.to_f64()).sin()
+        let r = spatial.geometry.exp_rotation(spatial.geometry.v(0.1*t.cos(),0.3*t.sin(),0.0))
+        let center = spatial.geometry.v(0.02*t*t*t,0.0,0.0).sub(r.transpose().apply(lever))
+        poses.push(spatial.geometry.Pose { r,t:r.apply(center).scale(-1.0) })
+        m.rotations.push(r.mul(basis))
+        m.times.push(t)
+        if (plan.start+i)%8 == 0 { m.keyframes.push(i) }
+    }
+    for j in 1..(m.keyframes.len()-1) {
+        let i = m.keyframes[j]
+        let a = 0.04*(m.times[i-8]+m.times[i]+m.times[i+8])
+        m.key_forces.push(poses[i].r.apply(spatial.geometry.v(a,9.80665,0.0)))
+    }
+    let profile = profile_for(m)
+    for i in 0..poses.len() {
+        plan.views.push(Preview { frame:plan.start+i,span:.Some(83),submap:.Some(83),reliable:true,
+                                  r:rows(poses[i].r),t:coords(poses[i].t.scale(5.0)) })
+        check_motion_scale(mut plan,mut profile)
+    }
+    assert !plan.scale_windows.is_empty()
+    for i in 0..plan.scale_windows.len() {
+        let w = plan.scale_windows[i]
+        assert w.first < w.last && w.first >= plan.start && w.last < plan.start+plan.poses
+        assert m.keyframes.contains(w.first-plan.start) && m.keyframes.contains(w.last-plan.start)
+        if i > 0 { assert w.first > plan.scale_windows[i-1].first && w.last > plan.scale_windows[i-1].last }
+        assert (w.metres_per_unit-0.2).abs() < 1e-8 && (w.gravity[1]-1.0).abs() < 1e-8
+    }
+    stabilize_preview(mut plan,m)
+    let map = plan.submaps[0]
+    assert map.scale_source == "visual-inertial" && map.metric_spans.is_empty()
+    assert map.calibration_units_per_unit == .Some(1.0) && plan.calibration_units_per_unit == .Some(1.0)
+    let last = plan.views[639]
+    assert last.visual_r == rows(poses[639].r) && last.visual_t == coords(poses[639].t.scale(5.0))
+    assert triple(last.t,0).sub(poses[639].t).norm() < 1e-7
+    let route = route_for(plan,[83,722],true)
+    assert route[1].metric_t == last.t
+}

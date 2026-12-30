@@ -1,0 +1,163 @@
+namespace spatial.sfm
+
+// Rig length units per preview unit, for initialization only. Even a
+// well-constrained factor needs independent image and trajectory checks.
+priv struct RouteGauge {
+    factor: f64, observable: bool = false
+    witnesses: u64 = 0, consistent: u64 = 0
+}
+
+@derive(Copy)
+priv struct GaugeRay {
+    center: spatial.geometry.V3, offset: spatial.geometry.V3, direction: spatial.geometry.V3
+}
+
+@derive(Copy)
+priv struct GaugeVote {
+    inverse: f64, origin: spatial.geometry.V3, mixed: bool
+}
+
+// In preview units the world ray starts at C + q R^T o. C is the
+// visual rig center, o the calibrated rig-space pupil and q the inverse
+// factor. Eliminating the point with P = I - d d^T gives X(q) = x + q y.
+// Use local displacements for both terms. Solving for q keeps a noisy
+// trajectory from reducing the transverse error by shrinking to zero.
+priv fn gauge_inverse(rows: [GaugeRay], width: f64) -> Option<f64> {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let h = spatial.geometry.M3 { x:zero,y:zero,z:zero }
+    let centers = zero
+    let offsets = zero
+    for row in rows {
+        let p = spatial.geometry.identity().sub(spatial.geometry.outer(row.direction,row.direction))
+        h = h.add(p)
+        centers = centers.add(p.apply(row.center))
+        offsets = offsets.add(p.apply(row.offset))
+    }
+    // The two largest eigenvalues cannot exceed the observation count.
+    // Bound the smallest before inverting, without a depth prior.
+    let n = rows.len.to_f64()
+    let spread = std.num.max(0.01f64,2.0*width)
+    if !(h.x.dot(h.y.cross(h.z)) > 0.5*spread*spread*n*n) { return .None }
+    let inv = h.inverse()?
+    let x = inv.apply(centers)
+    let y = inv.apply(offsets)
+    let gradient = 0.0
+    let curvature = 0.0
+    for row in rows {
+        let a = row.direction.cross(x.sub(row.center))
+        let b = row.direction.cross(y.sub(row.offset))
+        gradient += a.dot(b)
+        curvature += b.dot(b)
+    }
+    if !(curvature > 0.0) { return .None }
+    let q = -gradient/curvature
+    if !q.is_finite() || q == 0.0 { return .None }
+    let error = 0.0
+    let signal = 0.0
+    for row in rows {
+        let shift = y.sub(row.offset).scale(q)
+        let delta = x.sub(row.center).add(shift)
+        let range2 = delta.dot(delta)
+        if !(delta.dot(row.direction) > 0.0 && range2 > 0.0 && range2.is_finite()) { return .None }
+        let residual = row.direction.cross(delta)
+        let change = row.direction.cross(shift)
+        let e = residual.dot(residual)/range2
+        if !(e < width*width) { return .None }
+        error += e
+        signal += change.dot(change)/range2
+    }
+    // Removing the calibrated offsets must change the predicted bearings
+    // by more than the fit noise and a resolvable fraction of the gate.
+    // Keep signed estimates so swapped pupils vote against observability.
+    if !signal.is_finite() || signal <= std.num.max(3.0*error,n*width*width/64.0) { return .None }
+    .Some(q)
+}
+
+priv fn same_pupil(a: spatial.geometry.V3, b: spatial.geometry.V3) -> bool {
+    let d = a.sub(b)
+    d.dot(d) <= 1e-12*std.num.max(a.dot(a),b.dot(b))
+}
+
+// Sample training tracks across their full ordering. Jitter within each
+// stratum avoids synchronizing a fixed stride with an interleaved rig.
+// At most 2048 tracks contribute, with eight distributed sightings each.
+priv fn route_gauge(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], groups: [Vec<spatial.vision.Link>],
+                    width: f64, suggested: f64) -> Option<RouteGauge> {
+    if frames.len != rays.len || frames.len > 256 || !(width > 0.0 && width < 0.2) ||
+       !(suggested > 0.0 && suggested.is_finite()) { return .None }
+    for f in frames {
+        if f.registered && !(spatial.geometry.valid_rotation(f.pose.r) && f.pose.t.finite()) { return .None }
+    }
+    let out = RouteGauge { factor:suggested }
+    let count = std.num.min(2048u64,groups.len)
+    let rng = std.rand.seeded(3571)
+    let votes = Vec.with_capacity<GaugeVote>(count)
+    let links = Vec.with_capacity<spatial.vision.Link>(frames.len)
+    let rows = Vec.with_capacity<GaugeRay>(8)
+    for i in 0..count {
+        let first = i*groups.len/count
+        let end = (i+1)*groups.len/count
+        let group = groups[first+rng.below(end-first)]
+        if group.len() < 3 { continue }
+        if group.len() > frames.len { return .None }
+        links.clear()
+        let next = 0u64
+        for l in group {
+            if l.a < next || l.a >= frames.len || l.b >= rays[l.a].len() { return .None }
+            next = l.a+1
+            if frames[l.a].registered { links.push(l) }
+        }
+        if links.len() < 3 { continue }
+        let anchor = frames[links[0].a].pose
+        let center = anchor.center()
+        let origin = rays[links[0].a][links[0].b].origin
+        let offset = anchor.r.transpose().apply(origin)
+        let n = std.num.min(8u64,links.len())
+        let last = links.len()-1
+        // A regular stride can hide every pupil change at the seam. Keep
+        // the endpoints and reserve the nearest slot for the first change.
+        let other = for k in 1..links.len() {
+            let l = links[k]
+            if !same_pupil(origin,rays[l.a][l.b].origin) { break k }
+        } else { 0u64 }
+        let slot = std.num.clamp((other*(n-1)+last/2)/last,1u64,n-2)
+        rows.clear()
+        for j in 0..n {
+            let k = if j == slot && other > 0 && other < last { other } else { (j*last+(n-1)/2)/(n-1) }
+            let l = links[k]
+            let pose = frames[l.a].pose
+            let ray = rays[l.a][l.b]
+            let rt = pose.r.transpose()
+            let d = rt.apply(ray.direction)
+            let length = d.norm()
+            if !ray.origin.finite() || !((length-1.0).abs() < 1e-4) { return .None }
+            rows.push(GaugeRay { center:pose.center().sub(center),
+                offset:rt.apply(ray.origin).sub(offset),direction:d.scale(1.0/length) })
+        }
+        if gauge_inverse(rows,width) is .Some(q) { votes.push(GaugeVote { inverse:q,origin,mixed:other > 0 }) }
+    }
+    out.witnesses = votes.len()
+    if votes.len() < 16 { return .Some(out) }
+    let values = [v.inverse for v in votes]
+    std.perf.stats.sort_f64(mut values)
+    let q = std.perf.stats.median_sorted(values)
+    if !(q > 0.0 && q.is_finite()) { return .Some(out) }
+    // A track has one vote irrespective of its length. Require agreement
+    // from both pupils at the route's reciprocal scale tolerance.
+    let a = 0u64
+    let b = 0u64
+    let origin = votes[0].origin
+    for v in votes {
+        if !(v.inverse >= 0.8*q && v.inverse <= 1.25*q) { continue }
+        out.consistent += 1
+        let first = same_pupil(origin,v.origin)
+        if v.mixed || first { a += 1 }
+        if v.mixed || !first { b += 1 }
+    }
+    let factor = 1.0/q
+    if a >= 8 && b >= 8 && 3*out.consistent >= 2*out.witnesses && factor > 0.0 && factor.is_finite() {
+        out.observable = true
+        out.factor = factor
+    }
+    .Some(out)
+}

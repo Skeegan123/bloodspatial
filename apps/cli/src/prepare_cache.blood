@@ -54,9 +54,11 @@ priv fn x5_recipe(opts: X5Options, original: std.sys.Stat) -> (X5Recipe,str)
     let masks: Option<MaskRecipe> = .None
     if !opts.mode.is_empty() {
         let recipe = MaskRecipe { mode:opts.mode.clone(), padding:opts.padding, platform:move platform, revision:"x5/masks/1" }
-        if opts.mode == "sam" {
-            let paths = sam_paths()?
-            for i in 0..paths.len() { recipe.sources.insert("$i",spatial.storage.file_hash(paths[i])?) }
+        if spatial.masking.sam(opts.mode) {
+            x5_require(!opts.sam.paths.is_empty(),"Missing checked SAM models")?
+            sam_check(opts.sam)?
+            recipe.revision = spatial.masking.SAM_REVISION
+            recipe.sources = opts.sam.sources.clone()
         }
         masks = .Some(move recipe)
     }
@@ -90,7 +92,7 @@ priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spa
     x5_require(old.decode == expected,"Reuse requires identical decoding settings and FFmpeg build. Prepare again without --reuse.")?
     let .Some(mask) = current.masks else { return false }
     if table.version == 2 { return old.masks == current.masks }
-    if mask.mode == "sam" { return false }
+    if spatial.masking.sam(mask.mode) { return false }
     let legacy = mask.clone()
     legacy.revision = ""
     legacy.sources.insert("masking/X5.swift","e8ad242732d14995f0a759d18ec365ac6c98bb301580dc3eeae9f9164db81595")
@@ -101,6 +103,7 @@ priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spa
 
 priv struct SharedPng { path: str, hash: str }
 priv struct X5Cache {
+    copied_bytes: u64 = 0
     files: Map<str,SharedPng> = Map.new<str,SharedPng>()
     images: Set<u64> = Set.new<u64>(), masks: Set<u64> = Set.new<u64>()
 }
@@ -117,12 +120,28 @@ priv fn x5_share(mut cache: X5Cache, table: PngTable, root: str, leaf: str)
     }
 }
 
-priv fn x5_previous(opts: X5Options, plan: X5Plan, recipe: X5Recipe, dir: str) -> X5Cache
+// A hard link cannot cross volumes. The copy path verifies the source
+// before publication and goes through the same destination hash and stamp
+// checks as a linked image. Other link failures must still propagate.
+priv fn pin_prepared_png(src: SharedPng, target: str, device: u64, side: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let path = spatial.storage.absolute(src.path)?
+    let info = std.sys.Fs.lstat(path)?
+    x5_require(info.kind == .File,"Invalid PNG input")?
+    if info.dev != device { return spatial.storage.copy_image(path,target,src.hash,side*side*4+65536)? }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(target))?
+    0
+}
+
+// Index only compatible requested frames. A volume preflight may read
+// this index, but preparation always validates it again before pinning.
+priv fn x5_reuse_index(opts: X5Options, rec: spatial.storage.Recording, sensors: str,
+                       indices: [u64], recipe: X5Recipe) -> X5Cache
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let cache = X5Cache {}
     if opts.reuse.is_empty() { return move cache }
     let wanted = Set.new<u64>()
-    for id in plan.indices { let _ = wanted.insert(id) }
+    for id in indices { let _ = wanted.insert(id) }
     for root in opts.reuse {
         let info = std.json.decode<PreviousPrep>(x5_read("$root/preparation.json")?)?
         let data = x5_bytes("$root/png-manifest.json")?
@@ -134,12 +153,17 @@ priv fn x5_previous(opts: X5Options, plan: X5Plan, recipe: X5Recipe, dir: str) -
         if masks {
             let report = x5_bytes("$root/masking.json")?
             let fields = std.json.Cursor.new(report)
+            if spatial.masking.sam(opts.mode) {
+                x5_require(fields.field("recipe")?.as_str()? == spatial.masking.SAM_REVISION &&
+                           fields.field("sources")?.decode<Map<str,str>>()? == opts.sam.sources,
+                           "SAM model receipt disagrees with the manifest")?
+            }
             let padding = std.json.decode_bytes<Option<u64>>(fields.field("padding_px")?.raw()?)?
             x5_require(info.mask_mode == .Some(opts.mode.clone()) && fields.field("mode")?.as_str()? == opts.mode &&
                        padding == opts.padding,"Mask settings disagree with the manifest")?
         }
-        let ids = spatial.storage.check_exposures(plan.rec,x5_read("$root/rig.json")?,x5_bytes("$root/source-frames.json")?,
-                                                  plan.sensors,opts.size,masks)?
+        let ids = spatial.storage.check_exposures(rec,x5_read("$root/rig.json")?,x5_bytes("$root/source-frames.json")?,
+                                                  sensors,opts.size,masks)?
         x5_require(ids.len() == info.frames && ids[0] == info.start,"Inconsistent prepared frame count or start")?
         for i in 0..ids.len() {
             let id = ids[i]
@@ -156,13 +180,19 @@ priv fn x5_previous(opts: X5Options, plan: X5Plan, recipe: X5Recipe, dir: str) -
             }
         }
     }
-    // Pin the requested files to private paths. x5_finish verifies these
-    // links before the first consumer, then checks their stamps at publication.
+    move cache
+}
+
+priv fn x5_previous(opts: X5Options, plan: X5Plan, recipe: X5Recipe, dir: str) -> X5Cache
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let cache = x5_reuse_index(opts,plan.rec,plan.sensors,plan.indices,recipe)?
+    if cache.files.is_empty() { return move cache }
+    let device = std.sys.Fs.stat(dir)?.dev
+    let copied = 0u64
     for leaf in cache.files.keys_view() {
         let .Some(src) = cache.files.get_view(leaf) else { fail spatial.storage.Invalid { message:"Missing shared PNG" } }
-        let path = spatial.storage.absolute(src.path)?
-        x5_require(std.sys.Fs.lstat(path)?.kind == .File,"Invalid PNG input")?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str("$dir/$leaf"))?
+        copied += pin_prepared_png(src,"$dir/$leaf",device,opts.size)?
     }
+    cache.copied_bytes = copied
     move cache
 }

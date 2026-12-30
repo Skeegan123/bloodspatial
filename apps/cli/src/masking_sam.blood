@@ -1,91 +1,196 @@
 namespace bsfm
 
-// Paths are also the provenance inputs, in binary, model, detector and
-// vocabulary order. Never pass a model name that could trigger a download.
-priv fn sam_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env }
-    fails { std.sys.IoError, spatial.storage.Invalid } {
-    let app = "/Applications/Spirula Studio.app/Contents/MacOS/spirula"
-    let cli = std.sys.Env.var("BSFM_SPIRULA") ?? (std.sys.which("spirula",.BinaryOnly) ?? app)
-    let .Some(binary) = std.sys.which(cli,.BinaryOnly) else {
-        fail spatial.storage.Invalid { message:"Set BSFM_SPIRULA to an installed Spirula executable" }
-    }
-    let home = std.sys.home_dir() ?? ""
-    let root = std.sys.Env.var("BSFM_SAM_MODELS") ?? "~/.cache/spirula-studio/models"
-    spatial.storage.require(!root.is_empty() && (!root.starts_with("~/") || !home.is_empty()),
-                            "Set BSFM_SAM_MODELS to a local model directory")?
-    let dir = std.sys.Fs.resolve(if root.starts_with("~/") { "$home/${root[2..root.len()]}" } else { root.clone() })?
-    let paths: Vec<str> = [std.sys.Fs.resolve(binary)?]
-    for name in ["sam2.1_hiera_base_plus_f16.ggml","grounding-dino-base.safetensors","bert-base-uncased-vocab.txt"] {
-        let path = "$dir/$name"
-        spatial.storage.require(std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .File &&
-                                std.sys.Fs.stat(path)?.len > 0, "Missing local SAM file $name. Check BSFM_SAM_MODELS")?
-        paths.push(move path)
-    }
-    move paths
+extern service SamVision {
+    fn open(detector: [u8], encoder: [u8], decoder: [u8], threads: u32, device: u32) -> i32 = "bsfm_sam_open"
+    fn detect(input: [f32], mut boxes: [f32]) -> i32 = "bsfm_sam_detect"
+    fn encode(input: [f32]) -> i32 = "bsfm_sam_encode"
+    fn decode(box: [f32], mut scores: [f32], mut masks: [f32], last: u32) -> i32 = "bsfm_sam_decode"
+    fn close() -> i32 = "bsfm_sam_close"
 }
 
-priv fn sam_name(i: u64, input: bool) -> str {
-    let name = if input { "" } else { "frame_" }
-    std.text.push_u64_pad_start(mut name,i,if input { 6 } else { 5 },std.text.Char('0'))
-    name.push(".png")
-    move name
+priv struct SamFiles {
+    paths: Vec<str> = [], stamps: Vec<std.sys.Stat> = [], hashes: Vec<str> = []
+    sources: Map<str,str> = Map.new(), device: str = "cpu", threads: u64 = 1
 }
 
-// A full set of output indices alone cannot identify reordered inputs.
-// Match Spirula's reported index and staged filename for every frame.
-priv fn sam_order(log: str, count: u64) -> bool {
-    let next = 0u64
-    for line in log.lines() {
-        if !line.starts_with("frame ") { continue }
-        let prefix = "frame $next: ${sam_name(next,true)}"
-        if next >= count || !(line == prefix || line.starts_with("$prefix ")) { return false }
-        next += 1
-    }
-    next == count
-}
-
-priv fn sam_lens(job: MaskJob, paths: [str], frames: [Capture], lens: u64, work: str)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
-    let inputs = "$work/input"
-    let raw = "$work/raw"
-    std.sys.Fs.create_dir_mode(inputs,0o700)?
-    for i in 0..frames.len() {
-        let data = mask_source(job,frames[i].images[lens])?
-        std.sys.Fs.write_atomic("$inputs/${sam_name(i,true)}",data)?
-    }
-    let cmd = std.sys.command(paths[0])
-    cmd.args = ["sam","track","--model",paths[1].clone(),"--detector",paths[2].clone(),
-                "--frames",inputs.clone(),"--out",raw.clone(),"--text","person","--mask-mode","image",
-                "--remove-prompted","--dilate-ratio","0","--max-size","0"]
-    let out = std.sys.run_bytes(cmd,4194304)?
-    spatial.storage.require(out.status == .Code(0) && !out.truncated, "Local Spirula segmentation failed")?
-    let log = std.text.from_utf8_lossy(out.stdout)
-    log.push("\n")
-    log.push(std.text.from_utf8_lossy(out.stderr))
-    spatial.storage.require(sam_order(log,frames.len()), "Could not confirm SAM frame order")?
-    spatial.storage.check_dir(raw)?
-    let count = 0u64
-    for entry in std.sys.Fs.list(raw)? {
-        if entry.name.ends_with(".png") { count += 1 }
-    }
-    spatial.storage.require(count == frames.len(), "Expected one SAM mask per image")?
-    for i in 0..frames.len() {
-        let data = spatial.storage.read_file("$raw/${sam_name(i,false)}",spatial.storage.IMAGE_LIMIT)?
-        spatial.storage.require(data.len() >= 26 && data.view_of()[24] == 8 && data.view_of()[25] == 0,
-                                "Expected an 8-bit grayscale SAM mask")?
-        let pixels = spatial.storage.mask_pixels(data,job.side,job.side)?
-        save_mask(job,frames[i].images[lens],MaskPlane { w:job.side, h:job.side, pixels:move pixels })?
+priv fn sam_check(files: SamFiles) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    for i in 0..files.paths.len() {
+        let path = files.paths[i]
+        let old = files.stamps[i]
+        let now = std.sys.Fs.lstat(path)?
+        if old == now { continue }
+        // NTFS may update change time on first use of a newly installed DLL.
+        // A metadata-only change requires the same file and a fresh digest.
+        x5_require(now.kind == .File && now.file_id() == old.file_id() && now.len == old.len &&
+                   now.modified == old.modified && spatial.storage.file_hash(path,old.len)? == files.hashes[i],
+                   "SAM model or runtime changed during masking: $path")?
     }
 }
 
-priv fn sam_masks(job: MaskJob, frames: [Capture]) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
-    fails { std.sys.IoError, spatial.storage.Invalid } {
-    let paths = sam_paths()?
-    for lens in 0..2u64 {
-        let work = "${job.dir}/masks/.sam-$lens"
-        std.sys.Fs.create_dir_mode(work,0o700)?
-        errdefer { let _ = try std.sys.Fs.remove_tree(work) }
-        sam_lens(job,paths,frames,lens,work)?
-        std.sys.Fs.remove_tree(work)?
+priv fn sam_runtime(mut files: SamFiles, name: str, move path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let stamp = std.sys.Fs.lstat(path)?
+    x5_require(stamp.kind == .File && stamp.len > 0,"Expected a local SAM runtime file for $name")?
+    files.stamps.push(stamp)
+    let hash = spatial.storage.file_hash(path)?
+    files.hashes.push(hash.clone())
+    files.sources.insert(name.clone(),move hash)
+    files.paths.push(move path)
+}
+
+// Bound the upfront read by the exact published size. Never retain model bytes
+// in Blood while ORT maps the same external tensors into its sessions.
+priv fn sam_files(mode: str, workers: u64) -> SamFiles needs { std.sys.Fs,std.sys.Env }
+    fails { std.sys.IoError,spatial.storage.Invalid } {
+    let files = SamFiles {}
+    if !spatial.masking.sam(mode) { return move files }
+    files.threads = std.num.clamp(workers,1u64,8u64)
+    files.device = std.sys.Env.var("BSFM_SAM_DEVICE") ?? "cpu"
+    x5_require(files.device == "cpu" || (std.os.windows() && files.device == "directml"),
+               "BSFM_SAM_DEVICE must be cpu or, on Windows, directml")?
+    let library = std.sys.Env.var("BSFM_SAM_LIBRARY") ?? ""
+    let root = spatial.masking.root()
+    x5_require(std.path.OsPath.from_str(library).is_absolute() && std.path.OsPath.from_str(root).is_absolute(),
+               "Set BSFM_SAM_LIBRARY to the native SAM plugin and BSFM_SAM2_MODELS to the model directory (absolute paths)")?
+    for file in spatial.masking.assets(mode) {
+        let path = std.path.join(root,file.name)
+        x5_require(std.sys.Fs.exists(path)?,"Missing SAM model ${file.name}. Check BSFM_SAM2_MODELS.")?
+        let stamp = std.sys.Fs.lstat(path)?
+        x5_require(stamp.kind == .File && stamp.len == file.size && spatial.storage.file_hash(path,file.size)? == file.hash,
+                   "Unexpected SAM model ${file.name}. Check the model version and SHA-256.")?
+        files.hashes.push(file.hash.clone())
+        files.sources.insert(file.name.clone(),file.hash.clone())
+        files.paths.push(move path)
+        files.stamps.push(stamp)
+    }
+    sam_runtime(mut files,"plugin",library.clone())?
+    files.sources.insert("device",files.device.clone())
+    files.sources.insert("ort",spatial.masking.ORT_VERSION.clone())
+    if std.os.windows() {
+        let dir = spatial.storage.project_parent(library)
+        sam_runtime(mut files,"onnxruntime.dll",std.path.join(dir,"onnxruntime.dll"))?
+        let dml = std.path.join(dir,"DirectML.dll")
+        if files.device == "directml" || std.sys.Fs.exists(dml)? {
+            sam_runtime(mut files,"DirectML.dll",move dml)?
+        }
+    }
+    sam_check(files)?
+    move files
+}
+
+priv fn sam_open(files: SamFiles) needs { SamVision } fails { spatial.storage.Invalid } {
+    if files.paths.is_empty() { return }
+    x5_require(SamVision.open(files.paths[0],files.paths[1],files.paths[2],files.threads.to_u32(),
+                   if files.device == "directml" { 1 } else { 0 }) == 1,
+                   "Cannot start SAM. Check BSFM_SAM_LIBRARY, BSFM_SAM_DEVICE and the adjacent ONNX Runtime.")?
+}
+
+priv fn sam_close(files: SamFiles) -> bool needs { SamVision } {
+    if files.paths.is_empty() { return true }
+    SamVision.close() == 1
+}
+
+priv struct SamScratch {
+    input: Vec<f32> = [], head: Vec<f32> = [], masks: Vec<f32> = [], axis: Vec<SemanticTap> = []
+    white: std.bytes.Bytes = std.bytes.Bytes.new(), white_hash: str = "", white_side: u64 = 0
+    turned: u64 = 0, encoded: u64 = 0, boxes: u64 = 0
+}
+
+priv fn sam_plane(im: image.Image, side: u64, fisheye: bool, mut scratch: SamScratch) -> Option<MaskPlane>
+    needs { SamVision } fails { spatial.storage.Invalid } {
+    x5_require(im.w.to_u64() == side && im.h.to_u64() == side && side >= 256 && side <= 3840,"Invalid SAM lens")?
+    let count = 3*DETECTOR_SIDE*DETECTOR_SIDE
+    if scratch.head.is_empty() {
+        scratch.input = Vec.filled(count,0.0f32)
+        scratch.head = Vec.filled(DETECTOR_VALUES,0.0f32)
+    }
+    semantic_resize(im.pixels,side,DETECTOR_SIDE,mut scratch.input.items.slice_mut(0,count),true)?
+    x5_require(SamVision.detect(scratch.input[0..count],mut scratch.head) == 1,"Person detection failed")?
+    let boxes = person_boxes(scratch.head)?
+    if fisheye && boxes.is_empty() && retry_fisheye(scratch.head) {
+        turn_detector(DETECTOR_SIDE,mut scratch.input.items.slice_mut(0,count),mut scratch.head)
+        x5_require(SamVision.detect(scratch.input[0..count],mut scratch.head) == 1,"Rotated person detection failed")?
+        boxes = person_boxes(scratch.head)?
+        for box in mut boxes { box.xyxy = restore_box(box.xyxy) }
+        scratch.turned += 1
+    }
+    if boxes.is_empty() { return .None }
+    if scratch.masks.is_empty() {
+        scratch.input = Vec.filled(3*SAM_SIDE*SAM_SIDE,0.0f32)
+        scratch.masks = Vec.filled(3*SAM_AREA,0.0f32)
+    }
+    if scratch.axis.len() != side { scratch.axis = [semantic_tap(i,256,side) for i in 0..side] }
+    semantic_resize(im.pixels,side,SAM_SIDE,mut scratch.input)?
+    x5_require(SamVision.encode(scratch.input) == 1,"SAM image encoding failed")?
+    scratch.encoded += 1
+    let plane = MaskPlane { w:side,h:side,pixels:Vec.filled(side*side,255u8) }
+    let excluded = false
+    for i in 0..boxes.len() {
+        let box = boxes[i]
+        let scores = [0.0f32;4]
+        x5_require(SamVision.decode(box.xyxy,mut scores,mut scratch.masks,if i+1 == boxes.len() {1} else {0}) == 1,"SAM box decoding failed")?
+        excluded = sam_union(scores,scratch.masks,scratch.axis,mut plane.pixels)? || excluded
+        scratch.boxes += 1
+    }
+    if !excluded { return .None }
+    .Some(move plane)
+}
+
+priv fn sam_image(job: MaskJob, name: str, mut pins: MaskFiles) -> image.Image
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let data = mask_source(job,name)?
+    let key = if job.prior.is_empty() { name.clone() } else { "${job.dir}/$name" }
+    mask_pin(mut pins,key,spatial.storage.digest(data))?
+    image.decode(data,spatial.storage.photo_caps(data,job.side*job.side)) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot decode lens $name" }
+    }
+}
+
+priv fn sam_masks(job: MaskJob, frames: [Capture], sensors: [SensorSpec], mut scratch: SamScratch, mut pins: MaskFiles,
+                  stream: Option<PreparationStream>)
+    needs { std.sys.Fs,SamVision } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let last_preview = std.perf.now_ns()
+    for i in 0..frames.len {
+        let show = stream.is_some() && (i == 0 || i+1 == frames.len || std.perf.now_ns()-last_preview >= 125000000)
+        let sample = Vec.new<u8>()
+        for j in 0..2u64 {
+            let name = frames[i].images[j]
+            let prior = if job.prior.is_empty() || frames[i].masks.is_empty() { Vec.new<u8>() } else {
+                let path = "${job.prior}/masks/${frames[i].masks[j]}"
+                let old = spatial.storage.read_file(path,spatial.storage.IMAGE_LIMIT)?
+                mask_pin(mut pins,path,spatial.storage.digest(old))?
+                spatial.storage.mask_pixels(old,job.side,job.side)?
+            }
+            let im = sam_image(job,name,mut pins)?
+            let fisheye = sensors.len == 2 && sensors[j].model == "mei" && sensors[j].max_angle_deg >= 90.0
+            let grid = sam_plane(im,job.side,fisheye,mut scratch) catch {
+                spatial.storage.Invalid {message} => fail spatial.storage.Invalid {message:"Masking $name failed. $message"}
+            }
+            let path = "${job.dir}/masks/$name"
+            let key = if job.prior.is_empty() { "masks/$name" } else { path.clone() }
+            let pixels = if grid is .Some(plane) {
+                let result = padded_mask(move plane,job.side,job.padding)
+                preserve_exclusions(mut result,prior)?
+                move result
+            } else { move prior }
+            if show { mask_tile(im.pixels,pixels,job.side,mut sample) }
+            if pixels.is_empty() {
+                if scratch.white_side != job.side {
+                    scratch.white = spatial.storage.mask_png(job.side,job.side,Vec.filled(job.side*job.side,255u8))
+                    scratch.white_hash = spatial.storage.digest(scratch.white)
+                    scratch.white_side = job.side
+                }
+                write_mask_png(path,scratch.white)?
+                mask_pin(mut pins,key,scratch.white_hash)?
+            } else {
+                let png = spatial.storage.mask_png(job.side,job.side,pixels)
+                write_mask_png(path,png)?
+                mask_pin(mut pins,key,spatial.storage.digest(png))?
+            }
+        }
+        if show {
+            publish_mask_preview(stream,frames[i].name,i+1,sample)
+            last_preview = std.perf.now_ns()
+        }
     }
 }

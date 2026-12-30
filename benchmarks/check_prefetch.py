@@ -50,7 +50,7 @@ def measure(binary, width, root, images, request, stage, missing=False):
     (work/"input.json").write_text(request)
     (work/"ready").write_text(str(COUNT))
     (work/"done").touch()
-    env = dict(os.environ, BLOOD_THREADS=str(width), OPENBLAS_NUM_THREADS="1")
+    env = dict(os.environ, BLOOD_THREADS=str(width))
     with (work/"input.json").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         start = time.perf_counter()

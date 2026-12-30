@@ -1,8 +1,8 @@
 namespace bsfm
 
 // The current 2,048 detailed views remain the v2 fallback. Only encode the
-// observations newly outside it. Older entries are immutable during tracking.
-priv fn extend_trail(mut out: TrackingPreview, prefix: [Preview]) fails { spatial.storage.Invalid } {
+// observations newly outside it. A change of gauge clears the cache.
+priv fn extend_trail(mut out: TrackingPreview, prefix: [Preview], fit: LiveFit = LiveFit {}) fails { spatial.storage.Invalid } {
     let step = spatial.inspection.trail_stride(prefix.len)
     if step != out.stride {
         out.trail = ""
@@ -10,14 +10,17 @@ priv fn extend_trail(mut out: TrackingPreview, prefix: [Preview]) fails { spatia
     }
     let encoded = std.enc.base64_encoded_len(spatial.inspection.TRAIL_BYTES,.Standard)
     let first = out.trail.len()/encoded
-    let rows = (prefix.len+step-1)/step
-    if first >= rows { return }
-    let data = std.bytes.Bytes.with_capacity((rows-first)*spatial.inspection.TRAIL_BYTES)
-    for i in first..rows {
+    let count = (prefix.len+step-1)/step
+    if first >= count { return }
+    let data = std.bytes.Bytes.with_capacity((count-first)*spatial.inspection.TRAIL_BYTES)
+    for i in first..count {
         let v = prefix[i*step]
-        let frame = spatial.inspection.WalkFrame { frame:v.frame, submap:v.submap, span:v.span, state:v.state.clone(),
+        let frame = spatial.inspection.WalkFrame { frame:v.frame, submap:v.submap, span:v.span, state:v.state.label(),
             key:v.key, mapping:v.mapping, reliable:v.reliable, inliers:v.inliers, selected:false, decision:"" }
-        spatial.inspection.append_trail(mut data,frame,v.r,v.t)?
+        let index = i*step
+        if display_pose(fit,out.past,index) is .Some(p) {
+            spatial.inspection.append_trail(mut data,frame,rows(p.r),coords(p.t))?
+        } else { spatial.inspection.append_trail(mut data,frame,v.r,v.t)? }
     }
     std.enc.push_base64(mut out.trail,data.view_of(),data.len(),.Standard)
 }
@@ -30,7 +33,11 @@ priv fn trail_rank(id: u64) -> u64 { id*0x9e3779b97f4a7c15 }
 @derive(Copy)
 priv struct TrailPoint { rank: u64, xyz: spatial.geometry.V3 }
 
-priv fn trail_landmarks(samples: [(u64,spatial.geometry.V3)]) -> str {
+priv struct TrackingCloud {
+    anchor: Option<u64> = .None, map_id: Option<u64> = .None, points: Vec<TrailPoint> = []
+}
+
+priv fn trail_points(samples: [(u64,spatial.geometry.V3)]) -> Vec<TrailPoint> {
     let unique = Vec.with_capacity<TrailPoint>(samples.len)
     let seen = Set.new<u64>()
     // The newest key's estimate wins when the same landmark lives on several keys.
@@ -42,27 +49,45 @@ priv fn trail_landmarks(samples: [(u64,spatial.geometry.V3)]) -> str {
         unique.sort_by() { (a: TrailPoint,b: TrailPoint) -> Ordering => a.rank.cmp(b.rank) }
         unique.truncate(spatial.inspection.TRAIL_POINTS)
     }
-    let data = std.bytes.Bytes.with_capacity(12*unique.len())
+    move unique
+}
+
+priv fn encode_landmarks(unique: [TrailPoint], transform: Option<spatial.adjust.Similarity>) -> str {
+    let data = std.bytes.Bytes.with_capacity(12*unique.len)
     for p in unique {
-        data.push_u32_le(p.xyz.x.to_f32().to_bits())
-        data.push_u32_le(p.xyz.y.to_f32().to_bits())
-        data.push_u32_le(p.xyz.z.to_f32().to_bits())
+        let v = if transform is .Some(a) { a.apply(p.xyz) } else { p.xyz }
+        if !v.x.to_f32().is_finite() || !v.y.to_f32().is_finite() || !v.z.to_f32().is_finite() { continue }
+        data.push_u32_le(v.x.to_f32().to_bits())
+        data.push_u32_le(v.y.to_f32().to_bits())
+        data.push_u32_le(v.z.to_f32().to_bits())
     }
     std.enc.base64_str(data.view_of(),.Standard)
 }
 
 priv fn tracking_geometry(mut writer: std.json.Writer, mut out: TrackingPreview,
-                          views: [Preview], recent: u64, live: PreviewTrack) {
-    if views.len > recent {
-        let valid = try extend_trail(mut out,views[0..views.len-recent])
+                          plan: Selection, recent: u64, live: TrackingCloud, fit: LiveFit) {
+    if !fit.maps.is_empty() { writer.field("submaps",fit.maps) }
+    if !fit.local.is_empty() { writer.field("local_intervals",fit.local) }
+    let views = plan.views
+    if views.len() > recent {
+        let valid = try extend_trail(mut out,views[0..views.len()-recent],fit)
         if valid.is_ok() {
             writer.field("trail_v1",out.trail)
             writer.field("trail_stride",out.stride)
-        } else { out.trail = "" }
+        } else { out.trail = ""; out.checkpoint = .None }
     }
     let .Some(anchor) = live.anchor else { return }
-    if live.map_id.is_none() || views.is_empty() || views[views.len-1].submap != .Some(anchor) { return }
-    let data = trail_landmarks(live.tracker.preview_landmarks())
+    let .Some(index) = live.map_id else { return }
+    if views.is_empty() || views[views.len()-1].submap != .Some(anchor) { return }
+    if !plan.submaps.is_empty() {
+        if index >= plan.submaps.len() || plan.submaps[index].anchor != anchor { return }
+        if plan.submaps[index].scale_source == "visual-inertial" && fit.points.is_none() { return }
+    }
+    let last = views[views.len()-1]
+    if fit.points.is_some() {
+        if fit.anchor != anchor { return }
+    } else if !last.visual_r.is_empty() || !last.visual_t.is_empty() { return }
+    let data = encode_landmarks(live.points,fit.points)
     if data.is_empty() { return }
     writer.field("point_origin",anchor)
     writer.field("landmarks_v1",data)

@@ -1,0 +1,95 @@
+namespace bsfm
+
+priv fn select_partitioned(source: Selection, width: u64) -> Selection {
+    let plan = Selection { step:source.step }
+    let first = 0u64
+    while first < source.views.len() {
+        let end = std.num.min(first+width,source.views.len())
+        for i in first..end { plan.views.push(source.views[i].clone()) }
+        choose_frames(mut plan,first)
+        first = end
+    }
+    move plan
+}
+
+test "keyframe partitions preserve motion, shoulder checks and exact source identities" {
+    let source = preview_fixture(103)
+    source.views[76].frame -= 2
+    let count = source.views[source.views.len()-1].frame+1
+    let rec = spatial.storage.Recording { source:spatial.storage.digest("paired"),count,streams:[
+        spatial.x5.Stream { index:0,width:3840,height:3840,num:1,den:30000,ticks:[i.to_i64()*1001 for i in 0..count] },
+        spatial.x5.Stream { index:1,width:3840,height:3840,num:1,den:60000,ticks:[i.to_i64()*2002 for i in 0..count] }
+    ] }
+    let clocks = spatial.storage.exposure_rows(rec,[v.frame for v in source.views])?
+    // World-to-rig yaw advances by seven degrees per measured exposure.
+    // Two steps are gentle, four accumulated steps need a short baseline.
+    for i in 0..source.views.len() {
+        let angle = 7.0*i.to_f64()*std.f64.PI/180.0
+        let c = angle.cos()
+        let s = angle.sin()
+        source.views[i].r = [c,0.0,s,0.0,1.0,0.0,-s,0.0,c]
+        source.views[i].lenses = std.mem.take(mut clocks[i])
+        if i > 0 { source.views[i].reference = .Some(source.views[i-1].frame) }
+    }
+    source.views[21].bridge_rear = 0
+    source.views[21].bridge_front = 190
+    source.views[57].revisit = true
+    let whole = select_partitioned(source,source.views.len())
+    assert !whole.views[3].keep && whole.views[4].keep && whole.views[5].decision == "short baseline"
+    for i in [0u64,21,56,57,58,102] { assert whole.views[i].keep }
+    for width in [1u64,4,13,29,PREVIEW_BATCH,100] {
+        let other = select_partitioned(source,width)
+        assert other.selected == whole.selected && other.candidates == whole.candidates
+        assert other.fallback == whole.fallback
+        for i in 0..source.views.len() {
+            let a = whole.views[i]
+            let b = other.views[i]
+            assert b.frame == source.views[i].frame && b.reference == source.views[i].reference
+            assert b.lenses == source.views[i].lenses
+            assert b.reliable == a.reliable && b.turn_deg == a.turn_deg
+            assert b.keep == a.keep && b.decision == a.decision
+        }
+    }
+}
+
+test "keyframe partitions keep guidance local to measured runs across short and weak tails" {
+    let source = preview_fixture(64)
+    for i in 20..61u64 {
+        source.views[i].state = .Lost
+        source.views[i].span = .None
+        source.views[i].submap = .None
+        source.views[i].r.clear()
+    }
+    for i in 61..64u64 { source.views[i].span = .Some(source.views[61].frame) }
+    for width in [64u64,19,17,3] {
+        let plan = select_partitioned(source,width)
+        assert plan.fallback.is_empty() && !plan.views[3].keep
+        assert plan.views[19].keep && plan.views[19].reliable
+        for i in 20..64u64 { assert plan.views[i].keep && !plan.views[i].reliable }
+        assert plan.views[61].turn_deg.is_none()
+    }
+    let short = preview_fixture(23)
+    let split = select_partitioned(short,20)
+    let whole = select_partitioned(short,23)
+    assert split.selected == whole.selected && split.views[22].reliable
+}
+
+test "keyframe partitions stage RGB verification pairs without forcing them into the map" {
+    let source = preview_fixture(46)
+    let whole = select_partitioned(source,source.views.len())
+    let plan = Selection { step:source.step }
+    let first = 0u64
+    for end in [3u64,18,38,46] {
+        for i in first..end { plan.views.push(source.views[i].clone()) }
+        choose_frames(mut plan,first)
+        let batch = staged_preview(plan.views[first..end])
+        assert batch[0].keep
+        if first == 3 { assert !plan.views[first].keep }
+        for i in first..end {
+            if whole.views[i].keep { assert batch[i-first].keep }
+            if i+PREVIEW_TAIL < end { assert plan.views[i].keep == whole.views[i].keep }
+        }
+        first = end
+    }
+    assert plan.selected == whole.selected && !plan.selected.contains(source.views[3].frame)
+}

@@ -1,0 +1,171 @@
+namespace spatial.sfm
+
+priv struct GaugeScene {
+    frames: Vec<Frame> = []
+    rays: Vec<Vec<spatial.geometry.Ray>> = []
+    groups: Vec<Vec<spatial.vision.Link>> = []
+}
+
+// Generate calibrated rays from the exact path. The separate input poses
+// receive orientation and center errors before changing the preview gauge.
+priv fn gauge_scene(noise: f64 = 0.0, turning: bool = true, offset: f64 = 0.033,
+                    seam: bool = false, split: bool = false, count: u64 = 128) -> GaugeScene {
+    let s = GaugeScene {}
+    for i in 0..18u64 {
+        let t = i.to_f64()
+        let u = (t-8.5)*0.22
+        let c = spatial.geometry.v(0.15*u,0.15*(1.7*u).sin(),0.1*u.cos())
+        let r = if turning { exp_rotation(spatial.geometry.v(0.3*(1.5*u).sin(),0.45*u,0.1*u.cos())) }
+                else { spatial.geometry.identity() }
+        let delta = spatial.geometry.v((2.7*t).sin(),(4.9*t).cos(),(1.1*t).sin()).scale(2.0*noise)
+        let omega = spatial.geometry.v((4.1*t).cos(),(2.1*t).sin(),(3.5*t).cos()).scale(noise)
+        let q = exp_rotation(omega).mul(r)
+        let pose = spatial.geometry.Pose { r:q,t:q.apply(c.add(delta)).scale(-1.0) }
+        s.frames.push(Frame { pose,registered:i != 3 && i != 12 })
+        let frame = Vec.new<spatial.geometry.Ray>()
+        for k in 0..count {
+            let j = k.to_f64()
+            let sign = if k%2 == 0 { 1.0f64 } else { -1.0 }
+            let near = 1.8+0.4*(j*1.3).sin()
+            let side = 0.65*(j*2.4).cos()
+            let x = if seam { near*sign } else { side }
+            let z = if seam { side*0.2 } else { near*sign }
+            let point = spatial.geometry.v(x,0.7*(j*0.8).sin(),z)
+            let center = if split && k%4 < 2 { c.scale(2.0) } else { c }
+            let v = r.apply(point.sub(center))
+            let o = spatial.geometry.v(0.1,-0.05,if v.z >= 0.0 { 1.03 } else { -0.97 }).scale(offset)
+            let d = v.sub(o)
+            let e = spatial.geometry.v((j+t).sin(),(3.0*j-t).cos(),(j*t).cos()).scale(0.5*noise)
+            let b = d.scale(1.0/d.norm()).add(e)
+            frame.push(spatial.geometry.Ray { origin:o,direction:b.scale(1.0/b.norm()) })
+        }
+        s.rays.push(move frame)
+    }
+    for k in 0..count {
+        s.groups.push([spatial.vision.Link { a:i,b:k } for i in 0..s.frames.len()])
+    }
+    move s
+}
+
+priv fn gauge_reframe(frames: [Frame], factor: f64) -> Vec<Frame> {
+    let world = exp_rotation(spatial.geometry.v(-0.7,0.4,1.2))
+    let shift = spatial.geometry.v(90000.0,-140000.0,60000.0)
+    let result = Vec.new<Frame>()
+    for f in frames {
+        let c = world.apply(f.pose.center()).add(shift).scale(1.0/factor)
+        let r = f.pose.r.mul(world.transpose())
+        result.push(Frame { registered:f.registered,pose:spatial.geometry.Pose { r,t:r.apply(c).scale(-1.0) } })
+    }
+    move result
+}
+
+test "a free route start recovers the same rig gauge across coordinate frames, units and pupil ordering" {
+    for seam in [false,true] {
+        let s = gauge_scene(0.0,true,0.033,seam)
+        for factor in [0.003f64,0.8,2300.0] {
+            let frames = gauge_reframe(s.frames,factor)
+            let .Some(g) = route_gauge(frames,s.rays,s.groups,0.006,17.0) else { assert false; return }
+            assert g.observable && (g.factor/factor-1.0).abs() < 1e-6
+            for frame in mut s.rays { frame.reverse() }
+            for group in mut s.groups {
+                for l in mut group { l.b = s.rays[l.a].len()-1-l.b }
+            }
+            s.groups.reverse()
+            let .Some(other) = route_gauge(frames,s.rays,s.groups,0.006,0.01) else { assert false; return }
+            assert other.observable && other.factor == g.factor
+        }
+    }
+}
+
+test "a bounded sample retains the pupil change when a seam track alternates lenses" {
+    // Translation parallel to the overlapping fields of the two lenses.
+    // With no rig rotation the changing pupil is the only source of scale.
+    for n in [7u64,15,24] {
+        let s = GaugeScene {}
+        for i in 0..n {
+            let c = spatial.geometry.v(0.0,i.to_f64()*0.04,0.0)
+            let o = spatial.geometry.v(0.0,0.0,if i%2 == 0 { 0.034 } else { -0.032 })
+            let pose = spatial.geometry.Pose { r:spatial.geometry.identity(),t:c.scale(-1.0) }
+            s.frames.push(Frame { registered:true,pose })
+            let frame = Vec.new<spatial.geometry.Ray>()
+            for k in 0..64u64 {
+                let sign = if k%2 == 0 { 1.0f64 } else { -1.0 }
+                let point = spatial.geometry.v(sign*(1.5+0.02*k.to_f64()),0.02*k.to_f64(),0.0)
+                let d = point.sub(c).sub(o)
+                frame.push(spatial.geometry.Ray { origin:o,direction:d.scale(1.0/d.norm()) })
+            }
+            s.rays.push(move frame)
+        }
+        for k in 0..64u64 { s.groups.push([spatial.vision.Link { a:i,b:k } for i in 0..n]) }
+        let .Some(g) = route_gauge(s.frames,s.rays,s.groups,0.006,2.3) else { assert false; return }
+        assert g.observable && (g.factor-1.0).abs() < 1e-7
+    }
+}
+
+test "noisy preview centers and attitudes can start a rig with distractors distributed throughout the image" {
+    for seam in [false,true] {
+        let s = gauge_scene(0.0015,true,0.033,seam)
+        let frames = gauge_reframe(s.frames,7.3)
+        for i in 0..s.groups.len() {
+            if i%7 == 0 { s.groups[i][7].b = if i+7 < s.groups.len() { i+7 } else { 0 } }
+        }
+        let .Some(g) = route_gauge(frames,s.rays,s.groups,0.006,0.4) else { assert false; return }
+        assert g.observable && (g.factor/7.3-1.0).abs() < 0.12
+    }
+}
+
+test "short partial seam tracks constrain the scale without observations outside the registered span" {
+    let s = gauge_scene(0.0008,true,0.033,true)
+    for i in 0..s.groups.len() {
+        let start = 3+i%4
+        let end = start+6+i%3
+        s.groups[i].retain { l => l.a >= start && l.a < end }
+    }
+    for i in 0..s.frames.len() {
+        if !s.frames[i].registered {
+            for ray in mut s.rays[i] { ray.direction = spatial.geometry.v(0.0,0.0,0.0) }
+        }
+    }
+    let .Some(g) = route_gauge(s.frames,s.rays,s.groups,0.006,0.4) else { assert false; return }
+    assert g.observable && (g.factor-1.0).abs() < 0.12
+}
+
+priv fn gauge_abstains(s: GaugeScene) -> bool {
+    let .Some(g) = route_gauge(s.frames,s.rays,s.groups,0.006,2.3) else { return false }
+    !g.observable && g.factor == 2.3
+}
+
+test "unobservable or incompatible pupil measurements keep only the provisional route scale" {
+    assert gauge_abstains(gauge_scene(0.0,true,0.0))
+    assert gauge_abstains(gauge_scene(0.0,false))
+    assert gauge_abstains(gauge_scene(0.0,true,0.033,true,true))
+    assert gauge_abstains(gauge_scene(0.0015,true,0.0002))
+    assert gauge_abstains(gauge_scene(0.0015,false))
+    let s = gauge_scene()
+    s.groups.retain { group => for l in group { if s.rays[l.a][l.b].origin.z < 0.0 { break false } } else { true } }
+    assert !s.groups.is_empty()
+    assert gauge_abstains(s)
+    for all in [true,false] {
+        let swapped = gauge_scene(0.0,true,0.033,true)
+        for frame in mut swapped.rays {
+            for k in 0..frame.len() {
+                if all || k%4 < 2 { frame[k].origin.z = 0.06*0.033-frame[k].origin.z }
+            }
+        }
+        assert gauge_abstains(swapped)
+    }
+    let stationary = gauge_scene()
+    for f in mut stationary.frames { f.pose.t = spatial.geometry.v(0.0,0.0,0.0) }
+    assert gauge_abstains(stationary)
+}
+
+test "sampling an interleaved rig retains both pupils without trusting invalid route inputs" {
+    let s = gauge_scene(0.0,true,0.033,false,false,4096)
+    let .Some(g) = route_gauge(s.frames,s.rays,s.groups,0.006,11.0) else { assert false; return }
+    assert g.observable && (g.factor-1.0).abs() < 1e-7
+    assert route_gauge(s.frames,s.rays,[],0.006,0.0).is_none()
+    assert route_gauge(s.frames,s.rays,[],std.f64.NAN,1.0).is_none()
+    s.groups.truncate(1)
+    s.groups[0][2].b = std.u64.MAX
+    assert route_gauge(s.frames,s.rays,s.groups,0.006,1.0).is_none()
+}

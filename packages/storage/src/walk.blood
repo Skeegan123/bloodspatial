@@ -66,7 +66,7 @@ pub fn walk_job(root: str, selected: Option<u64>, o: SolveOptions, expected_solv
     require(o.geometry_masks.is_empty() || ids.len() <= 256,"Geometry masks require a single rig of up to 256 positions")?
     let images = checked_images(root,s.capture,s.constraints,.Images,o.threads)?
     let spec = solver_input(s,ids,o.detector,false)?
-    let budget = if o.fresh { 0u64 } else { p.index.cache_mib*1048576 }
+    let budget = solve_cache_budget(p.index.cache_mib,o)
     let binary = absolute(o.binary)?
     let hash = solver_hash(binary,expected_solver)?
     if budget > 0 { ensure_dir("$root/cache")? }
@@ -114,7 +114,7 @@ priv fn check_guidance(root: str, text: str, data: str = "") needs { std.sys.Fs 
 /// Only complete, revalidated sections reach this boundary. Each fusion
 /// file is consumed independently so the full cloud never needs to fit in RAM.
 pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, lineage: str,
-                   original: Option<std.sys.Stat> = .None, guidance: str = "") -> str
+                   original: Option<std.sys.Stat> = .None, guidance: str = "", measured: Option<MeasuredSection> = .None) -> str
     needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let p = open_project(job.root)?
     require(p.original == job.original,"Project changed during reconstruction")?
@@ -123,15 +123,16 @@ pub fn save_fusion(job: WalkJob, move header: str, folder: str, count: u64, line
     let ids = capture_ids(s.capture)?
     compatible_report(header,job.spec)?
     let h = archive_rig(header,ids)?
-    require(count >= 2 && count <= ids.len() && h.registered == .Set(ids.len()) && !h.suspect_scale &&
+    require(count >= 1 && count <= ids.len() && (measured.is_none() || count == 1) &&
+            h.registered == .Set(ids.len()) && !h.suspect_scale &&
             !h.raw_tracks,"Invalid fused model")?
     let bridges = omission_bridges(p,s,header)?
     let totals = track_totals(h)?
     let w = BlockWriter {}
     let objects = "${job.root}/objects"
     for i in 0..count {
-        check_dir(folder)?
-        let shard = fusion_shard(folder,i)
+        if measured.is_none() { check_dir(folder)? }
+        let shard = fusion_shard(folder,i,measured)
         loop {
             let points = fusion_page<Landmark>(mut shard)?
             if points.is_empty() { break }
@@ -310,12 +311,34 @@ priv fn prior_solution(job: WalkJob) -> Option<(str,Revision)> needs { std.sys.F
     }
 }
 
-/// Return the nearest ancestor's accepted sampling contract. An edit can
-/// branch from an old solve while newer revisions have unrelated windows.
-pub fn previous_walk(job: WalkJob) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+@derive(std.Json)
+priv struct SavedDetector { detector: str = "default", effective_detector: str = "" }
+
+priv fn retained_plan(text: str, mut job: WalkJob, mut options: SolveOptions) -> str
+    fails { std.json.Bad, Invalid } {
+    let .Some(plan) = std.json.Cursor.new(text).opt_field("walk_plan")? else { return "" }
+    if options.detector == "default" && std.json.Cursor.new(text).opt_field("settings")? is .Some(settings) {
+        let saved = settings.decode<SavedDetector>()?
+        let mode = if saved.effective_detector.is_empty() { saved.detector } else { saved.effective_detector }
+        if mode != "default" {
+            options.detector = mode.clone()
+            check_options(options)?
+            let current = std.json.decode<DetectorSpec>(job.spec)?
+            let (high,extra) = rig_detector(mode,current.high_detail,current.adaptive,current.raw_tracks)
+            if high != current.high_detail || current.adaptive != .Some(extra) {
+                job.spec = solve_manifest(job.capture,job.constraints,capture_ids(job.capture)?,mode,false,false)?
+            }
+        }
+    }
+    utf8(plan.raw()?)?
+}
+
+/// Restore the nearest ancestor's sampling contract and detector, using
+/// this revision's images and masks. A new explicit detector wins.
+pub fn resume_walk(mut job: WalkJob, mut options: SolveOptions) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Invalid } {
     let .Some((text,_)) = prior_solution(job)? else { return "" }
-    if std.json.Cursor.new(text).opt_field("walk_plan")? is .Some(plan) { return utf8(plan.raw()?)? }
-    ""
+    retained_plan(text,mut job,mut options)?
 }
 
 @derive(std.Json)

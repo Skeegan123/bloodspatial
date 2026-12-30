@@ -1,0 +1,84 @@
+namespace bsfm
+
+// The inertial fit, if accepted, is already in these poses. Restoring
+// just the section graph would also undo that independently checked fit.
+priv struct FusionBaseline {
+    graph: spatial.walk.Alignment
+    scale: Option<f64>
+}
+
+priv fn retire_returns(mut e: Evidence, reason: str) fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("applied",false)
+    w.field("reason",reason)
+    if !e.loops.is_empty() { w.field_raw("loops",e.loops)? }
+    if !e.tracks.is_empty() { w.field_raw("track_graph",e.tracks)? }
+    if !e.fusion.is_empty() { w.field_raw("fusion",e.fusion)? }
+    w.field("weak_fused",e.weak_fused)
+    w.field_opt("turns",e.turns)
+    w.field("fusion_seconds",e.fusion_seconds)
+    w.end_object()
+    e.discarded_returns = w.finish()
+    e.loops = ""
+    e.tracks = ""
+    e.fusion = ""
+    e.units = spatial.adjust.SceneUnits {}
+    e.weak_fused.clear()
+    e.turns = .None
+    e.min_local3 = 0
+    e.min_crossing3 = 0
+    e.insertions.clear()
+}
+
+priv fn restore_alignment(mut e: Evidence, local: [spatial.walk.Section], move base: FusionBaseline,
+                          reason: str) -> Vec<spatial.geometry.Pose> fails { std.json.Bad, spatial.storage.Invalid } {
+    let graph = move base.graph
+    if base.scale.is_some() { graph.transforms = seed_sections(local,graph.poses)? }
+    retire_returns(mut e,reason)?
+    e.graph = move graph.evidence
+    e.sensor_scale = base.scale
+    e.transforms = move graph.transforms
+    move graph.poses
+}
+
+priv fn restore_fusion(mut r: Walk, move base: FusionBaseline, sample: Option<spatial.walk.InertialSample>,
+                       reason: str) -> FusionInput fails { std.json.Bad, spatial.storage.Invalid } {
+    let poses = restore_alignment(mut r.evidence,r.local,move base,reason)?
+    r.points = 0
+    r.tracks3 = 0
+    r.p95_deg = 0.0
+    let scale = r.evidence.sensor_scale
+    if sample is .Some(rows) && r.motion is .Some(motion) {
+        let before = if scale.is_some() { [p.center() for p in poses] } else { [] }
+        r.evidence.units = spatial.walk.scene_units(rows,before,poses,scale,motion)
+    }
+    let input = fusion_request(r,poses,r.evidence.transforms,[])?
+    input.include_recovered = r.rig.walk_patch_retry
+    move input
+}
+
+priv fn finish_fusion(mut r: Walk, move input: FusionInput, move baseline: Option<FusionBaseline>,
+                      sample: Option<spatial.walk.InertialSample>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.walk.Invalid } {
+    let name = "fused"
+    let trial = trial_fusion(mut r,input,name)?
+    if !trial.rejected.is_empty() && baseline is .Some(base) &&
+       (!input.visits.is_empty() || !input.links.is_empty() || r.evidence.graph != base.graph.evidence) {
+        std.sys.Stdio.eprintln("Rejected return correction (${trial.rejected}). Checking the original alignment")
+        input = restore_fusion(mut r,move base,sample,trial.rejected)?
+        // run_fusion creates this directory exclusively in the attempt's
+        // private scratch. Keep at most one complete set of fused shards.
+        if std.sys.Fs.exists("${r.work}/fused")? { std.sys.Fs.remove_tree("${r.work}/fused")? }
+        name = "fused-original"
+        trial = trial_fusion(mut r,input,name)?
+    }
+    if !trial.rejected.is_empty() {
+        r.evidence.failed_fusion = true
+        r.evidence.candidate_poses = move input.poses
+        if r.all_sections && r.evidence.weak_fused.is_empty() { weak_sections(mut r,100)? }
+        fail spatial.storage.Invalid { message:move trial.rejected }
+    }
+    walk_publish(r,name,move trial)?
+}

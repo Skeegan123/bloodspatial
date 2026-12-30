@@ -1,0 +1,184 @@
+namespace spatial.x5
+
+// Calibrated synthetic v3 records. Elapsed shutter ticks are in original
+// 33,333 us steps. Remove complete IMU or shutter rows without changing
+// the other clocks. Sensor z follows the ramp in motion_clip.
+priv fn run_clip(first: u64 = 0, end: u64 = 0, missing: Option<u64> = .None,
+                 early: u16 = 2048, spacing: str = "-0.032", count: u64 = 48) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for i in 0..(count*100/3+20) {
+        if i >= first && i < end { continue }
+        data.push_u64_le(995000+i*1000)
+        let spin = if i < first { early } else { 2048u16 }
+        for axis in [32768u16,32768,33787+(i%30000).to_u16(),32768,32768,32768+spin] { data.push_u16_le(axis) }
+    }
+    motion_record(mut data,mut index,0,3,0)
+    let shutter = data.len()
+    for i in 0..count {
+        if missing == .Some(i) { continue }
+        data.push_u64_le(1000000+i*33333)
+        data.push_u64_le(0.002f64.to_bits())
+    }
+    motion_record(mut data,mut index,shutter,4,0)
+    let profile = data.len()
+    let camera = camera_fixture(true,spacing,5952)
+    let start = camera.len()-std.bytes.load_u32_le(camera,camera.len()-40).to_u64()
+    data.push_bytes(camera[start..camera.len()-78])
+    data.push_bytes(b"\xa0\x01\x1e\xc0\x01\xc0\x84\x3d\xe1\x01")
+    data.push_u64_le(0)
+    data.push_bytes(b"\xe8\x01\x01\xf0\x03\x01\x8a\x04\x05\x08\x20\x10\xd0\x0f")
+    motion_record(mut data,mut index,profile,1,1)
+    data.push_bytes(index)
+    data.push_u16_le(0)
+    data.push_u32_le(index.len().to_u32())
+    finish_trailer(mut data,0)
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn same_measured_grid(a: GridMotion, b: GridMotion) -> bool {
+    if a.times != b.times || a.keyframes != b.keyframes || a.lever.sub(b.lever).norm() != 0.0 ||
+       a.rotations.len() != b.rotations.len() || a.forces.len() != b.forces.len() { return false }
+    for i in 0..a.rotations.len() {
+        for k in 0..3u64 { if a.rotations[i].row(k).sub(b.rotations[i].row(k)).norm() != 0.0 { return false } }
+    }
+    for j in 0..a.forces.len() { if a.forces[j].sub(b.forces[j]).norm() != 0.0 { return false } }
+    true
+}
+
+test "segmented X5 motion equals a complete strict capture across an IMU page" {
+    provide { std.sys.MemFs } {
+        let n = 1024u64
+        std.sys.Fs.write("/clip.insv",run_clip(0,0,.None,2048,"-0.032",n))?
+        let whole = read_motion("/clip.insv",n)?
+        let data = read_motion_runs("/clip.insv",n)?
+        assert data.runs.len() == 1 && data.runs[0].first == 0 && data.runs[0].end == n && data.gaps.is_empty()
+        for step in [1u64,8,19,1099] {
+            let ids = select_runs(data,step)?
+            assert ids == select(whole,step)?
+            assert same_measured_grid(grid_motion(whole,ids,8)?,grid_motion_run(data,ids,8)?)
+        }
+        assert (try select_runs(data,0)).is_err()
+        assert (try grid_motion_run(data,[3,2],1)).is_err()
+    }
+}
+
+test "segmented X5 motion restarts orientation and force integration without shifting the display grid" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip.insv",run_clip(605,755))?
+        let strict: Option<Motion> = try read_motion("/clip.insv",48)
+        assert strict.is_none()
+        let data = read_motion_runs("/clip.insv",48)?
+        assert data.runs.len() == 2 && data.runs[0].first == 0 && data.runs[0].end == 18
+        assert data.runs[1].first == 23 && data.runs[1].end == 48
+        assert data.gaps.len() == 1 && data.gaps[0].first == 18 && data.gaps[0].end == 23
+        assert (try grid_motion_run(data,[16,23,24],1)).is_err()
+        assert (try grid_motion_run(data,[18,19],1)).is_err()
+        let ids = [i for i in 23..48u64]
+        let after = grid_motion_run(data,ids,4)?
+        assert after.keyframes == [1,5,9,13,17,21] && after.forces.len() == 4
+        assert (after.times[0]-(23.0*0.033333+SHUTTER_OFFSET_S-0.001)).abs() < 1e-14
+        for i in 0..after.forces.len() {
+            let j = after.keyframes[i+1]
+            let expected = (1024.0+1000.0*after.times[j])*9.80665/1024.0
+            assert (after.forces[i].x-0.088281284171-expected).abs() < 0.001
+        }
+        let selected = select_runs(data,12)?
+        for i in [0u64,12,24,36,47] { assert selected.contains(i) }
+        assert selected.len() > 5
+        for i in selected { assert i <= 12 || i >= 24 }
+        // Changing every pre-gap gyro sample cannot affect the next run.
+        std.sys.Fs.write("/second.insv",run_clip(605,755,.None,0))?
+        let other = read_motion_runs("/second.insv",48)?
+        assert same_measured_grid(after,grid_motion_run(other,ids,4)?)
+        assert !same_measured_grid(grid_motion_run(data,[0,1,2],1)?,grid_motion_run(other,[0,1,2],1)?)
+    }
+}
+
+test "segmented X5 motion marks a seam even when no shutter was lost" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip.insv",run_clip(615,616))?
+        let data = read_motion_runs("/clip.insv",48)?
+        assert data.runs.len() == 2 && data.gaps.len() == 1
+        assert data.runs[0].end == 19 && data.runs[1].first == 19
+        assert data.gaps[0].first == 19 && data.gaps[0].end == 19
+        assert (try grid_motion_run(data,[18,19],1)).is_err()
+        // Diagnostics cannot merge the two actual integration gauges.
+        data.runs[0].end = 48
+        assert (try grid_motion_run(data,[18,19],1)).is_err()
+        // The first sample after this hole heads a new I/O page. The
+        // last sample of the preceding page is still the time reference.
+        std.sys.Fs.write("/page.insv",run_clip(32769,32810,.None,2048,"-0.032",1024))?
+        let across = read_motion_runs("/page.insv",1024)?
+        assert across.runs.len() == 2 && across.runs[0].end == 983 && across.runs[1].first == 985
+        assert (try grid_motion_run(across,[982,985],1)).is_err()
+    }
+}
+
+test "segmented X5 motion never invents shutter identities after a missing record" {
+    provide { std.sys.MemFs } {
+        let first = 1620u64*20+6
+        let clip = run_clip()
+        std.bytes.store_u64_le_slice(mut clip,first+20*16+8,0)
+        std.sys.Fs.write("/clip.insv",clip)?
+        let identified = read_motion_runs("/clip.insv",48)?
+        assert identified.runs.len() == 2 && identified.runs[0].end == 20 && identified.runs[1].first == 21
+        let grid = grid_motion_run(identified,[21,22],1)?
+        assert (grid.times[0]-(21.0*0.033333+SHUTTER_OFFSET_S-0.001)).abs() < 1e-14
+        assert (try grid_motion_run(identified,[19,21],1)).is_err()
+        std.sys.Fs.write("/clip.insv",run_clip(0,0,.Some(20)))?
+        let unknown = read_motion_runs("/clip.insv",48)?
+        assert unknown.runs.len() == 1 && unknown.runs[0].end == 20
+        assert unknown.gaps.len() == 1 && unknown.gaps[0].first == 20 && unknown.gaps[0].end == 48
+        assert unknown.gaps[0].reason == "unmapped shutter suffix"
+        assert (try grid_motion_run(unknown,[21,22],1)).is_err()
+        for i in select_runs(unknown,12)? { assert i < 20 || i%12 == 0 }
+    }
+}
+
+test "segmented X5 motion discards singleton or unbracketed coverage and leaves a fixed grid" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/clip.insv",run_clip(20,150))?
+        let data = read_motion_runs("/clip.insv",48)?
+        assert data.runs.len() == 1 && data.runs[0].first == 5 && data.gaps[0].first == 0
+        std.sys.Fs.write("/clip.insv",run_clip(0,1590))?
+        let empty = read_motion_runs("/clip.insv",48)?
+        assert empty.runs.is_empty() && empty.gaps.len() == 1
+        assert empty.gaps[0].first == 0 && empty.gaps[0].end == 48
+        assert select_runs(empty,12)? == [0,12,24,36]
+        assert (try grid_motion_run(empty,[0,1],1)).is_err()
+    }
+}
+
+test "segmented X5 motion rejects ambiguous clocks, bad calibration and replaced sources" {
+    provide { std.sys.MemFs } {
+        let first = 1620u64*20+6
+        for trial in 0..11u64 {
+            let clip = run_clip()
+            let directory_at = clip.len()-72-6-3*10
+            if trial == 0 { clip = run_clip(0,0,.Some(0)) }
+            if trial == 1 { std.bytes.store_u64_le_slice(mut clip,first+7*16,1000000+6*33333) }
+            if trial == 2 { std.bytes.store_u64_le_slice(mut clip,700*20,995000+698000) }
+            if trial == 3 { std.bytes.store_u16_le_slice(mut clip,700*20+14,65535) }
+            if trial == 4 { clip = run_clip(605,755,.None,0,"0") }
+            if trial == 5 { clip = motion_clip(0) }
+            if trial == 6 { std.bytes.store_u64_le_slice(mut clip,first+16,1000500) }
+            if trial == 7 { clip[directory_at] = 9 } // No IMU entry.
+            if trial == 8 { std.bytes.store_u64_le_slice(mut clip,first+16+8,1.0f64.to_bits()) }
+            if trial == 9 {
+                clip = run_clip(0,0,.Some(20))
+                std.bytes.store_u64_le_slice(mut clip,first+25*16,1000000+25*33333)
+            }
+            if trial == 10 { clip[directory_at+10] = 9 } // No shutter entry.
+            std.sys.Fs.write("/clip.insv",clip)?
+            let bad: Option<MotionRuns> = try read_motion_runs("/clip.insv",48)
+            assert bad.is_none()
+        }
+        let fd = std.sys.Fs.open("/clip.insv",.ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        let before = std.sys.Fs.stat_fd(fd)?
+        std.sys.Fs.write_atomic("/clip.insv","replaced")?
+        let changed: Option<()> = try check_motion_source("/clip.insv",fd,before)
+        assert changed.is_none()
+    }
+}

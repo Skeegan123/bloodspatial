@@ -45,21 +45,131 @@ fn mean(x: [spatial.geometry.V3]) -> spatial.geometry.V3 requires !x.is_empty() 
     sum.scale(1.0/x.len().to_f64())
 }
 
+// Retain near ties under round-to-nearest. Each side of either bound
+// has fewer than 16 rounding steps on a term (including the 3D dots,
+// roots and final square). If a squared component underflows, allow
+// an additional absolute error in length (sqrt of the smallest binary64
+// subnormal is about 2.2e-162), propagated to the squared bound.
+fn span_cutoff(lower: f64) -> f64 {
+    if !lower.is_finite() { return 0.0 }
+    let cutoff = lower*(1.0-16.0*std.f64.EPSILON)
+    if lower > 1e-280 { cutoff } else { cutoff-1e-160*lower.sqrt() }
+}
+
+@derive(Copy)
+struct PathBox { lo: spatial.geometry.V3, hi: spatial.geometry.V3, radius2: f64, end: u64 }
+
+// Split the scratch copy along the widest axis so even shuffled or
+// repeated paths have compact boxes. Never reorder the fit inputs.
+fn path_boxes(mut x: [spatial.geometry.V3], mut boxes: Vec<PathBox>, start: u64, end: u64, depth: u64) {
+    let lo = x[start]
+    let hi = lo
+    for p in x[start+1..end] {
+        lo = spatial.geometry.v(lo.x.min(p.x),lo.y.min(p.y),lo.z.min(p.z))
+        hi = spatial.geometry.v(hi.x.max(p.x),hi.y.max(p.y),hi.z.max(p.z))
+    }
+    let extent = hi.sub(lo)
+    if end-start > 32 && extent.x.max(extent.y).max(extent.z) > 0.0 {
+        let mid = start
+        if depth < 32 {
+            let axis = if extent.x >= extent.y && extent.x >= extent.z { 0u64 }
+                else if extent.y >= extent.z { 1u64 } else { 2u64 }
+            let split = lo.at(axis)*0.5+hi.at(axis)*0.5
+            for i in start..end {
+                if x[i].at(axis) < split { x.swap(mid,i); mid += 1 }
+            }
+        }
+        // Bound recursion for extreme ranges and adjacent floats.
+        if mid == start || mid == end { mid = start+(end-start)/2 }
+        path_boxes(mut x,mut boxes,start,mid,depth+1)
+        path_boxes(mut x,mut boxes,mid,end,depth+1)
+        return
+    }
+    let radius2: f64 = 0.0
+    for p in x[start..end] { radius2 = radius2.max(p.dot(p)) }
+    boxes.push(PathBox { lo, hi, radius2, end })
+}
+
+fn path_begin(boxes: [PathBox], i: u64) -> u64 {
+    let b = boxes[i]
+    // An arbitrarily long run of identical points needs only one representative.
+    if b.lo.x == b.hi.x && b.lo.y == b.hi.y && b.lo.z == b.hi.z { return b.end-1 }
+    if i == 0 { 0 } else { boxes[i-1].end }
+}
+
+// For near-constant radii the longest chords join nearly opposite points.
+// Bound |p-q|² + |p+q|² = 2(|p|² + |q|²) over each pair of spatial boxes.
+// The box of possible sums gives a lower bound on |p+q|², axis by axis.
+fn boxed_diameter(mut x: [spatial.geometry.V3], seed: f64) -> f64 {
+    let best = seed
+    let boxes = Vec.with_capacity<PathBox>(1+x.len()/16)
+    let n = x.len()
+    path_boxes(mut x,mut boxes,0,n,0)
+    for i in 0..boxes.len() {
+        let start = path_begin(boxes,i)
+        for j in 0..=i {
+            let lo = boxes[i].lo.add(boxes[j].lo)
+            let hi = boxes[i].hi.add(boxes[j].hi)
+            let nearest = spatial.geometry.v(
+                lo.x.max(-hi.x).max(0.0),lo.y.max(-hi.y).max(0.0),lo.z.max(-hi.z).max(0.0)
+            )
+            let limit = 2.0*(boxes[i].radius2+boxes[j].radius2)
+            if limit < span_cutoff(best+nearest.dot(nearest)) { continue }
+            // The farthest endpoints bound each subtraction monotonically,
+            // including when squared radii underflow or the maximum ties.
+            let a = boxes[i].hi.sub(boxes[j].lo)
+            let b = boxes[j].hi.sub(boxes[i].lo)
+            let d = spatial.geometry.v(a.x.max(b.x),a.y.max(b.y),a.z.max(b.z))
+            if d.dot(d) <= best { continue }
+            let first = path_begin(boxes,j)
+            for k in start..boxes[i].end {
+                for l in first..std.num.min(boxes[j].end,k) {
+                    let gap = x[k].sub(x[l])
+                    best = std.num.max(best,gap.dot(gap))
+                }
+            }
+        }
+    }
+    best
+}
+
 // Exact squared diameter of centered points. Visiting far points first bounds
 // every remaining pair by the sum of its radii, so long paths stop early.
 fn diameter(x: [spatial.geometry.V3]) -> f64 {
+    if x.all({ p => p.x == x[0].x && p.y == x[0].y && p.z == x[0].z }) { return 0.0 }
     let far = x.to_vec()
     far.sort_by() { (a: spatial.geometry.V3, b: spatial.geometry.V3) -> Ordering => b.dot(b).cmp(a.dot(a)) }
     let best: f64 = 0.0
+    let pairs: u64 = 0
     for i in 1..far.len() {
-        for j in 0..i {
+        let cutoff = span_cutoff(best)
+        let j: u64 = 0
+        while j < i {
             let reach = far[i].norm()+far[j].norm()
-            if reach*reach <= best { break }
+            if reach*reach < cutoff { break }
             let d = far[i].sub(far[j])
             best = std.num.max(best,d.dot(d))
+            j += 1
         }
-        let limit = far[i].norm()+far[0].norm()
-        if limit*limit <= best { break }
+        if j == 0 { return best }
+        pairs += j
+        // A small outer ring can dominate the work even with many
+        // stationary frames at the center. Limit the scan to O(n) pairs.
+        if pairs < 2*far.len() { continue }
+
+        // Finish the sweep from far[0]. Once its reach falls short,
+        // no point in the remaining suffix can improve the diameter.
+        let radius = far[0].norm()
+        let end = i+1
+        while end < far.len() {
+            let reach = far[end].norm()+radius
+            if reach*reach < span_cutoff(best) { break }
+            let d = far[end].sub(far[0])
+            best = std.num.max(best,d.dot(d))
+            end += 1
+        }
+        if end == i+1 { return best }
+        return boxed_diameter(mut far[0..end],best)
     }
     best
 }

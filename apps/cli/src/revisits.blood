@@ -1,16 +1,76 @@
 namespace bsfm
 
-// Retain only the strongest features at the midpoint of each four-frame
-// block. Local matching still sees the full detector output.
+// Keep the strongest eligible rows at sampled shutters. Local matching
+// still sees the full detector output.
 priv struct Keyframe { index: u64, channels: Vec<Channel> }
+
+@derive(Copy)
+priv struct VisitRank { slot:u64, rank:u64 }
+
+// Pack at most one descriptor prefix per four adjacent positions, with
+// both ends eligible for a return. Rank interiors by exposure name, never
+// by the worker's local index. A maximal packing leaves no position more
+// than three slots from a key. Workers share slices of this one decision.
+priv const VISIT_SPACING: u64 = 4
+priv fn visit_sample(frames: [Capture]) -> Vec<bool> {
+    let rank = Vec.with_capacity<VisitRank>(frames.len)
+    for i in 0..frames.len {
+        let priority = if i == 0 || i+1 == frames.len { 0u64 } else { std.hash.xxh64(frames[i].name,0) | 1 }
+        rank.push(VisitRank { slot:i,rank:priority })
+    }
+    rank.sort_by { p,q => if p.rank == q.rank { p.slot.cmp(q.slot) } else { p.rank.cmp(q.rank) } }
+    let keys = Vec.filled(frames.len,false)
+    for row in rank {
+        let first = row.slot.saturating_sub(VISIT_SPACING-1)
+        let end = std.num.min(frames.len,row.slot+VISIT_SPACING)
+        let nearby = for i in first..end { if keys[i] { break true } } else { false }
+        if !nearby { keys[row.slot] = true }
+    }
+    move keys
+}
+
+priv fn valid_visit_sample(keys: [bool], count: u64) -> bool {
+    if keys.is_empty() { return true }
+    if keys.len != count { return false }
+    let next = 0u64
+    for i in 0..count {
+        if !keys[i] { continue }
+        if i < next { return false }
+        next = i+VISIT_SPACING
+    }
+    true
+}
+
+priv const VISIT_ROWS: u64 = 1600
 
 priv fn keyframe(i: u64, channels: [Channel]) -> Keyframe {
     let saved: Vec<Channel> = []
     for c in channels {
-        let n = std.num.min(c.indices.len(),1600u64)
+        let n = std.num.min(c.indices.len(),VISIT_ROWS)
         saved.push(Channel { features: spatial.vision.feature_prefix(c.features,n), indices: c.indices.slice(0,n) })
     }
     Keyframe { index: i, channels: move saved }
+}
+
+// A return can only tie existing tracks. Spend the same per-lens budget
+// on detections that still have a path into one. Pending SLAM links are
+// eligible too. compact[id] is the new rig-wide index after retirement.
+priv fn tracked_keyframe(i: u64, channels: [Channel], compact: [u64]) -> Keyframe {
+    let saved = Vec.new<Channel>()
+    for c in channels {
+        let source = Vec.new<u64>()
+        let indices = Vec.new<u64>()
+        for j in 0..c.indices.len() {
+            let id = c.indices[j]
+            if id >= compact.len || compact[id] == std.u64.MAX { continue }
+            source.push(j)
+            indices.push(compact[id])
+            if indices.len() == VISIT_ROWS { break }
+        }
+        let .Some(features) = spatial.vision.feature_rows(c.features,source) else { return Keyframe { index:i,channels:[] } }
+        saved.push(Channel { features:move features,indices:move indices })
+    }
+    Keyframe { index:i,channels:move saved }
 }
 
 // A turn can swap the front and rear lenses between visits. Check every
@@ -30,15 +90,12 @@ priv fn revisit_pair(a: Keyframe, b: Keyframe, backend: u32) -> CachedLinks need
     CachedLinks { pair: spatial.sfm.RigPair { a: a.index, b: b.index, links: move links }, stats: move stats }
 }
 
-priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], mut report: RigReport,
-                       backend: u32, mut extra: MatchStats)
-    -> Vec<spatial.sfm.RigPair> needs { std.tasks.Tasks, NativeMatcher } {
-    if keys.is_empty() { return [] }
+priv fn visit_proposals(centers: [spatial.geometry.V3], keys: [Keyframe], gaps: [u64], window: u64)
+    -> Vec<spatial.vision.Link> {
     let path: Vec<f64> = [0.0]
-    for i in 0..frames.len() {
-        if !frames[i].registered { return [] }
-        if i != 0 { path.push(path[i-1]+frames[i].pose.center().sub(frames[i-1].pose.center()).norm()) }
-    }
+    let local = Vec.filled(centers.len,false)
+    for gap in gaps { if gap < centers.len { local[gap] = true } }
+    for i in 1..centers.len { path.push(path[i-1]+centers[i].sub(centers[i-1]).norm()) }
     let proposals: Vec<spatial.vision.Link> = []
     // Prefer spatial neighbors after a detour. A straight walk should
     // generate no searches. Use path distance so scale is irrelevant.
@@ -50,9 +107,9 @@ priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], mut report:
             let candidate = j
             for i in 0..j {
                 let a = keys[i].index
-                if b-a < 16 || b-a <= report.pair_window { continue }
+                if b-a <= window || local[b-a] { continue }
                 if i == closest { continue }
-                let distance = frames[b].pose.center().sub(frames[a].pose.center()).norm()
+                let distance = centers[b].sub(centers[a]).norm()
                 if distance*2.0 >= path[b]-path[a] || distance >= best { continue }
                 best = distance
                 candidate = i
@@ -62,6 +119,15 @@ priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], mut report:
             closest = candidate
         }
     }
+    move proposals
+}
+
+priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], gaps: [u64], mut report: RigReport,
+                       backend: u32, mut extra: MatchStats)
+    -> Vec<spatial.sfm.RigPair> needs { std.tasks.Tasks, NativeMatcher } {
+    if keys.len < 2 { return [] }
+    for frame in frames { if !frame.registered { return [] } }
+    let proposals = visit_proposals([f.pose.center() for f in frames],keys,gaps,report.pair_window)
     let found = std.tasks.par_map_dynamic(proposals,1) { p => revisit_pair(keys[p.a],keys[p.b],backend) }
     let pairs: Vec<spatial.sfm.RigPair> = []
     for result in move found {
@@ -71,4 +137,55 @@ priv fn find_revisits(frames: [spatial.sfm.Frame], keys: [Keyframe], mut report:
         pairs.push(move p)
     }
     move pairs
+}
+
+// Reuse ordinary proposals in their original order. A contender may
+// contribute its own crossing probes. Keep unselected probe links out
+// of the baseline solve, output identities and correspondence counts.
+priv fn select_revisits(mut model: spatial.sfm.RigSolution, move trial: spatial.sfm.StartTrial,
+                        mut log: spatial.sfm.RouteInitialization, rays: [Vec<spatial.geometry.Ray>],
+                        move keys: Vec<Keyframe>, gallery: spatial.vision.ReturnIndex, gaps: [u64], mut report: RigReport,
+                        backend: u32, mut extra: MatchStats, checksums: [u64], samples: [Vec<Detection>],
+                        reload: u64 -> Result<FrameFeatures,FrameError>)
+    -> Result<Vec<spatial.sfm.RigPair>,FrameError> needs { std.sys.Fs, std.tasks.Tasks, NativeMatcher } {
+    let pairs = find_revisits(model.frames,keys,gaps,mut report,backend,mut extra)
+    let .Some(candidate) = move trial.model else { return .Ok(move pairs) }
+    let n = model.frames.len()
+    let count = pairs.len()
+    let planned = Set.new<u64>()
+    for p in pairs { let _ = planned.insert(p.a*n+p.b) }
+    let proposals = visit_proposals([f.pose.center() for f in candidate.frames],keys,gaps,report.pair_window)
+    let added = Vec.new<spatial.vision.Link>()
+    for p in proposals {
+        let a = keys[p.a].index
+        let b = keys[p.b].index
+        if a < trial.cut && b >= trial.cut && !planned.contains(a*n+b) { added.push(p) }
+    }
+    let found = std.tasks.par_map_dynamic(added,1) { p => revisit_pair(keys[p.a],keys[p.b],backend) }
+    for result in move found {
+        add_stats(mut extra,result.stats)
+        pairs.push(move result.pair)
+    }
+    // Do not add correlated matches to an already decisive return or
+    // try to overrule contrary evidence by probing around one anchor.
+    let first = spatial.sfm.compare_returns(model,candidate,rays,pairs,trial.cut)
+    if first.ordinary.strongest.is_none() && first.relative.strongest.is_none() {
+        let stats = spatial.vision.RetrievalStats {}
+        let ranked = appearance_returns(gallery,model.frames,candidate.frames,trial.cut,gaps,report.pair_window,mut stats)
+        probe_neighbors(mut pairs,trial.cut,mut keys,gaps,mut report,backend,mut extra,checksums,samples,ranked,stats,reload)?
+    }
+    let width = report.threshold_deg*std.f64.PI/180.0
+    if spatial.sfm.select_start(mut model,move candidate,move trial.seeds,rays,pairs,trial.cut,pairs.len()-count,mut log,
+                                width,SECTION_MIN_LOCAL3) {
+        if report.near_returns is .Some(near) {
+            let used = near.clone()
+            used.retained = used.proposed > 0
+            report.near_returns = .Some(move used)
+        }
+        for i in count..pairs.len() {
+            let p = pairs[i]
+            report.pairs.push(RigPairRow { a:p.a,b:p.b,candidates:p.links.len() })
+        }
+    } else { pairs.truncate(count) }
+    .Ok(move pairs)
 }

@@ -1,0 +1,177 @@
+namespace bsfm
+
+// The retained set may omit arbitrary candidates. Each new exposure
+// must be declared exactly once and outside the original measured grid.
+priv fn prefetch_selection(grid: [u64], selected: [u64], extra: [u64]) fails { spatial.storage.Invalid } {
+    let i = 0u64
+    let j = 0u64
+    for k in 0..selected.len {
+        let id = selected[k]
+        while i < grid.len && grid[i] < id { i += 1 }
+        let measured = i < grid.len && grid[i] == id
+        let added = j < extra.len && extra[j] == id
+        x5_require((k == 0 || selected[k-1] < id) && measured != added,
+                   "Retained exposure disagrees with the preview grid or supplements")?
+        if added { j += 1 }
+    }
+    x5_require(j == extra.len,"Unexpected supplemental exposure")?
+}
+
+// A matching aggregate length cannot distinguish a missing rear lens
+// from an extra mask or an unrelated exposure.
+priv fn prefetch_files(ids: [u64], pins: Map<str,str>, masked: bool) fails { spatial.storage.Invalid } {
+    let per_frame = if masked { 4u64 } else { 2u64 }
+    x5_require(pins.len() == per_frame*ids.len,"Incomplete staged PNG receipt")?
+    for id in ids {
+        let name = spatial.storage.video_name(id)
+        for lens in 0..2u64 {
+            let leaf = "$name-$lens.png"
+            x5_require(spatial.storage.valid_key(pins.get(leaf) ?? "") &&
+                       (!masked || spatial.storage.valid_key(pins.get("masks/$leaf") ?? "")),
+                       "Incomplete staged PNG receipt at $leaf")?
+        }
+    }
+}
+
+// The same ceiling must apply to subsequent section writes. Only adjacent
+// pairs are ranked in this pass, so the full scratch allowance can be much
+// larger than the space actually checked here.
+priv fn staged_cache_bytes(n: u64) -> u64 {
+    std.num.min(PREFETCH_SCRATCH,n*2*PREFETCH_LENS+(n-1)*4*PREFETCH_LINKS)
+}
+
+// PNGs have already been written. Retain only a receipt and the current
+// window if providing the optional cache would consume import headroom.
+priv fn staged_cache_space(n: u64, available: u64) -> bool fails { spatial.storage.Invalid } {
+    x5_require(n >= 5,"Track overlap needs at least five candidate exposures")?
+    // Two 20-byte image names and two hex digests plus JSON punctuation.
+    x5_require(n <= spatial.storage.META_LIMIT/180,"Track overlap would exceed the PNG receipt limit")?
+    let metadata = 65536+512*n
+    x5_require(scratch_room(available,metadata),"Insufficient scratch space for the track coverage receipt")?
+    scratch_room(available,metadata+staged_cache_bytes(n))
+}
+
+// Older receipts and the masked worker lack a staged preflight. A receipt
+// on its own only establishes PNG identity, never permission to cache.
+priv fn prefetch_cache_limit(p: PrefetchReport) -> u64 {
+    if p.cache_limit is .Some(limit) { return std.num.min(limit,PREFETCH_SCRATCH) }
+    if p.feature_bytes == 0 && p.link_bytes == 0 { 0u64 } else { PREFETCH_SCRATCH }
+}
+
+priv fn handoff_prefetch_cache(dir: str, dest: str, project: str, selected: u64, p: PrefetchReport, mut history: History)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let limit = prefetch_cache_limit(p)
+    x5_require(spatial.storage.valid_key(p.receipt) && p.discarded.is_empty() && history.measurements.is_empty() &&
+               (p.cache_limit ?? 0) <= PREFETCH_SCRATCH && p.feature_bytes <= limit &&
+               p.link_bytes <= limit-p.feature_bytes && p.color_bytes <= p.feature_bytes,
+               "Invalid staged cache handoff")?
+    if limit == 0 {
+        spatial.storage.check_dir(dir)?
+        spatial.storage.check_dir("$dir/cache")?
+        x5_require(std.sys.Fs.list("$dir/cache")?.is_empty(),"Unexpected cache files in receipt-only preparation")?
+        history.measurement_limit = 0
+        return
+    }
+    if selected <= 256 {
+        take_early_cache(dir,project)?
+        history.measurement_limit = limit
+        return
+    }
+    let scratch = spatial.storage.scratch_dir(dest)?
+    {
+        errdefer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        take_early_cache(dir,scratch,true)?
+    }
+    history.measurements = move scratch
+    history.measurement_limit = limit
+    history.measurement_bytes = p.feature_bytes+p.link_bytes
+    history.color_bytes = p.color_bytes
+}
+
+// The temporal decoder verified the color PNGs against the gray stream
+// origins. Check both saved lens clocks against those same display IDs.
+priv fn staged_clocks(plan: Selection, rec: spatial.storage.Recording, grid: [u64]) fails { spatial.storage.Invalid } {
+    x5_require(plan.source == rec.source,"Unexpected source for track coverage")?
+    let first = 0u64
+    while first < grid.len {
+        let end = std.num.min(first+64,grid.len)
+        let expected = spatial.storage.exposure_rows(rec,grid[first..end])?
+        for i in first..end {
+            let id = grid[i]
+            x5_require((i == 0 || grid[i-1] < id) && id >= plan.start && id-plan.start < plan.views.len() &&
+                       plan.views[id-plan.start].frame == id && plan.views[id-plan.start].candidate &&
+                       plan.views[id-plan.start].lenses == expected[i-first],
+                       "Track coverage disagrees with the preview lens clocks at $id")?
+        }
+        first = end
+    }
+}
+
+priv fn prefetch_staged(mut plan: Selection, rec: spatial.storage.Recording, run: WalkRun, recipe: X5Recipe,
+                        stage: str, backend: u32)
+    needs { std.sys.Fs, ScratchVolume, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
+    x5_require(plan.single_decode && plan.prefetch.is_none() && run.opts.reuse.is_empty() &&
+               run.opts.mode.is_empty() && recipe.masks.is_none() && recipe.decode.side == run.opts.size &&
+               run.opts.padding.is_none() && backend <= 2 && backend_name(backend) == plan.backend,
+               "Track overlap needs the original paired, unmasked PNGs from one tracking decode")?
+    let grid = run.report.selected
+    let store = staged_cache_space(grid.len(),ScratchVolume.available(stage))?
+    staged_clocks(plan,rec,grid)?
+    let sensors = spatial.x5.calibration(run.source,run.opts.size)?
+    let input = PrefetchInput { grid:grid.clone(),side:run.opts.size,target:run.track_overlap,
+        source_sha256:prefetch_source(rec,grid,recipe,sensors)?,
+        sensors:std.json.decode<Vec<SensorSpec>>(sensors)?,padding:.None,backend:run.report.options.backend.clone() }
+    x5_require(std.sys.Fs.stat(run.source)? == run.original,"Original video changed during tracking")?
+    let result = staged_coverage(stage,input,backend,store)?
+    prefetch_accept(mut plan,move result,grid.len(),spatial.storage.digest(std.json.encode(input)),false)?
+}
+
+// Reuse the detector and ranker after tracking without a second decoder
+// or speculative mask process. Only adjacent links enter the five-frame
+// coverage test. Later section geometry still chooses its own neighbors.
+priv fn staged_coverage(stage: str, input: PrefetchInput, backend: u32, store: bool) -> PrefetchReport
+    needs { std.sys.Fs, std.sys.Stdio, NativeMatcher, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let n = input.grid.len()
+    x5_require(n >= 5 && input.target > 0.0 && input.target <= 1.0 && input.sensors.len() == 2 &&
+               input.padding.is_none() && spatial.storage.valid_key(input.source_sha256),
+               "Invalid unmasked track coverage request")?
+    for i in 1..n { x5_require(input.grid[i-1] < input.grid[i],"Unordered track coverage exposures")? }
+    let dir = "$stage/prefetch"
+    spatial.storage.check_dir(stage)?
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    let text = std.json.encode(input)
+    std.sys.Fs.write_atomic("$dir/input.json",text)?
+    let limit = if store { staged_cache_bytes(n) } else { 0u64 }
+    let report = PrefetchReport {request_sha256:spatial.storage.digest(text),cache_limit:.Some(limit)}
+    let state = prefetch_window(stage,input,backend,false)?
+    state.full = !store
+    let job = MaskJob {dir:stage.clone(),mode:"",side:input.side,padding:.None}
+    let p = X5Pipeline {graph_flag:"",job:move job,sensors:input.sensors.clone(),cache:X5Cache {}}
+    let first = 0u64
+    while first < n {
+        let end = std.num.min(n,first+64)
+        let frames = x5_frames(input.grid[first..end],false)
+        let images = Vec.new<PngInput>()
+        for frame in frames {
+            for leaf in frame.images { images.push(PngInput {leaf:leaf.clone(),mask:false}) }
+        }
+        x5_digest_batch(mut p,images)?
+        let rig = RigInput {width:input.side,height:input.side,sensors:input.sensors.clone(),frames:move frames}
+        x5_require(prefetch_matches(mut state,mut report,rig,input.backend)?,"Unavailable full-resolution matcher")?
+        for leaf in p.stamps.keys_view() {
+            x5_require(p.stamps.lookup(leaf) == .Some(std.sys.Fs.lstat("$stage/$leaf")?),
+                       "PNG changed during track coverage at $leaf")?
+        }
+        p.stamps.clear()
+        first = end
+    }
+    prefetch_files(input.grid,p.hashes,false)?
+    prefetch_publish(dir,p,input,move report)?
+    std.sys.Fs.write_atomic("$dir/ready","$n")?
+    std.sys.Fs.write_atomic("$dir/done","")?
+    let saved = std.json.decode_bytes<PrefetchReport>(x5_bytes("$dir/result.json")?)?
+    x5_require(saved.cache_limit == .Some(limit),"Changed staged cache budget")?
+    move saved
+}

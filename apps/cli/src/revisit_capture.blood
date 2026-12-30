@@ -1,11 +1,12 @@
 namespace bsfm
 
-// One native detector pair per quarter second, prior to any substitution
+// At most one native detector pair per quarter second, prior to substitution
 // by optical flow. No colors, decoded frames or map are kept for matching.
 priv const REVISIT_BYTES: u64 = 1024*1024*1024
 priv const REVISIT_ROWS: u64 = 8192
 priv const REVISIT_LENS: u64 = 16+640*144
 priv const REVISIT_PROBES: u64 = 16384
+priv const REVISIT_LINES: u64 = 1024
 
 priv const REVISIT_CAPTURE_NS: u64 = 60000000000
 priv const REVISIT_MATCH_NS: u64 = 180000000000
@@ -14,18 +15,93 @@ priv const REVISIT_MATCH_NS: u64 = 180000000000
 priv struct RevisitRecord { frame: u64, hashes: Vec<str> }
 
 priv struct RevisitCapture {
-    dir: str = "", skipped: str = "", seconds: Vec<f64> = [], records: Vec<RevisitRecord> = []
-    next: f64 = 0.0, bytes: u64 = 0, capture_ns: u64 = 0
+    dir: str = "", skipped: str = "", records: Vec<RevisitRecord> = []
+    first: u64 = 0, exposures: u64 = 0, zero: f64 = 0.0, clocks: str = ""
+    slots: Vec<u64> = [], available: u64 = 0, windows: u64 = 0
+    bytes: u64 = 0, max_bytes: u64 = REVISIT_BYTES, capture_ns: u64 = 0
 }
 
 priv fn revisit_limit(n: u64, duration: f64) -> str {
-    if n > 131072 || !(duration >= 0.0 && duration < 2048.0) { return "preview exceeds revisit clock budget" }
+    // Quarter seconds must be distinguishable on the source clock.
+    if n < 2 || !(duration >= 0.0 && 4.0*duration < (1u64<<53).to_f64()) { return "invalid revisit clock" }
     if duration < 60.0 { return "preview shorter than the minimum return interval" }
     ""
 }
 
+priv fn revisit_capacity(bytes: u64) -> u64 {
+    std.num.min(REVISIT_ROWS,std.num.min(bytes,REVISIT_BYTES)/(2*REVISIT_LENS))
+}
+
+// Use the same unrounded shutter clock for recording, validation and folds.
+// A skipped tick never causes a later exposure to be emitted twice.
+priv fn revisit_next(t: f64) -> f64 { ((4.0*t).floor()+1.0)*0.25 }
+
+// A complete two-second interval contains both fit and reserved seconds,
+// with up to four scheduled pairs in each. Reserve the worst-case bytes
+// before writing anything, so texture at the start cannot starve a return.
+priv fn revisit_calendar(first: u64, n: u64, bytes: u64, stamp: |u64| -> (f64,f64)) -> RevisitCapture {
+    let limit = revisit_capacity(bytes)
+    let cap = RevisitCapture { first,exposures:n,max_bytes:std.num.min(bytes,REVISIT_BYTES),
+                               slots:Vec.with_capacity<u64>(std.num.min(n,limit)) }
+    let hash = std.crypto.Sha256.new()
+    let clock = [0u8;16]
+    let left = 0.0
+    let right = 0.0
+    let next = 0.0
+    let last = 0u64
+    for i in 0..n {
+        let (a,b) = stamp(i)
+        if i == 0 { cap.zero = a }
+        let t = a-cap.zero
+        if !((a-b).abs() < 1e-6 && t >= 0.0 && 4.0*t < (1u64<<53).to_f64()) ||
+           (i > 0 && (a <= left || b <= right || t <= left-cap.zero)) {
+            cap.skipped = "invalid or unsynchronized revisit clocks"
+            return move cap
+        }
+        std.bytes.store_u64_le_slice(mut clock,0,a.to_bits())
+        std.bytes.store_u64_le_slice(mut clock,8,b.to_bits())
+        hash.update(clock)
+        left = a
+        right = b
+        if i%4 != 0 || t < next { continue }
+        next = revisit_next(t)
+        last = (0.5*t).floor().to_u64()
+        cap.available += 1
+        if cap.slots.len() < limit { cap.slots.push(first+i) }
+    }
+    cap.clocks = std.enc.hex_32(hash.finish())
+    if cap.available <= limit { return move cap }
+    cap.slots.clear()
+    cap.windows = limit/8
+    if cap.windows < 2 {
+        cap.skipped = "descriptor budget cannot cover both visits"
+        return move cap
+    }
+    // Include both ends. Distribute intervening windows by measured time,
+    // never by the number of rows or the number of detected features.
+    let window = 0u64
+    let target = 0u64
+    next = 0.0
+    let i = 0u64
+    while i < n {
+        let (a,_) = stamp(i)
+        let t = a-cap.zero
+        let group = (t*0.5).floor().to_u64()
+        while target < group && window+1 < cap.windows {
+            window += 1
+            target = rounded_ratio(window*last,cap.windows-1)
+        }
+        if group == target && t >= next {
+            cap.slots.push(first+i)
+            next = revisit_next(t)
+        }
+        i += 4
+    }
+    move cap
+}
+
 priv fn revisit_begin(run: WalkRun, rec: spatial.storage.Recording, parent: str) -> RevisitCapture
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, spatial.storage.Invalid } {
+    needs { std.sys.Fs, ScratchVolume } fails { std.sys.IoError, spatial.storage.Invalid } {
     let o = run.report.options
     if o.imu == "off" { return RevisitCapture { skipped:"metric stabilization disabled" } }
     let first = run.start_source
@@ -37,24 +113,27 @@ priv fn revisit_begin(run: WalkRun, rec: spatial.storage.Recording, parent: str)
     let duration = x5_seconds(stream,first+n-1)-start
     let reason = revisit_limit(n,duration)
     if !reason.is_empty() { return RevisitCapture { skipped:move reason } }
-    let count = std.num.min((n+3)/4,(duration*4.0).floor().to_u64()+1)
-    let cap = std.num.min(REVISIT_BYTES,count*2*REVISIT_LENS)
-    if !graph_can_overlap(parent,cap) { return RevisitCapture { skipped:"insufficient or unknown scratch capacity" } }
-    let times = [x5_seconds(stream,first+i)-start for i in 0..n]
-    let dir = spatial.storage.scratch_dir(parent)?
-    RevisitCapture { dir:move dir,seconds:move times }
+    let started = std.perf.now_ns()
+    let other = rec.streams[1%rec.streams.len()]
+    let cap = revisit_calendar(first,n,REVISIT_BYTES,{ i => (x5_seconds(stream,first+i),x5_seconds(other,first+i)) })
+    cap.capture_ns = std.perf.now_ns()-started
+    if !cap.skipped.is_empty() { return move cap }
+    if !graph_can_overlap(parent,cap.slots.len()*2*REVISIT_LENS) {
+        cap.skipped = "insufficient or unknown scratch capacity"
+        return move cap
+    }
+    cap.dir = spatial.storage.scratch_dir(parent)?
+    move cap
 }
-
-// Use the same unrounded shutter clock for recording, validation and folds.
-// A skipped tick never causes a later exposure to be emitted twice.
-priv fn revisit_next(t: f64) -> f64 { ((4.0*t).floor()+1.0)*0.25 }
 
 priv fn revisit_capture(mut cap: RevisitCapture, i: u64, frame: u64, pair: PreviewPair)
     needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     if !cap.skipped.is_empty() { return }
-    x5_require(i < cap.seconds.len(),"Missing return clock")?
-    let t = cap.seconds[i]
-    if t < cap.next { return }
+    x5_require(i < cap.exposures && frame == cap.first+i,"Missing return clock")?
+    let cursor = cap.records.len()
+    if cursor == cap.slots.len() || frame < cap.slots[cursor] { return }
+    x5_require(frame == cap.slots[cursor],"Missing scheduled return image")?
+    if cap.capture_ns >= REVISIT_CAPTURE_NS { cap.skipped = "revisit capture time budget exhausted"; return }
     let start = std.perf.now_ns()
     defer {
         cap.capture_ns += std.perf.now_ns()-start
@@ -68,7 +147,7 @@ priv fn revisit_capture(mut cap: RevisitCapture, i: u64, frame: u64, pair: Previ
         x5_require(n <= 640,"Invalid return detector count")?
         size += 16+144*n
     }
-    if cap.records.len() >= REVISIT_ROWS || size > REVISIT_BYTES-cap.bytes {
+    if cursor >= revisit_capacity(cap.max_bytes) || cap.bytes > cap.max_bytes || size > cap.max_bytes-cap.bytes {
         // Never propose corrections from a truncated prefix.
         cap.skipped = "revisit descriptor budget exhausted"
         return
@@ -82,5 +161,4 @@ priv fn revisit_capture(mut cap: RevisitCapture, i: u64, frame: u64, pair: Previ
     }
     cap.records.push(RevisitRecord { frame,hashes:move hashes })
     cap.bytes += size
-    cap.next = revisit_next(t)
 }
