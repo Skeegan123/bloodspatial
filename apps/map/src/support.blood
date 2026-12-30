@@ -22,31 +22,125 @@ priv fn span(mut deltas: Vec<i64>, a: u64, b: u64) {
     deltas[b] -= 1
 }
 
-priv fn tally(mut counts: Map<u64,u64>, key: u64) {
+priv fn tally(mut counts: Map<u64,u64>, key: u64, count: u64) {
     let index = counts.ensure(key,0)
     let values = counts.values_view_mut()
-    values[index] += 1
+    values[index] += count
 }
 
 /// Count one landmark from its strictly increasing rig positions. Local support
 /// requires actual samples on either side at most `gap` positions apart.
-priv fn add_track(mut s: Support, track: [u64]) {
+priv fn add_spans(mut s: Support, track: [u64]) {
     let n = track.len
     let first = track[0]
     let last = track[n-1]
     s.points += 1
     span(mut s.crossing,first,last)
     if n == 2 {
-        tally(mut s.two_view,first*s.positions+last)
+        tally(mut s.two_view,first*s.positions+last,1)
         return
     }
     s.tracks3 += 1
     span(mut s.crossing3,first,last)
-    for i in 0..n {
+    for i in 1..n {
         // Consecutive sample intervals are disjoint in cut space. Count a
         // landmark once, even when many attempted pairs span a cut.
-        if i+1 < n && track[i+1]-track[i] <= s.gap { span(mut s.local3,track[i],track[i+1]) }
-        for j in (i+1)..n { tally(mut s.multi_view,track[i]*s.positions+track[j]) }
+        if track[i]-track[i-1] <= s.gap { span(mut s.local3,track[i-1],track[i]) }
+    }
+}
+
+priv fn add_track(mut s: Support, track: [u64]) {
+    add_spans(mut s,track)
+    if track.len == 2 { return }
+    for i in 0..track.len {
+        for j in (i+1)..track.len { tally(mut s.multi_view,track[i]*s.positions+track[j],1) }
+    }
+}
+
+// Only batch when the scalar loop would visit at least eight times as many
+// pairs as the window can hold. Bound the span before squaring any lengths.
+priv fn dense_window(group: [spatial.storage.Landmark]) -> Option<(u64,u64)> {
+    // Most tracks are short. Check lengths before touching their observation buffers.
+    let short = for point in group { if point.obs.len() >= 8 { break false } } else { true }
+    if short { return .None }
+    let low = std.u64.MAX
+    let high = 0u64
+    let work = 0u64
+    for point in group {
+        let n = point.obs.len()
+        if n == 2 { continue }
+        low = std.num.min(low,point.obs[0].i)
+        high = std.num.max(high,point.obs[n-1].i)
+        if high-low >= 512 { return .None }
+        work += n*(n-1)
+    }
+    if work == 0 { return .None }
+    let width = high-low+1
+    if work < 8*width*(width-1) { return .None }
+    .Some((low,width))
+}
+
+// One bit per landmark at each position. The archive decoder guarantees
+// strictly increasing positions, even for rigs with multiple lenses.
+priv fn add_dense(mut s: Support, group: [spatial.storage.Landmark], low: u64, width: u64, mut track: Vec<u64>) {
+    let members = Vec.filled<u64>(width,0)
+    for i in 0..group.len {
+        if group[i].obs.len() == 2 { continue }
+        for o in group[i].obs { members[o.i-low] |= 1u64 << i }
+    }
+
+    // Visit pairs in original track and endpoint order. At the first visit
+    // within this group, add the entire intersection, including for keys
+    // already in the map. One bit per pair bounds the seen table at 32 KiB.
+    let words = (width+63)/64
+    let seen = Vec.filled<u64>(width*words,0)
+    let later = Vec.filled<u64>(words,0)
+    for point in group {
+        track.clear()
+        for o in point.obs { track.push(o.i) }
+        add_spans(mut s,track)
+        if track.len() == 2 { continue }
+        for pos in track {
+            let a = pos-low
+            later[a/64] |= 1u64 << (a%64)
+        }
+        // Removing each endpoint leaves only its successors, and empties
+        // the bit set for reuse on the next track.
+        for pos in track {
+            let a = pos-low
+            later[a/64] &= ~(1u64 << (a%64))
+            for w in (a/64)..words {
+                let index = a*words+w
+                let fresh = later[w] & ~seen[index]
+                seen[index] |= later[w]
+                while fresh != 0 {
+                    let b = 64*w+fresh.trailing_zeros()
+                    let count = (members[a]&members[b]).popcount()
+                    tally(mut s.multi_view,pos*s.positions+(low+b),count)
+                    fresh &= fresh-1
+                }
+            }
+        }
+    }
+}
+
+priv fn add_block(mut s: Support, block: [spatial.storage.Landmark], mut track: Vec<u64>) {
+    let start = 0u64
+    while start < block.len {
+        // Balance groups of at most 64 so a short tail can share the work.
+        let left = block.len-start
+        let groups = (left+63)/64
+        let group = block[start..start+(left+groups-1)/groups]
+        start += group.len
+        if dense_window(group) is .Some((low,width)) {
+            add_dense(mut s,group,low,width,mut track)
+        } else {
+            for point in group {
+                track.clear()
+                for o in point.obs { track.push(o.i) }
+                add_track(mut s,track)
+            }
+        }
     }
 }
 
