@@ -1,0 +1,73 @@
+namespace spatial.sfm
+
+// Two registered rigs triangulate the fixture in metres. Each subsequent
+// edge offers a prefix of those ties. Reverse the last bearings so the fit
+// can only score the specified number of forward observations.
+priv fn placement_round(ties: [u64], forward: [u64], batch: bool) -> (Vec<Placement>,Vec<RigEvent>,bool) {
+    let frames = Vec.new<Frame>()
+    let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+    let edges = Vec.new<Edge>()
+    let candidates = Vec.new<Vec<RigTie>>()
+    for i in 0..(ties.len+2) {
+        let x = i.to_f64()*0.25
+        let pose = spatial.geometry.Pose { r:spatial.geometry.identity(), t:spatial.geometry.v(-x,0.0,0.0) }
+        frames.push(Frame { pose,registered:i < 2 })
+        rays.push(slam_fixture(x,0.0))
+        candidates.push([])
+        if i == 0 { continue }
+        let count = if i == 1 { 96u64 } else { ties[i-2] }
+        if i >= 2 {
+            for j in forward[i-2]..count { rays[i][j].direction = rays[i][j].direction.scale(-1.0) }
+        }
+        let links = [spatial.vision.Link { a:j,b:j } for j in 0..count]
+        edges.push(Edge { a:0,b:i,pose,links:move links,parallax:0.1 })
+    }
+    let keep = Vec.filled(edges.len(),true)
+    let groups = rig_groups(rays,edges,keep)
+    let frontier = frontier_index(groups,frames.len())
+    activate(mut frontier,groups,0)
+    activate(mut frontier,groups,1)
+    let cache = Vec.filled(groups.len(),Option<spatial.geometry.V3>.None)
+    let events = std.sync.Channel.unbounded<RigEvent>()
+    let placed = provide { std.tasks.Tasks.Deterministic } {
+        next_rig_frames(frames,groups,rays,edges,keep,0.004,mut frontier,mut cache,mut candidates,batch) {
+            event => let _ = events.try_send(event)
+        }
+    }
+    (move placed,std.sync.Channel.into_vec(move events),frontier.try_perfect)
+}
+
+test "ordinary rig growth takes the first maximum while batch growth keeps every qualifying frame" {
+    let ties = [8u64,12,13,13,11,8,8,8]
+    let (one,events,retry) = placement_round(ties,ties,false)
+    assert retry
+    assert events.is_empty() && one.len() == 1 && one[0].index == 4 && one[0].support == 13
+    assert one[0].pose.center().sub(spatial.geometry.v(1.0,0.0,0.0)).norm() < 1e-8
+    let (batch,_,_) = placement_round(ties,ties,true)
+    assert [p.index for p in batch] == [3u64,4,5]
+    let (later,_,retry_later) = placement_round(ties,[8,12,12,13,11,8,8,8],false)
+    assert !retry_later
+    assert later.len() == 1 && later[0].index == 5 && later[0].support == 13
+    // A failed or tied speculative fit must not displace an earlier winner.
+    for inliers in [0u64,12] {
+        let (earlier,_,retry_earlier) = placement_round(ties,[8,12,inliers,11,11,8,8,8],false)
+        assert !retry_earlier
+        assert earlier.len() == 1 && earlier[0].index == 3 && earlier[0].support == 12
+    }
+}
+
+test "a failed rig round reports every boundary in order including skipped and degenerate fits" {
+    let ties = [8u64,7,25,9,8,8,8,8,8]
+    let forward = [7u64,7,8,0,7,7,7,7,7]
+    let (none,events,_) = placement_round(ties,forward,false)
+    assert none.is_empty() && events.len() == ties.len()
+    for i in 0..events.len() {
+        let .Boundary { from,target,links,ties:count,fit,support } = events[i] else { assert false; return }
+        assert from == 0 && target == i+2 && links == ties[i] && count == ties[i]
+        assert fit == (i != 1 && i != 3)
+        assert support == (if fit { forward[i] } else { 0u64 })
+    }
+    // Exactly eight inliers out of 24 pass both ordinary support bounds.
+    let (one,_,_) = placement_round([8,7,24,9,8,8,8,8,8],forward,false)
+    assert one.len() == 1 && one[0].index == 4 && one[0].support == 8
+}
