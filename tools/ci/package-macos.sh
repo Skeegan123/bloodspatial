@@ -42,7 +42,7 @@ tar -xf "$work/source.tar" -C "$work/source"
 cd "$work/source"
 sh tools/ci/verify.sh "$root/bin"
 unset BLOOD_DB
-blood check
+blood check apps packages tools
 for tool in bsplat bmap studio; do
     blood --frozen build --release --opt 3 --lto full "$tool.main" -o "$root/bin/$tool"
 done

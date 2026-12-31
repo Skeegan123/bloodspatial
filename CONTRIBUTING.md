@@ -113,6 +113,12 @@ and generates a room and video without downloading a dataset. On Windows, run
 to check room geometry in a path with spaces, rejection of invalid calibration
 and project lock contention.
 
+For manual checks, run `blood check apps packages tools` and
+`blood --frozen lint apps packages tools`. These roots cover every workspace
+member. Without paths Blood 0.0.26 also checks unused standalone programs
+and fuzzers in the pinned Smear packages, which cannot provide host services
+as external dependencies. Builds still check the transitive calls they use.
+
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry
 or performance changes, use the [benchmark guide](benchmarks/README.md).

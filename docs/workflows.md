@@ -39,7 +39,7 @@ mkdir -p bin runs
 blood build --release --opt 3 --lto full bsfm.main -o bin/bsfm
 ```
 
-The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Video input requires FFmpeg. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
+The [workspace](../workspace.blood) pins the compiler and [package.lock](../package.lock) pins the dependencies. The CLI runs on the CPU with optional [Metal or Vulkan descriptor matching](../apps/cli/native/README.md). Default video decoding uses FFmpeg. [Smear](#native-x5-video) can decode dual HEVC in process. [Studio](../apps/studio/README.md) uses AppKit on macOS, GTK 3 on Linux and Win32 with GDI+ on Windows.
 
 ### Windows x86-64
 
@@ -73,7 +73,7 @@ $env:BLOOD_TOOLCHAIN_AUTO = '0'
 blood --version
 blood pkg fetch
 blood --frozen pkg fetch
-blood check
+blood check apps packages tools
 New-Item -ItemType Directory -Force bin | Out-Null
 blood --frozen build --release --opt 3 --lto full bsfm.main -o bin/bsfm.exe
 if ($LASTEXITCODE -ne 0) { throw "Windows build exited with $LASTEXITCODE" }
@@ -166,7 +166,7 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 ### Longer X5 walks
 
-The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
+The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. Choose [a video decoder](#native-x5-video) independently of the matcher. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
 For an X5 video, build the release binary above and choose a fresh destination.
 A new `bsfm walk VIDEO.insv NEW_DIR` uses the same starting settings as
@@ -327,7 +327,7 @@ Use **Review** to inspect weak connections and compare a cut with an earlier sol
 
 ## Insta360 X5
 
-Use unstitched, bare-lens originals. The [native X5 workflow](phase-6n2.md) reads calibration, motion and presentation timestamps in Blood. Inspect before decoding. Video and 72 MP photo preparation need FFmpeg. Each pair of fisheyes shares a single rig pose.
+Use unstitched, bare-lens originals. The [native X5 workflow](phase-6n2.md) reads calibration, motion and presentation timestamps in Blood. Inspect before decoding. The default video path and 72 MP photo preparation need FFmpeg. Each pair of fisheyes shares a single rig pose.
 
 ~~~sh
 bin/bsfm x5 inspect /path/to/video.insv --step 19 > selection.json
@@ -338,6 +338,39 @@ bin/bsfm rig runs/video/rig.json runs/video/frames runs/video/result --window 3
 Use `--step N` for motion-aware sampling, `--every N` for fixed stride, or `--indices FILE` for a JSON array of display indices. `--limit N` caps the number selected. Add `--extra FILE` to insert exposures and `--reuse DIR` to share verified images. Choose a new directory for every preparation. Native preparation can cover long walks. Each standalone rig solve takes 2–256 positions.
 
 For photos, use `bin/bsfm x5 prepare /path/to/INSP-folder runs/photos --limit 8`. Pass the original directory to `bsfm rig` for 18 MP photos and `runs/photos/frames` for split 72 MP photos. Original X5 videos and synthetic INSP photos have been exercised. Camera-original stills and metric scale remain unverified.
+
+### Native X5 video
+
+Use the same `--decoder` on `x5 prepare` and `walk`. These examples use
+[Smear](https://github.com/Skeegan123/smear/tree/fd8548ff62f940e1fcc1f980b5481f4611256ab1)
+in the CLI process and require neither FFmpeg nor ffprobe.
+
+```sh
+BLOOD_THREADS=8 bin/bsfm x5 prepare "$VIDEO" runs/native --decoder smear --every 16 --limit 8
+BLOOD_THREADS=8 bin/bsfm walk "$VIDEO" runs/preview --decoder smear --threads 8 \
+  --slam --keyframes --preview-only --step 4 --track-step 2 --limit 32 --mask none --imu off
+```
+
+- `smear` uses the Blood CPU decoder with up to three workers per lens.
+  `smear-videotoolbox` requires macOS and hardware decoding on both tracks.
+  It downloads the selected surfaces for the same CPU conversion. An unavailable
+  decoder, inconsistent clock or damaged picture fails the request. Neither
+  option launches a fallback program.
+- Use two equal square 8-bit 4:2:0 HEVC tracks in an original calibrated
+  recording. Track numbers include intervening audio. The complete edited
+  display times must agree with X5 and each other before any output.
+  Decoding shares one read-only mapping per batch. Resident mapped pages,
+  sample tables and decoder references contribute to memory use.
+- Tracking uses bilinear gray previews and optional sampled RGB pairs. Sparse
+  candidate grids can share this pass. Dense selections prepare the retained
+  PNGs in a separate pass. Live updates arrive in batches. Preparation uses
+  Lanczos scaling and opaque RGB PNGs. Sample range comes from HEVC, and MOV
+  colour tags select BT.709 or BT.601 (default BT.601 for unspecified matrix).
+  Conversion and compression can differ from FFmpeg. Reuse requires the same
+  recipe and decoder. Masked track overlap still requires FFmpeg VideoToolbox.
+- For packed side-by-side video, other codecs, deeper samples or unsupported
+  colour metadata, explicitly use `--decoder cpu` with FFmpeg. Default choices
+  are unchanged. The mask and matcher options are independent.
 
 On a Mac with a compatible FFmpeg build, add `--decoder videotoolbox` to accelerate 8-bit 4:2:0 INSV import. The [FFmpeg hardware decoder](https://ffmpeg.org/ffmpeg.html#Advanced-Video-options) keeps frames on the device until sampling. Only selected images pass through [hwdownload](https://ffmpeg.org/ffmpeg-filters.html#hwdownload). Use the default `--decoder cpu` for other formats or hosts. This choice is independent of the solver's `--backend`. The importer writes extraction, masking and total preparation times in seconds to `preparation.json`.
 

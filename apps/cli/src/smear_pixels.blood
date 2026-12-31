@@ -1,0 +1,111 @@
+namespace bsfm
+
+// Pixel-centred separable filtering. Widen the filter for decimation and
+// extend the nearest sample beyond each edge. Both X5 lenses are square.
+@derive(Copy)
+priv struct SmearTap { index: u64, weight: f32 }
+priv struct SmearAxis { offsets: Vec<u64> = [], taps: Vec<SmearTap> = [] }
+
+priv fn smear_sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = std.f64.PI*x
+    a.sin()/a
+}
+
+priv fn smear_axis(src: u64, dst: u64, sharp: bool) -> SmearAxis {
+    let axis = SmearAxis {}
+    let ratio = src.to_f64()/dst.to_f64()
+    let scale = std.num.max(1.0,ratio)
+    let radius = if sharp { 3.0*scale } else { scale }
+    for i in 0..dst {
+        let start = axis.taps.len()
+        axis.offsets.push(start)
+        let center = (i.to_f64()+0.5)*ratio-0.5
+        let sum = 0.0
+        let j = (center-radius).floor()
+        while j <= center+radius {
+            let x = (j-center).abs()/scale
+            let weight = if sharp { smear_sinc(x)*smear_sinc(x/3.0) } else { 1.0-x }
+            if x < (if sharp { 3.0 } else { 1.0 }) {
+                let index = std.num.min(src-1,std.num.max(0.0,j).to_u64())
+                axis.taps.push(SmearTap { index,weight:weight.to_f32() })
+                sum += weight
+            }
+            j += 1.0
+        }
+        for k in start..axis.taps.len() { axis.taps[k].weight /= sum.to_f32() }
+    }
+    axis.offsets.push(axis.taps.len())
+    move axis
+}
+
+priv fn smear_plane(data: [u8], src: u64, dst: u64, axis: SmearAxis) -> Vec<f32> {
+    let out = Vec.filled(dst*dst,0.0f32)
+    if src == dst {
+        for i in 0..out.len() { out[i] = data[i].to_f32() }
+        return move out
+    }
+    let rows = Vec.filled(src*dst,0.0f32)
+    for y in 0..src {
+        for x in 0..dst {
+            let v = 0.0f32
+            for k in axis.offsets[x]..axis.offsets[x+1] {
+                let tap = axis.taps[k]
+                v += tap.weight*data[y*src+tap.index].to_f32()
+            }
+            rows[y*dst+x] = v
+        }
+    }
+    for y in 0..dst {
+        for k in axis.offsets[y]..axis.offsets[y+1] {
+            let tap = axis.taps[k]
+            let row = tap.index*dst
+            for x in 0..dst { out[y*dst+x] += rows[row+x]*tap.weight }
+        }
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct SmearColor { full: bool, hd: bool }
+
+priv fn smear_byte(v: f32) -> u8 {
+    std.num.max(0.0f32,std.num.min(255.0f32,v+0.5f32)).to_u8()
+}
+
+priv fn smear_gray(data: [u8], side: u64, full: bool) -> Vec<u8> {
+    let y = smear_plane(data,side,PREVIEW_SIDE,smear_axis(side,PREVIEW_SIDE,false))
+    let pixels = Vec.filled(y.len(),0u8)
+    for i in 0..y.len() {
+        pixels[i] = smear_byte(if full { y[i] } else { (y[i]-16.0f32)*(255.0f32/219.0f32) })
+    }
+    move pixels
+}
+
+// Convert planar 8-bit 4:2:0 after scaling, preserving encoded orientation.
+// PNG uses opaque RGBA as input to the Blood image encoder (RGB IHDR).
+priv fn smear_rgb(data: [u8], side: u64, dst: u64, color: SmearColor, png: bool) -> Vec<u8> {
+    let n = side*side
+    let y = smear_plane(data,side,dst,smear_axis(side,dst,png))
+    let uv = smear_axis(side/2,dst,png)
+    let cb = smear_plane(data[n..],side/2,dst,uv)
+    let cr = smear_plane(data[n+n/4..],side/2,dst,uv)
+    let stride = if png { 4u64 } else { 3u64 }
+    let out = Vec.filled(stride*dst*dst,255u8)
+    let gain = if color.full { 1.0f32 } else { 255.0f32/224.0f32 }
+    for i in 0..y.len() {
+        let l = if color.full { y[i] } else { (y[i]-16.0f32)*(255.0f32/219.0f32) }
+        let u = (cb[i]-128.0f32)*gain
+        let v = (cr[i]-128.0f32)*gain
+        if color.hd {
+            out[stride*i] = smear_byte(l+1.5748f32*v)
+            out[stride*i+1] = smear_byte(l-0.187324f32*u-0.468124f32*v)
+            out[stride*i+2] = smear_byte(l+1.8556f32*u)
+        } else {
+            out[stride*i] = smear_byte(l+1.402f32*v)
+            out[stride*i+1] = smear_byte(l-0.344136f32*u-0.714136f32*v)
+            out[stride*i+2] = smear_byte(l+1.772f32*u)
+        }
+    }
+    move out
+}

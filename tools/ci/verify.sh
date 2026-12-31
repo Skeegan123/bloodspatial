@@ -78,7 +78,9 @@ run_tests() (
 )
 
 # Always sync current sources before any frozen verdict, even with a warm store.
-blood --db "$store" check
+# Check every workspace source root. Blood 0.0.26 otherwise also checks
+# standalone fuzzers and programs inside fetched dependency archives.
+blood --db "$store" check apps packages tools
 if [ "${1:-}" = --focused ]; then
     shift
     test "$#" -gt 0
@@ -114,7 +116,7 @@ if [ "${1:-}" = --focused ]; then
         echo 'No matching tests. Running all Blood tests.'
         run_tests
     fi
-    blood --db "$store" --frozen lint
+    blood --db "$store" --frozen lint apps packages tools
     cmp "$work/package.lock" package.lock
     exit 0
 fi
@@ -122,7 +124,7 @@ case "$unit" in
     all|cli-tests|solver-tests|package-tests|app-tests) run_tests ;;
 esac
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
-    blood --db "$store" --frozen lint
+    blood --db "$store" --frozen lint apps packages tools
 fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then

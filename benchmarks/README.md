@@ -56,6 +56,21 @@ any [projects](../docs/project-storage.md) and comparisons you want to retain
 outside it. The helper never deletes, replaces or expires data. If a check fails,
 inspect the saved runs before starting another.
 
+## Compare the X5 decoders
+
+With the [release CLI](../docs/workflows.md#build), the Python test dependencies
+and FFmpeg with libx265, libx264 and ffprobe, run this manual check in a fresh
+experiment. It generates a calibrated HEVC/AAC/HEVC file, checks edited display
+times and converted pixels, tests a late seek and cache reuse, and exercises
+the packed FFmpeg path and rejection cases. Native runs have an empty search
+path. On a hardware-capable Mac, repeat with a new directory and
+`--decoder smear-videotoolbox`.
+
+~~~sh
+study=$(python3 benchmarks/experiments.py smear-pair --reserve-gib 1 --create) || exit 1
+BLOOD_THREADS=8 python3 benchmarks/smear.py bin/bsfm "$study/check"
+~~~
+
 ## Replay a global SLAM correction
 
 This independent Python reference uses separate X5 lens PNGs. For the automatic native route and its decision log, see [the walk guide](../docs/slam.md#check-the-global-route-before-mapping). It reads a prepared
