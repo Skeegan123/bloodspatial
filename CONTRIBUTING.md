@@ -49,6 +49,21 @@ without installing the Python scoring packages, give it paths from the root.
 sh tools/ci/verify.sh --focused packages/splat/src/project.blood
 ```
 
+When iterating locally, put `--reuse` before `--focused` or `--unit` to keep
+Blood's store in `.blood/verify` in this checkout. For example, repeat this
+command after editing a test.
+
+```sh
+sh tools/ci/verify.sh --reuse --focused packages/splat/src/sampling_tests.blood
+```
+
+Every invocation checks the current sources and lockfile. Blood can reuse
+verdicts for unchanged inputs. Look for `cached` and `executed` in the test
+summary. Only one invocation can use the store at a time. If another run
+owns the lock or an interruption left it behind, omit `--reuse` for an
+isolated run. Use the isolated command for final verification and after
+changes to native dependencies or compiler settings. CI always starts fresh.
+
 Code pushes to `main`, changes to either CLI entry point, source deletions,
 renames and changes outside the [focused scope](tools/ci/check-scope.sh)
 run `--unit` on Ubuntu. Automatic runs divide the work across seven isolated
