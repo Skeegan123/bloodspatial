@@ -10,6 +10,7 @@ priv struct WalkTiming {
     total:f64, tracking:f64, prepare:f64, solves:f64, masks:f64, decoding:f64, waiting:f64
     attempts:u64, coverage:WalkCoverage, selection:f64, choice:FrameChoice=.Keyframes
     changed_grid:bool=false, prior_error:str=""
+    initial:u64=0, guidance:SolveGuidance=SolveGuidance {}
 }
 
 priv fn walk_scope(t:WalkCoverage) -> str {
@@ -26,7 +27,7 @@ priv fn walk_scope(t:WalkCoverage) -> str {
 @derive(std.Json)
 priv struct TimingSolve {
     solve_s:f64, masking_s:f64=0.0, extraction_s:f64=0.0, insertion_s:f64=0.0, error:str=""
-    positions:u64=0, revision:u64=std.u64.MAX
+    positions:u64=0, revision:u64=std.u64.MAX, solves:Vec<GuidanceSolve>=[]
 }
 
 @derive(std.Json,Copy)
@@ -55,21 +56,27 @@ priv struct TimingReport {
     status:str, revision:u64, registered:u64, points:u64
     slam:bool=false, keyframes:bool=false, binary_sha256:str, source_frames:u64, selected:Vec<u64>
     tracking:str="", preview_only:bool=false, track_only:bool=false, error:str=""
+    guidance:str="", seeded_pairs:Option<u64>=.None, route_exposures:Option<GuidanceCounts>=.None
     interval:Option<spatial.storage.IntervalGrid>=.None, initial:u64=0
     options:TimingOptions, attempts:Vec<TimingSolve>, preparation:TimingPreparation, motion:Option<TimingMotion>=.None
     seconds:f64, selection_s:f64, import_s:f64
 }
 
 @derive(std.Json)
-priv struct TimingRecord { id:u64, binary_sha256:str, capture:str, slam_route_sha256:str="" }
+priv struct TimingRecord {
+    id:u64, binary_sha256:str, capture:str, slam_route_sha256:str="", settings:GuidanceSettings=GuidanceSettings {}
+}
 
 @derive(std.Json)
-priv struct TimingRoute { frames:Vec<u64>, status:str }
+priv struct TimingRoute {
+    frames:Vec<u64>, status:str, unguided_sections:u64=std.u64.MAX
+    sections:Vec<GuidanceSection>=[], exposures:Option<GuidanceIds>=.None
+}
 
 @derive(std.Json)
 priv struct TimingPrefix {
     version:u64, status:str, source:str, binary_sha256:str, tracking_s:f64
-    start:u64=0, tracking:str="", selected:Vec<u64>=[]
+    start:u64=0, tracking:str="", guidance:str="", selected:Vec<u64>=[]
     attempts:Vec<TimingRoute>, decoder_wait_s:f64=0.0
 }
 
@@ -233,11 +240,13 @@ priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[
     let .Some(frame)=first.next_elem()? else {fail spatial.storage.Invalid {message:"No source frames"}}
     let .Some(lens)=frame.next_elem()? else {fail spatial.storage.Invalid {message:"No lens clock"}}
     let source=lens.field("source")?.as_str()?
-    if m.interval.is_some() {return measured_time(m,record,source,ids.len,r.total,0.0)?}
     if !m.keyframes {
+        need(record.slam_route_sha256.is_empty() && record.settings.slam_route_sha256.is_empty(),
+             "Unexpected keyframe guidance")?
+        if m.interval.is_some() {return measured_time(m,record,source,ids.len,r.total,0.0)?}
         // Match the prepared lens clocks before displaying the source range.
         need(!m.options.fixed_interval && m.tracking.is_empty() &&
-             record.slam_route_sha256.is_empty() && m.initial>=2 && m.initial<=m.source_frames,
+             m.initial>=2 && m.initial<=m.source_frames,
              "Missing walk selection evidence")?
         let sidecar=spatial.storage.read_file("$root/prepared/source-frames.json",spatial.storage.META_LIMIT)?
         need(std.json.Cursor.new(sidecar).field("source")?.as_str()?==source,"Other source recording")?
@@ -245,10 +254,18 @@ priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[
         return measured_time(m,record,source,ids.len,r.total,tracked)?
     }
     let p=timing_prefix("$root/keyframes.json")?
-    need(!p.tracking.is_empty() && m.initial>=2 && p.selected.len()==m.initial && !p.attempts.is_empty() &&
+    need(!m.options.fixed_interval && !p.tracking.is_empty() && m.initial>=2 && p.selected.len()==m.initial && !p.attempts.is_empty() &&
          p.attempts[0].frames==p.selected && p.selected[m.initial-1]<(m.options.limit ?? m.source_frames),
          "Unrelated initial selection")?
-    walk_clocks(m,p,record,source,ids.len,r.total)?
+    let t=walk_clocks(m,p,record,source,ids.len,r.total)?
+    for i in 1..p.selected.len() {need(p.selected[i-1]<p.selected[i],"Invalid initial selection")?}
+    for i in 0..p.attempts.len()-1 {
+        need(p.attempts[i].status=="retry" && p.attempts[i].frames.len()==m.attempts[i].positions,
+             "Other walk retry")?
+    }
+    t.initial=m.initial
+    t.guidance=solve_guidance(m,p,record,r.header)
+    move t
 }
 
 priv fn frame_choice(m:TimingReport) -> FrameChoice {
@@ -319,7 +336,10 @@ priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
         metric("Total elapsed",duration_label(t.total),y,w)
         metric(if t.choice==.Fixed {"Sampling"} else {"Frame selection"},duration_label(t.selection),y+28.0,w,GREEN)
         y=wrapped(walk_scope(t.coverage),y+55.0,w,if t.coverage.frames<t.coverage.source_frames {GOLD} else {DIM})
-        metric("Selected positions",number(a.session.frames.len()),y,w)
+        let count=a.session.frames.len()
+        if t.choice==.Keyframes {
+            metric(if t.guidance.dense {"Full grid kept"} else {"SLAM selection"},number(t.initial),y,w)
+        } else {metric("Selected positions",number(count),y,w)}
         if t.choice==.Fixed {
             metric("Initial selection","Fixed interval",y+28.0,w)
             let detail=if t.changed_grid {"A retry changed the frame selection."} else {"The original selection was kept."}
@@ -332,11 +352,22 @@ priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
             y=wrapped("SLAM was off. Selection used regular frame spacing without motion data.",y+54.0,w,DIM)
         } else if t.choice==.TrackedPhotos {
             metric("Photo tracking",duration_label(t.tracking),y+28.0,w)
-            y=wrapped("SLAM tracked the prepared lens pairs. The last solve includes this tracking time.",y+54.0,w,DIM)
+            y=wrapped("SLAM tracked photos after selection to propose matches. The last solve includes tracking time.",y+54.0,w,DIM)
         } else {
-            metric("SLAM tracking",duration_label(t.tracking),y+28.0,w)
+            let g=t.guidance
+            if t.attempts>1 {
+                y+=28.0
+                metric("After retries",number(count),y,w)
+            }
+            y+=28.0
+            if g.state==.Positions {
+                metric("SLAM-assisted","${number(g.used)} / ${number(count)}",y,w)
+                y+=26.0
+            }
+            y=wrapped(guidance_label(g),y,w,if g.state==.Inconsistent {GOLD} else {INK})
+            metric("SLAM tracking",duration_label(t.tracking),y,w)
             let detail=if t.waiting>0.0 {"Frame selection includes tracking and ${duration_label(t.waiting)} waiting for video."} else {"Tracking time is included in frame selection."}
-            y=wrapped(detail,y+54.0,w,DIM)
+            y=wrapped(detail,y+26.0,w,DIM)
         }
         y+=4.0
         if t.decoding>0.0 {metric("Decode photos",duration_label(t.decoding),y,w);y+=28.0}
@@ -350,8 +381,8 @@ priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
         metric("Walk timing","Unavailable",y,w)
         if a.diagnostics.coverage is .Some(span) {
             y=wrapped(walk_scope(span),y+26.0,w,if span.frames<span.source_frames {GOLD} else {DIM})
-            y=wrapped("This version reuses the original photos. Its elapsed time was not recorded in the walk report.",y,w,DIM)
-        } else {y=wrapped("No matching walk report was found for this result.",y+26.0,w,DIM)}
+            y=wrapped("This version reuses the original photos. The walk report covers an earlier solve. Timing and SLAM use are unknown.",y,w,DIM)
+        } else {y=wrapped("No matching walk report. Timing and SLAM use are unknown.",y+26.0,w,DIM)}
     }
     if s.walk is .Some(walk) && walk.fusion_seconds>0.0 {
         metric("Merge sections",duration_label(walk.fusion_seconds),y,w)
