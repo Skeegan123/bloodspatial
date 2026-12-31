@@ -129,6 +129,31 @@ for (const t of loop_trials) {
                         yesNo(t.verified),t.outside,yesNo(t.graph_accepted),yesNo(t.fused),t.reason]);
 }
 const byGap=pairs.slice().sort((a,b)=>(a.b-a.a)-(b.b-b.a));
+// At 24k pairs the initial selection and sparse redraw cost more than a scan.
+const indexThreshold=32768;
+// Cache bounds on the first cut. Equal gaps keep header order, so endpoints
+// need not be sorted within a block.
+const cutBlockSize=128,cutBounds=[];
+function crossingPairs(k){
+  if(byGap.length<indexThreshold)return byGap.filter(p=>p.a<k&&k<=p.b);
+  const across=[];
+  for(let start=0;start<byGap.length;start+=cutBlockSize){
+    const bounds=cutBounds[start/cutBlockSize];
+    if(bounds&&(k<=bounds.minA||k>bounds.maxB))continue;
+    const end=Math.min(start+cutBlockSize,byGap.length);
+    let minA=Infinity,maxB=0;
+    for(let i=start;i<end;i++){
+      const p=byGap[i];
+      if(!bounds){
+        minA=Math.min(minA,p.a);
+        maxB=Math.max(maxB,p.b);
+      }
+      if(p.a<k&&k<=p.b)across.push(p);
+    }
+    if(!bounds)cutBounds.push({minA,maxB});
+  }
+  return across;
+}
 function select(k){
   const c=cuts[k-1];
   slider.value=k;
@@ -138,7 +163,7 @@ function select(k){
   el("counts").textContent=c.local3+" local · "+c.crossing3+" across · "+
     (c.ratio==null?"No positive baseline":Math.round(100*c.ratio)+"% of nearby median "+c.nearby_median)+
     " (up to "+s.neighbors_each_side+" cuts each side)"+(c.adjacent_attempted?"":" · No adjacent attempt recorded");
-  const body=el("rows"),more=el("more"),across=byGap.filter(p=>p.a<k && k<=p.b);
+  const body=el("rows"),more=el("more"),across=crossingPairs(k);
   body.replaceChildren();
   let offset=0;
   more.onclick=()=>{
@@ -203,7 +228,8 @@ const notes={
   candidates:"Direct descriptor matches before geometric checks. A missing record gives no evidence either way.",
   verified_inliers:"Largest recorded inlier count before mapping, including failed trials. Unscored pairs are omitted."
 };
-let shown,baseImage,isBlock;
+// One-based index into shown per integer cell. Zero means empty.
+let rank,shown,baseImage,isBlock;
 function show(p){
   context.putImageData(baseImage,0,0);
   el("focus").hidden=!p;
@@ -234,7 +260,11 @@ function draw(){
   isBlock=!(key in notes);
   const values=isBlock?blocks:lines;
   let widest=null,most=null,peak=0,count=0;
-  const cells=new Map();
+  shown=[];
+  const sparse=values.length<indexThreshold?new Map():null;
+  if(sparse)rank=null;
+  else if(rank)rank.fill(0);
+  else rank=new Uint32Array(size*size);
   for(const p of values){
     const n=p[key],dt=time[p.b]-time[p.a];
     if(n==null||n<limit||(gap.value!=="all"&&gap.value!==(dt<10?"near":dt<60?"mid":"far")))continue;
@@ -242,7 +272,13 @@ function draw(){
     if(n>0&&(!widest||dt>time[widest.b]-time[widest.a]))widest=p;
     if(!most||n>peak){peak=n;most=p}
     const cell=px(p.a)*size+px(p.b);
-    if(!cells.has(cell)||cells.get(cell)[key]<n)cells.set(cell,p);
+    if(sparse){
+      if(!sparse.has(cell)||sparse.get(cell)[key]<n)sparse.set(cell,p);
+      continue;
+    }
+    const order=rank[cell];
+    if(!order)rank[cell]=shown.push(p);
+    else if(shown[order-1][key]<n)shown[order-1]=p;
   }
   el("metric").textContent=fmt(count)+(isBlock?" group pairs":" position pairs");
   el("top").textContent=peak?fmt(peak):"—";
@@ -254,11 +290,15 @@ function draw(){
   for(let i=0;i<=4;i++){
     const v=10+i*(size-20)/4;context.fillRect(v,10,1,size-20);context.fillRect(10,v,size-20,1);
   }
-  shown=[...cells.values()].sort((a,b)=>a[key]-b[key]);
-  for(const p of shown){
+  // Reindex after the stable sort so equal-distance clicks pick the last mark drawn.
+  if(sparse)shown=Array.from(sparse.values());
+  shown.sort((a,b)=>a[key]-b[key]);
+  for(let i=0;i<shown.length;i++){
+    const p=shown[i];
     const t=Math.log(Math.max(1,p[key]))/Math.log(Math.max(2,peak)), u=Math.min(1,2*t),v=Math.max(0,2*t-1);
     context.fillStyle=p[key]?"rgb("+[54-11*u+208*v,86+102*u+40*v,132+49*u-47*v].map(Math.round).join(",")+")":"#c05656";
     const x=px(p.a),y=px(p.b);
+    if(rank)rank[x*size+y]=i+1;
     context.fillRect(x-1,y-1,3,3);context.fillRect(y-1,x-1,3,3);
   }
   if(!count){
@@ -273,12 +313,25 @@ function draw(){
 canvas.onclick=e=>{
   const r=canvas.getBoundingClientRect();
   const [x,y]=[(e.clientX-r.left)*size/r.width,(e.clientY-r.top)*size/r.height].sort((a,b)=>a-b);
-  let dist=(9*size/r.width)**2,hit=null;
-  for(const p of shown){
-    const d=(x-px(p.a))**2+(y-px(p.b))**2;
-    if(d<=dist){dist=d;hit=p}
+  const radius=9*size/r.width;
+  let dist=radius**2,hit=0;
+  // Scan marks instead if the search square costs more, including a collapsed canvas.
+  if(!rank||(2*radius+1)**2>=shown.length){
+    for(let i=0;i<shown.length;i++){
+      const p=shown[i],d=(x-px(p.a))**2+(y-px(p.b))**2;
+      if(d<=dist){dist=d;hit=i+1}
+    }
+  }else{
+    const left=Math.max(0,Math.floor(x-radius)),right=Math.min(size-1,Math.ceil(x+radius));
+    const top=Math.max(0,Math.floor(y-radius)),bottom=Math.min(size-1,Math.ceil(y+radius));
+    for(let a=left;a<=right;a++)for(let b=top;b<=bottom;b++){
+      const order=rank[a*size+b];
+      if(!order)continue;
+      const d=(x-a)**2+(y-b)**2;
+      if(d<dist||(d===dist&&order>hit)){dist=d;hit=order}
+    }
   }
-  if(hit)show(hit);
+  if(hit)show(shown[hit-1]);
 };
 for(const input of [layer,min,gap])input.onchange=draw;
 draw();
