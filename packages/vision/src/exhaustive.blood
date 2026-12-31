@@ -1,0 +1,100 @@
+namespace spatial.vision
+
+// Broadcast two zero-extended descriptor bytes as adjacent i16 lanes.
+@inline(always)
+priv fn repeat_pair(pair: i32) -> simd<i16,16> {
+    let bytes: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(std.simd.i32x8.splat(pair),mut bytes,0)
+    std.simd.i16x16.load(bytes,0)
+}
+
+// Each lane accumulates a full dot product, at most 128*255².
+// Four independent sums keep the multiply-adds off one dependency chain.
+@inline(always)
+@overflow(wrap)
+priv fn dot_eight(packed: [i16], target: [i32]) -> simd<i32,8> {
+    let d0 = std.simd.i32x8.splat(0)
+    let d1 = d0
+    let d2 = d0
+    let d3 = d0
+    for k in 0..16u64 {
+        d0 = d0 + std.simd.i16x16.madd(std.simd.i16x16.load_slice(packed,k*64),repeat_pair(target[k*4]))
+        d1 = d1 + std.simd.i16x16.madd(std.simd.i16x16.load_slice(packed,k*64+16),repeat_pair(target[k*4+1]))
+        d2 = d2 + std.simd.i16x16.madd(std.simd.i16x16.load_slice(packed,k*64+32),repeat_pair(target[k*4+2]))
+        d3 = d3 + std.simd.i16x16.madd(std.simd.i16x16.load_slice(packed,k*64+48),repeat_pair(target[k*4+3]))
+    }
+    (d0+d1)+(d2+d3)
+}
+
+// Fresh all-to-all searches only. Each target block owns its reverse rows.
+// Visit blocks and lanes in index order so equal distances keep the first
+// index and still count as a second choice.
+@overflow(wrap)
+priv fn scan_wide(a: Features, b: Features, mut forward: [Neighbor], mut reverse: [Neighbor])
+    requires forward.len >= 8 && reverse.len >= 64 &&
+             forward.len <= std.i32.MAX.to_u64() && reverse.len <= std.i32.MAX.to_u64() {
+    let na = forward.len()
+    let nb = reverse.len()
+    // Each expanded target needs 256 bytes. Stay within the two u64 index
+    // arrays replaced by direct indexing, capped at 128 KiB per search.
+    let width = std.num.min(512u64,(na+nb)/32)
+    let targets = Vec.with_capacity<i32>(width*64)
+    for block in 0..((nb+width-1)/width) {
+        let start = block*width
+        let end = std.num.min(start+width,nb)
+        targets.clear()
+        for pair in start*64..end*64 {
+            let k = pair*2
+            targets.push(b.descriptors[k].to_i32() + 65536*b.descriptors[k+1].to_i32())
+        }
+        for group in 0..((na+7)/8) {
+            let base = group*8
+            let lanes = std.num.min(8u64,na-base)
+            let packed: [i16; 1024] = [0; 1024]
+            let norms: [i32; 8] = [0; 8]
+            let first: [i32; 8] = [std.i32.MAX; 8]
+            let second = first
+            let ids: [i32; 8] = [0; 8]
+            for lane in 0..lanes {
+                let i = base+lane
+                norms[lane] = a.norm2[i].to_i32()
+                // Transpose in pairs. Only real lanes can cast reverse votes.
+                for k in 0..128u64 {
+                    packed[(k/2)*16+2*lane+k%2] = a.descriptors[128*i+k].to_i16()
+                }
+                if start > 0 {
+                    let n = forward[i]
+                    first[lane] = n.distance.to_i32()
+                    second[lane] = n.second.to_i32()
+                    ids[lane] = n.index.to_i32()
+                }
+            }
+            let norm = std.simd.i32x8.from_array(norms)
+            let best = std.simd.i32x8.from_array(first)
+            let next = std.simd.i32x8.from_array(second)
+            let chosen = std.simd.i32x8.from_array(ids)
+            for j in start..end {
+                let offset = (j-start)*64
+                let dots = dot_eight(packed,targets[offset..offset+64])
+                let dist = norm + std.simd.i32x8.splat(b.norm2[j].to_i32()) - (dots+dots)
+                chosen = std.simd.i32x8.select(dist < best,std.simd.i32x8.splat(j.to_i32()),chosen)
+                next = std.simd.i32x8.min(next,std.simd.i32x8.max(dist,best))
+                best = std.simd.i32x8.min(best,dist)
+                let back = reverse[j]
+                // The first group replaces the u32 sentinel before narrowing.
+                if group == 0 || std.simd.boolx8.any(dist < std.simd.i32x8.splat(back.second.to_i32())) {
+                    let values = std.simd.i32x8.to_array(dist)
+                    for lane in 0..lanes { offer(mut back,base+lane,values[lane].to_u32()) }
+                    reverse[j] = back
+                }
+            }
+            ids = std.simd.i32x8.to_array(chosen)
+            first = std.simd.i32x8.to_array(best)
+            second = std.simd.i32x8.to_array(next)
+            for lane in 0..lanes {
+                forward[base+lane] = Neighbor { index: ids[lane].to_u64(), distance: first[lane].to_u32(),
+                                                second: second[lane].to_u32() }
+            }
+        }
+    }
+}
