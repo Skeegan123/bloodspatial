@@ -278,13 +278,7 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
         if (!enc) return 0;
         for (unsigned i=0;i<10;i++) [enc setBuffer:buffers[i] offset:0 atIndex:i];
-        [enc setBuffer:buffers[12] offset:0 atIndex:12];
-        [enc setBuffer:buffers[13] offset:0 atIndex:13];
-        [enc setBuffer:buffers[14] offset:0 atIndex:14];
-        [enc setBuffer:buffers[15] offset:0 atIndex:15];
-        [enc setBuffer:buffers[16] offset:0 atIndex:16];
-        [enc setBuffer:buffers[17] offset:0 atIndex:17];
-        [enc setBuffer:buffers[18] offset:0 atIndex:18];
+        for (unsigned i=12;i<19;i++) [enc setBuffer:buffers[i] offset:0 atIndex:i];
         [enc setBytes:camera length:4*nc atIndex:10];
         [enc setBytes:&shape length:sizeof(shape) atIndex:11];
         BSplatGrid grid=bsplat_grid(shape.n);
@@ -376,7 +370,6 @@ int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr
     if (next!=active) return 0;
     float *model=buffers[0].contents;
     if (shape.geometry) for (size_t i=0;i<n;i+=2) {
-        if (slots[i]>=shape.n) return 0;
         float seed=model[16*slots[i]+15];
         double index=bsplat_seed_id(seed);
         if (!(index>=0 && index<seedCount && seed==rows[16*i+15] && seed==rows[16*i+31])) return 0;

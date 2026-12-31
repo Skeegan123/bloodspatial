@@ -2,7 +2,7 @@
 
 // A compact overview of the saved solution. The active job can be a different
 // reconstruction, so its live counters stay separate from the displayed cloud.
-function setupPulse({run, draft, live, points, crossing, select, registered, stages}) {
+function setupPulse({run, draft, live, points, crossing, select, registered, masked, stages}) {
     const body = document.body, aside = document.querySelector("aside");
     const n = run.views.length, rig = run.model === "rig", total = points.length;
     const text = (id, value) => { get(id).textContent = value; };
@@ -30,8 +30,7 @@ function setupPulse({run, draft, live, points, crossing, select, registered, sta
         add(row,"b",value);
     }
     stage("Source positions",number(requested));
-    const masks = run.views.filter(v => v.masks?.length).length;
-    if (masks) stage("Masked positions",number(masks));
+    if (masked) stage("Masked positions",number(masked));
     if (!draft) {
         if (run.pairs.length) stage(rig ? "Position pairs tested" : "Image pairs tested",number(run.pairs.length));
         stage("Aligned positions",number(usable),usable !== n);

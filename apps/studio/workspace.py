@@ -21,7 +21,7 @@ import time
 
 import arrays
 from buffers import MAX_METADATA_BYTES, header, read, regular
-from project import MAX_THREADS, basename, bounded, directory, manifest, require, same_cameras, same_frames
+from project import MAX_THREADS, basename, bounded, directory, manifest, require, same_cameras, same_frames, solver_input
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -97,14 +97,6 @@ def reuse(report):
                 matches=report.get("lens_pairs_reused"), match_total=local*sensors,
                 frames=report["features_reused"], pairs=report["pairs_reused"],
                 returns=report.get("revisit_pairs", 0), write_failures=report["cache_write_failures"])
-
-
-def solver_input(spec, detector):
-    require(detector in ("default", "standard", "adaptive", "detail"), "Invalid detector")
-    detail = spec.get("high_detail", False) if detector == "default" else detector == "detail"
-    adaptive = spec.get("adaptive") if detector == "default" else detector == "adaptive"
-    return dict(spec, high_detail=detail, adaptive=not detail and not spec.get("raw_tracks") and
-                (len(spec["frames"]) > 64 if adaptive is None else adaptive))
 
 
 def _retry_cache_order(entries, budget):

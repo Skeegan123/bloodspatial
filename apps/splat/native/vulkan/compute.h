@@ -3,7 +3,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

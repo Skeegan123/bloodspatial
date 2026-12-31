@@ -15,6 +15,8 @@ from buffers import regular, track
 from project import Project, bounded, require
 
 HERE = Path(__file__).resolve().parent
+SCRIPTS = ("cloud.js", "point.js", "pulse.js", "studio.js",
+           "brush.js", "paths.js", "review.js", "session.js")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
        "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
 
@@ -24,11 +26,8 @@ def shell():
     page = re.sub(r'<meta http-equiv="Content-Security-Policy"[^>]*>', "", page)
     page = page.replace("<style>/* STYLES */</style>", '<link rel="stylesheet" href="studio.css">')
     page = page.replace("<body>", '<body class="live loading">').replace("<!-- DATA -->", "null")
-    return page.replace("<script>/* SCRIPT */</script>",
-                        '<script src="cloud.js"></script><script src="point.js"></script>'
-                        '<script src="pulse.js"></script><script src="studio.js"></script>'
-                        '<script src="brush.js"></script><script src="paths.js"></script><script src="review.js"></script>'
-                        '<script src="session.js"></script>').encode()
+    scripts = "".join(f'<script src="{name}"></script>' for name in SCRIPTS)
+    return page.replace("<script>/* SCRIPT */</script>", scripts).encode()
 
 
 class Studio(ThreadingHTTPServer):
@@ -117,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
         project = self.server.project
         if not route:
             return self.reply(self.server.page, "text/html; charset=utf-8")
-        if route in ("studio.css", "cloud.js", "point.js", "pulse.js", "studio.js", "brush.js", "paths.js", "review.js", "session.js"):
+        if route == "studio.css" or route in SCRIPTS:
             mime = "text/css" if route.endswith(".css") else "text/javascript"
             return self.reply((HERE / route).read_bytes(), mime + "; charset=utf-8")
         if route == "state":

@@ -68,6 +68,14 @@ def room_inputs(root):
     return spec
 
 
+def masked_project(bsfm, root):
+    project, photos = root/'project', root/'frames'
+    spec = room_inputs(photos)
+    run(bsfm, 'spatial', 'init', project, photos/'masked.json', photos)
+    run(bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
+    return project, photos, spec
+
+
 def score(root, photos, spec, steps=32):
     """Independent box averages and circular field for the undistorted Mei room."""
     report = json.loads((root / 'run.json').read_bytes())
@@ -319,6 +327,13 @@ def interrupted(args, project):
     assert not (dest/'run.json').exists() and not (dest/'model.ply').exists()
 
 
+def check_replay(args, project, fit, prefix, size, backend):
+    for name, stage in [('initial.ply', 'initial'), ('model.ply', 'final')]:
+        dest = args.output/f'{prefix}-{stage}'
+        run(args.bsplat, 'render', project, dest, '--model', fit/name, '--size', size, '--backend', backend)
+        assert snapshot(dest/'final') == snapshot(fit/stage)
+
+
 def fountain(args):
     """Use checksum-pinned images and calibration only. No reference cameras."""
     datasets = Path(__file__).resolve().parents[1]/'datasets'
@@ -356,11 +371,7 @@ def fountain(args):
             scores.append([report[stage]['psnr_db'] for stage in ('initial', 'final')])
             assert scores[-1][1] > scores[-1][0]+1
             print(out.name, report['active'], 'Gaussians, held-out PSNR', *np.round(scores[-1], 4))
-            for stage, ply in [('initial', 'initial.ply'), ('final', 'model.ply')]:
-                dest = args.output/f'{out.name}-{stage}'
-                run(args.bsplat, 'render', project, dest, '--size', '120',
-                    '--backend', backend, '--model', out/ply)
-                assert snapshot(dest/'final') == snapshot(out/stage)
+            check_replay(args, project, out, out.name, '120', backend)
         assert np.max(np.abs(np.subtract(scores[0], scores[-1]))) < .02
 
     # Both fit the memory budget. Replay must grow beyond the old
@@ -561,10 +572,7 @@ def check_devices(args, train, cpu):
 def replay(args):
     root = args.output
     root.mkdir()
-    photos, project = root / 'frames', root / 'project'
-    spec = room_inputs(photos)
-    run(args.bsfm, 'spatial', 'init', project, photos / 'masked.json', photos)
-    run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
+    project, photos, spec = masked_project(args.bsfm, root)
     before = snapshot(project)
     train = [args.bsplat, 'train', project, '--size', '100', '--steps', '32', '--seed', '3571']
     cpu = root / 'cpu'
@@ -578,10 +586,7 @@ def replay(args):
         adaptive_check(args, project, photos, spec)
         large_replay(args, project, cpu)
     render = [args.bsplat, 'render', project, '--size', '100', '--backend', 'cpu', '--model']
-    for name, stage in [('initial.ply', 'initial'), ('model.ply', 'final')]:
-        dest = root / f'replay-{stage}'
-        run(*render, cpu / name, dest)
-        assert snapshot(dest / 'final') == snapshot(cpu / stage)
+    check_replay(args, project, cpu, 'replay', '100', 'cpu')
     if args.gpu:
         device = root / args.gpu
         run(*train, device, '--backend', args.gpu)
@@ -591,10 +596,7 @@ def replay(args):
         repeat = root/f'{args.gpu}-repeat'
         run(*train, repeat, '--backend', args.gpu, '--cache-mib', '0')
         assert digest(device/'model.ply') == digest(repeat/'model.ply')
-        for name, stage in [('initial.ply', 'initial'), ('model.ply', 'final')]:
-            dest = root/f'{args.gpu}-{stage}'
-            run(args.bsplat, 'render', project, dest, '--model', device/name, '--size', '100', '--backend', args.gpu)
-            assert snapshot(dest/'final') == snapshot(device/stage)
+        check_replay(args, project, device, args.gpu, '100', args.gpu)
         dense_tile(args, project, cpu)
     old = snapshot(cpu)
     run(*train, cpu, reject='already exists')

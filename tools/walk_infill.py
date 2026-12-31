@@ -56,8 +56,6 @@ def _expand(selection, failure, source, grid):
         elif candidates:
             result.add(min(candidates, key=lambda t: abs(2*t-a-b)))
     for cut in cuts:
-        if not 0 <= cut < len(selection)-1:
-            raise ValueError("Invalid missing boundary")
         a = selection[max(0, cut-1)]
         b = selection[min(len(selection)-1, cut+2)]
         result.update(grid[bisect_right(grid, a):bisect_right(grid, b)])

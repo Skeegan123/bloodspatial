@@ -30,6 +30,7 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
     const range = (a, b) => a === b ? String(a + 1) : (a + 1) + "–" + (b + 1);
     const unit = rig ? "°" : " px";
     const registered = views.filter(v => v.registered);
+    const masked = views.filter(v => v.masks?.length).length;
     const support = get("support");
     let minimum = 2, previousSupport = "2";
     const crossingOption = new Option("Cut · 3+", "cut");
@@ -99,7 +100,6 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
     if (rig) {
         stat(summary, "Lenses per frame", run.sensors.length);
         stat(summary, "Projection", [...new Set(run.sensors.map(s => s.model))].join(", "));
-        const masked = views.filter(v => v.masks?.length).length;
         if (masked) stat(summary, "Masked frames", masked + " / " + views.length);
         if (run.high_detail) stat(summary, "Feature detection", "High detail");
         if (run.adaptive) stat(summary, "Feature detection", "Adaptive");
@@ -399,7 +399,6 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
     function reset(all = false) {
         frame = all ? whole : normal;
         const fit = get("reset");
-        fit.querySelector("span").textContent = all ? "Focus" : "Fit";
         fit.title = all ? "Frame the camera path (0)" : "Fit all points (F) · Frame the camera path (0)";
         fit.setAttribute("aria-label",fit.title);
         yaw = initialYaw;
@@ -920,8 +919,7 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
                 const sample = {x:data.getFloat32(k,true), y:data.getFloat32(k+4,true),
                                 u:data.getFloat32(k+8,true), v:data.getFloat32(k+12,true),
                                 sensor:wide ? data.getUint32(k+16,true) : data.getUint16(k+16,true)};
-                const count = wide ? data.getUint32(k+20,true) : data.getUint16(k+18,true);
-                rows.push({sample, count, id:data.getUint32(k+(wide ? 24 : 20),true)});
+                rows.push({sample, id:data.getUint32(k+(wide ? 24 : 20),true)});
             }
             measure(i);
             if (get("overlay").checked || inspector.active) renderPhoto();
@@ -1041,7 +1039,7 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
         pick(next,e);
         if (film.contains(e.target)) film.children[next].focus({preventScroll:true});
     });
-    const syncFrame = setupPulse({run, draft, live, points, crossing, select, registered, stages});
+    const syncFrame = setupPulse({run, draft, live, points, crossing, select, registered, masked, stages});
     if (views.length) {
         select(selected);
         new ResizeObserver(() => {
@@ -1066,8 +1064,6 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
             whole = framing(1);
             if (fitAll) frame = whole;
             support.disabled = get("pick-point").disabled = false;
-            save.disabled = false;
-            if (saveGround) saveGround.disabled = false;
             support.onchange();
         },
         get selected() { return selected; },

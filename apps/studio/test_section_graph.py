@@ -149,7 +149,7 @@ class SectionGraphTests(unittest.TestCase):
         bridges = [{i: view(i, path[i] + [0, 0, 0 if i < 74 else .28])
                     for i in [*range(j, 74), *range(90, 164-j)]} for j in range(2)]
         graph = align(sections, bridges=bridges)
-        self.assertFalse(any(c["accepted"] for c in graph["constraints"]))
+        self.assertEqual([c["accepted"] for c in graph["constraints"]], [False, False])
         np.testing.assert_allclose(centers(graph), path, atol=1e-9)
 
     def test_reject_degenerate_join_bad_geometry_or_exposure_alias(self):

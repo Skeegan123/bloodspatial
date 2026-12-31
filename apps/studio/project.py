@@ -150,6 +150,17 @@ def same_cameras(report, spec):
                     for saved, sensor in zip(report["sensors"], spec["sensors"])))
 
 
+def solver_input(spec, detector, *, frame_count=None):
+    require(detector in ("default", "standard", "adaptive", "detail"), "Invalid detector")
+    detail = spec.get("high_detail", False) if detector == "default" else detector == "detail"
+    adaptive = spec.get("adaptive") if detector == "default" else detector == "adaptive"
+    if detail or spec.get("raw_tracks"):
+        adaptive = False
+    elif adaptive is None:
+        adaptive = (len(spec["frames"]) if frame_count is None else frame_count) > 64
+    return dict(spec, high_detail=detail, adaptive=adaptive)
+
+
 def compatible(report, spec, frames):
     # The solver revalidates calibration, features, geometry and boundary pixels.
     return ("geometry_masks_sha256" not in report
@@ -493,13 +504,7 @@ class Project:
             self._process(job, command, "Masking")
             self._finish(job, "done", "Masks ready", **self._revision(job))
             return
-        detector = settings["detector"]
-        detail = spec.get("high_detail", False) if detector == "default" else detector == "detail"
-        adaptive = spec.get("adaptive")
-        if detector != "default":
-            adaptive = detector == "adaptive"
-        spec.update(high_detail=detail, adaptive=not detail and not spec.get("raw_tracks") and
-                    (self.count > 64 if adaptive is None else adaptive))
+        spec = solver_input(spec, settings["detector"], frame_count=self.count)
         write_json(work / "rig.json", spec)
         directory(self.cache, create=True)
         flags = ["--window", str(settings["window"]), "--cache", self.cache]
