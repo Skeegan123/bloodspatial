@@ -21,6 +21,29 @@ MIN_RETAINED = 3*OVERLAP//4
 VERSION = "overlap-sim3/v2"
 
 
+def _return_rank(check):
+    applied = check.get("applied", False)
+    supported = check.get("supported", 0)
+    links = max(0, supported-check.get("shared", 0)) if applied else 0
+    return applied, check.get("submitted", False), links, supported, check.get("keys", 0), check.get("tested", 0)
+
+
+def merge_pair(best, pair):
+    """Keep the strongest counts, but never detach accepted links from their return check."""
+    if pair["candidates"] > best["candidates"]:
+        best.setdefault("first_candidates", best["candidates"])
+        best["candidates"] = pair["candidates"]
+    if pair.get("verified_inliers") is not None:
+        best["verified_inliers"] = max(pair["verified_inliers"], best.get("verified_inliers") or 0)
+    check, old = pair.get("return_check"), best.get("return_check")
+    links, previous = pair.get("revisit_links", 0), best.get("revisit_links", 0)
+    if check is None:
+        if old is None and links > previous:
+            best["revisit_links"] = links
+    elif links >= previous and (old is None or _return_rank(check) > _return_rank(old)):
+        best.update(revisit_links=links, return_check=check)
+
+
 def boundaries(count):
     """Balance the final window instead of leaving a short, low-parallax tail."""
     windows = math.ceil((count - OVERLAP) / (SECTION - OVERLAP))
@@ -343,7 +366,8 @@ def _adjust_returns(graph, local, files, spec, motion, cache, loops, returns, ru
         trials[index]["fusion_index"] = len(visits)
         visits.append(dict(path=v["path"], slots=v["slots"]))
     _extend_visits(graph["poses"], local, trials, visits, run)
-    return visits
+    # Fixed-camera visits alone do not change the section poses.
+    return visits, bool(retained)
 
 
 def _extend_visits(poses, local, trials, visits, run):
@@ -596,11 +620,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
             # strongest proposal count while retaining the initial signal
             # for scheduling more exposures in a rejected section.
             seen = pairs.setdefault((a,b), dict(pair, a=a, b=b, shared_tracks=0))
-            if pair.get("verified_inliers") is not None:
-                seen["verified_inliers"] = max(pair["verified_inliers"], seen.get("verified_inliers") or 0)
-            if pair["candidates"] > seen["candidates"]:
-                seen.setdefault("first_candidates", seen["candidates"])
-                seen["candidates"] = pair["candidates"]
+            merge_pair(seen, pair)
         valid = code == 0 and h["registered"] == len(indices) and not h["suspect_scale"]
         info["accepted"] = valid
         if not valid:
@@ -751,7 +771,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
         graph = align(local, anchors=anchors, bridges=bridges)
     if motion:
         graph["poses"] = adjust(graph["poses"],files,spec,motion,imu["bundle"],cache=cache)
-    visits = []
+    visits, joint_accepted = [], False
     graph_files = {}
     if loop_inputs is not None:
         from loop_search import candidates
@@ -765,8 +785,8 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
         graph = _close_loop(graph, local, anchors, bridges, proposals, run, loops["attempts"],returns)
         if motion:
             modules.extend(["return_search", "visit_support"])
-            visits = _adjust_returns(graph, local, files, spec, motion, cache, loops, returns, run,
-                                     loop_inputs, adaptive)
+            visits, joint_accepted = _adjust_returns(graph, local, files, spec, motion, cache, loops, returns,
+                                                     run, loop_inputs, adaptive)
             if imu["bundle"]["accepted"]:
                 evidence["track_graph"] = {}
                 graph["poses"], graph_files = _track_graph(
@@ -782,7 +802,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
         modules.append("adaptive_walk")
         if motion:
             modules.append("x5_motion")
-    if motion and imu["bundle"]["accepted"]:
+    if motion and (imu["bundle"]["accepted"] or joint_accepted):
         from section_motion import seeds
         graph["transforms"] = seeds(local, graph["poses"])
     poses, transforms = graph.pop("poses"), graph.pop("transforms")
