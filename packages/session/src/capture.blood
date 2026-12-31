@@ -28,7 +28,7 @@ priv struct CaptureRecord {
     source: str, original: std.sys.Stat, binary: str, solver: std.sys.Stat
     root: str, parent: std.sys.FileId, folder: Option<std.sys.FileId> = .None
     limit: Option<u64>, lens_size: u64, step: u64 = spatial.x5.WALK_STEP, people: Option<bool> = .None
-    decoder:str="", slam: bool = true, mask_model: str = "", loops:bool=true, factory_lenses:bool=false
+    decoder:str="", slam: bool = true, mask_model: str = "", loops:bool=true, factory_lenses:bool=false, density:bool=false
 }
 
 /// An exited process is not yet a verified project. Call check_capture before opening it.
@@ -137,7 +137,7 @@ pub fn preview_identity(info:std.sys.Stat,generation:u64) -> str {
 /// Choices for new solves. Fixed-interval walks always use factory lenses.
 @derive(Copy)
 pub struct WalkRefinement {
-    pub loops:bool=true, pub refine_lenses:bool=true
+    pub loops:bool=true, pub refine_lenses:bool=true, pub density:bool=false
 }
 
 // An empty override preserves bsfm's platform default and legacy verification.
@@ -183,6 +183,7 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     let loops=refinement.loops
     let factory_lenses=slam && !refinement.refine_lenses
     if factory_lenses {cmd.args.push("--factory-lenses")}
+    if refinement.density {cmd.args.push("--density")}
     cmd.args.append_move(["--live",if loops {"--loops"} else {"--no-loops"},"--backend",spatial.x5.WALK_BACKEND.clone()])
     if limit is .Some(n) { cmd.args.append_move(["--limit","$n"]) }
     if step != spatial.x5.WALK_STEP { cmd.args.append_move(["--step","$step"]) }
@@ -199,7 +200,8 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
                                                             own_group:true,reset_sigpipe:true })?
     Capture { child:.Some(move child),output:CaptureOutput { line:std.bytes.Bytes.new() },
-              record:CaptureRecord { source:move video,original,generation,decoder:move decoder,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people:.Some(mode!="none"),slam,loops,factory_lenses,mask_model:move mode } }
+              record:CaptureRecord { source:move video,original,generation,decoder:move decoder,binary:move exe,solver,root:move dest,parent,
+                  limit,lens_size,step,people:.Some(mode!="none"),slam,loops,factory_lenses,density:refinement.density,mask_model:move mode } }
 }
 
 /// Drain in publication order. Coalesce preparation and solver updates
@@ -296,7 +298,7 @@ priv struct CaptureAttempt {
 @derive(std.Json)
 priv struct CaptureOptions {
     loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str
-    step: u64 = 19, imu: str = "", fixed_interval: bool = false, factory_lenses:bool=false
+    step: u64 = 19, imu: str = "", fixed_interval: bool = false, factory_lenses:bool=false, density:bool=false
 }
 
 @derive(std.Json)
@@ -313,11 +315,16 @@ priv struct CaptureMeasurements {
 priv struct CaptureReport {
     revision: u64, points: u64, registered: u64, tracks3: u64, p95_deg: f64
     section_peak_bytes: u64, matcher: Map<str,std.json.Value>, min_cut: Option<u64>
+    density_added: Option<u64> = .None, density_seconds: Option<f64> = .None
 }
+
+@derive(Copy, std.Json)
+priv struct CaptureDensity { density: bool = false }
 
 @derive(std.Json)
 priv struct CaptureRevision {
     binary_sha256: str, points: u64, registered: u64
+    walk_plan: CaptureDensity = CaptureDensity {}, settings: CaptureDensity = CaptureDensity {}
 }
 
 priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: CaptureReport, rec: spatial.storage.Recording,
@@ -336,6 +343,8 @@ priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: Captur
          "The saved solution changed during verification")?
     let (record,rev) = spatial.storage.revision(project,photos.revision)?
     let details = std.json.decode<CaptureRevision>(record)?
+    need(details.walk_plan.density == c.density && details.settings.density == c.density,
+         "The saved walk uses a different point density setting")?
     let records = "$root/records"
     // A multi-section solution can retain immutable guidance for repairs.
     let guidance: Option<(str,std.sys.Stat)> = .None
@@ -355,6 +364,10 @@ priv fn capture_project(c: CaptureRecord, m: CaptureMeasurements, report: Captur
          details.points == points && details.registered == report.registered,"Unexpected walk solution revision")?
     let receipts = capture_inputs(c,m,plan,rec,initial,photos,move project)?
     let header = std.json.Cursor.new(photos.source.header)
+    if header.opt_field("walk")? is .Some(walk) {
+        need(walk.opt_u64("density_added")? == report.density_added && walk.opt_f64("density_seconds")? == report.density_seconds,
+             "The saved multi-view points differ from the walk report")?
+    } else { need(!c.density,"Missing multi-view point evidence")? }
     need(header.field("registered")?.as_u64()? == report.registered &&
          header.field("tracks3")?.as_u64()? == report.tracks3 && header.field("p95_deg")?.as_f64()? == report.p95_deg,
          "The saved solution differs from the walk report")?
@@ -387,6 +400,11 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     let data = spatial.storage.read_file(files[0],spatial.storage.META_LIMIT)?
     let m = std.json.decode_bytes<CaptureMeasurements>(data)?
     let report = std.json.decode<CaptureReport>(c.report)?
+    // A completed pass can legitimately find no additional points.
+    need(m.options.density == c.density && report.density_added.is_some() == c.density &&
+         report.density_seconds.is_some() == c.density && (report.density_added ?? 0) <= report.tracks3 &&
+         (report.density_seconds ?? 0.0) >= 0.0 && (!c.density || report.registered >= 3),
+         "The walk report does not match the selected point density")?
     need(m.status == "accepted" && m.error.is_empty() && m.slam==c.slam && m.keyframes==c.slam && !m.track_only && !m.preview_only &&
          m.options.loops==c.loops && m.options.factory_lenses==c.factory_lenses && m.options.fixed_interval == !c.slam && m.options.limit == c.limit &&
          m.options.step == c.step && !m.attempts.is_empty() &&
