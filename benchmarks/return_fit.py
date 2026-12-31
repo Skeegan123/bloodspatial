@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from lenses import bearings
+from lenses import bearings, mask_pixels
 from project_reader import digest, require
 
 
@@ -107,7 +107,7 @@ def unmasked(spec, capture, inputs, manifest, slots, target, pixels):
                 "Return fit requires byte-identical images and masks")
         with Image.open(mask) as im:
             x, y = pixels.reshape(-1, 2)[idx].astype(int).T
-            masked[idx] = np.asarray(im.convert("L"))[y, x] <= 128
+            masked[idx] = mask_pixels(im, x, y) <= 128
     return ~masked.reshape(-1, 4).any(axis=1)
 
 

@@ -5,6 +5,7 @@ are in metres. All image coordinates use half-integer pixel centers.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -15,8 +16,14 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from scipy.sparse import coo_matrix, kron, vstack
 
-from geometry import rig_poses
-from lenses import bearings, distort
+if __package__:
+    from .geometry import rig_poses
+    from .lenses import bearings, distort
+    from .source_clock import read_clocks, seal
+else:
+    from geometry import rig_poses
+    from lenses import bearings, distort
+    from source_clock import read_clocks, seal
 
 
 def unit(x):
@@ -221,11 +228,16 @@ def verify(links, centers):
             yield i, j, a[keep], b[keep], tol[keep], f
 
 
+def supports_bridge(edge, fit):
+    # The fitted transform maps the second span into the first span's units.
+    _, _, a, b, tol, _ = edge
+    return np.median(np.linalg.norm(transform(b, fit)-a, axis=1)/tol) < 1.5
+
+
 def bridge(edges):
     """Estimate a new origin, requiring agreement across disjoint camera pairs."""
     def support(f):
-        return [k for k, (_, _, a, b, tol, _) in enumerate(edges)
-                if np.median(np.linalg.norm(transform(b, f)-a, axis=1)/tol) < 1.5]
+        return [k for k, edge in enumerate(edges) if supports_bridge(edge, f)]
 
     def distributed(ids):
         return all(len({edges[k][d] for k in ids}) >= 3 for d in (0, 1))
@@ -242,8 +254,9 @@ def bridge(edges):
         if len(train) < 2:
             continue
         f = similarity(*(np.vstack([edges[n][d] for n in train]) for d in (3, 2)))
-        if f is not None and k in support(f) and distributed(support(f)):
-            return f
+        retained = support(f) if f is not None else []
+        if k in retained and distributed(retained):
+            return i, j, f
     return None
 
 
@@ -255,11 +268,9 @@ def align_spans(edges, spans):
         if spans[i] != spans[j]:
             pairs.setdefault((spans[i], spans[j]), []).append(e)
     for pool in sorted(pairs.values(), key=len, reverse=True):
-        i, j = pool[0][:2]
-        fit = bridge(pool)
-        if fit is None:
-            continue
-        yield i, j, fit
+        connection = bridge(pool)
+        if connection is not None:
+            yield connection
 
 
 def register(edges, spans, R, C):
@@ -276,10 +287,13 @@ def register(edges, spans, R, C):
         s, q, t = f
         return 1/s, q.T, -t@q.T/s
 
-    accepted = []
+    accepted, relative = [], {}
     for i, j, fit in align_spans(edges, spans):
         if groups[i] == groups[j]:
             continue
+        # Retain the exact local fit tested on the held-out pair. A later
+        # component merge can change both scale and origin of these spans.
+        relative[spans[i], spans[j]] = fit
         # Bring the fit into the current component coordinates, keeping the
         # earliest component fixed even for an indirect connection.
         transfer = compose(compose(inverse(offsets[spans[j]]), fit), offsets[spans[i]])
@@ -296,14 +310,18 @@ def register(edges, spans, R, C):
         poses[rows] = R[rows] @ f[1]
         centers[rows] = transform(C[rows], f)
     links = []
-    for i, j, a, b, tol, _ in edges:
+    for edge in edges:
+        i, j, a, b, tol, _ = edge
         if groups[i] != groups[j]:
             continue
-        x = transform(a, offsets[spans[i]])
-        y = transform(b, offsets[spans[j]])
-        if spans[i] != spans[j] and np.median(np.linalg.norm(x-y, axis=1)/tol) >= 1.5:
-            continue
-        links.append((i, j, x, y, tol))
+        left, right = offsets[spans[i]], offsets[spans[j]]
+        if spans[i] != spans[j]:
+            key = spans[i], spans[j]
+            if key not in relative:
+                relative[key] = compose(right, inverse(left))
+            if not supports_bridge(edge, relative[key]):
+                continue
+        links.append((i, j, transform(a, left), transform(b, right), tol*left[0]))
     return groups, poses, centers, links, accepted
 
 
@@ -408,6 +426,8 @@ def tracking(track, rig):
     if ids != track['selected']:
         raise ValueError("Prepared frames must exactly match the tracking selection")
     inputs = {v['frame']: v for v in track['views']}
+    if len(inputs) != len(track['views']) or not set(ids).issubset(inputs):
+        raise ValueError("Repeated or missing tracking exposure ID")
     measured = {m['anchor'] for m in track['submaps']
                 if m['scale_source'] == 'visual-inertial' and m['calibration_units_per_unit'] == 1.}
     local = {}
@@ -440,6 +460,38 @@ def input_id(rig, track):
     return digest.hexdigest()
 
 
+def source_times(sidecar, rig, track):
+    source = track.get('source')
+    clocks = read_clocks(sidecar, source)
+    views = {v['frame']: v for v in track['views']}
+    times = []
+    for k, frame in zip(track['selected'], rig['frames'], strict=True):
+        pair = clocks.get(frame['name'])
+        lenses = views[k].get('lenses', [])
+        if not isinstance(pair, list) or len(pair) != 2 or not isinstance(lenses, list) or len(lenses) != 2:
+            raise ValueError("Expected two source clocks per exposure")
+        for sensor, (sample, clock) in enumerate(zip(lenses, pair)):
+            if not isinstance(clock, list) or len(clock) != 3:
+                raise ValueError("Invalid source clock")
+            stream, pts, base = clock
+            if (type(stream) is not int or stream < 0 or type(pts) is not int
+                    or not isinstance(base, list) or len(base) != 2
+                    or any(type(v) is not int or v <= 0 for v in base)):
+                raise ValueError("Invalid source clock")
+            expected = dict(id=seal(["insv/v1", source, k, stream, sensor]), source=source, frame=k,
+                            image=frame['images'][sensor], sensor=sensor, stream=stream, pts=pts, time_base=base)
+            if sample != expected:
+                raise ValueError("Prepared exposure or clock differs from tracking")
+            time_s = pts*Fraction(*base)
+            if sensor == 0:
+                if times and time_s <= times[-1]:
+                    raise ValueError("Expected increasing source times")
+                times.append(time_s)
+            elif time_s != times[-1]:
+                raise ValueError("Unsynchronized lens clocks")
+    return times
+
+
 def run(args):
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -447,6 +499,8 @@ def run(args):
     rig = json.loads((args.prepared/'rig.json').read_text())
     track = json.loads(args.keyframes.read_text())
     ids, spans, R, C = tracking(track, rig)
+    if args.min_interval_s:
+        times = source_times(args.prepared/'source-frames.json', rig, track)
     rows = extract(args.prepared, rig, args.jobs, args.features_per_lens)
     acquired = time.perf_counter()
     links, count = observations(rig, rows, R, C, spans, args)
@@ -455,14 +509,7 @@ def run(args):
     if args.min_interval_s:
         # Diagnostic control only. Do not refill rejected matches or change
         # which features participate in the original retrieval.
-        clocks = json.loads((args.prepared/'source-frames.json').read_text())['clocks']
-        times = []
-        for frame in rig['frames']:
-            _, tick, (num, den) = clocks[frame['name']][0]
-            times.append(tick*num/den)
-        if not np.all(np.diff(times) > 0):
-            raise ValueError("Expected increasing source times")
-        edges = [e for e in edges if times[e[1]]-times[e[0]] >= args.min_interval_s]
+        edges = [e for e in edges if float(times[e[1]]-times[e[0]]) >= args.min_interval_s]
     groups, r, c, ties, bridges = register(edges, spans, R, C)
     matched = time.perf_counter()
     rot, xyz = optimize(r, c, spans, groups, ties, args.spacing)

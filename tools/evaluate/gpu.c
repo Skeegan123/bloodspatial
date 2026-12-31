@@ -126,6 +126,11 @@ int main(int argc, char **argv) {
     }
     check(device,2,2);
     check(device,65,129);
+    // A walk selects its backend again before preview tracking. Fill the
+    // remaining slot and wrap around to buffers used before that probe.
+    if (bsfm_gpu_probe(device) != 1) return 1;
+    check(device,2,2);
+    check(device,2,2);
     if (device == BSFM_METAL) check_batch();
     check(device,256,192);
     check(device,1800,2047);

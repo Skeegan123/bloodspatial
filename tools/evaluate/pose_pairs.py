@@ -64,12 +64,12 @@ def pair_error(x, y, baseline):
     return float(np.degrees(np.median(errors)))
 
 
-def score(run, data, exclusions=()):
-    images, pairs, offsets = data['images'], data['pairs'], data['offsets']
-    left, right = data['left'], data['right']
-    if (pairs.shape != (len(pairs), 2) or pairs.dtype.kind not in 'iu' or
+def check_bearings(images, pairs, offsets, left, right):
+    if (images.ndim != 2 or pairs.shape != (len(pairs), 2) or pairs.dtype.kind not in 'iu' or
             np.any(pairs < 0) or np.any(pairs >= images.size)):
         raise ValueError('Expected pairs of valid image indices')
+    if len(np.unique(np.sort(pairs, axis=1), axis=0)) != len(pairs):
+        raise ValueError('Duplicate bearing pairs')
     if (offsets.shape != (len(pairs)+1,) or offsets.dtype.kind not in 'iu' or
             offsets[0] != 0 or offsets[-1] != len(left) or np.any(offsets[1:] <= offsets[:-1])):
         raise ValueError('Invalid bearing offsets')
@@ -77,6 +77,12 @@ def score(run, data, exclusions=()):
         if (rays.shape != (len(left), 3) or
                 not np.allclose(np.linalg.norm(rays, axis=1), 1, atol=1e-6, rtol=0)):
             raise ValueError('Expected matched unit bearings')
+
+
+def score(run, data, exclusions=()):
+    images, pairs, offsets = data['images'], data['pairs'], data['offsets']
+    left, right = data['left'], data['right']
+    check_bearings(images, pairs, offsets, left, right)
     # The mapper reports frame pairs, so conservatively exclude every lens
     # combination for a frame pair that was offered to any compared solver.
     used = {tuple(sorted((p['a'], p['b']))) for r in (run, *exclusions) for p in r['pairs']}

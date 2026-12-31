@@ -1,10 +1,16 @@
-"""Independent unit bearings for the native X5 Mei and fitted thin-prism cameras."""
+"""Independent lens bearings and mask sampling for X5 Mei and fitted thin-prism cameras."""
 
 import numpy as np
 
 
 class LensInversionError(ValueError):
     """One or more pixels could not be mapped back to a calibrated ray."""
+
+
+def mask_pixels(image, x, y):
+    """Match detector rounding for RGB masks at the feature cutoff."""
+    weights = (77/256, 150/256, 29/256, 0) if image.mode == "RGB" else None
+    return np.asarray(image.convert("L", weights))[y, x]
 
 
 def distort(x, y, d):

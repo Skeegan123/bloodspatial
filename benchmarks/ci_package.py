@@ -29,7 +29,7 @@ def exercise(binaries, root):
     run("bsfm", "spatial", "solve", project, "--backend", "cpu", "--threads", threads, "--window", "5")
     initial = snapshot(project)
     run("bsfm", "spatial", "export", project, root / "run.json")
-    score = room.score(root / "run.json", prefix=24, clock=True)
+    score = room.score(root / "run.json", prefix=24, clock=True, source_frames=frames / "source-frames.json")
     if score["registered"] != 24 or not score["rmse_cm"] < 2:
         raise RuntimeError(f"Unexpected room reconstruction: {score}")
 

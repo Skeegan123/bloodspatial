@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pose_pairs import pair_error, sensor_poses
+from pose_pairs import check_bearings, pair_error, sensor_poses
 from rig import score as rig_score
 from score import pose
 
@@ -111,15 +111,9 @@ def heldout(data, runs, start, end):
     repaired, clean, *_ = runs
     images, pairs, offsets = data["images"], data["pairs"], data["offsets"]
     left, right = data["left"], data["right"]
-    if (images.ndim != 2 or images.shape[1] != len(clean["sensors"]) or
-            pairs.shape != (len(pairs), 2) or pairs.dtype.kind not in "iu" or
-            np.any(pairs < 0) or np.any(pairs >= images.size) or
-            offsets.shape != (len(pairs)+1,) or offsets.dtype.kind not in "iu" or
-            offsets[0] != 0 or offsets[-1] != len(left) or np.any(offsets[1:] <= offsets[:-1])):
-        raise ValueError("Malformed bearing archive")
-    for rays in (left, right):
-        if rays.shape != (len(left), 3) or not np.allclose(np.linalg.norm(rays, axis=1), 1, atol=1e-6, rtol=0):
-            raise ValueError("Expected matched unit bearings")
+    check_bearings(images, pairs, offsets, left, right)
+    if images.shape[1] != len(clean["sensors"]):
+        raise ValueError("Bearing archive differs in sensor count")
     index = {tuple(row): i for i, row in enumerate(images)}
     ids = [index[tuple(v["images"])] for v in clean["views"]]
     if len(index) != len(images) or ids != sorted(set(ids)):

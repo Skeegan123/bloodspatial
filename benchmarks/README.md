@@ -90,6 +90,9 @@ knots about 24 selected views apart. See `--help` for the budgets. There is
 no elapsed-time minimum by default. For a controlled comparison, rerun with
 `--hold-every 5` to exclude every fifth exposure from image matching, then
 add `--min-interval-s 60` to discard shorter pairs after verification.
+This filter checks the recording and both prepared lens clocks against
+`keyframes.json` before extraction. Each `bridges` entry gives the two
+source IDs of a pair supporting the span alignment and its scale factor.
 Use `--exclude` with source IDs to reserve additional evaluation images.
 The original tracker still saw these images. Score the same views in each
 run and report missing poses. This comparison measures consistency with a
@@ -99,15 +102,18 @@ does not model moving objects or use project masks during retrieval.
 
 To test initialization, pick a continuous, calibrated slice supported by the
 native mapper. The following example uses selected indices 10 through 73.
-Supply the matching project masks directory in `masks`. Add `--relative` to
-the exporter only for a solver that accepts relative position priors.
+Use the masks beside the prepared images. Saved projects rename masks by
+content digest, so their names differ from those in the prepared rig.
+Add `--relative` to the exporter only for a solver that accepts relative
+position priors.
 
 ~~~sh
 python3 benchmarks/global_section.py "$walk/prepared" "$walk/keyframes.json" \
   "$study/global.json" "$study/section" 10 74
 for route in raw corrected; do
   bin/bsfm rig "$study/section/rig.json" "$walk/prepared/frames" "$study/$route" \
-    --window 5 --backend cpu --project-masks "$masks" --slam-route "$study/section/$route.json" || {
+    --window 5 --backend cpu --project-masks "$walk/prepared/frames/masks" \
+    --slam-route "$study/section/$route.json" || {
       status=$?
       [ "$status" = 3 ] && [ -f "$study/$route/run.json" ] || exit "$status"
       echo "$route returned a partial registration"
@@ -124,16 +130,18 @@ angular errors as well as the initialization decision.
 Use the current `bin/bsfm` for this opt-in experiment. Older metric-only
 solvers lack relative position priors and joint diagnostics. Use the study
 directory from the global replay with fresh output paths. Set `source` to
-the original X5 recording, `size` to its prepared lens width and `masks` to
-the matching project masks directory. Keep calibration, masks, feature
-settings and decoder fixed.
+the original X5 recording and `size` to its prepared lens width. This example
+uses a pilot prepared with `--mask-mode x5` and the CPU decoder. Match the
+pilot's decoder, mask mode and padding on the retry. Omit `--mask-mode x5`
+for an unmasked pilot. Adding exposures requires prepared masks for every
+image or none. Keep calibration and feature settings fixed.
 
 ~~~sh
 set -e
 solver=bin/bsfm
 solve_section() {
   output=$3
-  "$solver" rig "$@" --window 5 --backend cpu --project-masks "$masks" --cache "$study/cache" || {
+  "$solver" rig "$@" --window 5 --backend cpu --project-masks "$2/masks" --cache "$study/cache" || {
     status=$?
     [ "$status" = 3 ] && [ -f "$output/run.json" ] || exit "$status"
     echo "Partial registration in $output" >&2
@@ -146,7 +154,7 @@ solve_section "$study/pilot/rig.json" "$walk/prepared/frames" "$study/first" \
 python3 benchmarks/global_start.py "$study/pilot" "$study/first/run.json" "$study/retry"
 if [ -f "$study/retry/indices.json" ]; then
   "$solver" x5 prepare "$source" "$study/images" --indices "$study/retry/indices.json" \
-    --size "$size" --decoder cpu --reuse "$walk/prepared"
+    --size "$size" --decoder cpu --mask-mode x5 --reuse "$walk/prepared"
   for route in control candidate; do
     solve_section "$study/retry/rig.json" "$study/images/frames" "$study/$route" \
       --slam-route "$study/retry/$route.json"
@@ -676,8 +684,15 @@ python3 benchmarks/rig.py runs/room/rig.json runs/room runs/room-comparison \
 For a separate check, add `--variant oblique` to **both** renderer commands
 and choose fresh directories and reference filenames. This changes the path,
 roll, pitch, texture seed, exposure and pixel noise. The original loop and
-the oblique route have different frame names so a mismatched truth file fails.
+the oblique route normally have different image names so a mismatched truth file fails.
 Both variants reproduce the pixels of the earlier `tools/evaluate/loop.py` fixture.
+
+With `--clock`, both routes use X5 filenames. Keep the generated
+`source-frames.json` with the images and pass `--clock` to both renderer
+commands. Regenerate older clocked truth archives to include the recording
+ID, which binds the route and full trajectory length. For direct scoring,
+use `--clock --score RUN_JSON --source-frames DIR/source-frames.json`.
+Omit `--source-frames` when the sidecar sits beside the report.
 
 To check how the long-walk solver joins sections, render once and replay the
 full loop and an open prefix. The prefix ends about 1.125 m from the start.
