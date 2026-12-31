@@ -11,6 +11,9 @@ stable `.project.lock` file. The file remains after close. Its presence
 does not indicate an active lock. Leave it in place while a project
 is open. BloodSplat reads the saved revision without taking this lock.
 
+Use [`bsfm spatial clear-cache PROJECT --plan`](cache-plan.md) to compare
+disposable cache files with retained data before clearing a walk's cache.
+
 ## Make prepared images portable
 
 Close Studio and finish any writers first. Work on a private copy when relocating
