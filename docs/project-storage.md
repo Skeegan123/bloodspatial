@@ -5,6 +5,9 @@ want to keep. Use [Experiments](../benchmarks/README.md#experiment-storage)
 for temporary inputs and outputs. The project is the directory containing
 `project.json`. For a walk, this is the `project` child of the walk output.
 
+For a return visit, save a separate project and [compare the two walks](compare-visits.md)
+using shared landmarks and independent checks.
+
 On Windows, commands that take the project lock, including
 `bsfm spatial verify`, need a writable project directory for the
 stable `.project.lock` file. The file remains after close. Its presence
