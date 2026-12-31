@@ -388,6 +388,29 @@ assumption is needed.
 ]
 ~~~
 
+### Check a landmark against a photo
+
+In **3D**, press **P**, pick a sparse point and choose **Check photo fit**
+above the thumbnail. The green cross marks the recorded feature. The gold
+dot shows where the solved 3D point projects onto that lens. Use the arrows
+beside the crop to compare other supporting photos. Hide observations to
+clear the overlay.
+
+The pixel gap is measured in the working photo, independent of zoom.
+The angle is the saved error between the observed ray and the direction
+to the point in **this photo**. Smaller values mean closer agreement.
+Compare neighboring photos when one has a much larger error. The point
+card's RMS summarizes the whole track. Neither value establishes surveyed
+accuracy, physical scale or the accuracy of an alignment between visits.
+
+Studio checks the saved prediction against the selected pose and sensor.
+If calibration is unavailable, the projection falls outside the image or
+the compact point cannot confirm the saved center within 0.005 px, only the
+measurement and angle remain. Excluded pixels stay blank in the crop.
+A masked measurement hides the comparison and a masked prediction hides
+the gold dot and pixel gap. A large gap may place the dot outside the crop.
+For panoramas, the gap uses the shorter distance across the horizontal seam.
+
 ### Inspect and edit
 
 - **Move.** Left or middle drag orbits. Right drag or Shift plus drag pans. Scroll or pinch zooms around the pointer. Double-click a point to center it. Use **F** to include outliers, **0** to reset, **Top** for the overhead view and **Z** for focus. Arrows orbit when the cloud has focus and step through frames outside it. Select **Fly** and use WASD to move, Q/E to rise or descend and drag to look around. Press **Esc** to back out.
