@@ -1,0 +1,319 @@
+namespace bsfm
+
+// Proper rotation which changes every axis, followed by scale and translation.
+priv fn visit_truth(x: spatial.geometry.V3) -> spatial.geometry.V3 {
+    spatial.geometry.v(19.0+2.5*x.z,-11.0-2.5*x.x,7.0-2.5*x.y)
+}
+
+priv fn visit_matches_fixture(n: u64) -> Vec<VisitMatch> {
+    let rng = std.rand.seeded(27)
+    let rows = Vec.new<VisitMatch>()
+    for i in 0..n {
+        let x = spatial.geometry.v(6.0*rng.unit(),4.0*rng.unit(),2.0*rng.unit())
+        rows.push(VisitMatch { current:2*i,reference:9*(n-i),x,y:visit_truth(x) })
+    }
+    move rows
+}
+
+priv fn visit_refused(rows: [VisitMatch], reason: str = "") -> bool {
+    let _ = visit_consensus(rows) catch {
+        spatial.storage.Invalid { message } => return reason.is_empty() || message.contains(reason),
+    }
+    false
+}
+
+test "visit consensus recovers an unknown similarity despite noise and scattered mismatches" {
+    let rows = visit_matches_fixture(512)
+    let rng = std.rand.seeded(33)
+    for i in 0..rows.len() {
+        let noise = spatial.geometry.v(rng.unit()-0.5,rng.unit()-0.5,rng.unit()-0.5)
+        rows[i].y = rows[i].y.add(noise.scale(if i%5 < 2 { 20.0 } else { 0.006 }))
+    }
+    let result = visit_consensus(rows)?
+    assert result.tested == 170 && result.checks.len() < result.tested
+    assert result.controls.len()+result.checks.len() == 306
+    for i in result.controls { assert i%5 >= 2 }
+    for i in result.checks { assert i%5 >= 2 }
+    let .Some(fit) = visit_fit(rows,result.controls) else { assert false; return }
+    assert (fit.scale-2.5).abs() < 0.001
+    let probe = spatial.geometry.v(-3.0,6.0,4.0)
+    assert fit.apply(probe).sub(visit_truth(probe)).norm() < 0.003
+    for i in 0..rows.len() {
+        if i%5 == 2 { continue }
+        rows[i].y = spatial.geometry.v(rng.unit(),rng.unit(),rng.unit())
+    }
+    assert visit_refused(rows)
+}
+
+test "visit checks may veto but cannot move the controls or set their tolerance" {
+    let rows = visit_matches_fixture(30)
+    let clean = visit_consensus(rows)?
+    assert clean.tested == 10 && clean.checks.len() == 10 && clean.controls.len() == 20
+    for i in clean.checks {
+        for j in clean.controls { assert i != j }
+        rows[i].y.x += 0.5*clean.tolerance
+    }
+    let shifted = visit_consensus(rows)?
+    assert shifted.tolerance == clean.tolerance && shifted.controls == clean.controls && shifted.checks == clean.checks
+    for i in clean.checks { rows[i].y.x += 10.0 }
+    assert visit_refused(rows,"independent")
+}
+
+test "visit consensus scales its tolerance in reference units only" {
+    let rows = visit_matches_fixture(18)
+    let clean = visit_consensus(rows)?
+    for i in 0..rows.len() {
+        rows[i].x = rows[i].x.scale(1e4)
+        rows[i].y = rows[i].y.scale(1e-5)
+    }
+    let tiny = visit_consensus(rows)?
+    assert (tiny.tolerance/clean.tolerance-1e-5).abs() < 1e-15
+    let .Some(fit) = visit_fit(rows,tiny.controls) else { assert false; return }
+    assert (fit.scale-2.5e-9).abs() < 1e-18
+    assert tiny.controls.len() == clean.controls.len() && tiny.checks.len() == clean.checks.len()
+}
+
+test "a long unrelated route cannot set the tolerance for a short shared entrance" {
+    let rows = visit_matches_fixture(300)
+    let rng = std.rand.seeded(121)
+    for i in 0..rows.len() {
+        if i%5 >= 2 { rows[i].y = spatial.geometry.v(rng.unit(),rng.unit(),rng.unit()).scale(300.0) }
+    }
+    let found = visit_consensus(rows)?
+    assert found.tolerance <= 1.25*visit_tolerance(rows,found.controls)
+    assert found.controls.len()+found.checks.len() == 120
+}
+
+test "far rejected controls cannot excuse checks displaced to a different floor" {
+    let rows = visit_matches_fixture(27)
+    let clean = visit_consensus(rows)?
+    for k in 0..18u64 {
+        let i = clean.controls[k]
+        if k < 6 {
+            let a = std.f64.PI*k.to_f64()/3.0
+            rows[i].x = spatial.geometry.v(12.0*a.cos(),12.0*a.sin(),0.0)
+            rows[i].y = rows[i].x
+        } else {
+            let j = (k-5).to_f64()
+            rows[i].x = spatial.geometry.v(j*0.001,0.0,0.0)
+            rows[i].y = spatial.geometry.v(j*100.0,0.0,0.0)
+        }
+    }
+    for k in 0..9u64 {
+        let i = clean.checks[k]
+        let a = 2.0*std.f64.PI*k.to_f64()/9.0
+        rows[i].x = spatial.geometry.v(24.0*a.cos(),24.0*a.sin(),0.0)
+        rows[i].y = rows[i].x.add(spatial.geometry.v(0.0,0.0,3.0))
+    }
+    assert visit_refused(rows,"independent")
+
+    // The first rescore drops the 200 -> 210 mismatch. Its removal
+    // tightens the remaining eleven controls from about 4.085 to 0.48.
+    for k in 6..18u64 {
+        let i = clean.controls[k]
+        if k < 11 {
+            rows[i].x = spatial.geometry.v(500.0*(k-5).to_f64(),0.0,0.0)
+            rows[i].y = rows[i].x
+        } else if k == 11 {
+            rows[i].x = spatial.geometry.v(200.0,0.0,0.0)
+            rows[i].y = spatial.geometry.v(210.0,0.0,0.0)
+        } else {
+            let j = (k-11).to_f64()
+            rows[i].x = spatial.geometry.v(j*0.001,0.0,0.0)
+            rows[i].y = spatial.geometry.v(j*10000.0,0.0,0.0)
+        }
+    }
+    assert visit_refused(rows,"independent")
+    for i in clean.checks { rows[i].y = rows[i].x }
+    let found = visit_consensus(rows)?
+    assert found.controls.len() == 11 && found.checks.len() == 9
+    assert found.tolerance <= visit_tolerance(rows,found.controls)
+    assert (found.tolerance-0.48).abs() < 1e-10
+}
+
+test "a similarity collapsed onto one small feature cannot veto a full room" {
+    let rows = visit_matches_fixture(106)
+    for i in 100..106u64 {
+        rows[i].y = rows[i].x.scale(0.0001)
+    }
+    let found = visit_consensus(rows)?
+    assert found.controls.len()+found.checks.len() == 100
+}
+
+test "a noisy room tolerates depth errors but refuses a shifted second bay in both directions" {
+    let rows = visit_matches_fixture(512)
+    let rng = std.rand.seeded(71)
+    for i in 0..rows.len() {
+        let noise = spatial.geometry.v(rng.unit()-0.5,rng.unit()-0.5,rng.unit()-0.5)
+        rows[i].y = rows[i].y.add(noise.scale(if i%26 == 0 { 0.41 } else { 0.03 }))
+    }
+    for reverse in [false,true] {
+        let room = rows.clone()
+        if reverse {
+            for i in 0..room.len() { room[i].x = rows[i].y; room[i].y = rows[i].x }
+        }
+        let found = visit_consensus(room)?
+        assert found.controls.len() >= 300 && found.checks.len() >= 100
+        // Four depth errors in this fixture can almost corroborate one
+        // another. A real displacement of that quartet must still veto.
+        let floor = room.clone()
+        for i in [78u64,338,364,468] { floor[i].y.z += 8.0 }
+        assert visit_refused(floor,"competing")
+        for i in 1..13u64 { room[i].y.y += 2.5 }
+        assert visit_refused(room,"competing")
+    }
+}
+
+test "a repeated floor can veto even a much larger consensus" {
+    for n in [24u64,512] {
+        let rows = visit_matches_fixture(n)
+        // Split the small pool evenly. In the large pool change only
+        // the last two complete groups, leaving four rival controls.
+        let end = n-n%3
+        let start = if n == 24 { 12u64 } else { end-6 }
+        for i in start..end { rows[i].y.z += 8.0 }
+        assert visit_refused(rows,"competing")
+    }
+}
+
+test "a held-out match can corroborate a conflicting triple without fitting it" {
+    let rows = visit_matches_fixture(30)
+    let clean = visit_consensus(rows)?
+    for i in 0..3u64 { rows[clean.controls[i]].y.z += 8.0 }
+    let disputed = visit_consensus(rows)?
+    assert disputed.rival == 3
+    rows[clean.checks[0]].y.z += 8.0
+    assert visit_refused(rows,"competing")
+}
+
+test "a second floor can veto with two or no matches in the control pool" {
+    let rows = visit_matches_fixture(60)
+    let clean = visit_consensus(rows)?
+    for held in [false,true] {
+        let disputed = rows.clone()
+        for k in 0..4u64 {
+            let i = if held || k >= 2 { clean.checks[k] } else { clean.controls[k] }
+            disputed[i].y.z += 8.0
+        }
+        assert visit_refused(disputed,"competing")
+    }
+}
+
+test "many small early errors do not exhaust the search before a late repeated floor" {
+    let rows = visit_matches_fixture(518)
+    let clean = visit_consensus(rows)?
+    for i in 0..60u64 { rows[i].y.z += 1.6*clean.tolerance }
+    let mild = visit_consensus(rows)?
+    assert mild.controls.len() >= 280 && mild.tested == 170
+    for i in 512..518u64 { rows[i].y.z += 8.0 }
+    assert visit_refused(rows,"competing")
+}
+
+test "degenerate rejected triples cannot hide a later competing floor" {
+    let rows = visit_matches_fixture(544)
+    for i in 512..544u64 {
+        let a = std.f64.PI*(i-512).to_f64()/3.0
+        let edge = i < 538
+        rows[i].x = if edge { spatial.geometry.v(i.to_f64()-524.5,0.0,0.0) }
+                    else { spatial.geometry.v(2.0*a.cos(),2.0*a.sin(),0.0) }
+        rows[i].y = visit_truth(rows[i].x)
+        rows[i].y.z += if edge { 100.0 } else { 8.0 }
+    }
+    assert visit_refused(rows,"Ambiguous visit alignment")
+}
+
+test "an unfinished search of rejected triples withholds the alignment" {
+    let rows = visit_matches_fixture(752)
+    let rng = std.rand.seeded(16)
+    for i in 512..rows.len() {
+        rows[i].y = spatial.geometry.v(rng.unit(),rng.unit(),rng.unit()).scale(100.0)
+    }
+    assert visit_refused(rows,"unresolved")
+}
+
+test "scattered mismatches cannot hide a small competing similarity" {
+    let rows = visit_matches_fixture(512)
+    let clean = visit_consensus(rows)?
+    let rng = std.rand.seeded(32)
+    for k in 0..140u64 {
+        let i = clean.controls[2*k]
+        if k%30 == 0 { rows[i].y.z += 8.0 }
+        else { rows[i].y = spatial.geometry.v(rng.unit(),rng.unit(),rng.unit()).scale(30.0) }
+    }
+    assert visit_refused(rows,"competing")
+}
+
+test "two conflicting rotations can share controls on a corridor edge" {
+    for n in [30u64,512] {
+        let rows = visit_matches_fixture(n)
+        let clean = visit_consensus(rows)?
+        let edge = if n == 30 { 4u64 } else { 64u64 }
+        for k in 0..edge {
+            let i = clean.controls[k]
+            rows[i].x = spatial.geometry.v(4.0*k.to_f64()/edge.to_f64(),0.0,0.0)
+            rows[i].y = visit_truth(rows[i].x)
+        }
+        for held in [false,true] {
+            let disputed = rows.clone()
+            for k in 0..2u64 {
+                let i = if held { clean.checks[k] } else { clean.controls[edge+k] }
+                let x = rows[i].x
+                disputed[i].y = visit_truth(spatial.geometry.v(x.x,-x.z,x.y))
+            }
+            assert visit_refused(disputed,"competing")
+        }
+    }
+}
+
+test "two noisy points cannot veto a visit by contributing to their own predictions" {
+    let rows = visit_matches_fixture(6)
+    let ids = [0u64,1,2,3,4,5]
+    for i in 0..6u64 {
+        rows[i].x = if i < 4 { spatial.geometry.v(i.to_f64()*2.0-3.0,0.0,0.0) }
+                    else { spatial.geometry.v(i.to_f64()-4.5,1.0,0.0) }
+        rows[i].y = visit_truth(rows[i].x)
+    }
+    let .Some(winner) = visit_fit(rows,ids) else { assert false; return }
+    for i in 4..6u64 {
+        rows[i].y = visit_truth(spatial.geometry.v(rows[i].x.x,0.0,1.0))
+    }
+    let .Some(rotation) = visit_fit(rows,ids) else { assert false; return }
+    assert visit_edge_conflict(rows,ids,winner,rotation,0.1)
+    rows[4].y.z += 0.08
+    rows[5].y.z -= 0.08
+    let .Some(noisy) = visit_fit(rows,ids) else { assert false; return }
+    let (votes,conflict) = visit_conflict(rows,winner,noisy,0.1,6)
+    assert votes == 2 && conflict
+    assert !visit_edge_conflict(rows,ids,winner,noisy,0.1)
+}
+
+test "near copies of control tracks do not supply independent visit checks" {
+    let rows = visit_matches_fixture(30)
+    let clean = visit_consensus(rows)?
+    for k in 0..clean.checks.len() {
+        let i = clean.checks[k]
+        rows[i].x = rows[clean.controls[k]].x.add(spatial.geometry.v(1e-6,0.0,0.0))
+        rows[i].y = visit_truth(rows[i].x)
+    }
+    assert visit_refused(rows,"independent")
+}
+
+test "visit consensus rejects insufficient, coincident, invalid or nearly linear evidence" {
+    let rows = visit_matches_fixture(30)
+    assert visit_refused(rows[..8])
+    for k in 0..6u64 {
+        let bad = rows.clone()
+        if k == 0 { bad[0].current = bad[1].current }
+        if k == 1 { bad[0].reference = bad[1].reference }
+        if k == 2 { bad[0].x = bad[1].x }
+        if k == 3 { bad[0].y = bad[1].y }
+        if k == 4 { bad[0].y.z = std.f64.NAN }
+        if k == 5 { bad[0].x.x = 1e308 }
+        assert visit_refused(bad)
+    }
+    for i in 0..rows.len() {
+        rows[i].x = spatial.geometry.v(i.to_f64(),0.06*(i%2).to_f64(),0.0)
+        rows[i].y = visit_truth(rows[i].x)
+    }
+    assert visit_refused(rows,"span")
+}

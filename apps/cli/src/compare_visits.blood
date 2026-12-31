@@ -1,14 +1,23 @@
 namespace bsfm
 
 priv const VISIT_USAGE: str = """
-    Usage: bsfm spatial compare-visits CURRENT REFERENCE --template [--revision N] [--reference-revision N]
-           bsfm spatial compare-visits CURRENT REFERENCE --points FILE
+    Usage: bsfm spatial compare-visits CURRENT REFERENCE --auto [--revision N]
+           [--reference-revision N [--reference-sha256 HASH]] [--cloud NEW.ply]
+           bsfm spatial compare-visits CURRENT REFERENCE --template [--revision N] [--reference-revision N]
+           bsfm spatial compare-visits CURRENT REFERENCE --points FILE [--cloud NEW.ply]
+    --auto searches saved photos for overlap. A successful result maps CURRENT into REFERENCE scene units.
+    Use --reference-sha256 with --reference-revision to require the saved revision's exact hash.
+    For manual alignment, use --template followed by --points.
     Save the template, keep its revision hashes and set max_error in reference scene units.
     Fill points with zero-based Strict point IDs from each project, for example
       {"name":"west door","role":"fit","current":42,"reference":17}
     Spread at least three fit points well away from one line. Use a separate check point.
     Optional measure points report differences without affecting alignment or acceptance.
+    --cloud writes both sparse clouds in reference axes and scene units. The visit byte
+    is 0 for reference and 1 for current. Use a new file outside both projects.
     """
+
+priv const VISIT_REFERENCE_CHANGED: str = "The saved reference revision changed. Check the project before comparing."
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -39,6 +48,8 @@ priv struct VisitResult {
     version: u64, current: VisitRevision, reference: VisitRevision, input_sha256: str
     reference_from_current: VisitTransform, max_error: f64
     controls: u64, checks: u64, fit_rms: f64, check_rms: f64, points: Vec<VisitDifference>
+    @std.Json(omit_empty)
+    automatic: Option<VisitEvidence> = .None
 }
 
 priv fn validate_visits(input: VisitComparison) fails { spatial.storage.Invalid } {
@@ -85,7 +96,7 @@ priv fn spread_controls(points: [spatial.geometry.V3], scale: f64, tolerance: f6
 // Only stable controls define the similarity. A held-out check can veto it.
 // A measured feature may have moved and must never influence either decision.
 priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3], reference: [spatial.geometry.V3],
-                          move digest: str) -> VisitResult fails { spatial.storage.Invalid } {
+                          move digest: str, automatic: Option<VisitEvidence> = .None) -> VisitResult fails { spatial.storage.Invalid } {
     let pairs = input.points
     spatial.storage.require(current.len == pairs.len() && reference.len == pairs.len(),"Incomplete visit comparison")?
     let x = Vec.new<spatial.geometry.V3>()
@@ -108,11 +119,15 @@ priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3]
         let distance = delta.norm()
         spatial.storage.require(distance.is_finite(),"Invalid difference for ${p.name}")?
         if p.role != "measure" {
-            for j in 0..i {
-                if pairs[j].role == "measure" { continue }
-                spatial.storage.require(current[i].sub(current[j]).norm()*fit.scale > input.max_error &&
-                                        reference[i].sub(reference[j]).norm() > input.max_error,
-                                        "Separate ${p.name} and ${pairs[j].name} by more than max_error in both visits")?
+            // Manual checks can be just one point. Automatic checks use a
+            // separate spread-tested set of many distinct landmark pairs.
+            if automatic.is_none() {
+                for j in 0..i {
+                    if pairs[j].role == "measure" { continue }
+                    spatial.storage.require(current[i].sub(current[j]).norm()*fit.scale > input.max_error &&
+                                            reference[i].sub(reference[j]).norm() > input.max_error,
+                                            "Separate ${p.name} and ${pairs[j].name} by more than max_error in both visits")?
+                }
             }
             spatial.storage.require(distance <= input.max_error,
                                     "${p.role} point ${p.name} differs by $distance reference units, above ${input.max_error}")?
@@ -128,7 +143,7 @@ priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3]
     VisitResult { version:1,current:input.current.clone(),reference:input.reference.clone(),input_sha256:move digest,
                   reference_from_current:move transform,max_error:input.max_error,controls:x.len(),checks,
                   fit_rms:(fit_sum/x.len().to_f64()).sqrt(),check_rms:(check_sum/checks.to_f64()).sqrt(),
-                  points:move differences }
+                  points:move differences,automatic }
 }
 
 priv fn visit_sources(paths: [str], left: Option<u64>, right: Option<u64>)
@@ -157,13 +172,28 @@ priv fn visit_positions(source: spatial.storage.InspectionSource, pin: VisitRevi
 
 priv fn compare_visits(mut a: SpatialArgs) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    if a.flags.remove("--template").is_some() {
+    let auto = a.flags.remove("--auto").is_some()
+    let cloud = a.flags.remove("--cloud")
+    if auto || a.flags.remove("--template").is_some() {
         let left = spatial_optional(mut a.flags,"--revision")?
         let right = spatial_optional(mut a.flags,"--reference-revision")?
-        spatial.storage.require(a.flags.is_empty(),VISIT_USAGE)?
+        let expected = a.flags.remove("--reference-sha256")
+        if expected is .Some(hash) {
+            spatial.storage.require(auto && right.is_some() && spatial.storage.valid_key(hash),
+                                    "Use --reference-sha256 with --auto, --reference-revision N and a lowercase SHA-256 hash.")?
+        }
+        spatial.storage.require(a.flags.is_empty() && (auto || cloud.is_none()),VISIT_USAGE)?
         let (now,earlier) = visit_sources(a.paths,left,right)?
         let current = visit_pin(now)?
         let reference = visit_pin(earlier)?
+        if auto {
+            if expected is .Some(hash) {
+                spatial.storage.require(reference.revision_sha256 == hash,VISIT_REFERENCE_CHANGED)?
+            }
+            let result = auto_visits(a.paths,current,reference)?
+            if cloud is .Some(path) { visit_cloud(a.paths,path,result)? }
+            return std.json.encode(result)
+        }
         return std.json.encode(VisitComparison { version:1,current:move current,reference:move reference,max_error:0.0,points:[] })
     }
     let .Some(file) = a.flags.remove("--points") else { fail spatial.storage.Invalid { message:VISIT_USAGE } }
@@ -179,5 +209,7 @@ priv fn compare_visits(mut a: SpatialArgs) -> str
     let (now,earlier) = visit_sources(a.paths,.Some(input.current.revision),.Some(input.reference.revision))?
     let current = visit_positions(now,input.current,[p.current for p in input.points],"Current")?
     let reference = visit_positions(earlier,input.reference,[p.reference for p in input.points],"Reference")?
-    std.json.encode(visit_differences(input,current,reference,spatial.storage.digest(bytes))?)
+    let result = visit_differences(input,current,reference,spatial.storage.digest(bytes))?
+    if cloud is .Some(path) { visit_cloud(a.paths,path,result)? }
+    std.json.encode(result)
 }

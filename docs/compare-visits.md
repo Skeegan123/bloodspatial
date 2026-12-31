@@ -1,11 +1,86 @@
 # Compare two visits to a site
 
-Use `bsfm spatial compare-visits` to check how two saved sparse reconstructions
-line up and inspect a difference at a named point. The command reads specific
-solved revisions of two [projects](project-storage.md). It leaves both intact.
-It needs neither the original media nor a trained model to do the calculation.
+Use `bsfm spatial compare-visits` to align two solved [projects](project-storage.md).
+Both projects and their revision histories stay intact. The first argument is
+the **current** walk. The second is the **reference** whose axes and units you
+want to keep. Neither walk needs to start at a particular frame.
 
-## Choose landmarks
+## Try automatic alignment
+
+For outdoor and indoor videos, carry the camera through the doorway on both
+walks. Include several steps on each side. Aim for fixed details at different
+heights and depths, such as the corner of a stair, a window frame and a
+column. A single shared camera position or a featureless threshold gives
+little evidence. For repeat visits, include another shared area farther along
+the route so you can check for drift.
+
+Use a new private output directory outside both projects. The original video
+can be offline. The saved lens images and any masks must be available.
+
+~~~sh
+bin/bsfm spatial compare-visits "$current" "$earlier" --auto --cloud "$out/aligned.ply" > "$out/report.json"
+~~~
+
+Omit `--cloud` for the JSON report alone. By default each project must have
+a solved latest revision. To use another, add `--revision N` for the current
+project or `--reference-revision N` for the reference. Use
+`bsfm spatial history PROJECT` to find the numbers.
+
+1. The matcher looks at up to 48 rig positions per walk, including both ends
+   and samples along the route. It reads up to 1,024 Strict observations per
+   lens and position. It checks the saved photograph and mask hashes for the
+   sampled images. Use prepared images with one or two lenses, each side
+   40–4,096 pixels. Similar resolutions and lighting help.
+2. The matcher ranks landmark pairs by the sum of their best two scores,
+   or their only score for a single match. Each pair gets one vote. The
+   matcher holds out one pair per complete group of three before fitting
+   a rotation, translation and uniform scale.
+3. The initial tolerance is 2% of the lower quartile of distances between
+   candidate reference controls. After each fit, the matcher recalculates
+   the tolerance from the supporting controls and refits only if it shrinks.
+   If the tolerance still needs to shrink after eight rounds, alignment
+   fails. Held-out checks cannot change the fit or tolerance. At least six
+   controls and three separated checks must agree. Each group must span a
+   patch and retain at least a third of its candidates.
+4. A competing placement can veto the result, even if its distinguishing
+   matches were held out. Repeated floors and corridors, construction
+   changes, limited overlap or drift can prevent alignment. On refusal,
+   inspect the two projects and try manual landmarks below. No cloud is
+   written for a refused alignment.
+
+Read the `automatic` section alongside the errors. Of `distinct_pairs`, up to
+512 become `candidates`. Compare `controls` with `candidates - held_out` and
+`checks` with `held_out`. The RMS errors cover accepted pairs only. The two
+`*_positions` counts and `*_span` distances describe the supporting camera
+positions. All qualifying observations of accepted pairs count toward
+the spans. Each walk needs a span greater than twice the tolerance in
+reference units.
+
+Up to 512 more pairs (`extra_pairs_tested`) can reveal competing placements.
+`rival` counts conflicting matches for the strongest alternative examined.
+Four clear conflicts can veto a much larger fit. Two or three can also
+expose a second rotation. In that case, the alternative needs at least six
+supporting pairs and at least one seventh as many pairs as the winning
+fit has controls. For a marginal group of four or fewer conflicts, the
+matcher tests whether the other supporting pairs can predict each match
+when it is left out.
+
+When `rival_limit` is true, the matcher sampled combinations of two rejected
+pairs and one supporting pair to look for a second rotation about a shared
+edge. The command refuses alignment if the separate search of triples of
+rejected pairs exceeds its budget. Even an uncapped search can miss rivals
+because the initial matching and fitting are sampled.
+
+**Check the place before relying on the result.** A similar floor can be the
+only strong match. Inspect several `check` pairs from the report in Studio or
+with `bsfm spatial track PROJECT INDEX --revision N` on both projects. Verify
+the same physical details. Good overlap at an entrance says little about
+drift far from it.
+
+## Choose landmarks manually
+
+Use this mode to identify stable landmarks yourself or measure differences at
+named points. It needs only the projects and a points file for the calculation.
 
 On both visits, photograph permanent, distinctive corners from several
 positions. Spread them across the building. Pick three or more well-separated
@@ -28,7 +103,7 @@ earlier reference second. The template uses the latest revision of each
 project. If a mask edit is pending, select a solved revision explicitly
 with `--revision N` for the current visit or `--reference-revision N` for
 the reference. Find the revision numbers with `bsfm spatial history PROJECT`.
-Both commands reject two copies of the same saved solution and solutions
+All modes reject two copies of the same saved solution and solutions
 flagged for unreliable scale. Distinct solutions can still cover the same
 recording. Confirm the dates from your own capture records.
 
@@ -83,5 +158,13 @@ bin/bsfm spatial compare-visits "$current" "$earlier" --points "$out/points.json
   [Scene scale](slam.md#interpret-solved-distances) can be arbitrary.
   These results alone cannot establish physical dimensions or certify changes.
 
-Only the requested landmark blocks are read. Use `bsfm spatial verify`
-separately to check an entire project. Keep point names and reports private.
+With `--auto` or `--points`, `--cloud NEW.ply` streams the full sparse clouds
+in reference coordinates, including points outside the Strict filter. The
+binary PLY stores XYZ and RGB, then a `visit` byte. Reference points come
+first with value 0, followed by transformed current points with value 1.
+It preserves the two reconstructions separately. There is no joint refinement,
+point deduplication or automatic change detection.
+
+Manual comparison without a cloud reads only the requested landmark blocks.
+Use `bsfm spatial verify` separately to check a project. Keep point names,
+clouds and reports private.
