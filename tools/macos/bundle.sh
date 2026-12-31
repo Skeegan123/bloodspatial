@@ -42,6 +42,7 @@ mac="$app/Contents/MacOS"
 icons="$work/Studio.iconset"
 mkdir -p "$mac" "$resources/Licenses/Blood" "$icons"
 cp LICENSE "$resources/Licenses/BloodSpatial.txt"
+cp licenses/Smear.txt "$resources/Licenses/"
 for file in LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md; do
     test -s "$compiler/$file" || {
         echo "Set BLOOD_DISTRIBUTION to the unpacked toolchain with license files" >&2

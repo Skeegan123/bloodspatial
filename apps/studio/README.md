@@ -5,7 +5,7 @@ Start a 360° walk, follow the camera path, inspect a saved reconstruction and t
 ## Open Studio on a Mac
 
 You can build **BloodSpatial Studio.app** locally with the solver and splat
-trainer included. X5 playback and decoding also need FFmpeg in a system or
+trainer included. X5 playback and default decoding need FFmpeg in a system or
 Homebrew executable directory. The [macOS archive](../../docs/INSTALL.md)
 ships the standalone executables.
 
@@ -135,7 +135,14 @@ access, use **Cancel** and select the file through **New walk**.
    on eligible SLAM sections. Both start enabled. Turning them off corresponds
    to `--no-loops` and `--factory-lenses` respectively. Fixed interval uses
    factory calibration.
-5. Start reconstruction. The header and sidebar show the current phase and
+5. **Use Smear (experimental)** starts off for each recording. For two
+   separate HEVC lenses, turn it on to decode the walk in process on the CPU
+   (`--decoder smear`) or with Apple VideoToolbox on macOS
+   (`--decoder smear-videotoolbox`). This applies to both SLAM and fixed
+   intervals. Playback still needs FFmpeg. Packed video uses the default
+   decoder and has no toggle. If [native decoding](../../docs/workflows.md#native-x5-video)
+   fails, turn it off and start a new walk to retry with FFmpeg.
+6. Start reconstruction. The header and sidebar show the current phase and
    measured counts when available. The Log tab retains the individual batch
    and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
