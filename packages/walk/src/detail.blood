@@ -1,0 +1,128 @@
+namespace spatial.walk
+
+priv struct DetailSeed { p:spatial.geometry.Pixel, ray:spatial.geometry.Ray, r:u8, g:u8, b:u8 }
+
+/// A single working lens. Only the current batch and its three neighbors
+/// need to remain resident.
+pub struct DetailLens { slot:u64, image:DetailImage, seeds:Vec<DetailSeed>, scale:f64 }
+
+priv fn detail_ray(m:DetailMap,scene:Scene,slot:u64,p:spatial.geometry.Pixel) -> Option<spatial.geometry.Ray> {
+    let ray = scene.sensors[slot%m.lenses].ray(p)?
+    let pose = m.poses[slot/m.lenses]
+    let r = pose.r.transpose()
+    .Some(spatial.geometry.Ray { origin:r.apply(ray.origin.sub(pose.t)),direction:r.apply(ray.direction) })
+}
+
+pub fn detail_lens(m:DetailMap,scene:Scene,slot:u64,rgba:[u8],mask:[u8]) -> Option<DetailLens> {
+    let w = m.width
+    let h = m.height
+    if slot >= m.grids.len() || w < 40 || h < 40 || rgba.len != 4*w*h || (mask.len != 0 && mask.len != w*h) { return .None }
+    let scale = if w >= 1400 { 2u64 } else { 1u64 }
+    let image = detail_image(rgba,mask,w,h,scale)
+    let corners = detail_corners(image,m.grids[slot],scale)
+    let seeds = Vec.with_capacity<DetailSeed>(corners.len())
+    for k in corners {
+        let p = detail_pixel(k,image.w,scale)
+        let .Some(ray) = detail_ray(m,scene,slot,p) else { continue }
+        let i = 4*(p.y.to_u64()*w+p.x.to_u64())
+        seeds.push(DetailSeed { p,ray,r:rgba[i],g:rgba[i+1],b:rgba[i+2] })
+    }
+    .Some(DetailLens { slot,image:move image,seeds:move seeds,scale:scale.to_f64() })
+}
+
+priv fn scaled_pixel(p:spatial.geometry.Pixel,f:f64) -> spatial.geometry.Pixel {
+    spatial.geometry.Pixel { x:p.x*f,y:p.y*f }
+}
+
+priv fn detail_project(m:DetailMap,scene:Scene,slot:u64,x:spatial.geometry.V3) -> Option<spatial.geometry.Pixel> {
+    scene.sensors[slot%m.lenses].project(m.poses[slot/m.lenses].apply(x))
+}
+
+priv struct DetailHit { p:spatial.geometry.Pixel, ray:spatial.geometry.Ray, quality:f64 }
+
+priv fn follow(m:DetailMap,scene:Scene,a:DetailLens,b:DetailLens,p:spatial.geometry.Pixel,
+               ray:spatial.geometry.Ray,mut scratch:FlowScratch) -> Option<DetailHit> {
+    let depth = grid_depth(m.grids[a.slot],p,b.slot > a.slot)?
+    let guess = detail_project(m,scene,b.slot,ray.origin.add(ray.direction.scale(depth)))?
+    let hit = detail_match(a.image,b.image,scaled_pixel(p,1.0/a.scale),scaled_pixel(guess,1.0/a.scale),mut scratch)?
+    let q = scaled_pixel(hit.pixel,a.scale)
+    .Some(DetailHit { p:q,ray:detail_ray(m,scene,b.slot,q)?,quality:hit.correlation-hit.roundtrip })
+}
+
+priv fn detail_angle(a:spatial.geometry.V3,b:spatial.geometry.V3) -> f64 {
+    a.cross(b).norm().atan2(a.dot(b))*180.0/std.f64.PI
+}
+
+priv fn detail_obs(m:DetailMap,slot:u64,p:spatial.geometry.Pixel,pred:spatial.geometry.Pixel,error:f64) -> Observation {
+    let sensor = slot%m.lenses
+    let offset = (sensor*m.width).to_f64()
+    Observation { i:slot/m.lenses,sensor,x:p.x+offset,y:p.y,u:pred.x+offset,v:pred.y,error_deg:error }
+}
+
+priv enum Witness { Missing, Conflict, Hit { obs:Observation } }
+
+// The new 3D point can veto a match but cannot initialize the search
+// in the third or fourth image.
+priv fn witness(m:DetailMap,scene:Scene,a:DetailLens,b:DetailLens,p:spatial.geometry.Pixel,
+                ray:spatial.geometry.Ray,x:spatial.geometry.V3,mut scratch:FlowScratch) -> Witness {
+    let .Some(pred) = detail_project(m,scene,b.slot,x) else { return .Missing }
+    if !detail_inside(b.image,scaled_pixel(pred,1.0/b.scale)) { return .Missing }
+    let .Some(hit) = follow(m,scene,a,b,p,ray,mut scratch) else { return .Missing }
+    let error = detail_angle(hit.ray.direction,x.sub(hit.ray.origin))
+    if error > 0.25 { return .Conflict }
+    if error > 0.15 || detail_distance(pred,hit.p) > 2.25*b.scale*b.scale { return .Missing }
+    .Hit { obs:detail_obs(m,b.slot,hit.p,pred,error) }
+}
+
+pub struct DetailTrack { point:Landmark, quality:f64, depth:f64 }
+
+priv fn detail_one(m:DetailMap,scene:Scene,window:[DetailLens],i:u64,j:u64,seed:DetailSeed,
+                   mut scratch:FlowScratch) -> Option<DetailTrack> {
+    let a = window[i]
+    let b = window[j]
+    let hit = follow(m,scene,a,b,seed.p,seed.ray,mut scratch)?
+    let x = spatial.geometry.triangulate(seed.ray,hit.ray)?
+    let u = x.sub(seed.ray.origin)
+    let v = x.sub(hit.ray.origin)
+    let parallax = detail_angle(u,v)
+    if !(parallax > 2.0 && parallax < 178.0) { return .None }
+    let ea = detail_angle(u,seed.ray.direction)
+    let eb = detail_angle(v,hit.ray.direction)
+    if ea > 0.1 || eb > 0.1 { return .None }
+    let first = detail_obs(m,a.slot,seed.p,detail_project(m,scene,a.slot,x)?,ea)
+    let second = detail_obs(m,b.slot,hit.p,detail_project(m,scene,b.slot,x)?,eb)
+    let left = std.num.min(i,j)
+    let right = std.num.max(i,j)
+    let obs = Vec.with_capacity<Observation>(4)
+    if left >= m.lenses {
+        let w = if i < j { witness(m,scene,a,window[left-m.lenses],seed.p,seed.ray,x,mut scratch) }
+                else { witness(m,scene,b,window[left-m.lenses],hit.p,hit.ray,x,mut scratch) }
+        match w { .Conflict => return .None, .Hit { obs:o } => obs.push(o), .Missing => {} }
+    }
+    obs.push(if i < j { first } else { second })
+    obs.push(if i < j { second } else { first })
+    if right+m.lenses < window.len {
+        let w = if i < j { witness(m,scene,b,window[right+m.lenses],hit.p,hit.ray,x,mut scratch) }
+                else { witness(m,scene,a,window[right+m.lenses],seed.p,seed.ray,x,mut scratch) }
+        match w { .Conflict => return .None, .Hit { obs:o } => obs.push(o), .Missing => {} }
+    }
+    if obs.len() < 3 { return .None }
+    let quality = std.num.min(parallax,180.0-parallax)+hit.quality-10.0*(ea+eb)
+    let point = Landmark { xyz:[x.x,x.y,x.z],rgb:[seed.r,seed.g,seed.b],obs:move obs }
+    .Some(DetailTrack { point:move point,quality,depth:(u.norm()+v.norm())*0.5 })
+}
+
+/// Evaluate both directions of a same-lens pair in a chronological window.
+pub fn detail_pair(m:DetailMap,scene:Scene,window:[DetailLens],left:u64) -> Vec<DetailTrack> {
+    if left >= window.len || m.lenses == 0 || window.len-left <= m.lenses { return [] }
+    let out:Vec<DetailTrack> = []
+    let scratch = FlowScratch {}
+    for k in 0..2u64 {
+        let i = left+k*m.lenses
+        let j = left+(1-k)*m.lenses
+        for seed in window[i].seeds {
+            if detail_one(m,scene,window,i,j,seed,mut scratch) is .Some(t) { out.push(move t) }
+        }
+    }
+    move out
+}

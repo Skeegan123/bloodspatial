@@ -1,0 +1,155 @@
+namespace spatial.walk
+
+// Reduce masks conservatively over the full footprint of each gray pixel.
+// Sliding counts exclude every 19x19 patch touching a masked source pixel.
+priv fn detail_mask(mask:[u8], width:u64, w:u64, h:u64, scale:u64) -> Vec<u8> {
+    if mask.len == 0 { return Vec.filled(w*h,1u8) }
+    let bad = Vec.filled(w*h,0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let j = scale*(y*width+x)
+            if mask[j] < 128 || (scale == 2 && (mask[j+1] < 128 || mask[j+width] < 128 || mask[j+width+1] < 128)) {
+                bad[y*w+x] = 1
+            }
+        }
+    }
+    let cols = Vec.filled(w,0u64)
+    let clear = Vec.filled(w*h,0u8)
+    for y in 0..h {
+        let sum = 0u64
+        for x in 0..w {
+            cols[x] += bad[y*w+x].to_u64()
+            if y >= 19 { cols[x] -= bad[(y-19)*w+x].to_u64() }
+            sum += cols[x]
+            if x >= 19 { sum -= cols[x-19] }
+            if x >= 18 && y >= 18 && sum == 0 { clear[(y-9)*w+x-9] = 1 }
+        }
+    }
+    move clear
+}
+
+@overflow(wrap)
+priv fn detail_gray(rgba:[u8], i:u64) -> u32 {
+    (77*rgba[4*i].to_u32()+150*rgba[4*i+1].to_u32()+29*rgba[4*i+2].to_u32()+128)>>8
+}
+
+priv fn detail_image(rgba:[u8], mask:[u8], width:u64, height:u64, scale:u64) -> DetailImage {
+    let w = width/scale
+    let h = height/scale
+    let gray = Vec.filled(w*h,0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y*width+x)*scale
+            let g = detail_gray(rgba,i)
+            if scale == 2 {
+                g = (g+detail_gray(rgba,i+1)+detail_gray(rgba,i+width)+detail_gray(rgba,i+width+1)+2)/4
+            }
+            gray[y*w+x] = g.to_u8()
+        }
+    }
+    DetailImage { w,h,gray:move gray,clear:detail_mask(mask,width,w,h,scale) }
+}
+
+@derive(Copy)
+priv struct Tensor { xx:i32 = 0, xy:i32 = 0, yy:i32 = 0 }
+
+// A Sobel response is at most 1020. The 25 squared responses fit i32.
+// Maintain five gradient rows instead of three full-size tensor planes.
+@overflow(wrap)
+priv fn detail_scores(g:[u8], w:u64, h:u64) -> Vec<f32> {
+    let ring = Vec.filled(5*w,Tensor {})
+    let col = Vec.filled(w,Tensor {})
+    let out = Vec.filled(w*h,0.0f32)
+    for y in 1..h-1 {
+        let row = (y%5)*w
+        let sum = Tensor {}
+        for x in 1..w-1 {
+            let i = y*w+x
+            let a = g[i+w+1].to_i32()-g[i-w-1].to_i32()
+            let b = g[i-w+1].to_i32()-g[i+w-1].to_i32()
+            let u = a+b+2*(g[i+1].to_i32()-g[i-1].to_i32())
+            let v = a-b+2*(g[i+w].to_i32()-g[i-w].to_i32())
+            let old = ring[row+x]
+            let cur = Tensor { xx:u*u,xy:u*v,yy:v*v }
+            ring[row+x] = cur
+            col[x].xx += cur.xx-old.xx
+            col[x].xy += cur.xy-old.xy
+            col[x].yy += cur.yy-old.yy
+            sum.xx += col[x].xx
+            sum.xy += col[x].xy
+            sum.yy += col[x].yy
+            if x <= 5 { continue }
+            sum.xx -= col[x-5].xx
+            sum.xy -= col[x-5].xy
+            sum.yy -= col[x-5].yy
+            if y < 5 { continue }
+            let d = (sum.xx-sum.yy).to_f32()
+            let e = (2*sum.xy).to_f32()
+            out[i-2*w-2] = (sum.xx+sum.yy).to_f32()-(d*d+e*e).sqrt()
+        }
+    }
+    move out
+}
+
+priv fn textured(im:DetailImage, i:u64) -> bool {
+    let a = 0u64
+    let b = 0u64
+    for y in 0..11u64 {
+        let start = i-5*im.w-5+y*im.w
+        for x in 0..11u64 {
+            let g = im.gray[start+x].to_u64()
+            a += g
+            b += g*g
+        }
+    }
+    121*b-a*a >= 25*121*121
+}
+
+priv fn detail_corners(im:DetailImage, prior:DetailGrid, scale:u64) -> Vec<u64> {
+    let w = im.w
+    let scores = detail_scores(im.gray,w,im.h)
+    let peak = 0.0f32
+    for i in 0..scores.len() {
+        if im.clear[i] != 0 && scores[i] > peak { peak = scores[i] }
+    }
+    let candidates:Vec<Corner> = []
+    for y in 9..im.h-9 {
+        for x in 9..w-9 {
+            let i = y*w+x
+            let v = scores[i]
+            if v <= peak*0.0007 || im.clear[i] == 0 || v < scores[i-1] || v < scores[i+1] { continue }
+            if v < scores[i-w-1] || v < scores[i-w] || v < scores[i-w+1] ||
+               v < scores[i+w-1] || v < scores[i+w] || v < scores[i+w+1] { continue }
+            candidates.push(Corner { x,y,strength:v })
+        }
+    }
+    candidates.sort_by { a,b =>
+        if a.strength != b.strength { b.strength.cmp(a.strength) }
+        else if a.y != b.y { b.y.cmp(a.y) } else { b.x.cmp(a.x) }
+    }
+    let blocked = Vec.filled(im.gray.len(),false)
+    let kept:Vec<u64> = []
+    let n = 0u64
+    let available = 0u64
+    for c in candidates {
+        let i = c.y*w+c.x
+        if blocked[i] { continue }
+        for dy in 0..5u64 {
+            let pad = if dy == 0 || dy == 4 { 1u64 } else { 0u64 }
+            for dx in pad..5-pad { blocked[i+dy*w+dx-2*w-2] = true }
+        }
+        n += 1
+        let p = detail_pixel(i,w,scale)
+        if !grid_near(prior,p,3*scale) {
+            // Gate after the cap. Replenishing rejected seeds changes the detector budget.
+            available += 1
+            if textured(im,i) { kept.push(i) }
+        }
+        if n == 30000 || available == 20000 { break }
+    }
+    move kept
+}
+
+priv fn detail_pixel(i:u64, w:u64, scale:u64) -> spatial.geometry.Pixel {
+    spatial.geometry.Pixel { x:((i%w).to_f64()+0.5)*scale.to_f64(),y:((i/w).to_f64()+0.5)*scale.to_f64() }
+}

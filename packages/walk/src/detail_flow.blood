@@ -1,0 +1,143 @@
+namespace spatial.walk
+
+// Pixels in the working image have half-integer centers. A full stencil,
+// including the derivative halo, must fit inside the eroded lens mask.
+priv struct DetailImage { w:u64, h:u64, gray:Vec<u8>, clear:Vec<u8> }
+
+priv fn detail_inside(im: DetailImage, p: spatial.geometry.Pixel) -> bool {
+    p.x >= 9.0 && p.y >= 9.0 && p.x < im.w.to_f64()-9.0 && p.y < im.h.to_f64()-9.0 &&
+        im.clear[p.y.to_u64()*im.w+p.x.to_u64()] != 0
+}
+
+priv fn detail_distance(p: spatial.geometry.Pixel, q: spatial.geometry.Pixel) -> f64 {
+    let dx = p.x-q.x
+    let dy = p.y-q.y
+    dx*dx+dy*dy
+}
+
+@derive(Copy)
+priv struct Weights { start:u64, a:i32, b:i32, c:i32, d:i32 }
+
+// Fixed-point bilinear weights sum to 1024. Retain five fractional bits
+// of intensity for the translation fit.
+priv fn weights(w:u64, p:spatial.geometry.Pixel, radius:u64) -> Weights {
+    let x = p.x-0.5
+    let y = p.y-0.5
+    let u = ((x-x.floor())*32.0+0.5).to_i32()
+    let v = ((y-y.floor())*32.0+0.5).to_i32()
+    Weights { start:(y.to_u64()-radius)*w+x.to_u64()-radius,
+              a:(32-u)*(32-v),b:u*(32-v),c:(32-u)*v,d:u*v }
+}
+
+@overflow(wrap)
+priv fn interpolate(g:[u8], i:u64, w:u64, t:Weights) -> i32 {
+    (t.a*g[i].to_i32()+t.b*g[i+1].to_i32()+t.c*g[i+w].to_i32()+t.d*g[i+w+1].to_i32()+16)>>5
+}
+
+@derive(Copy)
+priv struct Derivative { g:i32, x:i32, y:i32 }
+
+priv struct FlowScratch {
+    window:Vec<i32> = Vec.filled(289,0i32)
+    patch:Vec<Derivative> = Vec.filled(225,Derivative { g:0,x:0,y:0 })
+}
+
+// Inverse compositional Lucas-Kanade. A central difference is at most
+// 255, intensity error at most 8160, so a 225-pixel dot product fits i32.
+@overflow(wrap)
+priv fn detail_fit(a:DetailImage, b:DetailImage, p:spatial.geometry.Pixel, initial:spatial.geometry.Pixel,
+                   mut s:FlowScratch) -> Option<spatial.geometry.Pixel> {
+    let w = a.w
+    if !detail_inside(a,p) || !detail_inside(b,initial) { return .None }
+    let t = weights(w,p,8)
+    for y in 0..17u64 {
+        for x in 0..17u64 { s.window[y*17+x] = interpolate(a.gray,t.start+y*w+x,w,t) }
+    }
+    let xx = 0i32
+    let xy = 0i32
+    let yy = 0i32
+    for y in 0..15u64 {
+        for x in 0..15u64 {
+            let i = 18+y*17+x
+            let u = (s.window[i+1]-s.window[i-1]+16)>>5
+            let v = (s.window[i+17]-s.window[i-17]+16)>>5
+            xx += u*u
+            xy += u*v
+            yy += v*v
+            s.patch[y*15+x] = Derivative { g:s.window[i],x:u,y:v }
+        }
+    }
+    let det = xx.to_f64()*yy.to_f64()-xy.to_f64()*xy.to_f64()
+    if det <= 2.0*(xx+yy).to_f64() { return .None }
+    let q = initial
+    let last = spatial.geometry.Pixel { x:0.0,y:0.0 }
+    for step in 0..25u64 {
+        if !detail_inside(b,q) { return .None }
+        let r = weights(w,q,7)
+        let sx = 0i32
+        let sy = 0i32
+        for y in 0..15u64 {
+            for x in 0..15u64 {
+                let d = s.patch[y*15+x]
+                let e = d.g-interpolate(b.gray,r.start+y*w+x,w,r)
+                sx += d.x*e
+                sy += d.y*e
+            }
+        }
+        let dx = (yy.to_f64()*sx.to_f64()-xy.to_f64()*sy.to_f64())/(16.0*det)
+        let dy = (xx.to_f64()*sy.to_f64()-xy.to_f64()*sx.to_f64())/(16.0*det)
+        q.x += dx
+        q.y += dy
+        if dx*dx+dy*dy <= 0.0001 { break }
+        if step > 0 && (dx+last.x).abs() < 0.01 && (dy+last.y).abs() < 0.01 {
+            q.x -= 0.5*dx
+            q.y -= 0.5*dy
+            break
+        }
+        last = spatial.geometry.Pixel { x:dx,y:dy }
+    }
+    if !detail_inside(b,q) { return .None }
+    let r = weights(w,q,7)
+    let err = 0i32
+    for y in 0..15u64 {
+        for x in 0..15u64 {
+            err += (s.patch[y*15+x].g-interpolate(b.gray,r.start+y*w+x,w,r)).abs()
+        }
+    }
+    if err >= 12*32*225 { return .None }
+    .Some(q)
+}
+
+@derive(Copy)
+priv struct DetailMatch { pixel:spatial.geometry.Pixel, correlation:f64, roundtrip:f64 }
+
+priv fn detail_match(a:DetailImage, b:DetailImage, p:spatial.geometry.Pixel, initial:spatial.geometry.Pixel,
+                     mut s:FlowScratch) -> Option<DetailMatch> {
+    let q = detail_fit(a,b,p,initial,mut s)?
+    let r = weights(b.w,q,5)
+    let sa = 0.0
+    let sb = 0.0
+    let aa = 0.0
+    let ab = 0.0
+    let bb = 0.0
+    for y in 0..11u64 {
+        for x in 0..11u64 {
+            let u = s.patch[(y+2)*15+x+2].g.to_f64()/32.0
+            let v = interpolate(b.gray,r.start+y*b.w+x,b.w,r).to_f64()/32.0
+            sa += u
+            sb += v
+            aa += u*u
+            ab += u*v
+            bb += v*v
+        }
+    }
+    let l = aa-sa*sa/121.0
+    let h = bb-sb*sb/121.0
+    if l < 25.0*121.0 || h < 25.0*121.0 { return .None }
+    let correlation = (ab-sa*sb/121.0)/(l*h).sqrt()
+    if correlation < 0.85 { return .None }
+    let back = detail_fit(b,a,q,p,mut s)?
+    let d = detail_distance(back,p)
+    if d >= 0.25 { return .None }
+    .Some(DetailMatch { pixel:q,correlation,roundtrip:d.sqrt() })
+}
