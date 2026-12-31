@@ -369,21 +369,27 @@ priv fn import_hashes(images: str, mask_dir: str, frames: [RigFrame], lanes: u64
 
 priv struct PendingMask { id: str, data: std.bytes.Bytes }
 
-priv fn mask_problem(data: [u8], width: u64, height: u64) -> Option<str> {
+priv fn mask_problem(data: [u8], width: u64, height: u64, checked: [u8]) -> Option<str> {
+    if !checked.is_empty() && data.len() == checked.len() && std.bytes.cmp(data,checked) == .Equal { return .None }
     let _ = decode_mask(data,width,height) catch { Invalid { message } => return .Some(move message) }
     .None
 }
 
-priv fn store_masks(folder: str, width: u64, height: u64, mut batch: Vec<PendingMask>, mut constraints: Map<str,str>)
+priv fn store_masks(folder: str, width: u64, height: u64, mut batch: Vec<PendingMask>,
+                    mut checked: std.bytes.Bytes, mut constraints: Map<str,str>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Invalid } {
     if batch.is_empty() { return }
-    let errors = std.tasks.par_map(batch) { item => mask_problem(item.data,width,height) }
+    let errors = std.tasks.par_map(batch) { item => mask_problem(item.data,width,height,checked) }
     // Repeated keys are legal. Only the caller may create or verify objects.
     for i in 0..batch.len() {
         if errors[i] is .Some(message) { fail Invalid { message:message.clone() } }
         let key = put_object(folder,batch[i].data,".png",IMAGE_LIMIT)?
         constraints.insert(batch[i].id.clone(),move key)
     }
+    // All lenses in this import share dimensions. Keep only a small, successfully
+    // decoded PNG across batches, never a filename or a decoded pixel buffer.
+    let last = batch.len()-1
+    if batch[last].data.cap() <= 65536 { checked = std.mem.take(mut batch[last].data) }
     batch.clear()
 }
 
@@ -422,6 +428,7 @@ pub fn import_capture(root: str, input: CaptureInput) -> Imported
     let height = spec.height
     let limit = std.num.min(lanes,std.num.max(1u64,8388608/(width*height)))
     let batch = Vec.new<PendingMask>()
+    let checked = std.bytes.Bytes.new()
     let folder = "$root/masks"
     for i in 0..rows.len() {
         if inherited.contains(rows[i][0].id) { continue }
@@ -430,25 +437,25 @@ pub fn import_capture(root: str, input: CaptureInput) -> Imported
             // A later read failure must not hide an earlier decode or write failure.
             let data = read_file("$mask_dir/${names[j]}",IMAGE_LIMIT) catch {
                 std.sys.IoError { path,kind } => {
-                    store_masks(folder,width,height,mut batch,mut constraints)?
+                    store_masks(folder,width,height,mut batch,mut checked,mut constraints)?
                     fail std.sys.IoError { path,kind }
                 },
                 Invalid { message } => {
-                    store_masks(folder,width,height,mut batch,mut constraints)?
+                    store_masks(folder,width,height,mut batch,mut checked,mut constraints)?
                     fail Invalid { message:move message }
                 },
             }
-            if data.cap() > 1048576 || limit == 1 {
-                store_masks(folder,width,height,mut batch,mut constraints)?
+            if data.cap() > 1048576 {
+                store_masks(folder,width,height,mut batch,mut checked,mut constraints)?
                 let _ = decode_mask(data,width,height)?
                 constraints.insert(rows[i][j].id.clone(),put_object(folder,data,".png",IMAGE_LIMIT)?)
                 continue
             }
             batch.push(PendingMask { id:rows[i][j].id.clone(),data:move data })
-            if batch.len() == limit { store_masks(folder,width,height,mut batch,mut constraints)? }
+            if batch.len() == limit { store_masks(folder,width,height,mut batch,mut checked,mut constraints)? }
         }
     }
-    store_masks(folder,width,height,mut batch,mut constraints)?
+    store_masks(folder,width,height,mut batch,mut checked,mut constraints)?
     Imported {
         capture:capture_text(text,images,hashes,rows,source)?, constraints:std.json.encode(constraints),
         spec:move text, added:rows.len()-inherited.len(), rig_sha256:digest(bytes)
