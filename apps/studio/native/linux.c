@@ -526,10 +526,7 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
         gtk_file_chooser_set_current_folder(picker,g_get_home_dir());
         gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_ACCEPT);
     }
-    if (save) {
-        gtk_file_chooser_set_current_name(picker,"landmarks.ply");
-        gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
-    }
+    if (save) gtk_file_chooser_set_current_name(picker,"landmarks.ply");
     gint response=gtk_dialog_run(GTK_DIALOG(dialog));
     uint64_t size=purpose>=0 && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
     if (response==GTK_RESPONSE_ACCEPT) {
@@ -545,7 +542,7 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
 }
 
 uint64_t bst_save(uint8_t *out, size_t n) {
-    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks",-1);
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks to a new .ply file",-1);
 }
 
 uint64_t bst_choose_splats(uint8_t *out, size_t n) {

@@ -92,6 +92,20 @@ class RigArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store()
 
+    def test_archival_doubles_must_fit_the_browser_cloud_only_at_display_time(self):
+        n = 257
+        self.header.update(registered=n, tracks3=1, views=[
+            dict(name=str(i), registered=True, r=[1,0,0,0,1,0,0,0,1], t=[-i,0,0]) for i in range(n)])
+        self.ids = [[f"left-{i}", f"right-{i}"] for i in range(n)]
+        self.points = self.points[:1]
+        self.points[0]["xyz"][0] = -1e39
+        archive = Archive(self.root, self.store())
+        archive.verify()
+        self.assertEqual(archive.point(0), self.points[0])
+        for reader in (archive.buffers, archive.preview, lambda: display(archive)):
+            with self.assertRaisesRegex(ValueError, "display"):
+                reader()
+
     def test_preview_has_full_support_and_display_preserves_point_ids(self):
         # Small blocks make the preview skip part of the cloud. Mix track
         # lengths, sensors and strict-filter outcomes across the boundaries.

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from arrays import _LENGTH, _WIDE_LENGTH, _POINT, _PROJECTION, _MEASUREMENT, _check
-from buffers import _COS_SQUARED, _LONG_POINT, _SAMPLE, lens_centers
+from buffers import _COS_SQUARED, _LONG_POINT, _MAX_FLOAT32, _SAMPLE, lens_centers
 
 
 # On disk each point is immediately followed by its projections. Browser
@@ -54,7 +54,8 @@ def _pack(archive, block, n, centers, base, samples):
     xyz = _records(data, ("<f8",3), positions)
     projections = _records(data, ("<f8",3), (point+1)*record.size + np.arange(used)*_PROJECTION.size)
     error = projections[:,2]
-    _check(np.isfinite(xyz).all() and np.isfinite(projections).all() and np.all((error >= 0) & (error <= 180)),
+    _check(np.all(np.abs(xyz) <= _MAX_FLOAT32), "Point outside display range")
+    _check(np.all(np.abs(projections) <= _MAX_FLOAT32) and np.all((error >= 0) & (error <= 180)),
            "Invalid coordinates or residuals")
     # Same endpoints and double-precision parallax gate as strict_track().
     a, b = xyz-centers[slots[start]], xyz-centers[slots[end-1]]

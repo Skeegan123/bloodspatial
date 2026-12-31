@@ -6,6 +6,7 @@ priv struct SolveRow { backend: str = "auto", window: u64 = 5, threads: u64 = 1,
 @derive(std.Json)
 priv struct JobDetails {
     created_ns: i64 = 0, frame: u64 = 0, settings: Option<SolveRow> = .None
+    studio_job: str = ""
     registered: Option<u64> = .None, backend: Option<str> = .None, reused: Option<Reuse> = .None
 }
 
@@ -47,7 +48,7 @@ priv fn revision_job(s: Session, row: spatial.storage.Revision, details: JobDeta
 
 // A running solve owns its new revision. Attach that row to its job and keep
 // external commits as separate history entries.
-priv fn add_revision(mut s: Session, row: spatial.storage.Revision, details: JobDetails, waiting: Option<u64>) -> bool
+priv fn add_revision(mut s: Session, row: spatial.storage.Revision, details: JobDetails, owner: Option<u64>) -> bool
     fails { spatial.storage.Invalid } {
     let label = ""
     if row.kind == "import" || row.kind == "insert" || row.kind == "omit" {
@@ -79,7 +80,7 @@ priv fn add_revision(mut s: Session, row: spatial.storage.Revision, details: Job
         need(row.constraints == s.inputs[at].constraints,"Invalid reconstruction revision")?
         s.solutions.push(Solution { id:row.id, label:"#${row.id} · Full reconstruction", input, frame_set,
                                     location:.Archive { root:s.root.clone(), key:key.clone() } })
-        if waiting == .Some(parent) && running(s) is .Some(i) {
+        if owner is .Some(i) {
             job.id = s.jobs[i].id
             job.settings = s.jobs[i].settings.clone()
             job.started = s.jobs[i].started
@@ -94,18 +95,41 @@ priv fn add_revision(mut s: Session, row: spatial.storage.Revision, details: Job
     false
 }
 
-priv fn read_history(mut s: Session, waiting: Option<u64>) -> bool
+// Older bsfm binaries print the exact record once the index is committed.
+// Compare the full final line, which can exceed the progress display limit.
+priv fn printed_revision(log: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log.is_empty() { return false }
+    let fd = std.sys.Fs.open(log,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size <= text.len() { return false }
+    let n = std.num.min(size,text.len()+3)
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd,size-n,n,mut data)? != n { return false }
+    let bytes = data.view_of()
+    if bytes[n-1] != 10 { return false }
+    let end = if bytes[n-2] == 13 { n-2 } else { n-1 }
+    if end < text.len() { return false }
+    let start = end-text.len()
+    (start == 0 || bytes[start-1] == 10) && std.bytes.eq(bytes[start..end],text)
+}
+
+priv fn read_history(mut s: Session, waiting: Option<PendingSolve>, log: str = "") -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let project = spatial.storage.open_project(s.root)?
     let history = project.history()
     let known = s.history.len()
     need(history.len() >= known,"Project history changed outside Studio. Reopen the project.")?
     for i in 0..known { need(history[i] == s.history[i],"Project history changed outside Studio. Reopen the project.")? }
+    // An external revision can be appended on either side of our publication.
+    let active = running(s)
     let attached = false
     for i in known..history.len() {
         let (text,row) = spatial.storage.revision(project,i)?
         let details = std.json.decode<JobDetails>(text)?
-        if add_revision(mut s,row,details,if attached { .None } else { waiting })? { attached = true }
+        let mine = !attached && row.kind == "rig" && waiting is .Some(solve) && row.parent == .Some(solve.parent) &&
+            (details.studio_job == solve.token || (details.studio_job.is_empty() && (printed_revision(log,text) ?? false)))
+        if add_revision(mut s,row,details,if mine { active } else { .None })? { attached = true }
         s.history.push(history[i].clone())
     }
     attached
