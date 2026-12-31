@@ -33,38 +33,69 @@ priv fn verify_foreground(sky: Option<Foreground>) needs { std.sys.Fs } fails { 
     if sky is .Some(f) { spatial.storage.verify_geometry_masks(f.layer)? }
 }
 
-// Pin replacement file identities before the digest and decode pass. The
-// checkpoint and export checks can then revisit them without rereading RGB.
+// Pin file identities before the digest and decode pass. The checkpoint
+// and export checks can then revisit them without rereading cached RGB.
 priv struct FitInputs {
     sky: Option<Foreground> = .None
+    project: Option<(str,u64,str)> = .None
     files: Vec<(str,std.sys.Stat)> = []
 }
 
-priv fn pin_inputs(move sky: Option<Foreground>, lenses: Option<spatial.storage.TrainingLenses>) -> FitInputs
+priv fn pin_file(mut inputs: FitInputs, move path: str, limit: u64 = std.u64.MAX)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
-    let inputs = FitInputs { sky:move sky }
+    let stamp = std.sys.Fs.lstat(path)?
+    if stamp.kind != .File || stamp.len > limit { fail spatial.storage.Invalid { message:"Invalid training input: $path" } }
+    inputs.files.push((move path,stamp))
+}
+
+priv fn pin_inputs(p: spatial.storage.Photographs, lenses: Option<spatial.storage.TrainingLenses>) -> FitInputs
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    let inputs = FitInputs { project:.Some((p.source.root.clone(),p.revision,p.record_hash.clone())) }
+    // These records were read before backend setup. A replacement made
+    // before the first stamp would otherwise stay valid through publication.
+    for key in [p.record_hash.clone(),p.capture.clone(),p.constraints.clone()] {
+        let path = "${p.source.root}/records/$key.json"
+        pin_file(mut inputs,path.clone(),spatial.storage.META_LIMIT)?
+        spatial.storage.require(spatial.storage.file_hash(path,spatial.storage.META_LIMIT)? == key,
+                                "Project record changed before training: $path")?
+    }
+    for sample in p.samples {
+        pin_file(mut inputs,std.path.join(p.images,sample.name),spatial.storage.IMAGE_LIMIT)?
+        if sample.mask is .Some(key) {
+            pin_file(mut inputs,"${p.source.root}/masks/$key.png",spatial.storage.IMAGE_LIMIT)?
+        }
+    }
     if lenses is .Some(rgb) {
         let parent = spatial.storage.project_parent(rgb.images)
         for leaf in ["preparation.json","png-manifest.json","rig.json","source-frames.json"] {
-            let path = "$parent/$leaf"
-            let stamp = std.sys.Fs.lstat(path)?
-            inputs.files.push((move path,stamp))
+            pin_file(mut inputs,"$parent/$leaf")?
         }
         for sample in rgb.samples {
-            let path = std.path.join(rgb.images,sample.name)
-            let stamp = std.sys.Fs.lstat(path)?
-            spatial.storage.require(stamp.kind == .File && stamp.len <= rgb.side*rgb.side*4+65536,
-                "Invalid X5 training PNG: ${sample.name}")?
-            inputs.files.push((move path,stamp))
+            pin_file(mut inputs,std.path.join(rgb.images,sample.name),rgb.side*rgb.side*4+65536)?
         }
     }
     move inputs
 }
 
+priv fn pinned_bytes(inputs: FitInputs) -> u64 {
+    let bytes = inputs.files.cap()*std.mem.size_of<(str,std.sys.Stat)>()
+    for (path,_) in inputs.files { bytes += path.len() }
+    bytes
+}
+
 priv fn verify_inputs(inputs: FitInputs) needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     verify_foreground(inputs.sky)?
     for (path,stamp) in inputs.files {
-        spatial.storage.require(std.sys.Fs.lstat(path)? == stamp,"X5 training preparation changed: $path")?
+        if std.sys.Fs.lstat(path)? != stamp { fail spatial.storage.Invalid { message:"Training input changed: $path" } }
+    }
+    if inputs.project is .Some((root,id,key)) {
+        // New revisions may have been appended while this fit was running.
+        let project = spatial.storage.open_project(root) catch {
+            std.json.Bad { .. } => fail spatial.storage.Invalid { message:"Invalid project index during training" },
+            _ => ?,
+        }
+        let history = project.history()
+        spatial.storage.require(id < history.len && history[id] == key,"Project revision changed during training")?
     }
 }
 
