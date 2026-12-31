@@ -224,13 +224,24 @@ To move a versioned project, close Studio and run `bsfm spatial localize PROJECT
 Open a solved versioned project and choose **Train splats** in the upper right.
 With a standalone executable, keep `bsplat` beside `bsfm` or supply `--trainer PATH`.
 
-| Preset | Long edge (px) | Steps | Gaussian limit | SH degree | Working buffers (MiB) | Save interval |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Preview | 256 | 15,000 | 1,000,000 | 0 | 4,096 | 1,000 |
-| Balanced | 512 | 30,000 | 3,000,000 | 3 | 10,240 | 1,500 |
-| Detail | 1,024 | 60,000 | 10,000,000 | 3 | 32,768 | 3,000 |
+| Preset | Steps | Gaussian limit | SH degree | Working buffers (MiB) | Save interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preview | 15,000 | 1,000,000 | 0 | 4,096 | 1,000 |
+| Balanced | 30,000 | 3,000,000 | 3 | 10,240 | 1,500 |
+| Detail | 60,000 | 10,000,000 | 3 | 32,768 | 3,000 |
 
-Presets stop at the native lens resolution. Click a number to select all
+For sources over 2,048 px per lens, Preview and Balanced allow an extra
+2,048 MiB each for image processing. You can override the budget in Advanced settings.
+
+**Image size** starts at **Native** for every new fit. Native uses the
+project's prepared image for each lens. A Standard walk with 1,024 px lenses
+offers **Native** (1,024 px), **1/2** (512 px), **1/4** (256 px) and **1/8**
+(128 px). The fraction applies to each dimension. Smaller sizes reduce
+training and storage costs. Sizes below a 16 px long edge are unavailable.
+Changing the preset keeps your chosen size. Use **Advanced settings** to enter
+an exact long edge in pixels. A resumed checkpoint keeps its original size.
+
+Click a number to select all
 digits. Click again or use the arrow keys to place the caret. Shift extends
 the selection. The commas appear automatically. Return applies an edit,
 Escape cancels it and Tab moves focus. Choose SH degree 0, 1, 2 or 3
@@ -244,7 +255,7 @@ seeds. **Auto** prefers an available compatible GPU. Select CPU under
 image size and spherical harmonic degree are editable in the main panel.
 **Balance exposure** is optional. The
 working budget includes a target cache of one quarter of that amount.
-The trainer applies the same allowance separately to output. Allow extra
+The trainer budgets output separately based on the model, checkpoints and held-out images. Allow extra
 space for the viewer, driver and other application memory. A Gaussian limit
 is a ceiling. The final count depends on training. Detail can require
 substantial RAM and disk space. Studio allows up to 4,096 MiB for the
@@ -342,7 +353,7 @@ interactive samples. Large close-ups retry at motion resolution if the
 first draw fails. Use `bsplat render` to score a fit on withheld lens photos.
 Studio checks the exact revision and vertex digest before showing a model.
 It rejects transformed viewer exports and unrelated PLY layouts. Set
-`--model-mib` to change the 2,048 MiB allowance for reading and decoding one
+`--model-mib` to change the 4,096 MiB allowance for reading and decoding one
 model. The displayed scene, project, working buffers and window use additional
 memory. A model already open stays loaded while Studio checks a replacement.
 
@@ -363,7 +374,7 @@ assumption is needed.
   {"op":"snapshot","name":"preview-fit"},
   {"op":"wait"},
   {"op":"expect","value":"done"},
-  {"op":"settings","value":"resume","steps":800,"capacity":200000},
+  {"op":"settings","value":"resume","steps":800},
   {"op":"start"},
   {"op":"wait"},
   {"op":"expect","value":"done"}

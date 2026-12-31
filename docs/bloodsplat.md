@@ -28,14 +28,19 @@ Both use SH degree 3 for directional color. Use a new output directory for each 
 
 ~~~sh
 bin/bsplat train "$scene" "$out-balanced" --preset balanced
-bin/bsplat train "$scene" "$out-cpu" --preset preview --backend cpu
+bin/bsplat train "$scene" "$out-cpu" --preset preview --backend cpu --downscale 2
 bin/bsplat train "$scene" "$out-manual" --preset manual
 ~~~
 
 `--preset preview|balanced|detail` shares Studio's resolution, step count,
-Gaussian limit, holdout split, working memory and checkpoint schedule. A preset
-stops at the native image size and prefers a compatible GPU. Explicit values
-such as `--steps` override the preset. A short recording keeps the last
+Gaussian limit, holdout split, working memory and checkpoint schedule. All
+three presets use the full training lens resolution and prefer a compatible
+GPU. Native refers to the prepared project images or the replacement lenses
+supplied with `--training-images`. Use `--downscale 1|2|4|8` to divide the
+long edge by that factor, rounded to the nearest pixel (ties up). For example,
+`--downscale 2` turns a 1,024 px lens into a 512 px training target. For an
+exact size, use `--size` alone. The minimum long edge is 16 px.
+Explicit values such as `--steps` override the preset. A short recording keeps the last
 registered position for evaluation if the usual split leaves too few
 training positions. Two registered positions are enough for a fit without
 surface constraints.
@@ -262,7 +267,7 @@ bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
 bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
 ~~~
 
-The manual, Preview and Balanced defaults use degree zero. Detail uses degree three. When fitting or replaying directional color,
+Manual and Preview use degree zero. Balanced and Detail use degree three. When fitting or replaying directional color,
 automatic selection uses the CPU and announces this on stderr. Choose
 `--backend metal` or `--backend vulkan` to keep the color and optimizer
 state on the GPU. Rebuild the Vulkan plugin to use directional color.
