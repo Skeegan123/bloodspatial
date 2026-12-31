@@ -1,7 +1,7 @@
 namespace studio
 
 // A later out-of-order position could already own the proposed exposure.
-// Check once per loaded frame set, never per paint or per movie frame.
+// Cache eligibility at load and recheck on click, never on each paint.
 priv fn ordered_join_frames(frames:[spatial.session.Frame]) -> bool {
     let previous=0u64
     for i in 0..frames.len {
@@ -66,4 +66,76 @@ priv fn check_join_recording(a:App,gap:JoinGap,rec:spatial.storage.Recording)
         let saved=row.decode<Vec<spatial.storage.LensSample>>()?
         need(saved==samples[if i==a.cut {0u64} else {2u64}],mismatch)?
     }
+}
+
+// Own a fresh watcher and a single still. No playback, thumbnail fill or
+// proximity fallback. Returning on any path also reaps both child processes.
+priv fn read_join_still(a:App,mut panel:WorkPanel,path:str,gap:JoinGap) -> Option<Movie>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let player=Player {child:.None,watch:.None,pixels:std.bytes.Bytes.new()}
+    defer release_movie(move player)
+    let .Some(movie)=probe_movie(mut panel,mut player,path)? else {return .None}
+    check_join_recording(a,gap,movie.info[0])?
+    movie.frame=gap.middle
+    panel.title="Reading source index ${gap.middle}"
+    panel.note="Checking both lenses against the original recording."
+    panel.dirty=true
+    while !panel.cancel {
+        let _=service_movie(mut movie,mut player,false)
+        need(movie.error.is_empty(),movie.error)?
+        if movie.still.side!=0 {
+            let pinned=join_revision(a)?
+            join_caption(mut panel,movie,gap,pinned.id)?
+            return .Some(move movie)
+        }
+        work_event(mut panel)
+    }
+    .None
+}
+
+// Never label the nearest frame as the requested exposure, even during a seek.
+priv fn join_caption(mut panel:WorkPanel,movie:Movie,gap:JoinGap,version:u64) fails {spatial.storage.Invalid} {
+    need(movie.still.side>0 && movie.still.frame==gap.middle && movie.frame==gap.middle,
+         "The decoder returned a different exposure.")?
+    let seconds=dec(video_time(movie,gap.middle),3)
+    panel.title="Source index ${gap.middle} (0-based)   ·   $seconds s from start"
+    panel.note="Read only   ·   Between indices ${gap.first} and ${gap.last}   ·   Version $version"
+    panel.dirty=true
+}
+
+priv fn draw_join_still(mut panel:WorkPanel,movie:Movie) needs {Desktop} fails {spatial.storage.Invalid} {
+    let w=panel.screen.w;let h=panel.screen.h;let scale=panel.screen.ratio
+    need(Desktop.begin((w*scale).to_u32(),(h*scale).to_u32(),scale)!=0,"Cannot display this exposure.")?
+    defer Desktop.end()
+    let u=UI {mx:panel.screen.cursor_x,my:panel.screen.cursor_y}
+    rect(0.0,0.0,w,h,BASE)
+    rect(0.0,0.0,w,80.0,PANEL)
+    label(panel.title,24.0,27.0,w-212.0,18.0,INK,2)
+    label(panel.note,24.0,56.0,w-212.0,13.0,DIM)
+    button(mut u,box(w-164.0,22.0,140.0,36.0),"Back to link","cancel")
+    video_image(movie,box(0.0,80.0,w,h-80.0),false)
+    panel.screen.zones=move u.zones
+    publish_controls(mut panel.screen,"${panel.title} · ${panel.note}")
+    panel.dirty=false
+}
+
+priv fn preview_join(mut a:App,z:Area) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let gap=join_request(a,z)?
+    let .Some(path)=choose_input(1)? else {return false}
+    let panel=work_panel(a.screen,"Checking source index ${gap.middle}","Reading the original X5 recording and frame times.")
+    defer {
+        initial_size(mut a.screen)
+        layout(mut a)
+        invalidate(mut a)
+    }
+    if read_join_still(a,mut panel,path,gap)? is .Some(movie) {
+        while !panel.cancel {
+            if panel.dirty {draw_join_still(mut panel,movie)?}
+            work_input(mut panel)
+        }
+    }
+    panel.quit && request_close(mut a)
 }
