@@ -346,6 +346,22 @@ Use this to inspect blur, gaps and streaks around windows and other edges.
 Use **Quality → Links** to jump to weak connections and see the crossing
 tracks in the point cloud.
 
+For a saved walk, open **Quality → Overview → Actual section work**.
+Each row groups consecutive final sections with the same outcome. Section
+numbers and walk positions start at one and include both ends. Neighboring
+sections share positions, so their ranges can overlap. Positions follow the
+saved camera order and can differ from source video frame numbers.
+
+**Reused** means the solver found a matching section result, possibly from
+an earlier attempt in the same run. **Rebuilt** means it computed that section
+on a repeat run. Its boundaries may have changed. The solver can still reuse
+features or pairs. Studio says **Built** for the first saved solve or when
+earlier history is unknown. It reports a disabled project cache only when recorded.
+The saved fits do not identify a specific edit or eviction as the cause.
+Missing or inconsistent section evidence makes the inventory unavailable.
+The CLI’s `--plan` estimates eligibility before solving. This panel reads
+the selected result and excludes rejected alternatives and forecasts.
+
 With a model visible, choose **Export → Gaussian splats PLY…**. Studio
 writes the complete loaded foreground model in its reconstruction frame,
 including spherical harmonics. A separate sky layer stays out of the file.
