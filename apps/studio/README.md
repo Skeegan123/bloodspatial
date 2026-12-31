@@ -170,6 +170,20 @@ is available. Some stages overlap. A recording prefix remains identified
 after reopening the saved version or solving the same photos again. A new
 solve does not inherit the earlier solve's timing.
 
+For a saved X5 walk, **Image preparation** shows how many front and back
+lens pairs were reused, plus mask pairs when masking was enabled. If a
+retry added frames, compare the last preparation with all saved passes.
+For example, preparing two pairs and then reusing both while adding a third
+gives **2 of 3** on the last pass and **2 of 5** overall. An omission or a
+solve without new preparation adds no pairs.
+
+The **New PNG bytes** count includes copied files, even when their images
+were reused. **Shared PNG bytes** counts linked files. Both include images
+and masks. Neither measures free disk space. Studio checks the
+receipts against the selected revision when you first open Timing. Missing,
+older, inconsistent or oversized receipts leave the counts unavailable.
+Reopen the project to check again after restoring files.
+
 Click an earlier stage to review it without stopping the solve. **Go live**
 returns to the active operation. During tracking, examine both color lenses,
 the path and provisional points. Earlier trackers may supply grayscale
