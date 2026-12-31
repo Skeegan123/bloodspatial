@@ -78,15 +78,19 @@ run_tests() (
 )
 
 # Always sync current sources before any frozen verdict, even with a warm store.
-blood --db "$store" check
+# Check every workspace source root. Blood 0.0.26 otherwise also checks
+# standalone fuzzers and programs inside fetched dependency archives.
+blood --db "$store" check apps packages tools
 if [ "${1:-}" = --focused ]; then
     shift
     test "$#" -gt 0
+    listing=0
+    run_tests --all-reaching --list --json "$@" > "$work/selection" || listing=$?
     if [ "${BS_CI_INSTALL_DEPS:-}" = 1 ]; then
         # Shared code can reach Studio. Skip APT only for a complete, nonempty
         # selection outside Studio. With no matches we run the full suite below.
         if command -v clang && command -v ld.lld && command -v pkg-config &&
-            run_tests --all-reaching --list --json "$@" > "$work/selection" &&
+            [ "$listing" = 0 ] &&
             jq -es '
                 length == 1 and (.[0] |
                     .route == "query-v2" and .scope == "Reaching" and .listing == true and
@@ -104,17 +108,22 @@ if [ "${1:-}" = --focused ]; then
         fi
     fi
     status=0
-    run_tests --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
-    cat "$work/tests"
-    if [ "$status" -ne 0 ]; then
-        # Blood 0.0.26 also uses status 2 for compiler refusals. Never mask one.
-        if [ "$status" -ne 2 ] || ! grep -Fxq 'refused : no matching tests' "$work/tests"; then
-            exit "$status"
-        fi
-        echo 'No matching tests. Running all Blood tests.'
+    if [ "$listing" = 2 ] && python3 tools/ci/smear_reach.py < "$work/selection"; then
+        echo 'Blood 0.0.26 cannot prove test reach through Smear. Running all workspace tests.'
         run_tests
+    else
+        run_tests --all-reaching "$@" > "$work/tests" 2>&1 || status=$?
+        cat "$work/tests"
+        if [ "$status" -ne 0 ]; then
+            # Blood 0.0.26 also uses status 2 for compiler refusals. Never mask one.
+            if [ "$status" -ne 2 ] || ! grep -Fxq 'refused : no matching tests' "$work/tests"; then
+                exit "$status"
+            fi
+            echo 'No matching tests. Running all Blood tests.'
+            run_tests
+        fi
     fi
-    blood --db "$store" --frozen lint
+    blood --db "$store" --frozen lint apps packages tools
     cmp "$work/package.lock" package.lock
     exit 0
 fi
@@ -122,7 +131,7 @@ case "$unit" in
     all|cli-tests|solver-tests|package-tests|app-tests) run_tests ;;
 esac
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
-    blood --db "$store" --frozen lint
+    blood --db "$store" --frozen lint apps packages tools
 fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then

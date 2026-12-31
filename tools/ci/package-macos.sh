@@ -42,13 +42,14 @@ tar -xf "$work/source.tar" -C "$work/source"
 cd "$work/source"
 sh tools/ci/verify.sh "$root/bin"
 unset BLOOD_DB
-blood check
+blood check apps packages tools
 for tool in bsplat bmap studio; do
     blood --frozen build --release --opt 3 --lto full "$tool.main" -o "$root/bin/$tool"
 done
 sh tools/build_pack.sh "$root/bin/bpack"
 
 cp LICENSE "$root/"
+cp licenses/Smear.txt "$root/"
 cp docs/INSTALL.md "$root/"
 for file in LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md; do
     cp "$compiler/$file" "$root/blood/"
@@ -66,6 +67,7 @@ tar -czf "$name.tar.gz" "$name"
 mkdir "clean install"
 tar -xzf "$name.tar.gz" -C "clean install"
 cd "clean install/$name"
+cmp "$work/source/licenses/Smear.txt" Smear.txt
 for tool in bsfm bsplat bmap bpack studio; do
     path="bin/$tool"
     test -x "$path"

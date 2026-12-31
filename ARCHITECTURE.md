@@ -9,7 +9,7 @@ or storage boundary. The [workflow guide](docs/workflows.md) gives complete comm
 
 1. **Read the inputs.** [X5](packages/x5/src) reads container data, calibration,
    exposure clocks and motion samples. The [CLI](apps/cli/src) coordinates
-   FFmpeg decoding, masks and synchronized lens images. Still-photo input
+   Smear or FFmpeg decoding, masks and synchronized lens images. Still-photo input
    starts directly with calibrated images. One rig position can have several
    lenses. Preserve the source timestamp and exposure ID when inserting frames.
 2. **Select views.** Optional [SLAM](docs/slam.md) follows a video-rate preview.

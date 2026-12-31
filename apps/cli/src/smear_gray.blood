@@ -1,0 +1,152 @@
+namespace bsfm
+
+// Widen bilinear to the ten input samples per output sample. For an
+// interior pixel whose first sample is 10*x-5, the distances in half-pixels
+// give 1,3,...,19,19,...,3,1 / 200. Round cumulative weights to 14 bits
+// across and 12 bits down. Clamp beyond either edge to the last sample.
+priv struct GrayTaps {
+    first: simd<i16,16>, low: simd<i16,16>, high: simd<i16,16>, last: simd<i16,16>
+}
+
+priv fn gray_taps(left: bool) -> GrayTaps {
+    if left {
+        return GrayTaps {
+            first:std.simd.i16x16.from_array([2669,1027,1190,1356,1519,1601,1437,1273,1109,945,780,616,451,288,123,0]),
+            low:std.simd.i16x16.from_array([41,205,368,533,696,860,1024,1188,1352,1515,0,0,0,0,0,0]),
+            high:std.simd.i16x16.from_array([0,0,0,0,0,0,1598,1433,1270,1106,942,778,615,450,287,123]),
+            last:std.simd.i16x16.from_array([0,41,205,368,533,696,860,1024,1188,1352,1515,1598,1433,1270,1106,3195])
+        }
+    }
+    GrayTaps {
+        first:std.simd.i16x16.from_array([2949,1065,1229,1393,1556,1556,1393,1229,1065,901,737,574,409,246,82,0]),
+        low:std.simd.i16x16.from_array([82,246,409,574,737,901,1065,1229,1393,1556,0,0,0,0,0,0]),
+        high:std.simd.i16x16.from_array([0,0,0,0,0,0,1556,1393,1229,1065,901,737,574,409,246,82]),
+        last:std.simd.i16x16.from_array([0,82,246,409,574,737,901,1065,1229,1393,1556,1556,1393,1229,1065,2949])
+    }
+}
+
+@inline(always)
+priv fn gray_dot(d: [u8], at: u64, w: simd<i16,16>) -> simd<i32,8> {
+    std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(d,at)),w)
+}
+
+// Max dot product is 255 * 2^14. Retain seven fractional bits.
+@overflow(wrap)
+priv fn gray_row(d: [u8], mut row: [i16], taps: GrayTaps) {
+    let end = row.len-1
+    row[0] = (gray_dot(d,0,taps.first).reduce_add() >> 7).to_i16()
+    for x in 1..end {
+        let at = x*10-5
+        let total = gray_dot(d,at,taps.low) + gray_dot(d,at+4,taps.high)
+        row[x] = (total.reduce_add() >> 7).to_i16()
+    }
+    row[end] = (gray_dot(d,d.len-16,taps.last).reduce_add() >> 7).to_i16()
+}
+
+priv const GRAY_Y: [i32;20] = [20,62,102,144,184,225,267,307,348,389,389,348,307,267,225,184,144,102,62,20]
+priv const FIRST_Y: [i32;20] = [0,0,0,0,0,737,267,307,348,389,389,348,307,267,225,184,144,102,62,20]
+priv const FIRST_UV: [i32;9] = [0,0,983,655,820,655,491,328,164]
+priv const GRAY_UV: [i32;9] = [164,328,491,655,820,655,491,328,164]
+
+// Different packed and scalar RGB converters quantize at different
+// points. Each row is below 255 * 2^19 before the final shift.
+@overflow(wrap)
+priv fn gray_combine(src: [i16], w: u64, weights: [i32], mut dst: [i32], packed: bool) {
+    let shift = std.simd.i32x8.splat(16)
+    for x in 0..w/8 {
+        let sum = std.simd.i32x8.splat(if packed { 4 } else { 262144 })
+        for k in 0..weights.len {
+            let a = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(src,k*w+8*x))
+            let p = a*std.simd.i32x8.splat(weights[k])
+            sum += if packed { p >> shift } else { p }
+        }
+        if !packed { sum = sum >> std.simd.i32x8.splat(19) }
+        sum.store_slice(mut dst,8*x)
+    }
+}
+
+@overflow(wrap)
+priv fn gray_strip(d: [u8], w: u64, begin: u64, count: u64, weights: [i32],
+                   taps: GrayTaps, x86: bool, mut work: [i16], mut dst: [i32]) {
+    let pitch = w*10
+    let step = if weights.len == 20 { 10u64 } else { 5u64 }
+    let pad = step/2
+    let rows = (count-1)*step+weights.len
+    for i in 0..rows {
+        let y = std.num.min(pitch-1,(begin*step+i).saturating_sub(pad))
+        gray_row(d[y*pitch..(y+1)*pitch],mut work[i*w..(i+1)*w],taps)
+    }
+    for j in 0..count {
+        let packed = x86 && begin+j < 382
+        if packed && begin+j == 0 {
+            if w == 384 { gray_combine(work,w,FIRST_Y,mut dst[..w],true) }
+            else { gray_combine(work,w,FIRST_UV,mut dst[..w],true) }
+        } else { gray_combine(work[step*j*w..],w,weights,mut dst[j*w..(j+1)*w],packed) }
+    }
+}
+
+@inline(always)
+priv fn gray_clip(v:i32) -> i32 { std.num.clamp(v,0,255) }
+
+// BT.601 RGB to gray. The reference rounds video-range luminance to Q6,
+// then expands it at a fixed point scale of 9539/8192, before rounding.
+@inline(always)
+@overflow(wrap)
+priv fn gray_value(y:i32,r:i32,g:i32,b:i32) -> u8 {
+    let legal = (8414*gray_clip(y+r) + 16519*gray_clip(y+g) + 3208*gray_clip(y+b) + 256) >> 9
+    ((legal*9539+259000)>>19).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gray_offset(x: i32, factor: i32) -> i32 { ((x*factor)>>16) - (factor>>9) }
+
+// Full-range BT.709. Neighbouring pixels share a chroma sample after
+// resizing to half-width, full-height 4:2:2.
+@overflow(wrap)
+priv fn gray_output(planes: [i32], begin: u64, count: u64, x86: bool, mut out: [u8]) {
+    let n = 384*count
+    for j in 0..count {
+        let packed = x86 && begin+j < 382
+        for i in j*192..(j+1)*192 {
+            let u = planes[n+i]
+            let v = planes[n+n/2+i]
+            let y = planes[2*i]
+            let yy = planes[2*i+1]
+            if packed {
+                let dv = v-1024
+                let du = u-1024
+                let red = (dv*12901)>>16
+                let green = ((du*(-1534))>>16)+((dv*(-3835))>>16)
+                let blue = (du*15201)>>16
+                out[2*i] = gray_value(y>>3,red,green,blue)
+                out[2*i+1] = gray_value(yy>>3,red,green,blue)
+            } else {
+                let red = gray_offset(v,103206)
+                let green = gray_offset(u,-12275)+gray_offset(v,-30678)
+                let blue = gray_offset(u,121608)
+                out[2*i] = gray_value(y,red,green,blue)
+                out[2*i+1] = gray_value(yy,red,green,blue)
+            }
+        }
+    }
+}
+
+priv fn smear_gray_3840(d: [u8], x86: bool, left: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let size = 3840u64*3840
+    let output = Vec.zeroed_u8(384*384)
+    let strip = 16u64
+    let luma = gray_taps(false)
+    let chroma = gray_taps(left)
+    std.tasks.par_for_chunks_mut(mut output,strip*384) { index, part =>
+        let begin = index*strip
+        let n = 384*strip
+        let work = Vec.filled(384*10*(strip+1),0i16)
+        let planes = Vec.filled(2*n,0i32)
+        gray_strip(d[..size],384,begin,strip,GRAY_Y,luma,x86,mut work,mut planes[..n])
+        gray_strip(d[size..size+size/4],192,begin,strip,GRAY_UV,chroma,x86,mut work,mut planes[n..n+n/2])
+        gray_strip(d[size+size/4..],192,begin,strip,GRAY_UV,chroma,x86,mut work,mut planes[n+n/2..])
+        gray_output(planes,begin,strip,x86,mut part)
+    }
+    move output
+}

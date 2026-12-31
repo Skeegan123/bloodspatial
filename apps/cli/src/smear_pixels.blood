@@ -1,0 +1,91 @@
+namespace bsfm
+
+@derive(Copy)
+priv struct SmearColor { full: bool, hd: bool, left: bool = true }
+
+priv fn smear_gray(data: [u8], side: u64, color: SmearColor) -> Vec<u8> needs { std.tasks.Tasks } {
+    // X5 tags left-sited chroma. The measured x86 and arm64 converters
+    // differ on whether the chroma offset survives the scale to BGR.
+    let x86 = std.os.host_cpu() is .X86_64
+    if side == 3840 && PREVIEW_SIDE == 384 && color.full && color.hd {
+        return smear_gray_3840(data,x86,x86 && color.left)
+    }
+    lens_scale(data,side,PREVIEW_SIDE,color,.Gray,x86)
+}
+
+// Convert planar 8-bit 4:2:0 after scaling, preserving encoded orientation.
+// PNG uses opaque RGBA as input to the Blood image encoder (RGB IHDR).
+priv fn smear_rgb(data: [u8], side: u64, dst: u64, color: SmearColor, png: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    if png && side == dst { return smear_native_pixels(data,side,color) }
+    let format = if png { LensFormat.PNG } else { LensFormat.RGB }
+    lens_scale(data,side,dst,color,format,std.os.host_cpu() is .X86_64)
+}
+
+// FFmpeg's native-size RGB24 conversion shares a chroma sample across a
+// 2x2 block. Keep the products separate, including the two green terms.
+// Coefficients are in Q13 for packed rows, Q16 for the scalar table.
+@derive(Copy)
+priv struct SmearMatrix { rv:i32, gu:i32, gv:i32, bu:i32 }
+
+priv fn smear_matrix(color: SmearColor, table: bool) -> SmearMatrix {
+    if table {
+        if color.full {
+            if color.hd { return SmearMatrix { rv:103206,gu:-12275,gv:-30678,bu:121608 } }
+            return SmearMatrix { rv:91881,gu:-22552,gv:-46800,bu:116129 }
+        }
+        if color.hd { return SmearMatrix { rv:100902,gu:-12001,gv:-29993,bu:118894 } }
+        return SmearMatrix { rv:89830,gu:-22049,gv:-45756,bu:113537 }
+    }
+    if color.full {
+        if color.hd { return SmearMatrix { rv:12901,gu:-1534,gv:-3835,bu:15201 } }
+        return SmearMatrix { rv:11485,gu:-2819,gv:-5850,bu:14516 }
+    }
+    if color.hd { return SmearMatrix { rv:14686,gu:-1747,gv:-4366,bu:17305 } }
+    SmearMatrix { rv:13075,gu:-3209,gv:-6660,bu:16525 }
+}
+
+@inline(always)
+priv fn smear_term(value: i32, factor: i32, table: bool, half: bool) -> i32 {
+    if table { return ((value*factor)>>16) - (factor>>9) }
+    ((value-128)*factor) >> (if half { 12 } else { 13 })
+}
+
+@inline(always)
+priv fn smear_channel(value: i32, table: bool, half: bool, full: bool) -> u8 {
+    let v = if table && !full { (value*76309-1304898)>>16 }
+            else if half { (value+1)>>1 } else { value }
+    std.num.clamp(v,0,255).to_u8()
+}
+
+// One RGBA buffer for the PNG encoder. No full-size intermediate planes.
+// NEON retains half units until the sum. Non-vector widths on arm64 use
+// chroma offsets in luma units, then apply the range correction once.
+priv fn smear_native_pixels(data: [u8], side: u64, color: SmearColor) -> Vec<u8> {
+    let arm = std.os.host_cpu() is .Aarch64
+    let table = arm && side%16 != 0
+    let half = arm && !table
+    let k = smear_matrix(color,table)
+    let n = side*side
+    let out = Vec.filled(4*n,255u8)
+    for j in 0..n/4 {
+        let u = data[n+j].to_i32()
+        let v = data[n+n/4+j].to_i32()
+        let r = smear_term(v,k.rv,table,half)
+        let g = smear_term(u,k.gu,table,half)+smear_term(v,k.gv,table,half)
+        let b = smear_term(u,k.bu,table,half)
+        let at = j*2+(j*2/side)*side
+        for y in [at,at+side] {
+            for i in y..y+2 {
+                let l = data[i].to_i32()
+                if !table {
+                    if color.full { if half { l *= 2 } }
+                    else { l = ((l-16)*9539) >> (if half { 12 } else { 13 }) }
+                }
+                out[4*i] = smear_channel(l+r,table,half,color.full)
+                out[4*i+1] = smear_channel(l+g,table,half,color.full)
+                out[4*i+2] = smear_channel(l+b,table,half,color.full)
+            }
+        }
+    }
+    move out
+}

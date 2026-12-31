@@ -27,7 +27,7 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodspatial-desktop.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 blood --frozen pkg fetch
-blood check
+blood check apps packages tools
 for name in bsfm bsplat studio; do
     blood --frozen build --release --opt 3 --lto full "$name.main" -o "$work/$name"
 done

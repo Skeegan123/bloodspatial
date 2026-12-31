@@ -1,0 +1,115 @@
+namespace bsfm
+
+test "Only multi-batch non-live Smear hardware previews can overlap tracking" {
+    let opts = X5Options { source:"movie",decoder:"smear-videotoolbox",workers:4 }
+    let count = TEMPORAL_BATCH+1
+    assert smear_overlap(opts,true,false,count)
+    assert !smear_overlap(opts,true,false,TEMPORAL_BATCH)
+    assert !smear_overlap(opts,true,true,count) && !smear_overlap(opts,false,false,count)
+    opts.workers = 3
+    assert !smear_overlap(opts,true,false,count)
+    opts.workers = 8
+    for decoder in ["smear","videotoolbox","cpu"] {
+        opts.decoder = decoder.clone()
+        assert !smear_overlap(opts,true,false,count)
+    }
+}
+
+test "Smear keeps absolute track IDs and signed ticks on the source time base" {
+    let stream = spatial.x5.Stream { index:2,width:32,height:32,num:1,den:60000,ticks:[-1001,0,1001] }
+    let c = hevc.Clock { track:2,index:0,pts:-1001,timescale:60000 }
+    assert smear_clock(stream,c,0)
+    assert !smear_clock(stream,c,1)
+    c.track = 1
+    assert !smear_clock(stream,c,0)
+    c.track = 2
+    c.pts = -1000
+    assert !smear_clock(stream,c,0)
+    c.pts = -1001
+    c.timescale = 30000
+    assert !smear_clock(stream,c,0)
+}
+
+test "Smear expands video levels and preserves full range for gray and RGB" {
+    provide { std.tasks.PoolTasks } {
+        let data = [16u8,16,16,16,128,128]
+        let full = SmearColor { full:true,hd:true }
+        let video = SmearColor { full:false,hd:false }
+        assert smear_rgb(data,2,2,full,false)[0] == 16
+        assert smear_rgb(data,2,2,video,true)[0] == 0
+        assert smear_gray(data,2,full)[0] == 16
+        assert smear_gray(data,2,video)[0] == 0
+        let white = [235u8,235,235,235,128,128]
+        let rgba = smear_rgb(white,2,3,video,true)
+        for v in rgba { assert v == 255 }
+        let red = smear_rgb([81u8,81,81,81,90,240],2,1,video,false)
+        assert red[0] >= 254 && red[1] == 0 && red[2] == 0
+    }
+}
+
+test "Fixed-point lens filters match FFmpeg 9.1 x86 edge samples" {
+    provide { std.tasks.PoolTasks } {
+        // Unspecified matrix and video levels. Probe both the packed rows
+        // and the final scalar rows, and distinguish RGB24 from opaque RGBA.
+        let d = Vec.zeroed_u8(64*64*3/2)
+        for i in 0..d.len() { d[i] = ((37*i+13)%256).to_u8() }
+        let c = SmearColor { full:false,hd:false }
+        let gray = lens_scale(d,64,48,c,.Gray,true)
+        let live = lens_scale(d,64,24,c,.RGB,true)
+        let png = lens_scale(d,64,32,c,.PNG,true)
+        assert gray[0] == 32 && gray[1] == 84 && gray[2303] == 219
+        assert live[0] == 53 && live[1] == 143 && live[2] == 40 && live[1727] == 238
+        assert png[0] == 0 && png[1] == 165 && png[2] == 0 && png[3] == 255 && png[4093] == 75
+        c.left = false
+        let centered = lens_scale(d,64,24,c,.RGB,true)
+        assert centered[0] == 47 && centered[1] == 148 && centered[2] == 32 && centered[1727] == 233
+        let odd = lens_scale(d,64,33,c,.PNG,true)
+        assert odd.len() == 33*33*4 && odd[1] == 191 && odd[3] == 255 && odd[4353] == 68
+    }
+}
+
+test "Smear rejects late output on a different exposure before touching the batch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let stream = spatial.x5.Stream { index:0,width:2,height:2,num:1,den:30,ticks:[0,1] }
+        let rec = spatial.storage.Recording { source:"movie",count:2,streams:[move stream] }
+        let batch = SmearBatch { sinks:[],slots:[],next:1 }
+        let c = hevc.Clock { track:0,index:1,pts:2,timescale:30 }
+        let result: Option<()> = try smear_emit(mut batch,rec,[0,1],[],false,"/work",256,c,0,2,2,8,[0,0,0,0,128,128])
+        assert result.is_none()
+        assert batch.next == 1 && batch.written == 0
+    }
+}
+
+test "X5 tenfold bilinear preserves DC and offsets the left chroma grid" {
+    let d = Vec.zeroed_u8(40)
+    for i in 0..40u64 { d[i] = ((37*i+13)%256).to_u8() }
+    let row = Vec.filled(4,0i16)
+    gray_row(d,mut row,gray_taps(false))
+    assert row[0] == 13628 && row[1] == 16106 && row[2] == 17262 && row[3] == 17771
+    gray_row(d,mut row,gray_taps(true))
+    assert row[0] == 13928 && row[1] == 16060 && row[2] == 17380 && row[3] == 17712
+    let white = Vec.filled(40,255u8)
+    for left in [true,false] {
+        gray_row(white,mut row,gray_taps(left))
+        for v in row { assert v == 32640 }
+    }
+    assert gray_value(0,255,0,0) == 76 && gray_value(0,0,255,0) == 150 && gray_value(0,0,0,255) == 29
+}
+
+test "Native X5 RGB shares chroma across two rows and keeps packed rounding" {
+    provide { std.tasks.PoolTasks } {
+        let d = Vec.filled(16*16*3/2,128u8)
+        for i in 0..256u64 { d[i] = 60 }
+        d[256] = 80
+        d[320] = 100
+        d[257] = 160
+        d[321] = 180
+        let pixels = smear_rgb(d,16,16,SmearColor { full:true,hd:true },true)
+        let more = if std.os.host_cpu() is .Aarch64 { 1u8 } else { 0u8 }
+        for at in [0u64,4,64,68] {
+            assert pixels[at] == 15+more && pixels[at+1] == 81+more && pixels[at+2] == 0 && pixels[at+3] == 255
+            assert pixels[at+8] == 141+more && pixels[at+9] == 29+more && pixels[at+10] == 119
+        }
+        assert pixels[128] == 60 && pixels[129] == 60 && pixels[130] == 60
+    }
+}

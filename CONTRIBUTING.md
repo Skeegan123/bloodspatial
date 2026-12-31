@@ -42,7 +42,11 @@ sh tools/ci/verify.sh --unit
 links on pull requests and pushes to `main`. Markdown-only changes skip builds.
 For an ordinary Blood-only PR, Ubuntu checks the lock, checks and lints the
 workspace and runs tests reaching the changed files with `--all-reaching`.
-An empty selection runs the full Blood suite. To replay a focused check
+An empty selection runs the full Blood suite. Blood 0.0.26 can also refuse
+to compute test reach through standalone programs in the pinned Smear
+archive. If those are the only refusals, the same full suite runs. Other
+compiler refusals and test failures still fail the check.
+To replay a focused check
 without installing the Python scoring packages, give it paths from the root.
 
 ```sh
@@ -112,6 +116,12 @@ and generates a room and video without downloading a dataset. On Windows, run
 `python benchmarks/ci_windows.py bin/bsfm.exe` with the Python dependencies above
 to check room geometry in a path with spaces, rejection of invalid calibration
 and project lock contention.
+
+For manual checks, run `blood check apps packages tools` and
+`blood --frozen lint apps packages tools`. These roots cover every workspace
+member. Without paths Blood 0.0.26 also checks unused standalone programs
+and fuzzers in the pinned Smear packages, which cannot provide host services
+as external dependencies. Builds still check the transitive calls they use.
 
 Run focused tests while iterating. Build and exercise any other entry point you
 change using the [build instructions](docs/workflows.md#build-the-other-tools). For geometry
