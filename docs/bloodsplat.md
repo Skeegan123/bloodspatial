@@ -20,10 +20,31 @@ bin/bsplat train "$scene" "$out"
 bin/bsplat render "$scene" "$out-replay" --model "$out/model.ply"
 ~~~
 
-To try finer local spacing, train again in a new directory with
-`bin/bsplat train "$scene" "$out-detail" --detail`. Compare the same
-held-out views side by side. Sparse regions can lose coverage with smaller
-ellipsoids, even when overall image quality improves.
+A bare `train PROJECT NEW_DIR` starts the same **Preview** fit as
+[Studio](../apps/studio/README.md). Preview is a quick check of coverage.
+Choose **Balanced** to inspect detail or **Detail** for a longer fit with
+directional color. Use a new output directory for each fit.
+
+~~~sh
+bin/bsplat train "$scene" "$out-balanced" --preset balanced
+bin/bsplat train "$scene" "$out-cpu" --preset preview --backend cpu
+bin/bsplat train "$scene" "$out-manual" --preset manual
+~~~
+
+`--preset preview|balanced|detail` shares Studio's resolution, step count,
+Gaussian limit, holdout split, working memory and checkpoint schedule. A preset
+stops at the native image size and prefers a compatible GPU. Explicit values
+such as `--steps` override the preset. A short recording keeps the last
+registered position for evaluation if the usual split leaves too few
+training positions. Two registered positions are enough for a fit without
+surface constraints.
+
+For compatibility, a training command with additional options and no
+`--preset` keeps the low-level defaults in [Controls](#controls). Use
+`--preset manual` to request those defaults explicitly. The `--detail`
+flag on its own adjusts seed spacing and the loss. The full Detail recipe
+uses `--preset detail`. Resume reads the saved recipe. Compare held-out
+images from the same cameras when judging two runs.
 
 For a fit that uses measured distances, start with `--detail --geometry`.
 It keeps the established fit and reduced total training time on the
@@ -240,7 +261,7 @@ bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
 bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
 ~~~
 
-The default degree is zero. When fitting or replaying directional color,
+The manual, Preview and Balanced defaults use degree zero. Detail uses degree three. When fitting or replaying directional color,
 automatic selection uses the CPU and announces this on stderr. Choose
 `--backend metal` or `--backend vulkan` to keep the color and optimizer
 state on the GPU. Rebuild the Vulkan plugin to use directional color.
@@ -614,7 +635,7 @@ lets [visibility affect split and recycling decisions](#growth-with-geometry).
 
 * The first decision follows step 500. Later decisions are 100 steps
   apart. Reserve the last quarter of the run, up to 2,500 steps, for
-  fitting without further splits. The default 256-step run has no
+  fitting without further splits. The manual 256-step run has no
   density changes even with a larger cap.
 * Each valid training pixel votes for the Gaussians that contributed
   to its color. Weight the squared RGB error, clipped at 0.27, by
@@ -894,7 +915,10 @@ blocked by the threshold in the corresponding `density` round. Compare
 
 ## Controls
 
-| Option | Default | Meaning |
+The table describes manual training. A bare training command uses Preview.
+The [Studio preset table](../apps/studio/README.md) lists the shared budgets.
+
+| Option | Manual default | Meaning |
 | --- | --- | --- |
 | `--revision` | latest | Require an accepted solution on this exact revision. Pending edits stop the run. |
 | `--size` | 256 | Output long edge in pixels, 16–1024 and at most the native resolution. |

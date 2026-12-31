@@ -1,0 +1,176 @@
+namespace studio
+
+// An access prompt or offline provider can block open(2) indefinitely.
+// Closing an ordinary worker scope would still wait for that system call.
+// Keep the read-only demux in an owned child so Cancel can reap it promptly.
+@derive(std.Json)
+priv struct MovieCheck {
+    path:str="", bytes:u64=0, issue:str="", sensor_error:str="", identity:str=""
+    stamp:Option<spatial.session.RecordingStamp>=.None
+    recording:Option<spatial.storage.Recording>=.None, sensors:spatial.x5.SensorTrace=spatial.x5.SensorTrace {}
+}
+
+// Resolve the path and check the same regular file around both readers.
+// Access grants may change ctime on APFS without a write to the recording.
+priv fn inspect_recording(input:str) -> (MovieCheck,Option<std.sys.Stat>,u64) needs {std.sys.Fs,spatial.volume.Host} {
+    try {
+        let path=spatial.storage.absolute(input)?
+        let (before,generation)=spatial.volume.read(path)?
+        let rec=spatial.storage.open_recording(path)?
+        need(rec.count<=1000000,"Choose a recording with at most 1,000,000 frames.")?
+        let issue=""
+        let sensors=spatial.x5.sensor_trace(path,rec.count,960) catch {
+            spatial.x5.Invalid {message} => {issue=move message;spatial.x5.SensorTrace {}},
+            std.sys.IoError {..} => {issue="Could not read motion data from this recording.";spatial.x5.SensorTrace {}},
+        }
+        let checked=check_recording(path,before,generation,rec)?
+        let identity=spatial.session.preview_identity(checked,generation)
+        (MovieCheck {path:move path,bytes:checked.len,identity:move identity,stamp:.Some(spatial.session.recording_stamp(checked,generation)),recording:.Some(move rec),
+                     sensors:move sensors,sensor_error:move issue},.Some(checked),generation)
+    } catch {
+        spatial.storage.Invalid {message} => (MovieCheck {issue:move message},.None,0u64),
+        std.sys.IoError {kind,..} => (MovieCheck {issue:"Cannot read the recording ($kind). Choose it again with New walk."},.None,0u64),
+    }
+}
+
+priv fn check_recording(path:str,stat:std.sys.Stat,generation:u64,rec:spatial.storage.Recording) -> std.sys.Stat
+    needs {std.sys.Fs,spatial.volume.Host} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let .Some(current)=spatial.volume.current(path,stat,generation)? else {
+        fail spatial.storage.Invalid {message:"This recording changed. Choose the original file again."}
+    }
+    if current!=stat {
+        need(current==spatial.storage.recheck_recording(path,stat,rec)?,"The recording changed. Choose it again.")?
+    }
+    current
+}
+
+// Keep the checked clocks in the helper. One request per decoded frame
+// avoids reopening a blocked file on the event thread, even after setup.
+priv fn inspect_process(path:str,watch:bool) needs {std.sys.Fs,spatial.volume.Host,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let (result,before,generation)=inspect_recording(path)
+    std.sys.Stdio.write_out(std.json.encode(result))?
+    std.sys.Stdio.write_out("\n")?
+    if !watch {return}
+    let .Some(rec)=result.recording else {return}
+    let .Some(current)=before else {return}
+    let input=std.bytes.Bytes.new()
+    while true {
+        input.clear()
+        if std.sys.Stdio.read_in(mut input)?!=1 || input.byte(0)!='?' {return}
+        let checked:Option<std.sys.Stat>=try check_recording(result.path,current,generation,rec)
+        let .Some(now)=checked else {std.sys.Stdio.write_out("!")?;return}
+        current=now
+        std.sys.Stdio.write_out("+")?
+    }
+}
+
+priv fn read_probe(mut panel:WorkPanel,mut child:std.sys.IoChild) -> MovieCheck
+    needs {Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let bytes=std.bytes.Bytes.new()
+    let started=stamp()
+    while !panel.cancel {
+        let n=child.read_stdout_within(mut bytes,4000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => {
+                if elapsed(started)>65.0 {work_event(mut panel)}
+                continue
+            },
+            _ => ?,
+        }
+        // The helper waits for a command only after writing the entire line.
+        need(n>0 && bytes.len()<=48*1024*1024,"The recording inspection did not return a valid clock table.")?
+        if bytes.byte(bytes.len()-1)==10 {
+            return std.json.decode_bytes<MovieCheck>(bytes) catch {
+                std.json.Bad {..} => fail spatial.storage.Invalid {message:"Could not inspect the recording. Choose it again with New walk."}
+            }
+        }
+        if elapsed(started)>65.0 && elapsed(panel.drawn)>100.0 {work_event(mut panel)}
+    }
+    MovieCheck {}
+}
+
+priv fn read_recording(mut s:Welcome,mut player:Player,path:str) -> Option<Movie>
+    needs {std.sys.Process,spatial.volume.Host,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    cmd.args.append_move(["--watch-recording",path.clone()])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    let panel=work_panel(s.screen,"Opening recording","Checking the X5 video, calibration and frame times.")
+    let result={
+        errdefer std.sys.IoChild.abort(move child)
+        read_probe(mut panel,mut child)?
+    }
+    s.screen.w=panel.screen.w
+    s.screen.h=panel.screen.h
+    s.screen.ratio=panel.screen.ratio
+    if panel.cancel {
+        std.sys.IoChild.abort(move child)
+        if panel.quit {s.next=Destination {op:"quit"}}
+        return .None
+    }
+    let movie={
+        errdefer std.sys.IoChild.abort(move child)
+        movie_info(move result)?
+    }
+    let old=std.mem.replace(mut player.watch,.Some(move child))
+    if move old is .Some(unused) {std.sys.IoChild.abort(move unused)}
+    player.checking=0
+    .Some(move movie)
+}
+
+// There can only be one outstanding byte. A stalled provider never blocks
+// input or publishes an unchecked frame, and quitting reaps the helper.
+priv fn preview_ready(mut p:Player) -> bool needs {std.sys.Process} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let .Some(child)=move std.mem.replace(mut p.watch,.None) else {
+        fail spatial.storage.Invalid {message:"Choose the original recording again."}
+    }
+    let answer=std.bytes.Bytes.new()
+    {
+        errdefer std.sys.IoChild.abort(move child)
+        if p.checking==0 {
+            child.write_all("?")?
+            p.checking=stamp()
+        }
+        let n=child.read_stdout_within(mut answer,500000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => {
+                need(elapsed(p.checking)<12000.0,"Recording access stalled. Choose it again with New walk.")?
+                std.u64.MAX
+            },
+            _ => ?,
+        }
+        if n!=std.u64.MAX {
+            need(n==1 && answer.byte(0)=='+',"Recording changed or unavailable. Choose it again with New walk.")?
+            p.checking=0
+        }
+    }
+    let old=std.mem.replace(mut p.watch,.Some(move child))
+    if move old is .Some(unused) {std.sys.IoChild.abort(move unused)}
+    p.checking==0
+}
+
+// Confirm the file is still available before launch, even when all preview
+// tiles are cached. Drain a pending tile check before requesting a fresh one.
+priv fn confirm_source(mut s:Welcome,mut p:Player) -> bool
+    needs {Desktop,std.sys.Process} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let stale=p.checking!=0
+    let panel=work_panel(s.screen,"Checking recording","Confirming access to the selected file.")
+    let start=stamp()
+    while true {
+        if preview_ready(mut p)? {
+            if !stale {break}
+            stale=false
+        }
+        if elapsed(start)>65.0 {work_event(mut panel)}
+        if panel.cancel {break}
+    }
+    s.screen.w=panel.screen.w
+    s.screen.h=panel.screen.h
+    s.screen.ratio=panel.screen.ratio
+    if panel.quit {s.next=Destination {op:"quit"}}
+    !panel.cancel
+}
+
+priv fn stop_inspection(mut p:Player) needs {std.sys.Process} {
+    let old=std.mem.replace(mut p.watch,.None)
+    if move old is .Some(unused) {std.sys.IoChild.abort(move unused)}
+    p.checking=0
+}

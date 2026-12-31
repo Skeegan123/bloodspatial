@@ -1,30 +1,67 @@
 namespace studio
 
+@derive(Copy,Eq)
+priv enum FrameChoice { Keyframes, TrackedPhotos, Fixed, Motion, Step }
+
+@derive(Copy)
+priv struct WalkCoverage {frames:u64, source_frames:u64, seconds_per_frame:f64=0.0}
+
 priv struct WalkTiming {
     total:f64, tracking:f64, prepare:f64, solves:f64, masks:f64, decoding:f64, waiting:f64
-    attempts:u64, frames:u64, selection:f64, fixed:bool=false, changed_grid:bool=false, prior_error:str=""
+    attempts:u64, coverage:WalkCoverage, selection:f64, choice:FrameChoice=.Keyframes
+    changed_grid:bool=false, prior_error:str=""
+}
+
+priv fn walk_scope(t:WalkCoverage) -> str {
+    if t.frames<t.source_frames {
+        let label="First ${number(t.frames)} of ${number(t.source_frames)} source frames"
+        if t.seconds_per_frame>0.0 {
+            label.push(" · About ${duration_label(t.frames.to_f64()*t.seconds_per_frame)} of ${duration_label(t.source_frames.to_f64()*t.seconds_per_frame)}")
+        }
+        return move label
+    }
+    "All ${number(t.source_frames)} source frames"
 }
 
 @derive(std.Json)
-priv struct TimingSolve { solve_s:f64, masking_s:f64=0.0, extraction_s:f64=0.0, insertion_s:f64=0.0, error:str="" }
+priv struct TimingSolve {
+    solve_s:f64, masking_s:f64=0.0, extraction_s:f64=0.0, insertion_s:f64=0.0, error:str=""
+    positions:u64=0, revision:u64=std.u64.MAX
+}
 
 @derive(std.Json,Copy)
 priv struct TimingPreparation { masking_s:f64, decode_window_s:f64=0.0 }
 
-@derive(std.Json,Copy)
-priv struct TimingOptions { limit:Option<u64> = .None }
+@derive(std.Json)
+priv struct TimingOptions { limit:Option<u64> = .None, fixed_interval:bool=false, imu:str="auto" }
+
+@derive(std.Json)
+priv struct TimingMotion {profile:str="",frames:u64=0}
+
+@derive(std.Json)
+priv struct TimingLens {source:str,frame:u64,sensor:u64}
+
+@derive(std.Json)
+priv struct TimingPhoto {index:u64,name:str,lenses:Vec<TimingLens>}
+
+@derive(std.Json)
+priv struct PhotoTracking {
+    version:u64,mode:str,status:str,binary_sha256:str,capture_sha256:str
+    localized:u64,tracking_s:f64,views:Vec<TimingPhoto>
+}
 
 @derive(std.Json)
 priv struct TimingReport {
     status:str, revision:u64, registered:u64, points:u64
     slam:bool=false, keyframes:bool=false, binary_sha256:str, source_frames:u64, selected:Vec<u64>
+    tracking:str="", preview_only:bool=false, track_only:bool=false, error:str=""
     interval:Option<spatial.storage.IntervalGrid>=.None, initial:u64=0
-    options:TimingOptions, attempts:Vec<TimingSolve>, preparation:TimingPreparation
+    options:TimingOptions, attempts:Vec<TimingSolve>, preparation:TimingPreparation, motion:Option<TimingMotion>=.None
     seconds:f64, selection_s:f64, import_s:f64
 }
 
 @derive(std.Json)
-priv struct TimingRecord { id:u64, binary_sha256:str, capture:str }
+priv struct TimingRecord { id:u64, binary_sha256:str, capture:str, slam_route_sha256:str="" }
 
 @derive(std.Json)
 priv struct TimingRoute { frames:Vec<u64>, status:str }
@@ -32,6 +69,7 @@ priv struct TimingRoute { frames:Vec<u64>, status:str }
 @derive(std.Json)
 priv struct TimingPrefix {
     version:u64, status:str, source:str, binary_sha256:str, tracking_s:f64
+    start:u64=0, tracking:str="", selected:Vec<u64>=[]
     attempts:Vec<TimingRoute>, decoder_wait_s:f64=0.0
 }
 
@@ -78,6 +116,7 @@ priv fn timing_prefix(path:str) -> TimingPrefix
 priv fn walk_clocks(m:TimingReport,p:TimingPrefix,record:TimingRecord,source:str,count:u64,points:u64)
     -> WalkTiming fails {spatial.storage.Invalid} {
     need(m.slam && m.keyframes && m.interval.is_none() && p.version==2 && p.status=="accepted" && p.source==source &&
+         p.start==0 && p.tracking==m.tracking &&
          p.binary_sha256==record.binary_sha256 && !m.attempts.is_empty() && p.attempts.len()==m.attempts.len(),
          "Unrelated walk report")?
     let accepted=p.attempts[p.attempts.len()-1]
@@ -89,9 +128,14 @@ priv fn measured_time(m:TimingReport,record:TimingRecord,source:str,count:u64,po
     -> WalkTiming fails {spatial.storage.Invalid} {
     let n=m.options.limit ?? m.source_frames
     need(spatial.storage.valid_key(source) && spatial.storage.valid_key(record.binary_sha256) &&
+         !m.preview_only && !m.track_only && m.error.is_empty() &&
          m.status=="accepted" && m.revision==record.id && m.points==points && m.binary_sha256==record.binary_sha256 &&
-         m.selected.len()==count && m.registered==count && n>=count && n<=m.source_frames && !m.attempts.is_empty(),
+         m.selected.len()==count && m.registered==count && count>=2 && n>=count && n<=m.source_frames &&
+         m.source_frames<=100000000 && !m.attempts.is_empty() && m.attempts.len()<=11,
          "Unrelated walk report")?
+    for i in 0..count {
+        need(m.selected[i]<n && (i==0 || m.selected[i-1]<m.selected[i]),"Invalid walk selection")?
+    }
     let changed_grid=false
     if m.interval is .Some(grid) {
         let ids=spatial.storage.interval_frames(grid,m.initial)?
@@ -112,28 +156,76 @@ priv fn measured_time(m:TimingReport,record:TimingRecord,source:str,count:u64,po
         masks+=row.masking_s
         solves+=row.solve_s
     }
-    need(m.seconds>0.0 && m.seconds<1e10 && tracking>=0.0 && tracking<=m.seconds &&
+    let choice=frame_choice(m)
+    // Prepared photos are tracked inside the final solve attempt. The video
+    // keyframe path instead tracks during selection, before any solve.
+    let bound=if choice==.TrackedPhotos {m.attempts[m.attempts.len()-1].solve_s} else {m.selection_s}
+    need(m.seconds>0.0 && m.seconds<1e10 && tracking>=0.0 && tracking<=bound && waiting<=m.selection_s &&
          m.selection_s>=0.0 && m.selection_s<=m.seconds && prepare<=m.seconds && decoding<=m.seconds &&
          masks>=0.0 && masks<=m.seconds && solves<=m.seconds,"Invalid walk time")?
     let last=m.attempts.len()-1
     let prior_error=if last>0 && m.attempts[last].error.is_empty() {short_reason(m.attempts[last-1].error)} else {""}
-    WalkTiming {total:m.seconds,tracking,prepare,decoding,waiting,selection:m.selection_s,fixed:m.interval.is_some(),
-                solves,masks,attempts:m.attempts.len(),frames:n,changed_grid,prior_error:move prior_error}
+    WalkTiming {total:m.seconds,tracking,prepare,decoding,waiting,selection:m.selection_s,choice,
+                solves,masks,attempts:m.attempts.len(),coverage:WalkCoverage {frames:n,source_frames:m.source_frames},changed_grid,prior_error:move prior_error}
 }
 
 // A detached project may have no adjacent walk folder. Only display sidecar
 // times when the saved solution record, source, solver and frame order agree.
-priv fn walk_times(s:spatial.session.Session,r:spatial.inspection.Reader) -> WalkTiming
+priv fn walk_times(s:spatial.session.Session,r:spatial.inspection.Reader) -> (WalkCoverage,Option<WalkTiming>)
     needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
-    let root=spatial.storage.project_parent(s.root)
-    let data=spatial.storage.read_file("$root/measurements.json",8388608)?
-    let m=std.json.decode_bytes<TimingReport>(data)?
-    need(r.revision==.Some(m.revision) && m.selected.len()==s.frames.len(),"Other solution")?
-    for i in 0..s.frames.len() {
-        let clocks=s.frames[i].clocks
-        need(!clocks.is_empty() && clocks[0].frame==.Some(m.selected[i]),"Changed frame order")?
+    need(s.solution==r.revision && s.frames.len()==r.cameras.len(),"Other solution")?
+    let ids=Vec.with_capacity<u64>(s.frames.len())
+    for frame in s.frames {
+        let .Some(id)=source_index(frame.clocks) else {fail spatial.storage.Invalid {message:"Missing source clocks"}}
+        ids.push(id)
     }
-    let records="${s.root}/records"
+    let (coverage,timing)=walk_evidence(s.root,r,ids)?
+    if coverage.frames<coverage.source_frames {
+        coverage.seconds_per_frame=source_cadence(ids) { i => s.frames[i].clocks[0] }
+        let .Some(t)=move timing else {return (coverage,.None)}
+        t.coverage=coverage
+        return (coverage,.Some(move t))
+    }
+    (coverage,move timing)
+}
+
+// Re-solving the identical capture does not extend the recording. A new
+// solution can inherit that source range, never another solve's timings.
+priv fn walk_evidence(project:str,r:spatial.inspection.Reader,ids:[u64]) -> (WalkCoverage,Option<WalkTiming>)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let .Some(current)=r.revision else {fail spatial.storage.Invalid {message:"No saved revision"}}
+    let root=spatial.storage.project_parent(project)
+    let data=spatial.storage.read_file("$root/measurements.json",8388608)?
+    let original=std.json.Cursor.new(data).field("revision")?.as_u64()?
+    if current==original {
+        let t=read_walk_times(project,r,ids,data)?
+        return (t.coverage,.Some(move t))
+    }
+    let index=spatial.storage.open_project(project)?
+    need(original<current && current<index.history().len && index.history()[current]==r.record_hash,
+         "Other walk revision")?
+    let (_,before)=spatial.storage.revision(index,original)?
+    let (_,after)=spatial.storage.revision(index,current)?
+    need(before.capture==after.capture,"Recording selection changed")?
+    let reader=spatial.inspection.open_project(project,.Some(original))?
+    need(reader.record_hash==index.history()[original],"The saved revision changed")?
+    let initial=read_walk_times(project,reader,ids,data)?
+    (initial.coverage,.None)
+}
+
+priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[u8]) -> WalkTiming
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let root=spatial.storage.project_parent(project)
+    let m=std.json.decode_bytes<TimingReport>(data)?
+    need(r.revision==.Some(m.revision) && m.revision>0 && m.selected[..]==ids && !m.attempts.is_empty(),
+         "Other solution")?
+    let last=m.attempts[m.attempts.len()-1]
+    need(last.error.is_empty() && last.positions==ids.len && last.revision==m.revision-1,"Other solve attempt")?
+    // The original preparation is embedded verbatim, including its PNG
+    // manifest identity. Counts and frame numbers can repeat across walks.
+    let proof=spatial.storage.read_file("$root/prepared/preparation.json",65536)?
+    need(std.json.Cursor.new(data).field("preparation")?.raw()?.eq(proof),"Other walk preparation")?
+    let records="$project/records"
     let row=spatial.storage.get_object(records,r.record_hash,".json",spatial.storage.META_LIMIT)?
     let record=std.json.decode_bytes<TimingRecord>(row)?
     let capture=spatial.storage.get_object(records,record.capture,".json",spatial.storage.META_LIMIT)?
@@ -141,8 +233,71 @@ priv fn walk_times(s:spatial.session.Session,r:spatial.inspection.Reader) -> Wal
     let .Some(frame)=first.next_elem()? else {fail spatial.storage.Invalid {message:"No source frames"}}
     let .Some(lens)=frame.next_elem()? else {fail spatial.storage.Invalid {message:"No lens clock"}}
     let source=lens.field("source")?.as_str()?
-    if m.interval.is_some() {return measured_time(m,record,source,s.frames.len(),r.total,0.0)?}
-    walk_clocks(m,timing_prefix("$root/keyframes.json")?,record,source,s.frames.len(),r.total)?
+    if m.interval.is_some() {return measured_time(m,record,source,ids.len,r.total,0.0)?}
+    if !m.keyframes {
+        // Match the prepared lens clocks before displaying the source range.
+        need(!m.options.fixed_interval && m.tracking.is_empty() &&
+             record.slam_route_sha256.is_empty() && m.initial>=2 && m.initial<=m.source_frames,
+             "Missing walk selection evidence")?
+        let sidecar=spatial.storage.read_file("$root/prepared/source-frames.json",spatial.storage.META_LIMIT)?
+        need(std.json.Cursor.new(sidecar).field("source")?.as_str()?==source,"Other source recording")?
+        let tracked=if m.slam {photo_tracking(root,record,source,ids)?} else {0.0}
+        return measured_time(m,record,source,ids.len,r.total,tracked)?
+    }
+    let p=timing_prefix("$root/keyframes.json")?
+    need(!p.tracking.is_empty() && m.initial>=2 && p.selected.len()==m.initial && !p.attempts.is_empty() &&
+         p.attempts[0].frames==p.selected && p.selected[m.initial-1]<(m.options.limit ?? m.source_frames),
+         "Unrelated initial selection")?
+    walk_clocks(m,p,record,source,ids.len,r.total)?
+}
+
+priv fn frame_choice(m:TimingReport) -> FrameChoice {
+    if m.interval.is_some() {return .Fixed}
+    if m.slam {return if m.keyframes {.Keyframes} else {.TrackedPhotos}}
+    if m.options.imu!="off" && m.motion is .Some(data) && data.frames==m.source_frames &&
+        (data.profile=="x5-raw/v1" || data.profile=="x5-raw/partial") {return .Motion}
+    .Step
+}
+
+priv fn photo_tracking(root:str,record:TimingRecord,source:str,ids:[u64]) -> f64
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let data=spatial.storage.read_file("$root/slam.json",128*1024*1024)?
+    let trace=std.json.decode_bytes<PhotoTracking>(data)?
+    need(trace.version==1 && trace.mode=="visual" && trace.capture_sha256==record.capture &&
+         trace.binary_sha256==record.binary_sha256 && trace.localized>0 && trace.localized<=ids.len &&
+         trace.views.len()==ids.len && (trace.status=="map constraints verified" || trace.status=="local solve only"),
+         "Unrelated prepared-image tracking")?
+    for i in 0..ids.len {
+        let row=trace.views[i]
+        need(row.index==i && row.name==spatial.storage.video_name(ids[i]) && row.lenses.len()==2,
+             "Unrelated tracking position")?
+        for j in 0..2u64 {
+            let lens=row.lenses[j]
+            need(lens.sensor==j && lens.source==source && lens.frame==ids[i],"Mismatched tracking lens")?
+        }
+    }
+    trace.tracking_s
+}
+
+// Legacy reports only stored the source frame count. Estimate seconds
+// when the saved lens clocks support a single cadence across the prefix.
+priv fn source_cadence(ids:[u64],clock:u64 -> spatial.session.Clock) -> f64 {
+    if ids.len<3 || ids[0]!=0 {return 0.0}
+    let start=clock(0)
+    let .Some(origin)=start.pts else {return 0.0}
+    if start.den==0 || start.num==0 {return 0.0}
+    let step=0.0
+    for i in 1..ids.len {
+        if ids[i]<=ids[i-1] {return 0.0}
+        let t=clock(i)
+        let .Some(pts)=t.pts else {return 0.0}
+        if t.den!=start.den || t.num!=start.num || pts<=origin {return 0.0}
+        let ticks=pts.to_f64()-origin.to_f64()
+        if i==1 {step=ticks/ids[i].to_f64()}
+        if (ticks-step*ids[i].to_f64()).abs()>1.0 {return 0.0}
+    }
+    let seconds=step*start.num.to_f64()/start.den.to_f64()
+    if seconds>=1.0/240.0 && seconds<=1.0 {seconds} else {0.0}
 }
 
 priv fn duration_label(s:f64) -> str {
@@ -161,19 +316,29 @@ priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
     label("Run time",22.0,y,w-44.0,16.0,INK,2)
     y+=34.0
     if a.diagnostics.timing is .Some(t) {
-        metric("Whole walk",duration_label(t.total),y,w)
-        if t.fixed {
+        metric("Total elapsed",duration_label(t.total),y,w)
+        metric(if t.choice==.Fixed {"Sampling"} else {"Frame selection"},duration_label(t.selection),y+28.0,w,GREEN)
+        y=wrapped(walk_scope(t.coverage),y+55.0,w,if t.coverage.frames<t.coverage.source_frames {GOLD} else {DIM})
+        metric("Selected positions",number(a.session.frames.len()),y,w)
+        if t.choice==.Fixed {
             metric("Initial selection","Fixed interval",y+28.0,w)
             let detail=if t.changed_grid {"A retry changed the frame selection."} else {"The original selection was kept."}
             y=wrapped("SLAM was off. $detail",y+54.0,w,DIM)
+        } else if t.choice==.Motion {
+            metric("Initial selection","Motion",y+28.0,w)
+            y=wrapped("SLAM was off. Motion guided the choice of frames.",y+54.0,w,DIM)
+        } else if t.choice==.Step {
+            metric("Initial selection","Frame step",y+28.0,w)
+            y=wrapped("SLAM was off. Selection used regular frame spacing without motion data.",y+54.0,w,DIM)
+        } else if t.choice==.TrackedPhotos {
+            metric("Photo tracking",duration_label(t.tracking),y+28.0,w)
+            y=wrapped("SLAM tracked the prepared lens pairs. The last solve includes this tracking time.",y+54.0,w,DIM)
         } else {
-            metric("SLAM tracking",duration_label(t.tracking),y+28.0,w,GREEN)
+            metric("SLAM tracking",duration_label(t.tracking),y+28.0,w)
             let detail=if t.waiting>0.0 {"Frame selection includes tracking and ${duration_label(t.waiting)} waiting for video."} else {"Tracking time is included in frame selection."}
-            y=wrapped("${number(t.frames)} frames analyzed. $detail",y+54.0,w,DIM)
+            y=wrapped(detail,y+54.0,w,DIM)
         }
         y+=4.0
-        metric(if t.fixed {"Sampling"} else {"Frame selection"},duration_label(t.selection),y,w)
-        y+=28.0
         if t.decoding>0.0 {metric("Decode photos",duration_label(t.decoding),y,w);y+=28.0}
         if t.masks>0.0 {metric("Masking",duration_label(t.masks),y,w);y+=28.0}
         metric("Import photos",duration_label(t.prepare),y,w)
@@ -182,14 +347,17 @@ priv fn timing_panel(a:App,w:f64,start:f64) -> f64 needs {Desktop} {
         y+=28.0
         if !t.prior_error.is_empty() {y=wrapped("Prior attempt  ·  ${t.prior_error}",y,w,DIM)}
     } else {
-        metric("SLAM tracking","Unavailable",y,w)
-        y=wrapped("No matching SLAM timing was saved with this result.",y+26.0,w,DIM)
+        metric("Walk timing","Unavailable",y,w)
+        if a.diagnostics.coverage is .Some(span) {
+            y=wrapped(walk_scope(span),y+26.0,w,if span.frames<span.source_frames {GOLD} else {DIM})
+            y=wrapped("This version reuses the original photos. Its elapsed time was not recorded in the walk report.",y,w,DIM)
+        } else {y=wrapped("No matching walk report was found for this result.",y+26.0,w,DIM)}
     }
     if s.walk is .Some(walk) && walk.fusion_seconds>0.0 {
         metric("Merge sections",duration_label(walk.fusion_seconds),y,w)
         y+=28.0
     }
-    if a.diagnostics.timing.is_some() {y=wrapped("Stages overlap. Use Whole walk for total time, including retries.",y,w,DIM)}
+    if a.diagnostics.timing.is_some() {y=wrapped("Stages overlap. Total elapsed includes retries.",y,w,DIM)}
     y+=24.0
     heading(if s.walk.is_some() {"All sections combined"} else {"Reconstruction stages"},y,w)
     y+=38.0

@@ -3,12 +3,11 @@ namespace studio
 /// Presets seed the controls. The trainer still checks the actual image,
 /// tile, solver and disk budgets before creating its output directory.
 priv fn training_preset(name:str) -> spatial.session.Training fails {spatial.storage.Invalid} {
-    match name {
-        "preview" => spatial.session.Training {steps:1000,size:256,capacity:150000,interval:125},
-        "balanced" => spatial.session.Training {steps:5000,size:512,capacity:500000,memory:4096,interval:250},
-        "detail" => spatial.session.Training {steps:30000,size:1024,capacity:2000000,memory:8192,interval:500,degree:3},
-        _ => fail spatial.storage.Invalid {message:"Unknown training preset"},
+    let .Some(p)=spatial.splatfile.fit_preset(name) else {
+        fail spatial.storage.Invalid {message:"Unknown training preset"}
     }
+    spatial.session.Training {preset:name.clone(),steps:p.steps,size:p.size,capacity:p.capacity,
+        interval:p.interval,memory:p.memory,degree:p.degree}
 }
 
 // Opening a CLI-only checkpoint must also detach any earlier resume job
@@ -55,31 +54,24 @@ priv fn fit_options(current:spatial.session.Training,old:SavedFit,e:Command,edge
 // retains its exact split, even when resuming after the last training step.
 priv fn training_views(mut f:spatial.session.Training,cameras:[spatial.inspection.Camera],lenses:u64,
                        saved:Option<Foreground>) {
-    let split=Foreground {holdout:8,offset:4,holdout_width:1}
-    if !f.resume.is_empty() {
-        let .Some(old)=saved else {return}
-        if !valid_holdout(old.holdout,old.offset,old.holdout_width) {return}
-        split=old.clone()
+    if f.resume.is_empty() {
+        let split=spatial.splatfile.fit_split(cameras.len) {i => cameras[i].registered}
+        f.holdout=split.holdout
+        f.offset=split.offset
+        f.single_position=split.training==1 && split.held==1
+        f.held_views=split.held*lenses
+        f.train_views=split.training*lenses
+        return
     }
-    let count=0u64
-    let last=0u64
-    let held=0u64
+    let .Some(split)=saved else {return}
+    if !valid_holdout(split.holdout,split.offset,split.holdout_width) {return}
+    f.held_views=0
+    f.train_views=0
     for i in 0..cameras.len {
         if !cameras[i].registered {continue}
-        if held_out(i,split.holdout,split.offset,split.holdout_width) {held+=1}
-        count+=1
-        last=i
+        if held_out(i,split.holdout,split.offset,split.holdout_width) {f.held_views+=lenses}
+        else {f.train_views+=lenses}
     }
-    if f.resume.is_empty() {
-        // On short or partial solves, reserve only the last registered rig.
-        let fallback=held==0 || count-held<2
-        f.holdout=if count<2 {0u64} else if fallback {cameras.len} else {split.holdout}
-        f.offset=if fallback {last} else {split.offset}
-        f.single_position=count==2
-        if fallback {held=std.num.min(count,1u64)}
-    }
-    f.held_views=held*lenses
-    f.train_views=(count-held)*lenses
 }
 
 priv fn configure_fit(mut a:App,e:Command) fails {spatial.storage.Invalid} {
@@ -122,6 +114,7 @@ priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
     let y=start
     let f=a.settings.training
     let fresh=f.resume.is_empty()
+    if a.diagnostics.coverage is .Some(t) && t.frames<t.source_frames {y=wrapped(walk_scope(t),y,w,GOLD)+10.0}
     let id=f.revision ?? 0
     if fresh {
         heading("Splat training",y,w)
@@ -135,11 +128,18 @@ priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
             let text=if i==0 {"Preview"} else if i==1 {"Balanced"} else {"Detail"}
             button(mut u,box(22.0+i.to_f64()*(width+5.0),y+20.0,width,31.0),text,"preset",name,chosen)
         }
-        y+=72.0
+        let note=match f.preset {
+            "preview"=>"Fast layout check. Expect soft textures.",
+            "balanced"=>"Sharper surfaces with a longer fit.",
+            "detail"=>"Long fit for fine detail and reflections.",
+            _=>"Custom fit for this reconstruction.",
+        }
+        y=wrapped(note,y+71.0,w,DIM)+6.0
     } else {
         heading("Continue from version $id",y,w)
         label("Saved at step ${number(f.saved_steps)}",22.0,y+30.0,w-44.0,13.0,DIM)
-        y+=56.0
+        button(mut u,box(22.0,y+49.0,w-44.0,32.0),"Start a separate fit…","settings","train")
+        y+=106.0
     }
     let device=match a.settings.backend {"metal"=>"Metal","vulkan"=>"Vulkan","cpu"=>"CPU",_=>"Auto (GPU preferred)"}
     field(mut u,a,w,y,"steps","Total steps",f.steps)
@@ -173,6 +173,7 @@ priv fn training_panel(a:App,mut u:UI,w:f64,start:f64) -> f64 needs {Desktop} {
     if fresh && f.single_position {
         y=wrapped("One training position. Geometry constraints and exposure balancing are off.",y+13.0,w,GOLD)
     }
+    y=wrapped("Training ignores masked pixels from this version. New brush edits need a new solve. Check fine detail against the source photos.",y+10.0,w,DIM)+12.0
     if !expanded {return y}
     if fresh {
         button(mut u,box(22.0,y,w-44.0,32.0),"Compute    $device","pop","backend")
@@ -251,10 +252,18 @@ priv fn view_job(mut a:App,index:u64) needs {std.sys.Fs} fails {std.sys.IoError,
     clean(a)?
     need(index<a.session.jobs.len(),"Missing training job")?
     let j=a.session.jobs[index]
-    need(j.settings.kind==.Train && !j.checkpoint_digest.is_empty(),"No saved checkpoint for this job")?
-    need(j.settings.training.revision==a.session.solution,"Select revision ${j.settings.training.revision ?? 0} to inspect this job")?
-    spatial.session.check_training_folder(j)?
-    need(load_splats(mut a,"${j.output}/checkpoint.bspc",false,true,.Some(index))?,"Checkpoint changed")?
+    let f=j.settings.training
+    need(j.settings.kind==.Train && f.revision.is_some() && f.revision==a.session.solution &&
+        !a.scene.is_empty() && a.scene[0].revision==f.revision && a.scene[0].record_hash==f.record_hash,
+        "Select version ${f.revision ?? 0} to inspect this job")?
+    let project=spatial.storage.open_project(a.session.root)?
+    let revision=f.revision ?? 0
+    need(revision<project.history().len && project.history()[revision]==f.record_hash,
+        "The saved solution changed. Reopen the project.")?
+    spatial.session.recover_training_save(mut a.session.jobs[index],a.training_root)?
+    let path="${a.session.jobs[index].output}/checkpoint.bspc"
+    need(load_splats(mut a,path,false,true,.Some(index))?,"Checkpoint changed")?
+    a.session.jobs[index].saved_step=a.checkpoint.completed
     a.follow_job=.None
     configure(mut a,Command {op:"settings",value:fit_action(a.checkpoint)})?
 }

@@ -4,11 +4,18 @@ namespace studio
 // the current operation (which can restart for each section or retry).
 priv struct WalkActivity {
     step:u64 = 0, title:str, detail:str = "", done:u64 = 0, total:u64 = 0
-    failed:bool = false, complete:bool = false, overlap:bool = false
+    failed:bool = false, complete:bool = false, overlap:bool = false, preview:bool = false
 }
 
 priv fn stage_running(a:WalkActivity,i:u64) -> bool {
     !a.complete && !a.failed && (i==a.step || (i==2 && a.overlap))
+}
+
+priv fn activity_percent(a:WalkActivity) -> str {
+    if a.total==0 {return ""}
+    if a.done==a.total {return "100%"}
+    let percent=(a.done.to_f64()*100.0/a.total.to_f64()).floor().to_u64()
+    "${std.num.min(percent,99u64)}%"
 }
 
 priv fn section_counter(name:str) -> bool {
@@ -46,27 +53,32 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
         let p=w.plan[0]
         a.step=if p.status=="tracking" {1u64} else if p.attempts==0 && w.solving.is_empty() {2} else {3}
         if p.status=="accepted" {a.step=4;a.complete=w.stage.starts_with("Reconstruction accepted") || w.stage=="Accepted after retry"}
-        if p.status=="preview only" {a.step=1}
+        if p.status=="preview only" {a.step=1;a.preview=true;a.complete=w.stage=="Preview complete"}
     }
     if w.stage.contains("rejected") || w.stage.contains("changed") || w.stage.contains("unavailable") ||
        w.stage=="Refreshing" || w.stage.starts_with("Waiting") {
         a.failed=true
         return move a
     }
-    if a.step==4 {return move a}
+    if a.step==4 || a.preview {return move a}
     if w.stage=="Preparing retry" {a.step=2;return move a}
     if path && w.stage=="Tracking" {
         let p=w.plan[0]
         let v=p.frames[p.frames.len()-1]
-        a.title=if w.owned && c.name=="batch" {"Decoding next batch"}
-                else if p.total>0 && p.processed==p.total {"Selecting keyframes"}
-                else if v.state=="lost" {"Searching for the camera position"}
+        // The last published source frame starts selection. There is no
+        // counter for that work until the selected positions are published.
+        if p.total>0 && p.processed==p.total {
+            a.title="Selecting keyframes"
+            a.done=p.processed
+            a.detail="source frames read"
+            return move a
+        }
+        a.title=if v.state=="lost" {"Searching for the camera position"}
                 else if w.poses==0 {"Finding the first camera positions"}
                 else {"Tracking camera motion"}
         a.done=p.processed
         a.total=p.total
         a.detail="source frames"
-        if w.owned && c.name=="batch" {a.detail="frames tracked"}
         return move a
     }
     let preparing=if path {w.plan[0].attempts==0 && (w.plan[0].status=="selected" || w.stage=="Preparing images")}
@@ -88,7 +100,7 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
             _ => "Refining 3D points",
         }
         if s.stage=="mapping" {
-            a.done=s.registered;a.total=s.total;a.detail="cameras placed"
+            a.done=s.registered;a.total=s.total;a.detail="positions placed"
         }
         return move a
     }
@@ -119,14 +131,16 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
     }
     a.title=move title
     a.step=step
-    if c.total>1 && c.name!="clocks" {
+    let unit=match c.name {
+        "match" | "verify" => "pairs",
+        "features" | "mapping" => "positions",
+        "decode" => "batch frames",
+        _ => "",
+    }
+    if c.total>1 && !unit.is_empty() {
         a.done=c.done
         a.total=c.total
-        a.detail=match c.name {
-            "match" | "verify" => "pairs",
-            "mapping" => "cameras",
-            _ => "frames",
-        }
+        a.detail=move unit
     }
     move a
 }
@@ -137,7 +151,7 @@ priv fn walk_header(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     rect(0.0,55.0,width,1.0,BORDER)
     let end=width-(if w.owned {108.0} else {18.0})
     let aside=if w.started!=0 {88.0} else {0.0}
-    let progress=if a.total>0 {"  ·  ${dec(a.done.to_f64()*100.0/a.total.to_f64(),0)}%"} else {""}
+    let progress=if a.total>0 {"  ·  ${activity_percent(a)}"} else {""}
     let space=if width>1070.0 {305.0} else {245.0}
     let left=end-aside-space
     if w.owned {wordmark(mut u,left-16.0,w.name,false)}
@@ -153,13 +167,26 @@ priv fn walk_header(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
 
 priv fn notice_for(w:Follow,a:WalkActivity) -> str {
     if a.failed {return a.title.clone()}
-    if a.complete {return "The solver reported success. Open the saved project to verify the result."}
     if w.checking {return "Verifying the saved images, timestamps and project version."}
+    if a.preview {
+        return if a.complete {"Tracking preview complete. No reconstruction was requested."}
+               else {"Finishing the tracking preview. No reconstruction was requested."}
+    }
+    if !w.live && tracking_only(w) {
+        return "Source frame ${number(selected_exposure(w)+1)} was used for tracking only. Open Photos to inspect selected positions."
+    }
+    if a.complete {return "The solver reported success. Open the saved project to verify the result."}
     if a.step==0 && w.fixed {return "Checking both lenses and their timestamps for fixed-interval sampling."}
     if a.step==0 {return "Opening the two lenses and matching each pair to its capture time."}
     if a.step==1 {
+        if !w.live && walk_page(w)==1 {
+            return "Reviewing source frame ${number(selected_exposure(w)+1)}. The selected positions are still pending."
+        }
+        if a.total==0 && a.done>0 {return "Choosing which camera positions to use for reconstruction."}
+        if w.owned && w.counter.name=="batch" {
+            return "Decoding the next batch. The source count advances as tracking processes each frame."
+        }
         if w.poses==0 {return "Looking for features seen from different positions to start the path."}
-        if !w.plan.is_empty() && w.plan[0].status=="preview only" {return "Tracking preview complete. No reconstruction was requested."}
         if w.multiple_maps {return "Tracking restarted. Select a position in the timeline to inspect its local map."}
         if w.framed {return "The view zooms to fit new positions. Drag or zoom to keep your own view."}
         return "The view stays fixed as the path grows. Select Fit to follow it again."
@@ -181,7 +208,7 @@ priv fn notice_for(w:Follow,a:WalkActivity) -> str {
         return "${prep.title}$count. Early sections use the pairs already prepared."
     }
     if a.step==4 {return "Saving the result and checking the project before opening it."}
-    if !w.section.is_empty() {return w.section.clone()}
+    if !w.section.is_empty() && section_counter(w.counter.name) {return w.section.clone()}
     if !w.solving.is_empty() && a.title=="Placing cameras in 3D" {return "Adding cameras and points using details seen from several positions."}
     if !w.solving.is_empty() && (a.title=="Aligning cameras and points" || a.title=="Refining 3D points") {
         return "Adjusting positions to align the same details across photos."
@@ -237,32 +264,35 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
         let active=if w.output {i==1} else {i==0}
         label(if i==0 {"Progress"} else {"Log"},x,81.0,width,13.5,if active {INK} else {DIM},6)
         if active {rect(x+5.0,103.0,width-10.0,2.0,RED)}
-        zone(mut u,box(x,56.0,width,48.0),"walk-panel",i)
+        zone(mut u,box(x,56.0,width,48.0),"walk-panel",i,"",if i==0 {"Progress"} else {"Log"},active)
     }
     if w.output {log_rail(w,mut u,rail);return}
     let accent=if a.failed {GOLD} else if a.complete {GREEN} else {0xffff7081u32}
     let step=if w.fixed && a.step>0 {a.step} else {a.step+1}
-    let count_steps=if w.fixed {4u64} else {5u64}
+    let count_steps=if a.preview {2u64} else if w.fixed {4} else {5}
     let heading=if a.complete {"COMPLETE"} else if a.overlap {"PHOTOS + RECONSTRUCTION"}
         else if w.stage=="Preparing retry" {"RETRY"} else if a.step==2 && w.preparation.name=="import" {"PHOTO IMPORT"}
         else if w.started>0 {"STEP $step OF $count_steps"} else {"WALK PREVIEW"}
     label(heading,20.0,131.0,room,11.5,accent,34)
     label(a.title,20.0,158.0,room,if rail<300.0 {15.0} else {16.5},INK,2)
+    let positions=if w.plan.is_empty() || a.preview {0u64} else {walk_positions(w.plan[0]).len}
     let done=if a.total>0 {"${number(a.done)} / ${number(a.total)} ${a.detail}"} else if a.complete {"Ready to inspect"}
+        else if a.step==1 && a.done>0 {"${number(a.done)} ${a.detail}"}
         else if a.step==2 && !a.failed && w.picks==0 && w.preparation_total>0 {"${number(w.preparation_total)} pairs selected"}
-        else if w.owned && !a.failed {"In progress"} else if w.picks>0 {"${number(w.picks)} selected positions"} else {""}
-    label(done,20.0,184.0,room-50.0,12.5,DIM)
+        else if w.owned && !a.failed {"In progress"} else if positions>0 {"${number(positions)} selected positions"} else {""}
+    label(done,20.0,184.0,if a.total>0 {room-50.0} else {room},12.5,DIM)
     if a.total>0 {
         let t=a.done.to_f64()/a.total.to_f64()
         rect(20.0,202.0,room,5.0,BORDER,3.0)
         if a.done>0 {rect(20.0,202.0,room*t,5.0,RED,3.0)}
-        label("${dec(t*100.0,0)}%",rail-70.0,184.0,50.0,12.0,INK,41)
+        label(activity_percent(a),rail-70.0,184.0,50.0,12.0,INK,41)
     } else if a.complete {rect(20.0,202.0,room,5.0,GREEN,3.0)}
     let y=if narrow {223.0} else {243.0}
     let dy=if narrow {39.0} else {48.0}
     let steps=["Recording","Camera path (SLAM)",if w.auto_mask {"Photos and masks"} else {"Photos"},"Reconstruction","Final check"]
     let current=walk_page(w)
     for i in 0..5u64 {
+        if a.preview && i>1 {break}
         if i==1 && w.fixed {continue}
         let number=if w.fixed && i>0 {i} else {i+1}
         let on=stage_running(a,i)
@@ -276,7 +306,7 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
         if enabled {
             if current==i {rect(z.x,z.y,z.w,z.h,if w.live {0xff332126u32} else {BORDER},7.0)}
             else if inside(z,u.mx,u.my) {rect(z.x,z.y,z.w,z.h,RAISED,7.0)}
-            zone(mut u,z,"stage",i)
+            zone(mut u,z,"stage",i,"",steps[i],current==i)
         }
         if complete {icon("checkmark.circle.fill",28.0,mid,16.0,GREEN)}
         else if on {
@@ -295,14 +325,11 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     let space=h-y-(if w.live {18.0} else {67.0})
     if space>=54.0 && !w.plan.is_empty() {
         let p=w.plan[0]
-        let poses=if p.posed>0 {p.posed} else {w.poses}
         if w.fixed {metric("Frame selection","Fixed interval",y+14.0,rail)}
-        else {metric("Positions tracked",number(poses),y+14.0,rail)}
-        if w.picks>0 {metric("Photo pairs selected",number(w.picks),y+40.0,rail)}
-        else if a.step==1 && p.processed>0 && stage_seconds(w,1)>0.3 {
-            let fps=p.processed.to_f64()/stage_seconds(w,1)
-            metric("Tracking speed","${dec(fps,1)} fps",y+40.0,rail)
-        }
+        else if p.processed>0 {metric("Tracked poses",number(p.posed),y+14.0,rail)}
+        else {metric("Poses in preview",number(w.poses),y+14.0,rail)}
+        if positions>0 {metric("Selected positions",number(positions),y+40.0,rail)}
+        else if !a.preview && w.preparation_total>0 {metric("Selected positions",number(w.preparation_total),y+40.0,rail)}
         if space>=80.0 && w.fixed && a.step==2 && w.masks_done>0 && w.auto_mask && w.decoding {
             metric("Pairs masked",number(w.masks_done),y+66.0,rail)
         }

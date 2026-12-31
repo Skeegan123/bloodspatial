@@ -1,10 +1,12 @@
 // One UI thread. GDI+ draws into the same top-down bitmap for paint and --smoke.
 #define UNICODE
 #define _UNICODE
+#include <algorithm>
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include <stdint.h>
@@ -51,6 +53,104 @@ static RECT frame(int w, int h, UINT dpi) {
     RECT r = {0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
     return r;
+}
+
+// Expose standard button and text controls to UI Automation. The parent
+// paints their contents in one bitmap. Hit testing still belongs to the
+// canvas, including wheel, drag, multi-click and pointer capture.
+struct Control {
+    HWND handle;
+    WNDPROC native;
+    Control *next;
+    RECT rect;
+    WCHAR *caption;
+    size_t length;
+    bool text, focused;
+    uint8_t key[1];
+};
+static Control *controls, **cursor, *invoked;
+static const UINT controlEvent = WM_APP+1;
+
+static LRESULT CALLBACK controlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Control *c = (Control *)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint;
+        BeginPaint(hwnd,&paint);
+        EndPaint(hwnd,&paint);
+        return 0;
+    }
+    case BM_CLICK:
+        if (c && !c->text && !invoked && IsWindowEnabled(window)) {
+            // Do not enter a native modal dialog in an automation callback.
+            invoked = c;
+            PostMessageW(window,controlEvent,0,0);
+        }
+        return 0;
+    case WM_SETFOCUS:
+        SetFocus(window);
+        return 0;
+    }
+    return CallWindowProcW(c->native,hwnd,msg,wp,lp);
+}
+
+static void removeControl(Control **link) {
+    Control *c = *link;
+    *link = c->next;
+    if (invoked == c) invoked = nullptr;
+    DestroyWindow(c->handle);
+    free(c->caption);
+    free(c);
+}
+
+extern "C" void bst_control(const uint8_t *key, size_t k, const uint8_t *name, size_t n,
+                            double x, double y, double w, double h, uint32_t flags) {
+    if (!window || !cursor || !k || !n || k>SIZE_MAX-sizeof(Control) || n>INT_MAX) return;
+    bool text = (flags&4) != 0;
+    Control *c = *cursor;
+    if (c && (c->text != text || c->length != k || memcmp(c->key,key,k))) {
+        removeControl(cursor);
+        c = nullptr;
+    }
+    if (!c) {
+        c = (Control *)calloc(1,sizeof(Control)+k);
+        if (!c) return;
+        c->handle = CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_NOPARENTNOTIFY,
+            text ? L"STATIC" : L"BUTTON",L"",WS_CHILD|(text ? SS_OWNERDRAW : BS_OWNERDRAW),
+            0,0,0,0,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if (!c->handle) {free(c);return;}
+        c->next = *cursor;
+        c->text = text;
+        c->length = k;
+        memcpy(c->key,key,k);
+        SetWindowLongPtrW(c->handle,GWLP_USERDATA,(LONG_PTR)c);
+        c->native = (WNDPROC)SetWindowLongPtrW(c->handle,GWLP_WNDPROC,(LONG_PTR)controlProc);
+        *cursor = c;
+    }
+    cursor = &c->next;
+    // Use the physical window DPI, even when the backing surface is capped.
+    const double scale = GetDpiForWindow(window)/96.0;
+    RECT bounds = {(LONG)floor(x*scale),(LONG)floor(y*scale),(LONG)ceil((x+w)*scale),(LONG)ceil((y+h)*scale)};
+    if (!EqualRect(&c->rect,&bounds)) {
+        c->rect = bounds;
+        SetWindowPos(c->handle,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+            SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOREDRAW|SWP_SHOWWINDOW);
+    }
+    WCHAR *label = (WCHAR *)calloc(n+1,sizeof(WCHAR));
+    if (label && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)name,(int)n,label,(int)n) &&
+        (!c->caption || wcscmp(c->caption,label))) {
+        if (invoked == c) invoked = nullptr;
+        free(c->caption);
+        c->caption = label;
+        label = nullptr;
+        SetWindowTextW(c->handle,c->caption);
+    }
+    free(label);
+    bool focus = (flags&2)!=0;
+    if (focus && !c->focused) NotifyWinEvent(EVENT_OBJECT_FOCUS,c->handle,OBJID_CLIENT,CHILDID_SELF);
+    c->focused = focus;
 }
 
 static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -104,6 +204,8 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 extern "C" {
 void bst_close() {
     held = pressed = 0;
+    cursor = nullptr;
+    while (controls) removeControl(&controls);
     if (window) DestroyWindow(window);
     window = nullptr;
     delete pen; pen = nullptr;
@@ -135,7 +237,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     MONITORINFO m = {sizeof(m)};
     GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
     RECT a = m.rcWork;
-    int width = min(r.right-r.left, a.right-a.left), height = min(r.bottom-r.top, a.bottom-a.top);
+    int width = (std::min)(r.right-r.left, a.right-a.left), height = (std::min)(r.bottom-r.top, a.bottom-a.top);
     SetWindowPos(window, nullptr, a.left+(a.right-a.left-width)/2, a.top+(a.bottom-a.top-height)/2,
                  width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     if (mode == 1) ShowWindow(window, SW_SHOW);
@@ -270,11 +372,11 @@ void bst_dimensions(double *out, size_t n) {
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n < 12) return 9;
     memset(out, 0, 12*sizeof(double));
-    if (wait && !closing && !lost)
+    if (wait && !closing && !lost && !invoked)
         MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     unsigned kind = 0;
     MSG m;
-    for (int i=0; i<32 && !closing && !lost && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
+    for (int i=0; i<32 && !closing && !lost && !invoked && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
         if (m.message == WM_QUIT) { closing = true; break; }
         if (m.hwnd == window && (kind = input(m, out))) break;
         TranslateMessage(&m);
@@ -286,6 +388,14 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         lost = false;
         out[0] = last.x/out[11]; out[1] = last.y/out[11];
         return 2;
+    }
+    if (!kind && invoked) {
+        RECT r = invoked->rect;
+        invoked = nullptr;
+        out[0] = (r.left+r.right)/(2*out[11]);
+        out[1] = (r.top+r.bottom)/(2*out[11]);
+        out[6] = 1;
+        return 1;
     }
     return kind;
 }
@@ -318,11 +428,14 @@ int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
     if (textScale != scale || textDpi != dpi || !(dpi>0)) clear_fonts();
     textDpi = dpi;
     textScale = scale;
+    cursor = &controls;
     depth = 0;
     return 1;
 }
 
 void bst_end() {
+    while (cursor && *cursor) removeControl(cursor);
+    cursor = nullptr;
     delete pen; pen = nullptr;
     if (window) {
         InvalidateRect(window, nullptr, FALSE);
@@ -367,7 +480,7 @@ void bst_shape(uint32_t op, double x, double y, double w, double h, double r, ui
     if (op == 1) pen->FillEllipse(&brush, rect);
     else if (r<=0) pen->FillRectangle(&brush, rect);
     else {
-        REAL d = (REAL)min(2*r, min(w,h));
+        REAL d = (REAL)(std::min)(2*r, (std::min)(w,h));
         GraphicsPath path;
         path.AddArc(rect.X, rect.Y, d, d, 180, 90);
         path.AddArc(rect.GetRight()-d, rect.Y, d, d, 270, 90);
@@ -472,9 +585,9 @@ struct PreviewSample {
 // Map destination pixel centers to source pixel centers. TileFlipXY repeats
 // the outer texel at each edge of the bilinear footprint.
 static PreviewSample preview_sample(uint32_t i, uint32_t src, uint32_t dst) {
-    double u = min(src-1.0, max(0.0, (i+0.5)*src/dst-0.5));
+    double u = (std::min)(src-1.0, (std::max)(0.0, (i+0.5)*src/dst-0.5));
     uint32_t lo = (uint32_t)u;
-    return {lo, min(lo+1, src-1), (uint32_t)((u-lo)*4096+0.5)};
+    return {lo, (std::min)(lo+1, src-1), (uint32_t)((u-lo)*4096+0.5)};
 }
 
 static uint32_t mix_preview(uint32_t a, uint32_t b, uint32_t f) {
@@ -566,6 +679,35 @@ static uint64_t copy_path(const WCHAR *path, uint8_t *out, size_t n) {
 
 uint32_t bst_system_icons() { return 0; }
 
+uint32_t bst_share(const uint8_t *bytes, size_t n, uint32_t reveal) {
+    if (!window || !n || n>INT_MAX) return 0;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,(n+1)*sizeof(WCHAR));
+    if (!data) return 0;
+    WCHAR *text = (WCHAR *)GlobalLock(data);
+    bool valid = text && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)bytes,(int)n,text,(int)n);
+    bool ok = false;
+    if (valid && reveal) {
+        for (WCHAR *p = text; *p; ++p) if (*p == L'/') *p = L'\\';
+        HRESULT init = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (SUCCEEDED(SHParseDisplayName(text,nullptr,&item,0,nullptr))) {
+            ok = SUCCEEDED(SHOpenFolderAndSelectItems(item,0,nullptr,0));
+            CoTaskMemFree(item);
+        }
+        if (SUCCEEDED(init)) CoUninitialize();
+    }
+    if (text) GlobalUnlock(data);
+    if (valid && !reveal && OpenClipboard(window)) {
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,data)) {
+            data = nullptr;
+            ok = true;
+        }
+        CloseClipboard();
+    }
+    if (data) GlobalFree(data);
+    return ok;
+}
+
 void bst_title(const uint8_t *text, size_t n) {
     if (!window) return;
     WCHAR title[1024] = {};
@@ -614,11 +756,11 @@ uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
     return *text ? copy_path(text,out,n) : UINT64_MAX;
 }
 
-static uint64_t choose(uint8_t *out, size_t n, bool save) {
+static uint64_t choose(uint8_t *out, size_t n, bool save, bool gaussians = false) {
     if (!window) return 0;
     held = pressed = 0;
     WCHAR path[32768] = {};
-    if (save) wcscpy_s(path, L"landmarks.ply");
+    if (save) wcscpy_s(path, gaussians ? L"gaussians.ply" : L"landmarks.ply");
     OPENFILENAMEW dialog = {sizeof(dialog)};
     dialog.hwndOwner = window;
     dialog.lpstrFile = path;
@@ -627,14 +769,14 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
         ? L"PLY files (*.ply)\0*.ply\0All files\0*.*\0"
         : L"BloodSplat models (*.ply, *.bspc)\0*.ply;*.bspc\0All files\0*.*\0";
     dialog.lpstrDefExt = L"ply";
-    dialog.lpstrTitle = save ? L"Save landmarks" : L"Open splats";
+    dialog.lpstrTitle = save ? (gaussians ? L"Export Gaussian splats to a new PLY" : L"Export landmarks to a new PLY") : L"Open splats";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
                    (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_HIDEREADONLY);
     if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) return 0;
     return copy_path(path,out,n);
 }
 
-uint64_t bst_save(uint8_t *out, size_t n) { return choose(out, n, true); }
+uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) { return choose(out, n, true, gaussians != 0); }
 uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
 
 static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint32_t purpose) {

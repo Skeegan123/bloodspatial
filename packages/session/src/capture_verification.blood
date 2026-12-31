@@ -1,0 +1,164 @@
+namespace spatial.session
+
+// Only regular files cross this boundary. The preview child has already
+// resolved the source and compared both metadata and the lens clocks.
+@derive(std.Json)
+pub struct RecordingStamp {
+    priv dev:u64, priv low:u64, priv high:u64, priv links:u64, priv mode:u16
+    priv bytes:u64, priv modified:i64, priv changed:i64, priv generation:u64
+}
+
+pub fn recording_stamp(info:std.sys.Stat,generation:u64) -> RecordingStamp {
+    RecordingStamp {dev:info.dev,low:info.inode,high:info.inode_hi,links:info.nlink,mode:info.mode,
+        bytes:info.len,modified:info.modified.ns,changed:info.changed.ns,generation}
+}
+
+priv fn recording_stat(s:RecordingStamp) -> std.sys.Stat {
+    std.sys.Stat {kind:.File,dev:s.dev,inode:s.low,inode_hi:s.high,nlink:s.links,mode:s.mode,
+        len:s.bytes,modified:std.time.Timestamp {ns:s.modified},changed:std.time.Timestamp {ns:s.changed}}
+}
+
+// The sidecar travels with the project, outside the immutable records. A
+// pending result is never treated as a legacy CLI project on restart.
+// Persist no executable or recording paths. A retry explicitly selects the
+// source and uses the current trusted solver, then checks both identities.
+@derive(std.Json)
+priv struct WalkCheck {
+    recording:RecordingStamp, solver:str, directory:str, report:str
+    limit:Option<u64>, lens_size:u64, step:u64, slam:bool, mask:str
+}
+
+@derive(std.Json)
+priv struct Verification {
+    state:str, revision:u64=0, record_hash:str="", check:Option<WalkCheck>=.None
+}
+
+@derive(Copy,Eq)
+pub enum WalkAccess { Open, Verify, Retained }
+
+priv fn verification_path(root:str) -> str { "$root/.studio-verification.json" }
+
+priv fn directory_identity(parent:std.sys.FileId,folder:std.sys.FileId) -> str {
+    spatial.storage.digest("walk/1/${parent.dev}/${parent.low}/${parent.high}/${folder.dev}/${folder.low}/${folder.high}")
+}
+
+priv fn read_verification(project:str) -> Option<Verification>
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let path=verification_path(project)
+    if !std.sys.Fs.exists(path)? {return .None}
+    .Some(std.json.decode_bytes<Verification>(spatial.storage.read_file(path,32768)?)?)
+}
+
+priv fn access_for(v:Verification,rows:[str]) -> WalkAccess {
+    if v.revision==0 || v.revision>=rows.len || v.record_hash!=rows[v.revision] {return .Retained}
+    if v.state=="accepted" && v.check.is_none() {return .Open}
+    if v.state=="verify" && v.check.is_some() && v.revision==rows.len-1 {return .Verify}
+    .Retained
+}
+
+/// A pending check can be resumed from an explicitly chosen recording.
+/// Even a completed check must match the actual saved revision history.
+pub fn walk_access(project:str) -> WalkAccess needs {std.sys.Fs} {
+    let saved:Option<Option<Verification>>=try read_verification(project)
+    let .Some(row)=move saved else {return .Retained}
+    let .Some(v)=move row else {return .Open}
+    let index:Option<spatial.storage.Project>=try spatial.storage.open_project(project)
+    let .Some(p)=move index else {return .Retained}
+    access_for(v,p.history())
+}
+
+priv fn require_verified(project:str,rows:[str])
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    if read_verification(project)? is .Some(v) {
+        need(access_for(v,rows)==.Open,"Studio has not verified this walk. Return to Projects to check the original recording or review the retained files.")?
+    }
+}
+
+/// Save the solver's independent terminal report and the exact published
+/// revision before starting a potentially interruptible source check.
+pub fn stage_verification(input:CaptureCheck) -> (str,str)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let .Some(c)=input.record else {fail spatial.storage.Invalid {message:input.error.clone()}}
+    let .Some(folder)=c.folder else {fail spatial.storage.Invalid {message:"No saved walk folder"}}
+    let root=c.root
+    let project="$root/project"
+    let .Some(mark)=read_verification(project)? else {fail spatial.storage.Invalid {message:"This solver did not mark the new Studio walk for verification. Check the selected solver."}}
+    need(mark.state=="pending" && c.parent==capture_folder(spatial.storage.project_parent(root))? &&
+         folder==capture_folder(root)?,"The walk folder changed before verification.")?
+    let report=std.json.decode<CaptureReport>(c.report)?
+    let index=spatial.storage.open_project(project)?
+    let rows=index.history()
+    need(report.revision>0 && report.revision==rows.len-1,"The published walk revision changed.")?
+    let ticket=WalkCheck {recording:recording_stamp(c.original,c.generation),solver:preview_identity(c.solver,0),
+        directory:directory_identity(c.parent,folder),report:c.report.clone(),limit:c.limit,lens_size:c.lens_size,
+        step:c.step,slam:c.slam,mask:c.mask_model.clone()}
+    let saved=Verification {state:"verify",revision:report.revision,record_hash:rows[report.revision].clone(),check:.Some(move ticket)}
+    let encoded=std.json.encode(saved)
+    std.sys.Fs.write_atomic(verification_path(project),encoded)?
+    (move saved.record_hash,spatial.storage.digest(encoded))
+}
+
+priv fn pending_verification(project:str) -> Verification
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let .Some(saved)=read_verification(project)? else {fail spatial.storage.Invalid {message:"Missing walk verification."}}
+    let p=spatial.storage.open_project(project)?
+    need(access_for(saved,p.history())==.Verify,"The saved walk changed before verification.")?
+    move saved
+}
+
+/// The verifier receives this digest, never a user-selectable executable
+/// from the saved walk. Check the same receipt before recording success.
+pub fn verification_key(project:str) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    spatial.storage.digest(std.json.encode(pending_verification(project)?))
+}
+
+pub struct VerificationRequest { pub project:str, pub source:str, pub key:str }
+
+priv fn read_request(request:VerificationRequest,exe:str) -> CaptureCheck
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let project=request.project
+    let saved=pending_verification(project)?
+    need(spatial.storage.digest(std.json.encode(saved))==request.key,"The walk verification request changed.")?
+    let .Some(ticket)=move saved.check else {fail spatial.storage.Invalid {message:"Missing walk verification data."}}
+    let root=spatial.storage.project_parent(project)
+    let parent=capture_folder(spatial.storage.project_parent(root))?
+    let folder=capture_folder(root)?
+    let solver=std.sys.Fs.lstat(exe)?
+    need(ticket.directory==directory_identity(parent,folder) && preview_identity(solver,0)==ticket.solver,
+         "Use the original walk folder and the same Studio solver for this check.")?
+    need(ticket.step>0 && ticket.step<=255 && (ticket.limit ?? 2)>=2 && spatial.x5.valid_prepared_size(ticket.lens_size) &&
+         (ticket.mask=="x5" || ticket.mask=="none" || spatial.masking.sam(ticket.mask)),"Invalid saved walk settings.")?
+    let video=spatial.storage.absolute(request.source)?
+    let c=CaptureRecord {root:move root,source:move video,original:recording_stat(ticket.recording),generation:ticket.recording.generation,
+        binary:exe.clone(),solver,parent,folder:.Some(folder),limit:ticket.limit,lens_size:ticket.lens_size,step:ticket.step,
+        slam:ticket.slam,people:.Some(ticket.mask!="none"),mask_model:move ticket.mask,report:move ticket.report}
+    CaptureCheck {record:.Some(move c)}
+}
+
+/// Run in the owned verifier child. It may block waiting for an offline
+/// recording. All publication happens in Studio after a positive result.
+pub fn verify_pending_walk(input:VerificationRequest,binary:str) -> CaptureResult
+    needs {std.sys.Fs,std.sys.Process,spatial.volume.Host} {
+    try {
+        let exe=solver_path(binary)?
+        let request=read_request(input,exe)?
+        check_capture(request)
+    } catch {
+        std.sys.IoError {path,..} => CaptureResult {ok:false,message:"Could not verify $path"},
+        std.json.Bad {..} => CaptureResult {ok:false,message:"Invalid walk verification data."},
+        spatial.storage.Invalid {message} => CaptureResult {ok:false,message:move message},
+    }
+}
+
+/// A stale or canceled worker cannot authorize another solution. An accepted
+/// record continues to identify its place in history after later edits.
+pub fn accept_verification(project:str,key:str,result:CaptureResult)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let saved=pending_verification(project)?
+    need(result.ok && result.revision==saved.revision && result.record_hash==saved.record_hash &&
+         spatial.storage.digest(std.json.encode(saved))==key,"The saved walk changed during verification.")?
+    saved.state="accepted"
+    saved.check=.None
+    std.sys.Fs.write_atomic(verification_path(project),std.json.encode(saved))?
+}

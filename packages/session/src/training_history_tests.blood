@@ -1,0 +1,346 @@
+namespace spatial.session
+
+test "training history retains a failed launch without adding a project revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty } {
+        let history: Vec<str> = []
+        save_test_revision(mut history,"import",.None,"c","m",.Some(spatial.storage.digest("solve")))?
+        let s = history_session()
+        assert refresh(mut s)?
+        s.solution = .Some(0)
+        std.sys.write_text("/trainer","unavailable")?
+        let settings = Settings { kind:.Train,threads:1,
+            training:Training { trainer:"/trainer",revision:s.solution,record_hash:history[0].clone(),size:32 } }
+        let c = Control { lock:.None, child:.None, work:Work { line:std.bytes.Bytes.new() }, scratch:"" }
+        {
+            errdefer close(mut s,move c)
+            let _ = start(mut s,mut c,settings)?
+            let _ = poll(mut s,mut c)?
+        }
+        close(mut s,move c)
+        assert s.jobs.len() == 1 && s.jobs[0].status == .Failed
+        let fresh = history_session()
+        assert refresh(mut fresh)? && fresh.history == history
+        assert fresh.jobs.len() == 1 && fresh.jobs[0].status == .Failed
+        assert fresh.jobs[0].settings.training.trainer.is_empty() && running(fresh).is_none()
+    }
+}
+
+// Use a real versioned capture and one displayable Gaussian. Only the
+// trainer process is absent. A restart exercises the same metadata reader,
+// checkpoint tag and complete checksum verification as Studio.
+priv fn open_training_project() -> (Session,Control)
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let s = history_session()
+    s.root = "/walk/project"
+    let c = open_versioned(mut s,Options { root:s.root.clone() })?
+    (move s,move c)
+}
+
+priv fn prepare_test_fit(mut s: Session,mut c: Control,preset: str = "preview",parent: str = "",trainer: str = "/bsfm") -> u64
+    needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let f = Training { preset:preset.clone(),steps:if preset == "preview" { 1 } else { 2 },size:32,
+        revision:.Some(1),record_hash:s.history[1].clone(),trainer:trainer.clone(),parent:parent.clone() }
+    if preset == "resume" {
+        f.preset = ""
+        f.resume = "/selected/checkpoint.bspc"
+        f.digest = spatial.storage.digest("prior")
+        f.horizon = 2
+        f.saved_steps = 1
+        f.saved_capacity = f.capacity
+    }
+    let o = Settings { kind:.Train,input:0,threads:1,training:move f }
+    need(problem(s,o).is_none(),"Invalid fixture settings")?
+    let id = prepare_training(mut s,mut c,o)?
+    need(c.work.stages[0].args.contains(s.jobs[id-1].checkpoint_tag),"Missing trainer tag")?
+    s.jobs[id-1].backend = "cpu"
+    id
+}
+
+priv fn publish_test_fit(j: Job, pending: bool = false) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = j.output
+    std.sys.Fs.create_dir(dir)?
+    let f = j.settings.training
+    let recipe = spatial.splatfile.Recipe { revision:1,project_hash:f.record_hash.clone(),
+        initial_hash:spatial.storage.digest("seeds"),backend:"cpu",size:f.size,seed:1,limit:1,degree:0,
+        holdout:2,offset:1,holdout_width:1,detail:true,geometry:false,surface:false,clearance:false,
+        limit_stretch:true,min_child_px:0.0 }
+    let header = """
+        {"version":1,"recipe":${std.json.encode(recipe)},"active":1,"capacity":${f.capacity},
+         "horizon":${f.steps},"training":[{"step":1}],"history":false,"evidence":false}
+        """
+    let body = std.bytes.Bytes.new()
+    body.push_str(spatial.splatfile.STATE_TAG)
+    body.push_u64_le(header.len())
+    body.push_str(header)
+    let state = std.bytes.Bytes.zeroed(spatial.splat.CPU_STATE_BYTES)
+    state.put_u64_le(12*8,1.0f64.to_bits())
+    body.push_bytes(state)
+    let hash = std.crypto.Sha256.new()
+    hash.update(body)
+    let digest = hash.finish()
+    let key = std.enc.hex_32(digest)
+    body.push_bytes(digest)
+    std.sys.Fs.write("$dir/checkpoint.bspc",body.into_vec())?
+    let receipt = if pending { "${spatial.storage.digest("next")}\n$key" } else { "$key\n" }
+    std.sys.write_text("$dir/checkpoint.bspc.job","${j.checkpoint_tag}\n$receipt")?
+    std.sys.write_text("$dir/model.ply","model")?
+    std.sys.write_text("$dir/run.json","{}")?
+    move key
+}
+
+test "training history reopens a completed save and an interrupted publication without owning another window's job" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let _ = capture_test_record()?
+        let manifest = std.sys.Fs.read_text("/walk/project/project.json")?
+        let (s,c) = open_training_project()?
+        let (second,d) = {
+            errdefer release(s,move c)
+            let _ = prepare_test_fit(mut s,mut c)?
+            open_training_project()?
+        }
+        let first = ""
+        let last = ""
+        {
+            errdefer release(s,move c)
+            errdefer release(second,move d)
+            assert s.jobs.len() == 2 && second.jobs.len() == 1 && running(second).is_none()
+            let _ = prepare_test_fit(mut second,mut d,"balanced")?
+            assert s.jobs[1].output != second.jobs[1].output
+            assert training_id(s.jobs[1]) != training_id(second.jobs[1])
+            first = publish_test_fit(s.jobs[1])?
+            last = publish_test_fit(second.jobs[1],true)?
+            std.sys.Clock.Test.advance(std.time.millis(12340))
+            finish_training(mut s,mut c,.Code(0))?
+            assert !refresh(mut s)? && s.jobs.len() == 2
+        }
+        // Release a crashed owner's handles without writing a terminal outcome.
+        release(second,move d)
+        {
+            errdefer release(s,move c)
+            assert refresh(mut s)? && !refresh(mut s)? && s.jobs.len() == 3
+            assert s.jobs[2].status == .Interrupted && s.jobs[2].checkpoint_digest == last
+        }
+        close(mut s,move c)
+        let (fresh,controller) = open_training_project()?
+        close(mut fresh,move controller)
+        assert fresh.jobs.len() == 3 && fresh.solution == .Some(1) && fresh.input == 0
+        assert fresh.jobs[0].solution == .Some(1) && running(fresh).is_none()
+        let found: Vec<str> = []
+        for job in fresh.jobs {
+            if job.settings.kind != .Train { continue }
+            assert job.training_issue.is_empty() && job.settings.training.trainer.is_empty()
+            let f = job.settings.training
+            let snap = spatial.splatfile.snapshot("${job.output}/checkpoint.bspc",f.record_hash,1,1048576)?
+            assert current_training_save(job,snap.digest,job.status == .Done)?
+            assert snap.completed == 1 && snap.horizon == f.steps
+            if f.preset == "preview" {
+                assert job.status == .Done && job.elapsed == 12.34 && job.backend == "cpu"
+                assert job.training_folder == "project-splat" && job.checkpoint_digest == first && job.saved_step == 1
+                assert training_id(job) == training_id(s.jobs[1])
+            } else {
+                assert f.preset == "balanced" && job.status == .Interrupted && job.checkpoint_digest == last
+                assert job.training_folder == "project-splat-2"
+            }
+            found.push(f.preset.clone())
+        }
+        assert found.contains("preview") && found.contains("balanced")
+        assert std.sys.Fs.read_text("/walk/project/project.json")? == manifest
+    }
+}
+
+test "training history pins cancelled saves and requires an explicit matching output parent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let _ = capture_test_record()?
+        std.sys.Fs.create_dir("/exports")?
+        let (s,c) = open_training_project()?
+        let digest = ""
+        {
+            errdefer release(s,move c)
+            let id = prepare_test_fit(mut s,mut c,"resume","/exports")?
+            digest = publish_test_fit(s.jobs[1])?
+            std.sys.Clock.Test.advance(std.time.millis(2100))
+            cancel(mut s,mut c,id)?
+        }
+        close(mut s,move c)
+        let folder = training_records(s.root)
+        let tag = s.jobs[1].checkpoint_tag
+        let record = std.sys.Fs.read_text("$folder/$tag.json")?
+        assert !record.contains("/exports") && !record.contains("/bsfm") && !record.contains("/selected")
+        let (fresh,controller) = open_training_project()?
+        close(mut fresh,move controller)
+        assert fresh.jobs.len() == 2 && fresh.jobs[1].status == .Cancelled && fresh.jobs[1].elapsed == 2.1
+        let job = fresh.jobs[1]
+        assert job.output.is_empty() && job.training_issue.contains("--training-root")
+        assert job.settings.training.resume.is_empty() && job.settings.training.trainer.is_empty()
+        assert job.settings.training.parent.is_empty() && job.settings.training.saved_steps == 1
+        assert problem(fresh,job.settings).is_some()
+        let wrong_root: Option<()> = try recover_training_save(mut fresh.jobs[1],"/walk")
+        assert wrong_root.is_none()
+        assert fresh.jobs[1].output.is_empty()
+        recover_training_save(mut fresh.jobs[1],"/exports")?
+        let output = fresh.jobs[1].output.clone()
+        assert output == "/exports/project-splat/fit" && fresh.jobs[1].training_issue.is_empty()
+        assert checkpoint_marker(fresh.jobs[1],false)? == digest
+        std.sys.Fs.rename("$output/checkpoint.bspc","$output/held")?
+        assert refresh(mut fresh)? && !fresh.jobs[1].training_issue.is_empty()
+        std.sys.Fs.rename("$output/held","$output/checkpoint.bspc")?
+        assert refresh(mut fresh)? && fresh.jobs[1].training_issue.is_empty()
+        // Even a matching tag cannot replace a pinned generation.
+        let replacement = Vec.filled(80,65u8)
+        let changed = std.text.to_hex(replacement.slice(48,80))
+        std.sys.Fs.write("$output/checkpoint.bspc",replacement)?
+        std.sys.write_text("$output/checkpoint.bspc.job","$tag\n$changed\n")?
+        assert refresh(mut fresh)? && fresh.jobs[1].checkpoint_digest == digest
+        assert !fresh.jobs[1].training_issue.is_empty()
+        let wrong_save: Option<()> = try recover_training_save(mut fresh.jobs[1],"/exports")
+        assert wrong_save.is_none()
+        assert std.sys.Fs.read_text("$folder/$tag.json")? == record
+    }
+}
+
+test "training history refuses foreign revisions, swapped output folders and executable settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let _ = capture_test_record()?
+        let (s,c) = open_training_project()?
+        let key = ""
+        {
+            errdefer release(s,move c)
+            let _ = prepare_test_fit(mut s,mut c)?
+            key = publish_test_fit(s.jobs[1])?
+            finish_training(mut s,mut c,.Code(0))?
+        }
+        close(mut s,move c)
+        let folder = training_records(s.root)
+        let tag = s.jobs[1].checkpoint_tag
+        let launch = std.sys.Fs.read_text("$folder/$tag.json")?
+        for field in ["trainer","parent","resume","revision","record","input"] {
+            let bad = std.json.decode<TrainingStart>(launch)?
+            match field {
+                "trainer" => { bad.training.trainer = "/untrusted/program" },
+                "parent" => { bad.training.parent = "/untrusted/directory" },
+                "resume" => { bad.training.resume = "/untrusted/checkpoint.bspc" },
+                "revision" => { bad.training.revision = .Some(0) },
+                "record" => { bad.training.record_hash = spatial.storage.digest("other") },
+                _ => { bad.input = 1 },
+            }
+            let text = std.json.encode(bad)
+            std.sys.write_text("$folder/${spatial.storage.digest(text)}.json",text)?
+        }
+        std.sys.write_text("$folder/${spatial.storage.digest("broken")}.json","broken")?
+        let parent = spatial.storage.project_parent(s.jobs[1].output)
+        std.sys.Fs.rename(parent,"/old")?
+        std.sys.Fs.create_dir(parent)?
+        std.sys.Fs.rename("/old/fit","$parent/fit")?
+        let (fresh,controller) = open_training_project()?
+        close(mut fresh,move controller)
+        assert fresh.jobs.len() == 2 && fresh.jobs[1].status == .Done
+        assert fresh.jobs[1].checkpoint_digest == key && !fresh.jobs[1].training_issue.is_empty()
+        let replaced: Option<()> = try recover_training_save(mut fresh.jobs[1],"")
+        assert replaced.is_none()
+        assert !refresh(mut fresh)? && fresh.solution == .Some(1) && fresh.input == 0
+        assert std.sys.Fs.read_text("$folder/$tag.json")? == launch
+    }
+}
+
+test "training history survives a new session on disk without overriding a later mask edit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("studio-training")?
+        defer temp.close_quiet()
+        let base = spatial.storage.absolute(std.sys.Fs.resolve(temp.path())?)?
+        std.sys.Fs.write("$base/clip.insv",capture_movie().into_vec())?
+        std.sys.write_text("$base/trainer","fixture")?
+        capture_fixture(base,"$base/clip.insv","$base/trainer")?
+        let o = Options { root:"$base/project",binary:std.sys.Fs.resolve(std.sys.Process.self_path()?)? }
+        let (s,c) = open(o,false)?
+        {
+            errdefer release(s,move c)
+            let _ = prepare_test_fit(mut s,mut c,"preview","","$base/trainer")?
+            let _ = publish_test_fit(s.jobs[1])?
+            let (other,held) = open(o,false)?
+            close(mut other,move held)
+            assert other.jobs.len() == 1 && other.jobs[0].settings.kind == .Reconstruct
+            finish_training(mut s,mut c,.Code(0))?
+            assert refresh(mut other)? && other.jobs.len() == 2 && other.jobs[1].training_issue.is_empty()
+            let mask = Vec.filled(256*256,255u8)
+            mask[7] = 0
+            let edits = [LensMask { lens:0,pixels:mask.clone() },LensMask { lens:1,pixels:move mask }]
+            assert save_mask(mut s,mut c,0,0,edits)? == 2
+        }
+        close(mut s,move c)
+        let manifest = spatial.storage.file_hash("$base/project/project.json")?
+        let (again,held) = open(o,false)?
+        close(mut again,move held)
+        assert again.history == s.history && again.input == 2 && again.solution == .Some(1)
+        assert read_mask(again,0,0)?[7] == 0 && again.jobs.len() == 3
+        assert again.jobs[1].settings.kind == .Train && again.jobs[1].settings.input == 0
+        assert again.jobs[1].checkpoint_digest == s.jobs[1].checkpoint_digest && again.jobs[1].training_issue.is_empty()
+        assert again.jobs[2].settings.kind == .Brush && again.jobs[2].input == .Some(2)
+        assert spatial.storage.file_hash("$base/project/project.json")? == manifest
+    }
+}
+
+test "training history never follows a linked records folder or overwrites an existing outcome" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let _ = capture_test_record()?
+        let (s,c) = open_training_project()?
+        let folder = training_records(s.root)
+        {
+            errdefer release(s,move c)
+            std.sys.Fs.create_dir("/elsewhere")?
+            std.sys.Fs.symlink("/elsewhere",folder)?
+            let _ = prepare_test_fit(mut s,mut c)?
+            let _ = publish_test_fit(s.jobs[1])?
+            finish_training(mut s,mut c,.Code(0))?
+            assert s.jobs[1].status == .Done && s.jobs[1].stage.contains("Could not save history")
+            assert std.sys.Fs.list("/elsewhere")?.is_empty()
+            std.sys.Fs.rename(folder,"/link")?
+            let id = prepare_test_fit(mut s,mut c,"balanced")?
+            let path = "$folder/${s.jobs[2].checkpoint_tag}.end"
+            std.sys.write_text(path,"pre-existing contents")?
+            cancel(mut s,mut c,id)?
+            assert s.jobs[2].status == .Cancelled && s.jobs[2].stage.contains("Could not save history")
+            assert std.sys.Fs.read_text(path)? == "pre-existing contents"
+        }
+        close(mut s,move c)
+        let (fresh,held) = open_training_project()?
+        close(mut fresh,move held)
+        assert fresh.solution == .Some(1) && running(fresh).is_none()
+    }
+}
+
+test "a job on another disk or a missing checkpoint cannot hide a local standalone PLY" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        if std.path.host_flavor()==.Windows {return}
+        let s=history_session()
+        s.root="/local/project"
+        let record=spatial.storage.digest("solve")
+        let folder="/local/project-splat/fit"
+        std.sys.Fs.make_dir_all(folder)?
+        let scene=[spatial.splat.seed(spatial.geometry.v(0.0,0.0,1.0),spatial.geometry.v(0.0,0.5,1.0),0.25)]
+        std.sys.Fs.write_atomic("$folder/model.ply",spatial.splatfile.encode(scene,record)?)?
+        s.jobs.push(Job {id:1,status:.Done,stage:"Done",settings:Settings {kind:.Train},training_folder:"project-splat",
+                         training_parent:spatial.storage.digest("/external"),checkpoint_digest:spatial.storage.digest("save")})
+        assert earlier_models(s,record).len()==1
+        s.jobs[0].training_parent=spatial.storage.digest("/local")
+        assert earlier_models(s,record).is_empty()
+        s.jobs[0].training_issue="Checkpoint missing or changed"
+        assert earlier_models(s,record).len()==1
+    }
+}
+
+test "the project shortcut never opens a stale, failed or unrelated fit" {
+    let key=spatial.storage.digest("one")
+    let settings=Settings {kind:.Train,training:Training {revision:.Some(3),record_hash:key.clone()}}
+    let j=Job {id:1,settings:move settings,status:.Done,stage:"Training complete",output:"/fit",
+               checkpoint_digest:spatial.storage.digest("checkpoint")}
+    let jobs=[j.clone(),j.clone(),j.clone(),j.clone(),j.clone()]
+    jobs[4].settings.training.revision=.Some(4)
+    jobs[3].settings.training.record_hash=spatial.storage.digest("other")
+    jobs[2].training_issue="Folder missing"
+    assert latest_fit(jobs,3,key)==.Some(1)
+    jobs[1].status=.Interrupted
+    assert latest_fit(jobs,3,key)==.Some(0)
+    jobs[0].checkpoint_digest=""
+    assert latest_fit(jobs,3,key).is_none()
+}

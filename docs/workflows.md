@@ -168,7 +168,18 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. The command needs FFmpeg for video decoding. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
-To run the experimental [adaptive X5 workflow](phase-6b3.md) from the original video, build the release binary above and choose a fresh destination. The default on macOS uses VideoToolbox and X5 person masking. Full video walks search for verified returns across the recording by default, independently of the local `--window`. Use `--no-loops` to skip the extra loop and track graph work for a faster solve. Existing commands with `--loops` still work. The search can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
+For an X5 video, build the release binary above and choose a fresh destination.
+A new `bsfm walk VIDEO.insv NEW_DIR` uses the same starting settings as
+**Studio → New walk**. Both process the full recording, select SLAM keyframes
+on a 19-frame candidate grid, prepare 1,024 pixels per lens edge, use up to
+eight workers and select the matching device automatically. Studio also
+requests live previews. The decoder is VideoToolbox on macOS and CPU elsewhere.
+Person masking prefers the built-in X5 model on macOS, then an installed
+SAM Tiny or Base+ model. It stays off when none is available. To reproduce a
+particular machine's choices, pass `--decoder`, `--mask` and `--backend`
+explicitly. Use `--mask none` to disable masking.
+
+Full video walks search for verified returns across the recording by default, independently of the local `--window`. Use `--no-loops` to skip the extra loop and track graph work for a faster solve. Existing commands with `--loops` still work. The search can [recognize a rotated view on the opposite lens](phase-6b6.md) and [refine the camera path using tracks shared across visits](phase-6b5.md). Inspect `measurements.json` for retries or omitted exposures. Use `--strict` to require every selected exposure.
 
 ~~~sh
 bin/bsfm walk /path/to/video.insv runs/new-walk
@@ -182,7 +193,13 @@ If the walk passes through the same area again, add [`--revisits`](slam.md#check
 
 To keep a walk, [localize and verify the project](project-storage.md) inside the output directory before moving it. Keep any separate comparison reports you need.
 
-The walk uses CPU matching by default. Add `--backend metal` on supported Macs, or choose `auto` or `vulkan` with the appropriate driver. Use `bin/bsfm --devices` to check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
+For the earlier [motion-based selection](phase-6b3.md) without SLAM, pass
+`--no-slam`. To select every Nth source exposure, pass `--fixed-interval --step N`.
+At 60 fps, `--step 30` starts with two positions per second. Either mode can
+retry, add or omit positions. A `--limit N` run processes only the first N
+source frames. Its registered count refers to the selected positions in that
+prefix. Use `--backend cpu` to force CPU matching or `bin/bsfm --devices` to
+check this build. See [matching and repeat runs](phase-6b12.md) for the measured costs and limits.
 
 Use `bin/bsfm mask-all --models` to inspect local [masking models and setup](../tools/masking/README.md#native-sam-21). Use `--mask auto`, `--mask sam-tiny`, `--mask sam` or `--mask none` for a walk. `x5 prepare` takes `--mask-mode` and `mask-all` takes `--mode`. Both resolve `auto` before saving the recipe. Changing the model allows matching photos to be reused and regenerates the masks.
 

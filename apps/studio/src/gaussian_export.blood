@@ -1,0 +1,114 @@
+namespace studio
+
+// The preview may outlive a training save at the same path. Both passes
+// borrow the same verified model, in the reconstruction's original frame.
+priv fn stage_gaussians(file:std.sys.AtomicFile,model:spatial.splatfile.Model,record:str,proceed:u64 -> bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let count=model.scene.len()
+    let bands=model.sh.bands
+    let channels=bands.channels()
+    let stride=spatial.splatfile.vertex_bytes(bands)
+    let bytes=std.num.min(count,1024u64)*stride
+    let block=std.bytes.Bytes.with_capacity(bytes)
+    let tmp=file.temp_path()
+    let created=std.sys.Fs.stat_os(tmp)?
+    let prefix=""
+    for pass in 0..2u64 {
+        // The vertex digest precedes the rows. Hash just the rows first,
+        // then hash the complete file as it is written for verification.
+        let hash=std.crypto.Sha256.new()
+        if pass==1 {hash.update(prefix);file.write_all(prefix)?}
+        for i in 0..count {
+            let at=block.len()
+            let rest=model.sh.rest.view_of()[i*channels..(i+1)*channels]
+            spatial.splatfile.append_vertex(mut block,model.scene[i],rest)?
+            // Checkpoint values have a wider range than PLY parameters.
+            if pass==0 {let _=spatial.splatfile.read_vertex(block,at,bands)?}
+            if block.len()==bytes || i+1==count {
+                hash.update(block)
+                if pass==1 {file.write_all(block)?}
+                block.clear()
+                need(proceed((pass*count+i+1)*50/count),"Export cancelled. No file was saved.")?
+            }
+        }
+        if pass==0 {
+            prefix=spatial.splatfile.header(record,count,std.enc.hex_32(hash.finish()),false,0.0,bands)
+        } else {
+            let size=prefix.len()+count*stride
+            let written=std.sys.Fs.stat_os(tmp)?
+            need(written.file_id()==created.file_id() && written.len==size &&
+                spatial.storage.file_hash(tmp.to_str() ?? "",size)?==std.enc.hex_32(hash.finish()) &&
+                std.sys.Fs.stat_os(tmp)?==written,"Changed or corrupt staged Gaussian PLY")?
+        }
+    }
+}
+
+priv fn write_gaussians(a:App,path:str,proceed:u64 -> bool) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    need(a.splats && !a.models.is_empty() && !a.scene.is_empty(),"Open a BloodSplat model first")?
+    let record=a.scene[0].record_hash
+    need(a.scene[0].revision.is_some() && spatial.storage.valid_key(record),"Choose a versioned solution for this model")?
+    need(std.text.ascii_lower_str(path).ends_with(".ply"),"Choose a new .ply file")?
+    let model=a.models[0]
+    let count=model.scene.len()
+    need(count>0,"No Gaussians to export")?
+    model.sh.validate(count,model.sh.bands) catch {
+        spatial.splat.Invalid {message} => fail spatial.storage.Invalid {message:move message},
+    }
+    let output=spatial.storage.inspection_destination(a.session.root,path)?
+    let file=std.sys.AtomicFile.create(output,0o600)?
+    {
+        errdefer file.abort()
+        stage_gaussians(file,model,record,proceed)?
+        need(proceed(100),"Export cancelled. No file was saved.")?
+    }
+    spatial.storage.inspection_publish(move file,output)?
+    if count==1 {"Exported 1 Gaussian"} else {"Exported ${number(count)} Gaussians"}
+}
+
+priv struct ExportOutcome {summary:str="",issue:str=""}
+
+priv fn export_activity(mut a:App,path:str) -> (str,bool) needs {Desktop,std.sys.Fs,std.tasks.Tasks}
+    fails {spatial.storage.Invalid} {
+    let done=std.sync.Channel.new<ExportOutcome>(1)
+    let updates=std.sync.Channel.new<u64>(4)
+    let stop=std.tasks.CancelSource.new()
+    defer std.sync.Channel.release(move done)
+    defer std.sync.Channel.release(move updates)
+    defer stop.close()
+    let panel=work_panel(a.screen,"Export Gaussian PLY","The full model is included. A separate sky layer is omitted.")
+    panel.progress=.Some(0)
+    let result=scope {
+        let task=fork {
+            let outcome=try {
+                let summary=write_gaussians(a,path,{percent =>
+                    let _=updates.try_send(percent)
+                    !stop.is_cancelled()
+                })?
+                ExportOutcome {summary:move summary}
+            } catch {
+                spatial.storage.Invalid {message} => ExportOutcome {issue:move message},
+                std.sys.IoError {kind,..} => ExportOutcome {issue:"Could not export the Gaussian PLY ($kind)."},
+            }
+            let _=done.try_send(move outcome)
+        }
+        let found=ExportOutcome {}
+        while true {
+            if done.recv_timeout(if panel.drawn==0 {45000000} else {1000000}) is .Ok(outcome) {found=move outcome;break}
+            while updates.try_recv() is .Ok(n) {panel.progress=.Some(n)}
+            if elapsed(panel.drawn)>80.0 {panel.dirty=true}
+            work_event(mut panel)
+            if panel.cancel {stop.cancel()}
+        }
+        std.tasks.Task.join_ok(move task)
+        move found
+    }
+    if !panel.quit {
+        let d=[0.0f64;12]
+        Desktop.dimensions(mut d)
+        if resize_preview(mut a.screen,d) {layout(mut a)}
+        invalidate(mut a)
+        need(result.issue.is_empty(),result.issue)?
+    }
+    (move result.summary,panel.quit)
+}

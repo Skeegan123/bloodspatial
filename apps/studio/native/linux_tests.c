@@ -32,6 +32,40 @@ static void clocks(void) {
     }
 }
 
+// Exercise the native button through ATK. Repainting the same control
+// must keep its identity. A removed action must not click its successor.
+static void accessible_controls(void) {
+    const uint8_t name[]="Open project";
+    double out[12];
+    GtkWidget *button=NULL;
+    for (int i=0; i<2; ++i) {
+        assert(bst_begin(800,540,1));
+        bst_control((const uint8_t *)"open",4,name,sizeof(name)-1,21,40,112,32,0);
+        bst_control((const uint8_t *)"status",6,(const uint8_t *)"Ready",5,0,0,800,1,4);
+        bst_end();
+        assert(controls->len==2);
+        if (!i) button=g_ptr_array_index(controls,0);
+        assert(button==g_ptr_array_index(controls,0));
+    }
+    while (bst_next(out,12,0) || gtk_events_pending()) {}
+    AtkObject *item=gtk_widget_get_accessible(button);
+    assert(atk_object_get_role(item)==ATK_ROLE_PUSH_BUTTON);
+    assert(g_strcmp0(atk_object_get_name(item),(const gchar *)name)==0);
+    assert(atk_action_do_action(ATK_ACTION(item),0));
+    guint kind=0;
+    for (int i=0; i<50 && !kind; ++i) kind=bst_next(out,12,20);
+    assert(kind==1 && out[0]==77 && out[1]==56);
+    assert(!bst_next(out,12,0));
+    gtk_button_clicked(GTK_BUTTON(button));
+    assert(bst_begin(800,540,1));
+    bst_control((const uint8_t *)"close",5,(const uint8_t *)"Close",5,21,40,112,32,0);
+    bst_end();
+    assert(!bst_next(out,12,0));
+    assert(bst_begin(800,540,1));
+    bst_end();
+    assert(!controls->len);
+}
+
 int main(void) {
     clocks();
     assert(bst_open(800,540,1));
@@ -92,6 +126,7 @@ int main(void) {
     key(GDK_KEY_w,25,FALSE,time);
     assert(bst_next(out,12,0)==7 && bst_movement()==1);
     assert(!bst_movement());
+    accessible_controls();
     bst_close();
     return 0;
 }

@@ -1,0 +1,66 @@
+namespace studio
+
+// Only inspect an external recent project while its row is visible. A
+// detachable drive or file provider can stall on the very first stat.
+priv linear struct RecentCheck {
+    child:Option<std.sys.IoChild>, data:std.bytes.Bytes, root:str="", start:u64=0
+}
+
+priv fn close_recent(move probe:RecentCheck) needs {std.sys.Process} {
+    let RecentCheck {child,..}=move probe
+    if move child is .Some(reader) {std.sys.IoChild.abort(move reader)}
+}
+
+priv fn stop_recent(mut probe:RecentCheck) needs {std.sys.Process} {
+    let child=std.mem.replace(mut probe.child,.None)
+    if move child is .Some(reader) {std.sys.IoChild.abort(move reader)}
+    probe.root=""
+    probe.data.clear()
+}
+
+priv fn poll_recent(mut probe:RecentCheck,path:str) -> Option<ProjectCard>
+    needs {std.sys.Process} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    if probe.root!=path {
+        stop_recent(mut probe)
+        let cmd=std.sys.command(std.sys.Process.self_path()?)
+        cmd.args=["--inspect-recent",path.clone()]
+        let reader=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        let old=std.mem.replace(mut probe.child,.Some(move reader))
+        if move old is .Some(unused) {std.sys.IoChild.abort(move unused)}
+        probe.root=path.clone()
+        probe.start=stamp()
+    }
+    need(elapsed(probe.start)<12000.0,"Project unavailable")?
+    let current=std.mem.replace(mut probe.child,.None)
+    let .Some(reader)=move current else {fail spatial.storage.Invalid {message:"Missing project check"}}
+    {
+        errdefer std.sys.IoChild.abort(move reader)
+        let n=reader.read_stdout_within(mut probe.data,4000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => std.u64.MAX,
+            _ => ?,
+        }
+        need(n!=0 && probe.data.len()<=262144,"Unreadable project preview")?
+    }
+    let old=std.mem.replace(mut probe.child,.Some(move reader))
+    if move old is .Some(unused) {std.sys.IoChild.abort(move unused)}
+    if probe.data.is_empty() || probe.data.byte(probe.data.len()-1)!=10 {return .None}
+    let card=std.json.decode_bytes<ProjectCard>(probe.data)?
+    need(card.checked && card.project.root==path && card.project.entries>0 &&
+         (card.cover.is_empty() || card.cover.len()==132*84*4),"Project preview changed")?
+    .Some(move card)
+}
+
+priv fn service_recent(mut s:Welcome,mut probe:RecentCheck,busy:str) needs {std.sys.Fs,std.sys.Process} {
+    let .Some(i)=pending_cover(s,busy) else {
+        if !probe.root.is_empty() {stop_recent(mut probe)}
+        return
+    }
+    if s.cards[i].project.entries>0 {fill_projects(mut s);return}
+    let result:Option<Option<ProjectCard>>=try poll_recent(mut probe,s.cards[i].project.root)
+    if move result is .Some(row) {
+        let .Some(card)=move row else {return}
+        s.cards[i]=move card
+    } else {s.cards[i].checked=true}
+    stop_recent(mut probe)
+    s.dirty=true
+}

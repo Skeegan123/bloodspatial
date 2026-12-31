@@ -1,9 +1,14 @@
 namespace bsfm
 
+priv layer WalkWrites: spatial.storage.WriteCounter needs {spatial.volume.Host} {
+    fn read(path:str) -> u64 {spatial.volume.Host.writes(path)}
+}
+
 priv struct WalkRun {
+    generation:u64=0, video_proof:Option<spatial.storage.RecordingProof>=.None
     preview: TrackingPreview = TrackingPreview {}
     starts: Vec<StartProbe> = [], insertion: Option<PreparedProof> = .None
-    live: bool = false
+    live: bool = false, studio: bool = false
     track_overlap: f64 = 0.0
     spool: str = "", start_source: u64 = 0, track_step: u64 = 1
     images: str = "", selection: Selection = Selection {}
@@ -11,8 +16,15 @@ priv struct WalkRun {
     opts: X5Options, report: Measurements, history: History
 }
 
-priv fn walk_unchanged(run: WalkRun) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
-    x5_require(std.sys.Fs.stat(run.source)? == run.original,"Source recording changed during reconstruction")?
+// The preparation recipe pins the initial metadata. Supply the most recent
+// verified stamp to each short, independently checked publication.
+priv fn walk_stamp(run:WalkRun) -> std.sys.Stat needs {std.sys.Fs,spatial.volume.Host}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    provide {WalkWrites} {spatial.storage.verified_stamp(run.source,run.original,run.video_proof)?}
+}
+
+priv fn walk_unchanged(run: WalkRun) needs { std.sys.Fs,spatial.volume.Host } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let _=walk_stamp(run)?
     x5_require(spatial.storage.file_hash(run.binary)? == run.report.binary_sha256,"Solver changed during reconstruction")?
 }
 
@@ -155,10 +167,14 @@ priv fn budget_supplement(mut plan: Selection, original: Vec<u64>, side: u64, av
 }
 
 priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
-    needs { std.sys.Clock, PersonVision, SamVision, std.sys.Fs, std.sys.Stdio, ScratchVolume, std.sys.Process, std.sys.Env, NativeMatcher, BackendSetup, std.tasks.Tasks }
+    needs { std.sys.Clock, PersonVision, SamVision, std.sys.Fs, std.sys.Stdio, spatial.volume.Host, std.sys.Process, std.sys.Env, NativeMatcher, BackendSetup, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     if run.live { std.sys.Stdio.eprintln("Progress recording 0/1") }
     let rec = spatial.storage.open_recording(run.source)?
+    if run.generation!=0 {
+        run.video_proof=.Some(spatial.storage.RecordingProof {generation:run.generation,recording:rec.clone()})
+        run.report.media_changed_ns=.Some(run.original.changed.ns)
+    }
     let begin = run.start_source
     x5_require(begin < rec.count,"Invalid recording start")?
     let length = run.report.options.limit ?? (rec.count-begin)
@@ -184,7 +200,7 @@ priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
         }
         let requested = run.track_overlap > 0.0 || run.report.options.track_turns
         if coverage_changed(plan) && !run.report.preview_only {
-            let free = ScratchVolume.available(run.dest)
+            let free = spatial.volume.Host.available(run.dest)
             let linked = shared_turn_inputs(run,rec,plan,free)?
             budget_supplement(mut plan,original,run.opts.size,free,requested,linked)?
             if !coverage_changed(plan) {
@@ -239,14 +255,15 @@ priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
     move pending
 }
 
-priv fn walk_source(run: WalkRun, move proof: PreparedProof) -> spatial.storage.Prepared {
+priv fn walk_source(run: WalkRun, move proof: PreparedProof) -> spatial.storage.Prepared
+    needs {std.sys.Fs,spatial.volume.Host} fails {std.sys.IoError,spatial.storage.Invalid} {
     let path = run.opts.output
     let receipt = spatial.storage.PreparedReceipt { lenses:move proof.lenses,hashes:move proof.hashes }
     spatial.storage.Prepared { rig:"$path/rig.json",images:"$path/frames",video:run.source.clone(),
-        expected_video:.Some(run.original),expected_rig_sha256:move proof.rig_sha256,expected_receipt:.Some(move receipt) }
+        expected_video:.Some(walk_stamp(run)?),video_proof:run.video_proof.clone(),expected_rig_sha256:move proof.rig_sha256,expected_receipt:.Some(move receipt) }
 }
 
-priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PersonVision, SamVision, NativeMatcher, BackendSetup }
+priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, spatial.volume.Host, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PersonVision, SamVision, NativeMatcher, BackendSetup }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     if !run.images.is_empty() {
         let start = std.perf.now_ns()
@@ -323,7 +340,7 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
             let first = std.perf.now_ns()
             let prep = {
                 errdefer std.tasks.Task.cancel(move job)
-                prepare_staged(opts,opts.output,original,staged,mut proof,.Some(stop.token())) catch {
+                provide {WalkWrites} {prepare_staged(opts,opts.output,original,staged,mut proof,.Some(stop.token()),run.video_proof)?} catch {
                     spatial.storage.Invalid { message } => {
                         // A failed fit can stop hashing at a batch boundary.
                         // Join it below to report the original evidence error.
@@ -356,7 +373,7 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
         run.report.selection_s += solve+seconds(commit)
         run.report.preparation = move prep
     } else {
-        run.report.preparation = prepare_staged(opts,opts.output,run.original,staged,mut proof)?
+        run.report.preparation = provide {WalkWrites} {prepare_staged(opts,opts.output,run.original,staged,mut proof,.None,run.video_proof)?}
         walk_unchanged(run)?
     }
     if run.report.keyframes {
@@ -378,8 +395,8 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
     let _ = walk_measurements(run.dest,run.report)?
     let start = std.perf.now_ns()
     if run.live { std.sys.Stdio.eprintln("Progress import 0/1") }
-    let prepared = walk_source(run,move proof)
-    let _ = spatial.storage.initialize(run.project,prepared,"",4096)?
+    let prepared = walk_source(run,move proof)?
+    let _ = provide {WalkWrites} {spatial.storage.initialize_checked(run.project,prepared,"",4096,run.studio)?}
     if !staged.receipt.is_empty() && prepared.expected_receipt is .Some(pin) {
         let lock = spatial.storage.walk_lock(run.project)?
         defer std.sys.close_quiet(move lock)
@@ -396,8 +413,8 @@ priv fn prepare_walk(mut run: WalkRun) needs { std.sys.Fs, std.sys.Clock, std.sy
     run.report.import_s = seconds(start)
 }
 
-priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { PersonVision, SamVision, std.sys.Fs, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, NativeMatcher, BackendSetup }
-    fails { std.sys.IoError, std.json.Bad, spatial.x5.Invalid, spatial.storage.Invalid } {
+priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { PersonVision, SamVision, std.sys.Fs, std.sys.Env, spatial.volume.Host, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, NativeMatcher, BackendSetup }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let o = run.report.options
     let spec = spatial.storage.SolveOptions { binary:run.binary.clone(),threads:o.threads,backend:o.backend.clone(),
                                               window:o.window ?? 5,fixed_window:o.window.is_some() }
@@ -446,8 +463,8 @@ priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { Pers
             if !route.is_empty() { spec.slam_route = std.json.encode(route) }
         }
         spec.force_revisits = o.loops
-        let original: Option<std.sys.Stat> = if run.images.is_empty() { .Some(run.original) } else { .None }
-        let text = spatial.storage.solve_short(job,spec,original)?
+        let original: Option<std.sys.Stat> = if run.images.is_empty() { .Some(walk_stamp(run)?) } else { .None }
+        let text = provide {WalkWrites} {spatial.storage.solve_short_checked(job,spec,original,run.video_proof)?}
         if pass is .Some(m) {
             let a = spatial.storage.published_walk(job,text)?
             let trace = move m.trace
@@ -479,7 +496,8 @@ priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { Pers
     if pass is .Some(m) { r.slam = m.edges.clone() }
     if run.images.is_empty() {
         r.recording = run.source.clone()
-        r.original = .Some(run.original)
+        r.original = .Some(walk_stamp(run)?)
+        r.video_proof = run.video_proof.clone()
     }
     defer {
         r.row.solve_s = seconds(started)
@@ -536,7 +554,7 @@ priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { Pers
     true
 }
 
-priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, PersonVision, SamVision }
+priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, PersonVision, SamVision, spatial.volume.Host }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     let row = run.report.attempts[i].clone()
     let skipped = Set.new<u64>()
@@ -561,7 +579,7 @@ priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, s
             prepare_insertion(mut run.opts,run.original,folder,frames,mut row)?
         }
         walk_unchanged(run)?
-        let _ = spatial.storage.operate(run.project,.None,.Insert(walk_source(run,move proof)))?
+        let _ = provide {WalkWrites} {spatial.storage.operate_checked(run.project,.None,.Insert(walk_source(run,move proof)?))?}
         run.report.measured += row.added.len()
         row.insertion_s += seconds(start)
         run.report.attempts[i] = move row
@@ -571,11 +589,15 @@ priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { std.sys.Fs, s
     run.report.selected = move frames
 }
 
-priv fn walk_video(mut run: WalkRun) needs { std.sys.Fs, std.sys.Env, ScratchVolume, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, PersonVision, SamVision, NativeMatcher, BackendSetup }
+priv fn walk_video(mut run: WalkRun) needs { std.sys.Fs, std.sys.Env, spatial.volume.Host, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, PersonVision, SamVision, NativeMatcher, BackendSetup }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, spatial.x5.Invalid } {
     errdefer { if run.live { clear_solving(run.dest) } }
     defer {
         if !run.history.measurements.is_empty() { let _ = try std.sys.Fs.remove_tree(run.history.measurements) }
+    }
+    if run.images.is_empty() {
+        x5_require(spatial.volume.current(run.source,run.original,run.generation)?.is_some(),
+                   "Recording changed before selection")?
     }
     prepare_walk(mut run)?
     if run.report.preview_only {

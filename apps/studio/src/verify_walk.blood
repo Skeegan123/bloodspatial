@@ -1,0 +1,79 @@
+namespace studio
+
+// A provider can stall on a recording stat or demux even after the solver
+// exits. This child has no publishing rights. Cancel always reaps it before
+// returning to setup, leaving the saved check available after restart.
+priv fn read_verdict(mut panel:WorkPanel,mut child:std.sys.IoChild) -> spatial.session.CaptureResult
+    needs {Desktop} fails {std.sys.IoError,spatial.storage.Invalid,std.json.Bad} {
+    let data=std.bytes.Bytes.new()
+    while !panel.cancel {
+        let n=child.read_stdout_within(mut data,4000000) catch {
+            std.sys.IoError {kind:.TimedOut,..} => {work_event(mut panel);continue},
+            _ => ?,
+        }
+        need(n>0 && data.len()<=131072,"Verification stopped unexpectedly. The walk was kept for another check.")?
+        if data.byte(data.len()-1)==10 {return std.json.decode_bytes<spatial.session.CaptureResult>(data)?}
+        work_event(mut panel)
+    }
+    spatial.session.CaptureResult {ok:false,message:"Check canceled. Choose Verify in Projects to try again."}
+}
+
+priv fn check_project(mut screen:Screen,mut next:Destination,request:spatial.session.VerificationRequest,binary:str) -> spatial.session.CaptureResult
+    needs {std.sys.Process,std.sys.Fs,Desktop} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let project=request.project
+    let key=request.key
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    cmd.args=["--verify-walk",project.clone(),request.source.clone(),key.clone()]
+    if !binary.is_empty() {cmd.args.push(binary.clone())}
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    defer std.sys.IoChild.abort(move child)
+    let panel=work_panel(screen,"Checking saved project","Checking the original recording and the saved solution.")
+    let result=read_verdict(mut panel,mut child)?
+    screen.w=panel.screen.w
+    screen.h=panel.screen.h
+    screen.ratio=panel.screen.ratio
+    if panel.quit {next=Destination {op:"quit"}}
+    if result.ok {spatial.session.accept_verification(project,key,result)?}
+    move result
+}
+
+priv fn check_finished(mut w:Follow,mut retry_key:str,check:spatial.session.CaptureCheck,root:str,source:str,binary:str) -> spatial.session.CaptureResult
+    needs {std.sys.Process,std.sys.Fs,std.sys.Env,Desktop} {
+    try {
+        let (record,key)=spatial.session.stage_verification(check)?
+        retry_key=key.clone()
+        // Keep the new walk reachable even if Studio closes during the
+        // final check, including walks outside the default project folder.
+        let project="$root/project"
+        let noted:Option<()>=try spatial.session.remember_project(project)
+        let logged:Option<()>=try save_walk_log(project,record,w.log)
+        let request=spatial.session.VerificationRequest {project:move project,source:source.clone(),key:move key}
+        let result=check_project(mut w.screen,mut w.next,request,binary)?
+        if result.ok {retry_key=""}
+        if logged.is_none() && !result.ok {result.message.push(" Could not save the log.")}
+        if noted.is_none() && !result.ok {result.message.push(" Use Open project to find this walk.")}
+        move result
+    } catch {
+        spatial.storage.Invalid {message} => spatial.session.CaptureResult {ok:false,message:move message},
+        std.sys.IoError {path,..} => spatial.session.CaptureResult {ok:false,message:"Could not check the saved walk at $path"},
+        std.json.Bad {..} => spatial.session.CaptureResult {ok:false,message:"Could not read the walk verification data."},
+    }
+}
+
+priv fn open_saved(mut s:Welcome,project:str,binary:str,expected:str="") -> Option<Launch>
+    needs {std.sys.Fs,std.sys.Process,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let access=spatial.session.walk_access(project)
+    if expected.is_empty() && access==.Open {return picked_project(project,project.len())?}
+    if !expected.is_empty() {need(access==.Verify,"The walk changed. Refresh Projects to check its status.")?}
+    need(access==.Verify,"No checked solution is available. The saved files are intact. Start a new walk.")?
+    let key=spatial.session.verification_key(project) ?? ""
+    need(!key.is_empty() && (expected.is_empty() || key==expected),"The walk changed. Refresh Projects to check its status.")?
+    let .Some(path)=choose_input(1)? else {return .None}
+    let request=spatial.session.VerificationRequest {project:project.clone(),source:move path,key:move key}
+    let result=check_project(mut s.screen,mut s.next,request,binary) catch {
+        std.json.Bad {..} => fail spatial.storage.Invalid {message:"Could not read the verification data."},
+        _ => ?,
+    }
+    need(result.ok,result.message)?
+    verified_walk(spatial.storage.project_parent(project),result)?
+}
