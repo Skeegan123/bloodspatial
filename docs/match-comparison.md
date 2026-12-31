@@ -52,6 +52,20 @@ Click a mark to see its exposures and jump to the support chart. The saved layer
 
 When available, `track_blocks` groups comparisons by the four-position blocks containing each local track's middle observation. The fields are both block starts, candidate links, links in geometric consensus and proposals sent to fusion. Guided search can add proposals after consensus. Each count belongs to the group. None implies an edge between any two particular images. Group timing uses the block starts. For multiple clocks or unordered samples, the map uses positions and disables the gap filter.
 
+### Inspect two Studio positions by lens
+
+To check which lenses saw the same landmarks on two visits, use the one-based positions shown in Studio. For example, to compare positions 12 and 46 in the latest revision of a solved project, run
+
+```sh
+bin/bmap "$PROJECT" --pair 12 46 -o "$OUT/pair.json" --html "$OUT/pair.html"
+```
+
+The table above the map stays on that pair as you change filters or click other marks. Use `--revision N` to select a specific solution. Both positions must exist and differ. Either input order gives the same result, with the earlier position first.
+
+The optional JSON object `selected_pair` gives Studio positions (`studio_a`, `studio_b`), zero-based positions (`a`, `b`) and original source frame IDs (`frame_a`, `frame_b`, or `null` when unavailable). Each row in `by_lens` uses the saved zero-based sensor IDs. On an X5, `lens_a: 0, lens_b: 1` and `lens_a: 1, lens_b: 0` are separate opposite-lens links. Single- and dual-lens reports include zero rows. On larger rigs, unlisted combinations among the `lens_count` lenses have zero support.
+
+`shared_tracks` counts distinct final landmarks observed at both positions. `shared3` counts the subset seen at a third rig position anywhere in the solution. The same fields on `selected_pair` total the rows. Both are zero when no landmark connects the positions. A track can connect them through intermediate views. For direct verification before track filtering, check `verified_inliers` in matching `pairs` rows when recorded.
+
 ## Check geometric support
 
 [walk_quality.py](../benchmarks/walk_quality.py) keeps the strict test on entire tracks. One weak observation can exclude a long track, and a walk that returns near its start can have almost no parallax between its first and last sightings. The additional `support_0.15` test keeps individual unmasked measurements with angular error at most 0.15°. A landmark needs three distinct surviving rig times and a pair of them with rays spanning 2° to 178°. `point_positions` counts a landmark only once per time. `cells` counts occupied 32 × 32 pixel cells per lens image. With a common clock, the pair histogram and repeated landmark counts use only those surviving times. The Spirula run needs `--check-returns` to supply that clock. Both tests describe how well the model fits its own measurements. Use [independent return and pose checks](phase-6b4-comparison.md) to evaluate the camera path.
