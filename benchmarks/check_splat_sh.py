@@ -12,7 +12,7 @@ from scipy.special import eval_legendre, sph_harm_y
 from scipy.spatial.transform import Rotation
 
 import room
-from check_splat import digest, room_inputs, run, snapshot, write_model
+from check_splat import digest, masked_project, run, snapshot, write_model
 from check_splat_geometry import alignment, translated
 
 
@@ -239,10 +239,7 @@ def check(args):
         directional(args, band)
     project = None
     if args.room:
-        project, frames = args.output/'project', args.output/'frames'
-        room_inputs(frames)
-        run(args.bsfm, 'spatial', 'init', project, frames/'masked.json', frames)
-        run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
+        project, _, _ = masked_project(args.bsfm, args.output)
         run(args.bsfm, 'spatial', 'export', project, args.output/'room.json')
     for name, project, size in [('room', project, '80'), ('fountain', args.fountain, '120')]:
         if project is None:

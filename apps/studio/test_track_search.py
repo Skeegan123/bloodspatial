@@ -41,7 +41,7 @@ class TrackSearch(unittest.TestCase):
         self.assertEqual(len(links), len(a))
         self.assertTrue(expected <= links)
         self.assertTrue(np.all(np.isfinite(q) & (q > 0) & (q <= 1)))
-        for first, second in zip((a, b, q), blocks.candidates(descriptors, {}, threads=1)):
+        for first, second in zip((a, b, q), blocks.candidates(descriptors, {}, threads=1), strict=True):
             np.testing.assert_array_equal(first, second)
 
     def test_direct_rotation_preserves_shuffled_track_ids_and_scores(self):

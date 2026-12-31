@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from check_splat import digest, room_inputs, run, snapshot
+from check_splat import digest, masked_project, run, snapshot
 
 
 def report(path):
@@ -45,10 +45,7 @@ def compare(a, b):
 
 def check(args, root, degree):
     root.mkdir()
-    project, photos = root / 'project', root / 'frames'
-    spec = room_inputs(photos)
-    run(args.bsfm, 'spatial', 'init', project, photos / 'masked.json', photos)
-    run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
+    project, photos, spec = masked_project(args.bsfm, root)
     original = snapshot(project)
     command = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80', '--limit', '1536',
                '--max-splats', '1600', '--steps', '700', '--geometry', '--detail', '--surface',

@@ -11,7 +11,7 @@ from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
 import room
-from check_splat import backends, digest, model, run, room_inputs, snapshot
+from check_splat import backends, digest, model, run, masked_project, snapshot
 
 
 def alignment(report):
@@ -620,10 +620,7 @@ def check(args):
     check_reference()
     root = args.output
     root.mkdir()
-    project, frames = root/'project', root/'frames'
-    room_inputs(frames)
-    run(args.bsfm, 'spatial', 'init', project, frames/'masked.json', frames)
-    run(args.bsfm, 'spatial', 'solve', project, '--fresh', '--backend', 'cpu', '--threads', '1')
+    project, _, _ = masked_project(args.bsfm, root)
     run(args.bsfm, 'spatial', 'export', project, root/'room.json')
     transform = alignment(json.loads((root/'room.json').read_bytes()))
     before = snapshot(project)

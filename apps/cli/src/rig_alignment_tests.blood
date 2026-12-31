@@ -17,13 +17,39 @@ priv fn review_pattern(shift: f64, middle: bool) -> Vec<u8> {
     move out
 }
 
-test "a retry may recover a true point but cannot publish a repeated patch at the wrong depth" {
-    // Equidistant centers at 512.5 px. C_i=(5*tan(d_i/280),0,0) m.
-    // The right endpoint uses either a 12 px or a 96 px baseline.
-    let zero = spatial.geometry.v(0.0,0.0,0.0)
-    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:zero }
+// Equidistant centers at 512.5 px. C_i=(5*tan(d_i/280),0,0) m.
+// Only the last detector can be displaced from the true center-row pixel.
+priv fn alignment_views(offsets: [f64], last_bias: f64 = 0.0)
+    -> ([spatial.camera.Sensor;1],Vec<spatial.sfm.Frame>,Vec<Vec<Detection>>) {
+    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
     let sensors = [spatial.camera.Sensor { width:1024,height:1024,sensor_from_rig:id,
         lens:.Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:1.4 } }]
+    let frames = Vec.new<spatial.sfm.Frame>()
+    let samples = Vec.new<Vec<Detection>>()
+    for i in 0..offsets.len {
+        let d = offsets[i]
+        let theta = d/280.0
+        let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
+        frames.push(spatial.sfm.Frame { registered:true,pose })
+        let bias = if i+1 == offsets.len { last_bias } else { 0.0 }
+        let pixel = spatial.geometry.Pixel { x:512.5-d+bias,y:512.5 }
+        samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
+    }
+    (move sensors,move frames,move samples)
+}
+
+priv fn alignment_trial(offsets: [f64], last_bias: f64 = 0.0)
+    -> Option<([spatial.camera.Sensor;1],spatial.sfm.RigSolution,Vec<Vec<Detection>>,Vec<Vec<spatial.geometry.Ray>>)> {
+    let (sensors,frames,samples) = alignment_views(offsets,last_bias)
+    let rays = Vec.new<Vec<spatial.geometry.Ray>>()
+    for row in samples { rays.push([sensors[0].ray(row[0].pixel)?]) }
+    let model = spatial.sfm.solve_rig(rays,[],0.01,1)
+    model.frames = move frames
+    .Some((move sensors,move model,move samples,move rays))
+}
+
+test "a retry may recover a true point but cannot publish a repeated patch at the wrong depth" {
+    // The right endpoint uses either a 12 px or a 96 px baseline.
     let point = spatial.geometry.v(0.0,0.0,5.0)
     // Trial 1 can correct a 2 px error at wide parallax. Trial 2 follows
     // a false repeat. Trial 3 has a real bias but insufficient parallax
@@ -31,25 +57,15 @@ test "a retry may recover a true point but cannot publish a repeated patch at th
     for trial in 0..4u64 {
         let shift = if trial == 0 { 0.0 } else { -2.0 }
         let last = if trial == 1 { 96.0 } else { 12.0 }
-        let samples: Vec<Vec<Detection>> = []
-        let rays: Vec<Vec<spatial.geometry.Ray>> = []
-        let frames: Vec<spatial.sfm.Frame> = []
+        let offsets = [0.0f64,3.0,last]
+        let bias = if trial == 1 || trial == 3 { 2.0 } else { 0.0 }
+        let .Some((sensors,model,samples,rays)) = alignment_trial(offsets,bias) else { assert false; return }
         let report = RigReport { layout:"separate",width:1024,height:1024,sensors:[],threshold_deg:0.5,
                                  high_detail:false,adaptive:false,pair_window:2,threads:1 }
-        for d in [0.0f64,3.0,last] {
-            let theta = d/280.0
-            let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
-            frames.push(spatial.sfm.Frame { registered:true,pose })
-            let bias = if (trial == 1 || trial == 3) && d == last { 2.0 } else { 0.0 }
-            let pixel = spatial.geometry.Pixel { x:512.5-d+bias,y:512.5 }
-            let .Some(ray) = sensors[0].ray(pixel) else { assert false; return }
-            rays.push([ray])
-            samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
+        for d in offsets {
             report.views.push(RigView { name:"view-$d",images:[],masks:[],features:1,
                 features_per_sensor:[1],observations_per_sensor:[0] })
         }
-        let model = spatial.sfm.solve_rig(rays,[],0.01,1)
-        model.frames = move frames
         model.tracks.push(spatial.sfm.RigTrack { xyz:point,
             obs:[spatial.vision.Link { a:i,b:0 } for i in 0..3u64] })
         let patches = [Patches { offsets:[0],pixels:review_pattern(0.0,false) },
@@ -78,30 +94,12 @@ test "a retry may recover a true point but cannot publish a repeated patch at th
 }
 
 test "delayed recovery checks a third view independently of the raw detector pair" {
-    let zero = spatial.geometry.v(0.0,0.0,0.0)
-    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:zero }
-    let sensors = [spatial.camera.Sensor { width:1024,height:1024,sensor_from_rig:id,
-        lens:.Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:1.4 } }]
     // World point (0,0,5) m. The two endpoint textures match perfectly,
     // even when the far detector locked onto a neighboring repeat.
     for trial in 0..4u64 {
         let middle: f64 = if trial == 2 { 1.0 } else if trial == 3 { 0.0 } else { 3.0 }
         let bias: f64 = if trial == 0 { 0.0 } else if trial == 1 { 1.0 } else { 2.0 }
-        let samples: Vec<Vec<Detection>> = []
-        let rays: Vec<Vec<spatial.geometry.Ray>> = []
-        let frames: Vec<spatial.sfm.Frame> = []
-        for d in [0.0f64,middle,12.0] {
-            let theta = d/280.0
-            let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
-            frames.push(spatial.sfm.Frame { registered:true,pose })
-            let x = 512.5-d-(if d == 12.0 { bias } else { 0.0 })
-            let pixel = spatial.geometry.Pixel { x,y:512.5 }
-            let .Some(ray) = sensors[0].ray(pixel) else { assert false; return }
-            rays.push([ray])
-            samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
-        }
-        let model = spatial.sfm.solve_rig(rays,[],0.01,1)
-        model.frames = move frames
+        let .Some((sensors,model,samples,rays)) = alignment_trial([0.0,middle,12.0],-bias) else { assert false; return }
         let a = world_measurement(model.frames[0].pose,rays[0][0])
         let b = world_measurement(model.frames[2].pose,rays[2][0])
         let .Some(xyz) = spatial.geometry.triangulate(a,b) else { assert false; return }
@@ -128,26 +126,10 @@ test "delayed recovery checks a third view independently of the raw detector pai
 }
 
 test "a patch retry cannot drop a wider raw inlier after a nearby view confirms it" {
-    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
-    let sensors = [spatial.camera.Sensor { width:1024,height:1024,sensor_from_rig:id,
-        lens:.Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:1.4 } }]
     // Exact observations of (0,0,5) m. The fourth view has a usable
     // detector but no safe cutout. Its bearing still constrains depth.
     for shift in [0.0f64,1.0] {
-        let frames: Vec<spatial.sfm.Frame> = []
-        let samples: Vec<Vec<Detection>> = []
-        let rays: Vec<Vec<spatial.geometry.Ray>> = []
-        for d in [-30.0f64,0.0,3.0,60.0] {
-            let theta = d/280.0
-            let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
-            frames.push(spatial.sfm.Frame { registered:true,pose })
-            let pixel = spatial.geometry.Pixel { x:512.5-d,y:512.5 }
-            let .Some(ray) = sensors[0].ray(pixel) else { assert false; return }
-            rays.push([ray])
-            samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
-        }
-        let model = spatial.sfm.solve_rig(rays,[],0.01,1)
-        model.frames = move frames
+        let .Some((sensors,model,samples,rays)) = alignment_trial([-30.0,0.0,3.0,60.0]) else { assert false; return }
         model.tracks.push(spatial.sfm.RigTrack { xyz:spatial.geometry.v(0.0,0.0,5.0),
             obs:[spatial.vision.Link { a:i,b:0 } for i in 0..4u64] })
         let patches = [Patches { offsets:[0],pixels:review_pattern(shift,false) },
@@ -175,25 +157,8 @@ test "a patch retry cannot drop a wider raw inlier after a nearby view confirms 
 }
 
 test "a textureless center and an occluded neighbor need not strand two clear endpoints" {
-    let zero = spatial.geometry.v(0.0,0.0,0.0)
-    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:zero }
-    let sensors = [spatial.camera.Sensor { width:1024,height:1024,sensor_from_rig:id,
-        lens:.Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:1.4 } }]
-    let samples: Vec<Vec<Detection>> = []
-    let rays: Vec<Vec<spatial.geometry.Ray>> = []
-    let frames: Vec<spatial.sfm.Frame> = []
+    let .Some((sensors,model,samples,rays)) = alignment_trial([0.0,3.0,6.0,24.0]) else { assert false; return }
     let point = spatial.geometry.v(0.0,0.0,5.0)
-    for d in [0.0f64,3.0,6.0,24.0] {
-        let theta = d/280.0
-        let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
-        frames.push(spatial.sfm.Frame { registered:true,pose })
-        let pixel = spatial.geometry.Pixel { x:512.5-d,y:512.5 }
-        let .Some(ray) = sensors[0].ray(pixel) else { assert false; return }
-        rays.push([ray])
-        samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
-    }
-    let model = spatial.sfm.solve_rig(rays,[],0.01,1)
-    model.frames = move frames
     model.tracks.push(spatial.sfm.RigTrack { xyz:point,
         obs:[spatial.vision.Link { a:i,b:0 } for i in 0..4u64] })
     let patches = [Patches { offsets:[0],pixels:review_pattern(0.0,false) },
@@ -210,21 +175,10 @@ test "a textureless center and an occluded neighbor need not strand two clear en
 }
 
 test "a narrow patch pair needs agreement beyond the first confirming view" {
-    let id = spatial.geometry.Pose { r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0) }
-    let sensors = [spatial.camera.Sensor { width:1024,height:1024,sensor_from_rig:id,
-        lens:.Equidistant { f:280.0,cx:512.5,cy:512.5,max_angle:1.4 } }]
     let track = spatial.sfm.RigTrack { xyz:spatial.geometry.v(0.0,0.0,5.0),
         obs:[spatial.vision.Link { a:i,b:0 } for i in 0..5u64] }
     for gap in [16.0f64,30.0] {
-        let frames = Vec.new<spatial.sfm.Frame>()
-        let samples = Vec.new<Vec<Detection>>()
-        for d in [0.0f64,7.0,gap,38.0,48.0] {
-            let theta = d/280.0
-            let pose = spatial.geometry.Pose { r:id.r,t:spatial.geometry.v(-5.0*theta.sin()/theta.cos(),0.0,0.0) }
-            frames.push(spatial.sfm.Frame { registered:true,pose })
-            let pixel = spatial.geometry.Pixel { x:512.5-d,y:512.5 }
-            samples.push([Detection { sensor:0,feature:0,pixel,rgb:[0,0,0] }])
-        }
+        let (sensors,frames,samples) = alignment_views([0.0,7.0,gap,38.0,48.0])
         let .Some(ray) = sensors[0].ray(samples[2][0].pixel) else { assert false; return }
         for i in 3..5u64 {
             // Still inside the ordinary 0.25 degree landmark limit.

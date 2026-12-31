@@ -27,17 +27,22 @@ def boundaries(count):
     return [(round(i*step), round((i+1)*step)+OVERLAP) for i in range(windows)]
 
 
+def project(xyz, pose):
+    # Continuous pixel coordinates, optical axis at (128, 128), y down.
+    x, y, z = xyz
+    x += pose["t"][0]
+    radius = math.hypot(x, y)
+    scale = 100*math.atan2(radius, z)/radius if radius else 0
+    return 128+x*scale, 128+y*scale
+
+
 def landmark(k, poses):
     # Stationary grid, moving equidistant camera. Project in continuous
     # pixel coordinates about (128,128), with x right, y down and z forward.
     xyz = [k%5-2., k//5-2., 3.]
     obs = []
     for i, pose in enumerate(poses):
-        x, y, z = xyz
-        x += pose["t"][0]
-        r = math.hypot(x, y)
-        a = 100*math.atan2(r, z)/r if r else 0
-        u, v = 128+a*x, 128+a*y
+        u, v = project(xyz, pose)
         obs.append(dict(i=i, feature=k, sensor=0, x=u, y=v, u=u, v=v, error_deg=0.))
     return dict(xyz=xyz, rgb=[95, 111, 130], obs=obs)
 

@@ -1,4 +1,5 @@
 #version 450
+#include "energy.glsl"
 #include "../support.h"
 BST_SUPPORT(vec3,vec4)
 layout(location=0) flat in vec4 centerAB;
@@ -9,10 +10,7 @@ layout(location=0) out vec4 color;
 
 void main() {
     vec2 d=gl_FragCoord.xy-centerAB.xy;
-    float a=centerAB.z, b=centerAB.w, c=colorC.w;
-    float residual=d.y-b*d.x;
-    float q=a<0 ? -a*d.x*d.x+c*residual*residual :
-                  dot(vec2(a*d.x+b*d.y,b*d.x+c*d.y),d);
+    float q=energy(d,centerAB.zw,colorC.w);
     if (q>9) discard;
     q=rayDistance(q,d.x,d.y,support);
     if (q>9) discard;

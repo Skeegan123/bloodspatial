@@ -566,6 +566,10 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
                                  "match_total", "pairs", "returns", "write_failures")}
     memory = 0
 
+    def record_failure(**details):
+        evidence.update(pairs=list(pairs.values()), registered=0,
+                        source_frames=[row[0]["frame"] for row in samples], source=samples[0][0]["source"], **details)
+
     def run(indices, label, optional=False, retry=False, candidate=False, exhaustive=False, wide_first=False,
             swapped=False):
         nonlocal memory
@@ -683,9 +687,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
             # Batch holes already visible in registered sections with
             # missing exposures, before paying for another import.
             evidence.update(weak_cuts=weak_cuts(files, sections))
-        evidence.update(pairs=list(pairs.values()), registered=0,
-                        source_frames=[row[0]["frame"] for row in samples],
-                        source=samples[0][0]["source"])
+        record_failure()
         raise ValueError(" / ".join(failures))
 
     # A complete local reconstruction can still contain a scale or pose jump.
@@ -731,9 +733,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
         else:
             if adaptive:
                 adaptive.merge_pairs(pairs)
-            evidence.update(pairs=list(pairs.values()), registered=0,
-                            source_frames=[row[0]["frame"] for row in samples], source=samples[0][0]["source"],
-                            failed_overlap=dict(start=local[right][0], count=n))
+            record_failure(failed_overlap=dict(start=local[right][0], count=n))
             if all_sections:
                 evidence.update(weak_cuts=weak_cuts(files, sections))
             raise ValueError(f"Rejected join {left}/{right}: {reason}")
@@ -817,8 +817,7 @@ def solve(work, spec, samples, window, invoke, evidence, *, all_sections=False, 
     started = time.perf_counter()
     def fusion_failure():
         if all_sections:
-            evidence.update(pairs=list(pairs.values()), registered=0, failed_fusion=True,
-                            source_frames=[row[0]["frame"] for row in samples], source=samples[0][0]["source"])
+            record_failure(failed_fusion=True)
             if adaptive:
                 evidence.update(candidate_poses=poses)
             if not evidence.get("weak_fused"):

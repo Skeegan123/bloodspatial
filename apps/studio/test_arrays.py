@@ -37,6 +37,12 @@ class RigArchiveTests(unittest.TestCase):
         self.report.write_text(json.dumps(dict(self.header, points=self.points)))
         return save(self.root, self.report, self.ids)
 
+    def long_rig(self, n, tracks3, points):
+        self.header.update(registered=n, tracks3=tracks3, views=[
+            dict(name=str(i), registered=True, r=[1,0,0,0,1,0,0,0,1], t=[-i,0,0]) for i in range(n)])
+        self.ids = [[f"left-{i}", f"right-{i}"] for i in range(n)]
+        self.points = points
+
     def test_preserve_all_values_and_browser_geometry(self):
         key = self.store()
         expected = [buffers(self.report, summary_only=flag) for flag in (False, True)]
@@ -110,11 +116,7 @@ class RigArchiveTests(unittest.TestCase):
         # Small blocks make the preview skip part of the cloud. Mix track
         # lengths, sensors and strict-filter outcomes across the boundaries.
         n = 257
-        self.header.update(registered=n, tracks3=26)
-        self.header["views"] = [dict(name=str(i), registered=True, r=[1,0,0,0,1,0,0,0,1],
-                                     t=[-i,0,0]) for i in range(n)]
-        self.ids = [[f"left-{i}", f"right-{i}"] for i in range(n)]
-        self.points = self.points[2:54]
+        self.long_rig(n, 26, self.points[2:54])
         for k, point in enumerate(self.points):
             point["obs"][-1]["i"] = n-1
             if k % 2:
@@ -142,11 +144,7 @@ class RigArchiveTests(unittest.TestCase):
         # The last two endpoints used to be packed as bytes. Include a cut
         # crossing a gap and repeated samples in a single coverage cell.
         n = 4097
-        self.header.update(registered=n, tracks3=2)
-        self.header["views"] = [dict(name=str(i), registered=True, r=[1,0,0,0,1,0,0,0,1],
-                                     t=[-i,0,0]) for i in range(n)]
-        self.ids = [[f"left-{i}", f"right-{i}"] for i in range(n)]
-        self.points = self.points[2:4]
+        self.long_rig(n, 2, self.points[2:4])
         for p in self.points:
             for o, i in zip(p["obs"], (257, 1000, n-1)):
                 o["i"] = i
@@ -165,12 +163,7 @@ class RigArchiveTests(unittest.TestCase):
         # This first track exceeds both the v1 block capacity and a MiB
         # of JSON. No empty block may precede it or consume its last link.
         n = 16385
-        template = self.header["views"][0]
-        self.header.update(registered=n, tracks3=2,
-                           views=[dict(name=str(i), registered=True, r=template["r"], t=[-i,0,0])
-                                  for i in range(n)])
-        self.ids = [[f"left-{i}", f"right-{i}"] for i in range(n)]
-        self.points = self.points[2:4]
+        self.long_rig(n, 2, self.points[2:4])
         sample = self.points[0]["obs"][0]
         self.points[0]["obs"] = [dict(sample, i=i) for i in range(n)]
         archive = Archive(self.root, self.store())

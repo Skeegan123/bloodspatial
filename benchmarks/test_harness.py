@@ -3,12 +3,15 @@
 Uses bin/bsfm, or the executable named by BSFM_BINARY. Only this directory and
 that executable are needed. The native cases are skipped without a build.
 """
+import base64
 from contextlib import redirect_stdout
 import hashlib
 import io
+from itertools import combinations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -394,11 +397,13 @@ class NativeWalk(unittest.TestCase):
         self.assertFalse((out/"slam.json").exists())
         self.assertFalse((out/"run.json").exists())
 
+    def require_x264(self):
+        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
+            self.skipTest("Synthetic tagged video needs libx264")
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video selection needs FFmpeg")
     def test_slam_selects_video_before_preparation_and_verifies_the_route(self):
-        encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"])
-        if b"libx264 " not in encoders:
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         route = list(range(COUNT))+list(range(COUNT-2, COUNT-12, -1))
         video = self.root/"curved.insv"
         dest = self.root/"keyframes"
@@ -484,8 +489,7 @@ class NativeWalk(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video selection needs FFmpeg")
     def test_slam_preview_keeps_a_new_room_separate_and_recovers_the_original(self):
-        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         # Different wall textures, then a return. No shared points in either blackout.
         other = self.root/"other-room"
         room.generate(other, "oblique", prefix=16, clock=True)
@@ -578,8 +582,7 @@ class NativeWalk(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video tracking needs FFmpeg")
     def test_slam_temporal_poses_use_intermediate_images_and_exact_segment_clocks(self):
-        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         video = self.root/"temporal.insv"
         route = list(range(COUNT))+list(range(COUNT-2, COUNT-12, -1))
         room_video.make(video, self.frames, route)
@@ -760,13 +763,28 @@ class NativeWalk(unittest.TestCase):
         self.assertAlmostEqual(near["blood"]["median_deg"], near["spirula"]["median_deg"], places=2)
 
     def test_match_report_counts_the_same_landmarks_in_both_formats(self):
-        page = self.root/"matches.html"
         frames, tracks, fps, *_ = match_compare.blood(self.project)
         other, cloud = match_compare.spirula(self.model)
         self.assertEqual((frames.tolist(), (tracks != cloud).nnz), (other.tolist(), 0))
         self.assertAlmostEqual(float(fps), 60000/1001)
         summary, html = match_compare.report((frames, tracks, None), (other, cloud, None), fps)
-        page.write_text(html)
+        assignment = re.search(r"\bconst\s+D\s*=\s*", html)
+        self.assertIsNotNone(assignment)
+        data, _ = json.JSONDecoder().raw_decode(html, assignment.end())
+        self.assertEqual(data["common"], frames.tolist())
+        # Count shared landmarks directly in this small room, independently of the sparse projection.
+        visible = tracks.toarray().astype(bool)
+        expected = []
+        for i, j in combinations(range(len(frames)), 2):
+            count = np.count_nonzero(visible[:, i] & visible[:, j])
+            if count:
+                expected.append((frames[i], frames[j], count))
+        self.assertTrue(expected)
+        self.assertEqual(len(data["models"]), 2)
+        for model in data["models"]:
+            self.assertEqual(model["frames"], frames.tolist())
+            payload = base64.b64decode(model["cloud"], validate=True)
+            self.assertEqual(sorted(struct.iter_unpack("<III", payload)), expected)
         self.assertEqual(summary["blood"]["cloud"], summary["spirula"]["cloud"])
 
     def test_support_density_and_ownership_on_an_unchanged_project(self):

@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import gaussian_filter
 
-from insp import FOCALS, SIDE, render, rotation
+from insp import SIDE, mei_sensors, render, rotation
 
 
 def generate(root):
@@ -24,11 +24,6 @@ def generate(root):
         tiles = rng.random((6, 800, 800))
         rooms.append(np.clip((gaussian_filter(tiles, (0, 1.15, 1.15)) - .5)*485 + 128, 0, 255))
     rooms[1][5, 330:462, 285:562] = rooms[0][5, 330:462, 285:562]
-    sensors = []
-    for j, f in enumerate(FOCALS):
-        sign = 1 - 2*j
-        sensors.append(dict(model="mei", xi=2., fx=f, fy=f, cx=SIDE/2, cy=SIDE/2,
-                            max_angle_deg=97., d=[0.]*13, r=[sign,0,0,0,1,0,0,0,sign], t=[0,0,-.016]))
     walk, other = [], []
     for i in range(24):
         x = .14*(i-11.5)
@@ -40,7 +35,7 @@ def generate(root):
             (walk if not room else other).append(dict(name=str(i), images=names))
     for name, frames in dict(full=walk, left=walk[:8], right=walk[16:],
                              repeated=walk[:12]+other, unrelated=other[4:]).items():
-        spec = dict(width=SIDE, height=SIDE, sensors=sensors, frames=frames)
+        spec = dict(width=SIDE, height=SIDE, sensors=mei_sensors(), frames=frames)
         (root/(name+".json")).write_text(json.dumps(spec, indent=2)+"\n")
 
 

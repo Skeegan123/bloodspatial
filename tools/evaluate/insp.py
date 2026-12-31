@@ -20,6 +20,12 @@ SIDE = 500
 STEP = np.array([0.22, 0.05, 0.03])
 
 
+def mei_sensors():
+    return [dict(model="mei", xi=2., fx=f, fy=f, cx=SIDE/2, cy=SIDE/2, max_angle_deg=97.,
+                 d=[0.]*13, r=[sign,0,0,0,1,0,0,0,sign], t=[0,0,-.016])
+            for f, sign in zip(FOCALS, (1, -1), strict=True)]
+
+
 def trailer():
     def varint(n):
         return bytes([n]) if n < 128 else bytes([128 + n % 128]) + varint(n >> 7)

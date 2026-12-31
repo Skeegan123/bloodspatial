@@ -190,7 +190,6 @@ def from_points(report, records, *, summary_only=False):
         raise ValueError("Invalid Studio image dimensions")
     width = report["width"] // lenses
     columns = (width+31)//32
-    per_lens = columns*((height+31)//32)
     samples = [bytearray() for _ in range(n)]
     cloud = bytearray(n * 4)
     for point in records:
@@ -222,8 +221,6 @@ def from_points(report, records, *, summary_only=False):
                 if not (0 <= x < width and 0 <= y < height):
                     raise ValueError("Invalid observation pixel")
                 cell = int(y)//32*columns + int(x)//32
-                if not 0 <= cell < per_lens:
-                    raise ValueError("Invalid coverage cell")
                 image = o["i"]*lenses + sensor
                 occupied[image] = occupied.get(image, 0) | (1 << cell)
         if summary_only:

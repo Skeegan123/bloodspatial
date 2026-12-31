@@ -85,14 +85,13 @@ def expand(indices, failure, excluded, strict, trimmed=()):
         if (not omit or i-omit[-1]["slot"] > 3) and not any(indices[i-2] <= k <= indices[i+2] for k in excluded):
             omit.append(dict(frame=indices[i], slot=i, left=indices[i-1], right=indices[i+1],
                              reason="Single unregistered exposure after wide retry"))
-    drop = {m["frame"] for m in omit}
     extra = set()
     for k in cuts:
         for j in range(max(1,k-3),min(n,k+4)):
             a,b = indices[j-1:j+1]
             parts = min(b-a, 3 if abs(j-k) <= 1 else 2)
             extra.update(a+round((b-a)*x/parts) for x in range(1,parts))
-    return sorted(extra-excluded-drop), omit
+    return sorted(extra-excluded), omit
 
 
 def _insert(args, workspace, current, extra, folder, row):
