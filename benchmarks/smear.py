@@ -59,10 +59,10 @@ def check(cli, root, decoder):
     selection.write_text(json.dumps(ids))
     native = dict(os.environ, PATH=str(root / "no-tools"))
 
-    def prepare(src, name, backend, *extra, reject=False):
+    def prepare(src, name, backend, *extra, reject=False, size=384):
         dest = root / name
         cmd = [cli, "x5", "prepare", root / (src+".insv"), dest, "--indices", selection,
-               "--imu", "off", "--size", "384", "--decoder", backend, *extra]
+               "--imu", "off", "--size", str(size), "--decoder", backend, *extra]
         result = subprocess.run(cmd, capture_output=True, env=None if backend == "cpu" else native)
         if reject:
             assert result.returncode in (1, 2) and not dest.exists(), (cmd, result)
@@ -79,16 +79,21 @@ def check(cli, root, decoder):
         assert (ref / name).read_bytes() == (new / name).read_bytes()
     clocks = json.loads((new / "source-frames.json").read_bytes())["clocks"]
     assert clocks == {f"frame-{i:08}": [[k, 6000+i*1000, [1, 24000]] for k in (0, 2)] for i in ids}
-    errors = []
     for i in ids:
         for k in range(2):
             path = f"frames/frame-{i:08}-{k}.png"
             with Image.open(ref / path) as a, Image.open(new / path) as b:
                 assert a.size == b.size == (384, 384) and a.mode == b.mode == "RGB"
-                errors.append(np.abs(np.asarray(a, dtype=np.int16)-np.asarray(b)).mean())
-    print("Maximum mean absolute RGB difference per lens image", max(errors))
-    assert max(errors) < 5
+                assert np.array_equal(np.asarray(a), np.asarray(b)), path
     selection.write_text(json.dumps(ids[-2:]))
+    # A 1:1 conversion uses the native RGB24 rounding convention. Compare
+    # decoded pixels because PNG row filters and compression may differ.
+    original = prepare("pair", "original", "cpu", size=512)
+    candidate = prepare("pair", "original-native", decoder, size=512)
+    for path in sorted((original / "frames").glob("*.png")):
+        with Image.open(path) as a, Image.open(candidate / "frames" / path.name) as b:
+            assert a.mode == b.mode == "RGB" and a.size == b.size == (512, 512)
+            assert np.array_equal(np.asarray(a), np.asarray(b)), path.name
     late = prepare("pair", "late", decoder)
     late_images = list((late / "frames").glob("*.png"))
     assert len(late_images) == 4
@@ -104,16 +109,21 @@ def check(cli, root, decoder):
     for kind in ("packed", "mismatch", "cut", "bad"):
         prepare(kind, "reject-"+kind, decoder, reject=True)
 
-    preview = root / "preview"
-    subprocess.run([
-        cli, "walk", root / "pair.insv", preview, "--decoder", decoder, "--backend", "cpu",
-        "--slam", "--keyframes", "--preview-only", "--step", "1", "--imu", "off",
-        "--mask", "none", "--limit", "12", "--live",
-    ], check=True, env=native)
-    tracking = json.loads((preview / "tracking-preview.json").read_bytes())
-    assert tracking["processed"] == 12 and tracking["sample"] == 11
-    rgb = [base64.b64decode(x, validate=True) for x in tracking["rgb"]]
-    assert len(rgb) == 2 and rgb[0] != rgb[1] and all(len(x) == 192*192*3 for x in rgb)
+    def preview(name, backend):
+        dest = root / name
+        subprocess.run([
+            cli, "walk", root / "pair.insv", dest, "--decoder", backend, "--backend", "cpu",
+            "--slam", "--keyframes", "--preview-only", "--step", "1", "--imu", "off",
+            "--mask", "none", "--limit", "12", "--live",
+        ], check=True, env=None if backend == "cpu" else native)
+        tracking = json.loads((dest / "tracking-preview.json").read_bytes())
+        assert tracking["processed"] == 12 and tracking["sample"] == 11
+        rgb = [base64.b64decode(x, validate=True) for x in tracking["rgb"]]
+        assert len(rgb) == 2 and rgb[0] != rgb[1] and all(len(x) == 192*192*3 for x in rgb)
+        frames = json.loads((dest / "keyframes.json").read_bytes())
+        return rgb, frames["views"], frames["selected"]
+
+    assert preview("preview-reference", "cpu") == preview("preview", decoder)
 
 
 if __name__ == "__main__":

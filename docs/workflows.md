@@ -342,7 +342,7 @@ For photos, use `bin/bsfm x5 prepare /path/to/INSP-folder runs/photos --limit 8`
 ### Native X5 video
 
 Use the same `--decoder` on `x5 prepare` and `walk`. These examples use
-[Smear](https://github.com/Skeegan123/smear/tree/fd8548ff62f940e1fcc1f980b5481f4611256ab1)
+[Smear](https://github.com/Skeegan123/smear/tree/3f8964508fa977c4184391e069b14016339aa63c)
 in the CLI process and require neither FFmpeg nor ffprobe.
 
 ```sh
@@ -353,21 +353,43 @@ BLOOD_THREADS=8 bin/bsfm walk "$VIDEO" runs/preview --decoder smear --threads 8 
 
 - `smear` uses the Blood CPU decoder with up to three workers per lens.
   `smear-videotoolbox` requires macOS and hardware decoding on both tracks.
-  It downloads the selected surfaces for the same CPU conversion. An unavailable
+  It requests three compressed samples per track per batch and downloads
+  selected surfaces for the same CPU conversion. Reference-only seeks
+  can extend a batch. An unavailable
   decoder, inconsistent clock or damaged picture fails the request. Neither
   option launches a fallback program.
+- For non-live `--preview-only` runs over 384 exposures,
+  `smear-videotoolbox` can decode the next gray batch while tracking the
+  previous validated batch. This requires at least four workers and
+  enough scratch space for two paired gray batches plus the usual
+  reserve. Other Smear previews decode and track serially.
 - Use two equal square 8-bit 4:2:0 HEVC tracks in an original calibrated
   recording. Track numbers include intervening audio. The complete edited
   display times must agree with X5 and each other before any output.
   Decoding shares one read-only mapping per batch. Resident mapped pages,
   sample tables and decoder references contribute to memory use.
+- Private decoder files use atomic writes without a per-frame disk sync.
+  Collection checks paired clocks and complete images before moving them.
+  Preparation hashes the images and publishes the validated directory by
+  rename. This does not guarantee durability across power loss.
 - Tracking uses bilinear gray previews and optional sampled RGB pairs. Sparse
   candidate grids can share this pass. Dense selections prepare the retained
   PNGs in a separate pass. Live updates arrive in batches. Preparation uses
-  Lanczos scaling and opaque RGB PNGs. Sample range comes from HEVC, and MOV
-  colour tags select BT.709 or BT.601 (default BT.601 for unspecified matrix).
-  Conversion and compression can differ from FFmpeg. Reuse requires the same
-  recipe and decoder. Masked track overlap still requires FFmpeg VideoToolbox.
+  Lanczos scaling and opaque RGB PNGs. HEVC supplies range and matrix.
+  Explicit MOV matrix tags take precedence. Unspecified defaults to BT.601.
+  Native-size PNGs share chroma across each 2x2 block and use host-specific
+  integer rounding. At 3840x3840, full-range BT.709 tracking uses a tenfold
+  bilinear filter and includes both chroma planes in the gray conversion.
+  The x86-64 path models FFmpeg 9.1 with left-sited chroma. The arm64 path
+  models FFmpeg 9.0.2 with centered scaling. These conventions are fixed at
+  runtime. Scaling uses separable fixed-point filters with edge
+  replication. BT.709 gray enlargements convert to RGB before filtering.
+  Odd RGB widths use a separate chroma sample per output pixel.
+  Only left and centered chroma locations are supported. Mixed or
+  vertically shifted locations fail with a request to use `--decoder cpu`.
+  Other dimensions, FFmpeg versions and PNG compression may differ.
+  Reuse requires matching conversion revision,
+  decoder and host rounding. Masked track overlap requires FFmpeg VideoToolbox.
 - For packed side-by-side video, other codecs, deeper samples or unsupported
   colour metadata, explicitly use `--decoder cpu` with FFmpeg. Default choices
   are unchanged. The mask and matcher options are independent.

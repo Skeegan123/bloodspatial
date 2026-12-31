@@ -1,17 +1,45 @@
 namespace bsfm
 
-priv const SMEAR_REV: str = "fd8548ff62f940e1fcc1f980b5481f4611256ab1"
+priv const SMEAR_REV: str = "3f8964508fa977c4184391e069b14016339aa63c"
+
+// Native RGB rounding depends on the CPU even for software decoding.
+priv fn smear_revision() -> str {
+    if std.os.host_cpu() is .Aarch64 { return "x5/smear/4/arm64" }
+    if std.os.host_cpu() is .X86_64 { return "x5/smear/4/x86_64" }
+    "x5/smear/4/other"
+}
 
 priv fn smear_native(decoder: str) -> bool {
     decoder == "smear" || decoder == "smear-videotoolbox"
 }
 
+priv fn smear_hd(matrix: u64) -> bool fails { hevc.Bad } {
+    if matrix != 1 && matrix != 2 && matrix != 5 && matrix != 6 {
+        fail hevc.Bad { why:"Unsupported colour matrix" }
+    }
+    matrix == 1
+}
+
+// An absent HEVC chroma location denotes left-sited 4:2:0. The SPS can
+// be the only source of these tags on X5 originals without a colr atom.
+priv fn smear_sps(s: hevc.Sequence) -> SmearColor fails { hevc.Bad } {
+    if !s.signal_complete { fail hevc.Bad { why:"Incomplete HEVC colour signal" } }
+    let color = SmearColor { full:s.full_range ?? false,hd:smear_hd(s.matrix ?? 2)? }
+    if s.chroma_location is .Some(loc) {
+        color.left = loc[0] == 0 && loc[1] == 0
+        if !color.left && (loc[0] != 1 || loc[1] != 1) {
+            fail hevc.Bad { why:"Unsupported HEVC chroma location. Use --decoder cpu." }
+        }
+    }
+    color
+}
+
 // HEVCDecoderConfigurationRecord. Frame.write exposes sample values but
 // not the sequence's video_full_range_flag. Do not guess range from size.
-priv fn smear_range(d: [u8]) -> bool fails { hevc.Bad } {
+priv fn smear_signal(d: [u8]) -> SmearColor fails { hevc.Bad } {
     let bad = "Expected one stable X5 HEVC sequence"
     if d.len < 23 || d[0] != 1 { fail hevc.Bad { why:bad } }
-    let full: Option<bool> = .None
+    let signal: Option<SmearColor> = .None
     let at = 23u64
     for _ in 0..d[22] {
         if d.len-at < 3 { fail hevc.Bad { why:bad } }
@@ -24,17 +52,17 @@ priv fn smear_range(d: [u8]) -> bool fails { hevc.Bad } {
             at += 2
             if n < 3 || n > d.len-at { fail hevc.Bad { why:bad } }
             if kind == 33 {
-                if full.is_some() { fail hevc.Bad { why:bad } }
+                if signal.is_some() { fail hevc.Bad { why:bad } }
                 let unit = std.bytes.Bytes.new()
                 hevc.unescape(d[at..at+n],n,mut unit)
                 let id = 0u64
                 let s = hevc.Sequence.read(unit,mut id)?
-                full = .Some(s.full_range ?? false)
+                signal = .Some(smear_sps(s)?)
             }
             at += n
         }
     }
-    let .Some(value) = full else { fail hevc.Bad { why:bad } }
+    let .Some(value) = signal else { fail hevc.Bad { why:bad } }
     value
 }
 
@@ -44,21 +72,19 @@ priv fn smear_color(movie: mp4.Movie, track: u64) -> SmearColor fails { mp4.Bad,
     let boxes = mp4.tail(entries[0].body,78)?
     let d = movie.head.view_of()
     let .Some(c) = mp4.find_atom(d,boxes,mp4.tag("hvcC")) else { fail hevc.Bad { why:"Missing HEVC configuration" } }
-    let full = smear_range(d[c.at..c.at+c.len])?
-    let hd = false
+    let color = smear_signal(d[c.at..c.at+c.len])?
     let at = boxes.at
     while mp4.next_atom(d,mut at,boxes.at+boxes.len)? is .Some(box) {
         if box.kind != mp4.tag("colr") { continue }
         let kind = mp4.get32(d,box.body,0)?
         if kind != mp4.tag("nclx") && kind != mp4.tag("nclc") { continue }
-        if kind == mp4.tag("nclx") && (mp4.get8(d,box.body,10)? & 128 != 0) != full {
+        if kind == mp4.tag("nclx") && (mp4.get8(d,box.body,10)? & 128 != 0) != color.full {
             fail hevc.Bad { why:"Inconsistent HEVC and MOV range" }
         }
         let matrix = mp4.get16(d,box.body,8)?
-        if matrix != 1 && matrix != 2 && matrix != 5 && matrix != 6 { fail hevc.Bad { why:"Unsupported colour matrix" } }
-        hd = matrix == 1
+        if matrix != 2 { color.hd = smear_hd(matrix)? }
     }
-    SmearColor { full,hd }
+    color
 }
 
 priv fn smear_clock(stream: spatial.x5.Stream, clock: hevc.Clock, id: u64) -> bool {
@@ -73,11 +99,11 @@ priv struct SmearLens {
 
 priv fn smear_picture(mut sink: SmearLens, clock: hevc.Clock, data: [u8], side: u64, size: u64,
                       dir: str, lens: u64, preview: bool, sample: bool, png: Option<u64>)
-    needs { std.sys.Fs } fails { std.sys.IoError, hevc.Bad } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hevc.Bad } {
     let line = "${clock.index} ${clock.pts} 1/${clock.timescale}\n"
     sink.log.push(line)
     if preview {
-        sink.gray.push_bytes(smear_gray(data,side,sink.color.full))
+        sink.gray.push_bytes(smear_gray(data,side,sink.color))
         if sample {
             sink.rgb.push_bytes(smear_rgb(data,side,COLOR_SIDE,sink.color,false))
             sink.samples.push(line)
@@ -90,7 +116,9 @@ priv fn smear_picture(mut sink: SmearLens, clock: hevc.Clock, data: [u8], side: 
         let pixels = smear_rgb(data,side,size,sink.color,true)
         let im = image.Image { w:size.to_u32(),h:size.to_u32(),pixels:move pixels }
         let bytes = image.png_encode(im) catch { _ => fail hevc.Bad { why:"Could not encode X5 PNG" } }
-        std.sys.Fs.write("$root/$lens-$number.png",bytes)?
+        // Private decoder scratch, like gray and color below. Complete
+        // each file atomically without a per-frame durability barrier.
+        std.sys.Fs.write_atomic("$root/$lens-$number.png",bytes)?
         if preview { sink.grid.push(line) }
     }
 }
@@ -103,7 +131,7 @@ priv struct SmearBatch {
 priv fn smear_emit(mut batch: SmearBatch, rec: spatial.storage.Recording, ids: [u64], grid: [u64],
                    preview: bool, dir: str, size: u64, clock: hevc.Clock, lens: u64,
                    width: u64, height: u64, depth: u64, data: [u8])
-    needs { std.sys.Fs } fails { std.sys.IoError, hevc.Bad } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, hevc.Bad } {
     let side = rec.streams[0].width
     smear_validate(rec,ids,batch.next,clock,lens,width,height,depth,data)?
     let sample = batch.sampled < batch.slots.len() && batch.slots[batch.sampled] == batch.next
@@ -143,18 +171,22 @@ priv fn smear_extract(opts: X5Options, rec: spatial.storage.Recording, ids: [u64
     let tracks = [rec.streams[0].index,rec.streams[1].index]
     let sinks = Vec.new<SmearLens>()
     let plans = hevc.schedules(movie,map.view_of(),tracks,ids)?
+    let slots = if color { color_slots(ids.len) } else { Vec.new<u64>() }
+    let gray_bytes = if preview { ids.len*PREVIEW_SIDE*PREVIEW_SIDE } else { 0u64 }
+    let rgb_bytes = slots.len()*COLOR_SIDE*COLOR_SIDE*3
     for k in 0..2u64 {
         let stream = rec.streams[k]
         if plans[k].times != stream.ticks || plans[k].scale != stream.den || stream.num != 1 {
             fail hevc.Bad { why:"X5 and HEVC display timelines disagree on lens $k" }
         }
-        sinks.push(SmearLens { color:smear_color(movie,tracks[k])? })
+        sinks.push(SmearLens { color:smear_color(movie,tracks[k])?,
+            gray:Vec.with_capacity<u8>(gray_bytes),rgb:Vec.with_capacity<u8>(rgb_bytes) })
     }
     if !grid.is_empty() { std.sys.Fs.create_dir_mode("$dir/grid",0o700)? }
-    let batch = SmearBatch { sinks:move sinks,slots:if color { color_slots(ids.len) } else { [] } }
+    let batch = SmearBatch { sinks:move sinks,slots:move slots }
     if opts.decoder == "smear-videotoolbox" {
         let buf = Vec.new<u8>()
-        hevc.apple.extract(movie,map.view_of(),tracks,ids) { clocks, frames =>
+        hevc.apple.extract_batched(movie,map.view_of(),tracks,ids,3) { clocks, frames =>
             for i in 0..2u64 {
                 let f = frames[i]
                 f.planar(mut buf)?
@@ -179,9 +211,9 @@ priv fn smear_extract(opts: X5Options, rec: spatial.storage.Recording, ids: [u64
     for i in 0..2u64 {
         let sink = batch.sinks[i]
         std.sys.Fs.write_atomic("$dir/$i.txt",sink.log)?
-        if preview { std.sys.Fs.write("$dir/$i.gray",sink.gray)? }
+        if preview { std.sys.Fs.write_atomic("$dir/$i.gray",sink.gray)? }
         if color {
-            std.sys.Fs.write("$dir/$i.color",sink.rgb)?
+            std.sys.Fs.write_atomic("$dir/$i.color",sink.rgb)?
             std.sys.Fs.write_atomic("$dir/$i.color.txt",sink.samples)?
         }
         if !grid.is_empty() { std.sys.Fs.write_atomic("$dir/grid/$i.txt",sink.grid)? }

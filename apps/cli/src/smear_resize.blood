@@ -1,0 +1,294 @@
+namespace bsfm
+
+// Smear caps a square lens at 5970 pixels. With PNG sides >= 256 the
+// widest Lanczos filter needs at most 141 taps. Its Q40 cumulative sum
+// times 16384 fits i64. Tracking and live samples use bilinear Q30.
+priv fn smear_sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = std.f64.PI*x
+    a.sin()/a
+}
+
+priv const LENS_Q30: i64 = 1073741824
+priv const LENS_Q40: i64 = 1099511627776
+
+// Resampling of square 8-bit 4:2:0 X5 images. Bilinear for tracking and
+// live colour, Lanczos-3 for reconstruction. The separable kernels widen
+// with decimation. Coordinates are pixel centres, in 1/131072 samples.
+// Match measured Q14 horizontal and Q12 vertical filters. Fold missing
+// samples into the closest edge after rounding the cumulative weights.
+priv struct LensAxis { starts: Vec<u64>, weights: Vec<i16>, taps: u64, groups: u64 }
+
+priv fn lens_weight(distance: i64, scale: i64, sharp: bool) -> i64 {
+    if !sharp {
+        if distance >= scale { return 0 }
+        return LENS_Q30-distance*LENS_Q30/scale
+    }
+    if distance >= 3*scale { return 0 }
+    let x = distance.to_f64()/scale.to_f64()
+    (smear_sinc(x)*smear_sinc(x/3.0)*LENS_Q40.to_f64()).round().to_i64()
+}
+
+priv fn lens_axis(src: u64, dst: u64, sharp: bool, across: bool, left: bool) -> LensAxis {
+    let step = ((src*65536+dst/2)/dst).to_i64()
+    let cutoff = (if sharp { LENS_Q40 } else { LENS_Q30 })/500
+    let scale = std.num.max(src,dst)
+    let span = ((if sharp { 6u64 } else { 2u64 })*scale+dst-1)/dst
+    let row = span+1
+    let table = Vec.filled(row*dst,0i64)
+    let first = Vec.filled(dst,0i64)
+    let skip = Vec.filled(dst,0u64)
+    let width = 1u64
+    // For magnified chroma the same input row may serve two outputs.
+    // Keep the support monotonic when trimming a nearly centred phase.
+    for r in 0..dst {
+        let i = dst-1-r
+        let center = (2*i+1).to_i64()*step - (if left { 32768i64 } else { 65536i64 })
+        let start = (center-(span-1).to_i64()*65536)/131072
+        first[i] = start
+        for k in 0..row {
+            let delta = (start+k.to_i64())*131072-center
+            let dist = if delta < 0 { -delta } else { delta }
+            table[i*row+k] = lens_weight(dist*dst.to_i64(),scale.to_i64()*131072,sharp)
+        }
+        // Ignore tails of at most .002 total weight. All phases share a
+        // filter width, rounded for groups of four across and two down.
+        let sum = 0i64
+        let n = 0u64
+        while n+1 < row {
+            let value = table[i*row+n]
+            sum += if value < 0 { -value } else { value }
+            if sum > cutoff { break }
+            n += 1
+        }
+        if i+1 < dst { n = std.num.min(n,(first[i+1]-start).to_u64()+skip[i+1]) }
+        skip[i] = n
+        let end = row
+        sum = 0
+        while end > n+1 {
+            let value = table[i*row+end-1]
+            sum += if value < 0 { -value } else { value }
+            if sum > cutoff { break }
+            end -= 1
+        }
+        width = std.num.max(width,end-n)
+    }
+    let block = if across { 4u64 } else { 2u64 }
+    let groups = (width+block-1)/block
+    let used = block*groups
+    let taps = std.num.min(src,if across { (used+15)/16*16 } else { used })
+    let starts = Vec.filled(dst,0u64)
+    let weights = Vec.filled(dst*taps,0i16)
+    for i in 0..dst {
+        let from = skip[i]
+        let end = std.num.min(row,from+used)
+        let base = std.num.clamp(first[i]+from.to_i64(),0i64,(src-taps).to_i64()).to_u64()
+        starts[i] = base
+        let sum = 0i64
+        for k in from..end { sum += table[i*row+k] }
+        let partial = 0i64
+        let last = 0i64
+        for k in from..end {
+            let index = std.num.clamp(first[i]+k.to_i64(),0i64,(src-1).to_i64()).to_u64()
+            partial += table[i*row+k]
+            let v = partial*(if across { 16384i64 } else { 4096i64 })
+            let next = if v < 0 { -((-v+sum/2)/sum) } else { (v+sum/2)/sum }
+            weights[i*taps+index-base] += (next-last).to_i16()
+            last = next
+        }
+    }
+    LensAxis { starts:move starts, weights:move weights, taps, groups }
+}
+
+@overflow(wrap)
+priv fn lens_rows(data: [u8], src: u64, axis: LensAxis, expand: bool, mut rows: [i16]) {
+    let width = axis.starts.len()
+    let taps = axis.taps
+    let weights = axis.weights.view_of()
+    for y in 0..rows.len/width {
+        for x in 0..width {
+            let off = y*src+axis.starts[x]
+            let packed = std.simd.i32x8.splat(0)
+            let k = 0u64
+            while k+16 <= taps {
+                packed += gray_dot(data,off+k,std.simd.i16x16.load_slice(weights,x*taps+k))
+                k += 16
+            }
+            let total = packed.reduce_add()
+            while k < taps {
+                total += data[off+k].to_i32()*weights[x*taps+k].to_i32()
+                k += 1
+            }
+            let v = total >> 7
+            if expand { v = ((v-2048)*9539-6272)>>13 }
+            rows[y*width+x] = std.num.clamp(v,-32768,32767).to_i16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn lens_column(rows: [i16], w: u64, axis: LensAxis, top: u64, packed: bool, direct: bool, full: bool, mut out: [i32]) {
+    let taps = axis.taps
+    let weights = axis.weights.view_of()
+    let sum = Vec.filled(w,0i32)
+    for j in 0..out.len/w {
+        let y = top+j
+        let short = packed && y+2 < axis.starts.len()
+        let initial = if short { if direct { 3+axis.groups.to_i32() } else { 4i32 } } else if full { 512i32 } else { 262144i32 }
+        for x in 0..w { sum[x] = initial }
+        for k in 0..taps {
+            let factor = weights[y*taps+k].to_i32()
+            if factor == 0 { continue }
+            let at = (axis.starts[y]+k)*w
+            let input = rows[at..at+w]
+            let acc = sum.slice_mut(0,w)
+            if short {
+                for x in 0..w { acc[x] += (input[x].to_i32()*factor)>>16 }
+            } else {
+                for x in 0..w { acc[x] += input[x].to_i32()*factor }
+            }
+        }
+        let shift = if short { if direct { 3i32 } else { 0i32 } } else if full { 10i32 } else { 19i32 }
+        for x in 0..w { out[j*w+x] = sum[x] >> shift }
+    }
+}
+
+priv fn lens_plane(data: [u8], src: u64, h: LensAxis, v: LensAxis, expand: bool,
+                   packed: bool, direct: bool, full: bool) -> Vec<i32> needs { std.tasks.Tasks } {
+    let w = h.starts.len()
+    let rows = Vec.filled(src*w,0i16)
+    let out = Vec.filled(v.starts.len()*w,0i32)
+    std.tasks.par_for_chunks_mut(mut rows,w*32) { i, part =>
+        lens_rows(data[32*i*src..],src,h,expand,mut part)
+    }
+    std.tasks.par_for_chunks_mut(mut out,w*16) { i, part =>
+        lens_column(rows,w,v,16*i,packed,direct,full,mut part)
+    }
+    move out
+}
+
+// RGB24 uses whole YUV samples before the matrix. The intermediate BGR
+// image in the tagged gray conversion uses truncated Q3 sums on x86.
+@overflow(wrap)
+priv fn lens_pack(y: [i32], cb: [i32], cr: [i32], color: SmearColor, packed: bool,
+                  stride: u64, mut output: [u8]) {
+    let k = smear_matrix(color,!packed)
+    for j in 0..cb.len {
+        let u = cb[j]
+        let v = cr[j]
+        let red = 0i32
+        let green = 0i32
+        let blue = 0i32
+        if packed {
+            red = ((v-1024)*k.rv)>>16
+            green = (((u-1024)*k.gu)>>16) + (((v-1024)*k.gv)>>16)
+            blue = ((u-1024)*k.bu)>>16
+        } else {
+            u = gray_clip(u)
+            v = gray_clip(v)
+            red = gray_offset(v,k.rv)
+            green = gray_offset(u,k.gu)+gray_offset(v,k.gv)
+            blue = gray_offset(u,k.bu)
+        }
+        for i in 2*j..2*j+2 {
+            let luma = y[i]
+            if packed { luma = if color.full { luma >> 3 } else { ((luma-128)*9539)>>16 } }
+            let r = smear_channel(luma+red,!packed,false,color.full)
+            let g = smear_channel(luma+green,!packed,false,color.full)
+            let b = smear_channel(luma+blue,!packed,false,color.full)
+            if stride == 1 { output[i] = gray_value(0,r.to_i32(),g.to_i32(),b.to_i32()) }
+            else {
+                output[i*stride] = r
+                output[i*stride+1] = g
+                output[i*stride+2] = b
+            }
+        }
+    }
+}
+
+// For tagged gray at the original size or larger, convert to RGB first.
+// Keep six fractional bits of video-range luminance before filtering.
+priv fn lens_enlarge_gray(data: [u8], src: u64, color: SmearColor, across: LensAxis,
+                          down: LensAxis, x86: bool) -> Vec<u8> {
+    let rgb = smear_native_pixels(data,src,color)
+    let legal = Vec.filled(src*src,0i32)
+    for i in 0..legal.len() {
+        legal[i] = (8414*rgb[i*4].to_i32()+16519*rgb[i*4+1].to_i32()+3208*rgb[i*4+2].to_i32()+256)>>9
+    }
+    let w = across.starts.len()
+    let rows = Vec.filled(src*w,0i16)
+    for y in 0..src {
+        for x in 0..w {
+            let at = y*src+across.starts[x]
+            let dot = 0i32
+            for k in 0..across.taps { dot += legal[at+k]*across.weights[x*across.taps+k].to_i32() }
+            rows[y*w+x] = std.num.clamp((((dot>>13)*9539)-6272)>>13,-32768,32767).to_i16()
+        }
+    }
+    let plane = Vec.filled(w*w,0i32)
+    lens_column(rows,w,down,0,x86 && src != w,true,false,mut plane)
+    let result = Vec.zeroed_u8(w*w)
+    for i in 0..result.len() { result[i] = gray_clip(plane[i]).to_u8() }
+    move result
+}
+
+@derive(Copy)
+priv enum LensFormat { Gray, RGB, PNG }
+
+priv fn lens_scale(data: [u8], side: u64, dst: u64, color: SmearColor, format: LensFormat, x86: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let gray = format is .Gray
+    let sharp = format is .PNG
+    let direct = gray && !color.hd
+    let packed = gray && x86
+    let wide = !gray && dst%2 != 0
+    let horizontal = lens_axis(side,dst,sharp,true,false)
+    let vertical = lens_axis(side,dst,sharp,false,false)
+    if gray && color.hd && side <= dst { return lens_enlarge_gray(data,side,color,horizontal,vertical,x86) }
+    let y = lens_plane(data,side,horizontal,vertical,direct && !color.full,packed,direct,wide)
+    if direct {
+        let result = Vec.zeroed_u8(dst*dst)
+        for i in 0..y.len() { result[i] = gray_clip(y[i]).to_u8() }
+        return move result
+    }
+    let across = lens_axis(side/2,if wide { dst } else { dst/2 },sharp,true,x86 && color.left)
+    let down = lens_axis(side/2,dst,sharp,false,false)
+    let n = side*side
+    let cb = lens_plane(data[n..],side/2,across,down,false,packed,false,wide)
+    let cr = lens_plane(data[n+n/4..],side/2,across,down,false,packed,false,wide)
+    let stride = if gray { 1u64 } else if sharp { 4u64 } else { 3u64 }
+    if wide { return lens_odd(y,cb,cr,color,stride) }
+    let result = Vec.filled(dst*dst*stride,255u8)
+    std.tasks.par_for_chunks_mut(mut result,dst*stride*16) { block, part =>
+        let start = block*16*dst
+        let end = start+part.len/stride
+        let mid = if packed { std.num.clamp((dst-2)*dst,start,end) } else { start }
+        if start < mid {
+            lens_pack(y[start..mid],cb[start/2..mid/2],cr[start/2..mid/2],color,true,stride,mut part[..(mid-start)*stride])
+        }
+        if mid < end {
+            lens_pack(y[mid..end],cb[mid/2..end/2],cr[mid/2..end/2],color,false,stride,mut part[(mid-start)*stride..])
+        }
+    }
+    move result
+}
+
+// Odd RGB widths use one chroma value per pixel, with nine fractional
+// bits retained on each resized plane and thirteen in the matrix.
+// Match the packed signed 32-bit calculation for out-of-gamut values.
+@overflow(wrap)
+priv fn lens_odd(y: [i32], cb: [i32], cr: [i32], color: SmearColor, stride: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let k = smear_matrix(color,false)
+    let out = Vec.filled(y.len*stride,255u8)
+    std.tasks.par_for_chunks_mut(mut out,4096*stride) { block, part =>
+        for j in 0..part.len/stride {
+            let i = block*4096+j
+            let u = cb[i]-65536
+            let v = cr[i]-65536
+            let l = (if color.full { y[i]*8192 } else { (y[i]-8192)*9539 })+2097152
+            part[j*stride] = gray_clip((l+k.rv*v)>>22).to_u8()
+            part[j*stride+1] = gray_clip((l+k.gu*u+k.gv*v)>>22).to_u8()
+            part[j*stride+2] = gray_clip((l+k.bu*u)>>22).to_u8()
+        }
+    }
+    move out
+}
