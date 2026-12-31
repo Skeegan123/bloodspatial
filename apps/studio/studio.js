@@ -18,6 +18,7 @@ function stat(parent, label, value) {
 }
 
 function showRun({run, name: runName, photos, scores, masks = [], live = null}) {
+    run.pairs ??= [];
     const {views, pairs} = run;
     const draft = live?.draft;
     let previewing = !!live?.preview;
@@ -817,9 +818,8 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
 
     // Keep a single decoded overlay. A long walk can have hundreds of lens masks.
     let maskView = -1, maskLayer, maskGeneration = 0;
-    async function loadMask(i) {
+    async function loadMask(i, id) {
         maskView = i;
-        const id = ++maskGeneration;
         maskLayer = null;
         const lenses = await Promise.all(masks[i].map(async data => {
             const img = new Image();
@@ -890,7 +890,12 @@ function showRun({run, name: runName, photos, scores, masks = [], live = null}) 
         get("mask-toggle").hidden = get("large-mask-toggle").hidden = !hasMask;
         get("no-mask").hidden = hasMask;
         if (hasMask && get("mask").checked && maskView !== selected) {
-            loadMask(selected).catch(() => live?.error("Could not read this mask."));
+            const i = selected, id = ++maskGeneration;
+            loadMask(i,id).catch(() => {
+                if (maskView !== i || id !== maskGeneration) return;
+                maskView = -1;
+                if (selected === i) live?.error("Could not read this mask.");
+            });
         }
         const show = views[selected].registered && get("overlay").checked;
         for (const key of document.querySelectorAll(".key")) key.hidden = !show;

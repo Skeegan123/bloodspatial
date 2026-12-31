@@ -88,14 +88,64 @@ test "compact revisit rows use their own upright scores and the original owner f
     assert hits[3].source == 4 && !hits[3].upright
 }
 
+priv fn retry_graph() -> TrackGraph {
+    let pose = spatial.geometry.Pose {r:spatial.geometry.identity(),t:track_zero()}
+    let scene = Scene {width:64,height:32,sensors:[],images:"",masks:"",frames:[]}
+    TrackGraph {scene:move scene,sections:1,started:0,prior:[],poses:[pose,pose],
+                local:TrackSet {descriptors:Vec.filled(128,0.0f32)},
+                report:TrackReport {},blocks:Map.new<u64,TrackBlockCount>(),
+                kernels:[],peers:[[1],[0]],accepted:true}
+}
+
+test "a missing fused shard leaves both trajectories available for retry" {
+    provide { std.sys.MemFs } {
+        for accept in [false,true] {
+            let g = retry_graph()
+            g.finish = true
+            g.refined = true
+            g.refinement.accepted = true
+            g.candidate = g.poses.clone()
+            g.candidate[1].t.x = 1.0
+            let folder = if accept { "/new" } else { "/old" }
+            std.sys.Fs.create_dir(folder)?
+            let attempt: Option<()> = try track_revisit(mut g,folder,[0.0,1.0],accept,false)
+            assert attempt.is_none() && !g.revisited && g.finish && g.refined && g.refinement.accepted
+            assert g.poses[1].t.x == 0.0 && g.candidate.len() == 2 && g.candidate[1].t.x == 1.0
+            std.sys.write_text("$folder/points-0.json","[]")?
+            track_revisit(mut g,folder,[0.0,1.0],accept,false)?
+            assert g.revisited && !g.finish && g.refined == accept
+            assert g.poses.len() == 2 && (g.poses[1].t.x == 1.0) == accept
+        }
+    }
+}
+
+test "retrying the first pass counts each published link once" {
+    provide { std.sys.MemFs } {
+        let g = retry_graph()
+        g.local.hits = [TrackHit {slot:0,feature:3},TrackHit {slot:1,feature:5}]
+        g.local.spans = [TrackSpan {start:0,end:1,frame:0},TrackSpan {start:1,end:2,frame:1}]
+        g.growth = [TrackGrowth {pair:TrackPair {a:0,b:1},cost:0.1,strong:true}]
+        g.pass.next = 2
+        g.pass.output.predictions = 7
+        std.sys.Fs.create_dir("/extensions.bin")?
+        let failed: Option<()> = try track_finish(mut g,"")
+        assert failed.is_none() && !g.finish
+        assert g.report.proposed == 0 && g.spatial_links == 0 && g.blocks.is_empty()
+        assert g.report.extension.predictions == 0
+        std.sys.Fs.remove_tree("/extensions.bin")?
+        track_finish(mut g,"")?
+        assert g.finish && g.report.proposed == 1 && g.spatial_links == 1
+        assert g.report.blocks[0][4] == 1 && g.report.extension.predictions == 7
+        assert std.sys.Fs.lstat("/links.bin")?.len == 16
+    }
+}
+
 test "truncated first-pass extensions retain revisit inputs until both proposal files are saved" {
     provide { std.sys.MemFs } {
-        let pose = spatial.geometry.Pose {r:spatial.geometry.identity(),t:track_zero()}
-        let scene = Scene {width:64,height:32,sensors:[],images:"",masks:"",frames:[]}
-        let g = TrackGraph {scene:move scene,sections:1,started:0,prior:[],poses:[pose,pose],
-                            local:TrackSet {descriptors:Vec.filled(128,0.0f32)},
-                            report:TrackReport {},blocks:Map.new<u64,TrackBlockCount>(),
-                            kernels:[],peers:[[1],[0]],accepted:true,revisited:true,proposed:1}
+        let g = retry_graph()
+        let pose = g.poses[0]
+        g.revisited = true
+        g.proposed = 1
         g.pass = TrackProjection {revisit:true,guided:true,next:2}
         let anchor = TrackHit {slot:0,feature:0}
         g.pass.output.links.push(TrackProposal {anchor,target:TrackHit {slot:1,feature:7},x:3.5,y:1.5,score:0.8})
@@ -107,6 +157,11 @@ test "truncated first-pass extensions retain revisit inputs until both proposal 
         assert !std.sys.Fs.exists("/guided.bin")?
         assert g.local.descriptors.len() == 128 && g.axis.len() == 1 && g.peers.len() == 2
         std.sys.Fs.write("/extensions.bin",Vec.filled(32,0u8))?
+        std.sys.Fs.create_dir("/guided.bin")?
+        let failed: Option<()> = try track_finish(mut g,"")
+        assert failed.is_none() && !g.finish && g.appended == 0 && g.guided == 0
+        assert std.sys.Fs.lstat("/extensions.bin")?.len == 32
+        std.sys.Fs.remove_tree("/guided.bin")?
         track_finish(mut g,"")?
         let links = std.sys.Fs.read_regular_bounded_nofollow("/extensions.bin",64)?.into_vec()
         let guided = std.sys.Fs.read_regular_bounded_nofollow("/guided.bin",32)?.into_vec()

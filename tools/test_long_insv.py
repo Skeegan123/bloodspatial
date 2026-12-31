@@ -81,6 +81,17 @@ class LongSelectionTest(unittest.TestCase):
             selected = [0, 2, 3, 5, 10, 11, 13]
             filled = run("filled", selected, original)
             subset = run("subset", [2, 3, 10], filled)
+            write = long_insv.write_sidecar
+
+            def interrupt(path, rig, video, clocks):
+                write(path, rig, video, clocks)
+                (path.parent / "frames" / rig["frames"][0]["images"][0]).unlink()
+
+            with patch("long_insv.write_sidecar", interrupt), redirect_stderr(StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    run("interrupted", [2, 3, 10], filled)
+            self.assertIn("Missing prepared PNG", err.getvalue())
+            self.assertFalse((root / "interrupted").exists())
             all_frames = run("rest", 1, filled)
             fresh = run("fresh", 1)
             spec = json.loads((filled / "rig.json").read_bytes())

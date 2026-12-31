@@ -51,7 +51,7 @@ static BOOL accept_path(NSString *path) {
 }
 @end
 
-@interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
+@interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate, NSOpenSavePanelDelegate>
 @end
 @implementation StudioDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; closed = true; return NO; }
@@ -62,6 +62,15 @@ static BOOL accept_path(NSString *path) {
     return NSTerminateCancel;
 }
 - (void)project:(NSMenuItem *)sender { projectCommand = sender.tag; held = pressed = 0; }
+- (NSString *)panel:(id)sender userEnteredFilename:(NSString *)filename confirmed:(BOOL)confirmed {
+    NSSavePanel *panel = sender;
+    NSURL *url = [panel.directoryURL URLByAppendingPathComponent:filename];
+    if (confirmed && url && [NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        panel.message = @"That name is already in use. Choose a new .ply file.";
+        return nil;
+    }
+    return filename;
+}
 - (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)files {
     BOOL ok = files.count == 1 && accept_path(files.firstObject);
     [application replyToOpenOrPrint:ok ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
@@ -478,6 +487,8 @@ uint64_t bst_save(uint8_t *out, size_t n) {
         if (!window) return 0;
         held = pressed = 0;
         NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.delegate = delegate;
+        panel.message = @"Save landmarks to a new .ply file.";
         panel.nameFieldStringValue = @"landmarks.ply";
         if ([panel runModal] != NSModalResponseOK) return 0;
         return copy_utf8(panel.URL.path,out,n,0);

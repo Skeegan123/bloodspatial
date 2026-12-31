@@ -88,6 +88,8 @@ def check_bearings(images, pairs, offsets, left, right):
     if (images.ndim != 2 or pairs.shape != (len(pairs), 2) or pairs.dtype.kind not in "iu"
             or np.any(pairs < 0) or np.any(pairs >= images.size)):
         raise ValueError("Expected pairs of valid lens images")
+    if len(np.unique(np.sort(pairs, axis=1), axis=0)) != len(pairs):
+        raise ValueError("Duplicate bearing pairs")
     if (offsets.shape != (len(pairs)+1,) or offsets.dtype.kind not in "iu" or offsets[0] != 0
             or offsets[-1] != len(left) or np.any(offsets[1:] <= offsets[:-1])):
         raise ValueError("Invalid offsets in bearing archive")

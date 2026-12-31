@@ -107,10 +107,32 @@ priv fn vision_batch(job: MaskJob, sensors: Vec<SensorSpec>, frames: [Capture], 
     vision_group(job,quality,pass.maps,frames,stream)?
 }
 
+priv fn vision_workers(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames: [Capture], show: bool) -> Vec<u8>
+    needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let target = frames[frames.len-1].name
+    let results = std.tasks.par_map(frames) { frame =>
+        let result: Result<Vec<u8>,X5Failure> = try {
+            .Ok(vision_pair(job,quality,maps,frame,show && frame.name==target)?)
+        } catch {
+            std.sys.IoError { path,kind } => .Err(.Io { error:std.sys.IoError { path:move path,kind } }),
+            spatial.storage.Invalid { message } => .Err(.Invalid { message:"Masking ${frame.name} failed. $message" }),
+        }
+        move result
+    }
+    let sample = Vec.new<u8>()
+    for result in move results {
+        match move result {
+            .Err(.Io { error }) => fail move error,
+            .Err(.Invalid { message }) => fail spatial.storage.Invalid { message:move message },
+            .Ok(pixels) => sample = move pixels,
+        }
+    }
+    move sample
+}
+
 priv fn vision_group(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames: [Capture], stream: Option<PreparationStream> = .None)
     needs { std.sys.Fs, PersonVision, std.tasks.Tasks } fails { std.sys.IoError, spatial.storage.Invalid } {
-    // Keep the first pair serial for model initialization and preserve its
-    // I/O errors. The prefetch worker may fall back on Invalid only.
+    // Initialize the model before submitting concurrent requests.
     let sample=vision_pair(job,quality,maps,frames[0],stream.is_some())?
     publish_mask_preview(stream,frames[0].name,1,sample)
     let last=std.perf.now_ns()
@@ -119,21 +141,9 @@ priv fn vision_group(job: MaskJob, quality: u32, maps: [Vec<SeamPixel>], frames:
     while first < frames.len() {
         let end = std.num.min(first+workers,frames.len())
         let show=stream.is_some() && (end==frames.len() || std.perf.now_ns()-last>=125000000)
-        let target=frames[end-1].name
-        let results = std.tasks.par_map(frames[first..end]) { frame =>
-            let result:Result<Vec<u8>,str>=try {
-                .Ok(vision_pair(job,quality,maps,frame,show && frame.name==target)?)
-            } catch {
-                std.sys.IoError { path, .. } => .Err("Could not read or write $path"),
-                spatial.storage.Invalid { message } => .Err("Masking ${frame.name} failed. $message"),
-            }
-            move result
-        }
-        for result in results {
-            if result is .Err(message) {fail spatial.storage.Invalid {message:message.clone()}}
-        }
-        if show && results[results.len()-1] is .Ok(pixels) {
-            publish_mask_preview(stream,target,end,pixels)
+        let pixels = vision_workers(job,quality,maps,frames[first..end],show)?
+        if show {
+            publish_mask_preview(stream,frames[end-1].name,end,pixels)
             last=std.perf.now_ns()
         }
         first = end

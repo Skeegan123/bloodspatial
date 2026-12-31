@@ -26,6 +26,7 @@ def plan(scene, folder):
     rig = json.loads((scene/"rig.json").read_bytes())
     require(rig["frames"] == [room.frame("loop", i, COUNT, clock=True) for i in range(COUNT)],
             "Expected the clocked 269-position room")
+    room.check_recording(scene/"source-frames.json", room.recording("loop", COUNT), rig["frames"])
     rig["frames"] = [frame for i, frame in enumerate(rig["frames"]) if i not in MISSING]
     shutil.copyfile(scene/"source-frames.json", folder/"source-frames.json")
     gap = folder/"gap.json"

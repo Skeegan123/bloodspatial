@@ -5,7 +5,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 #include "shaders.h"
 
@@ -311,21 +313,27 @@ struct Context {
     }
 };
 Context& context() {
+    // Repeated walk probes must keep the device that owns the mapped slots.
+    // An unsuccessful initialization unwinds before another probe can retry.
+    auto create = [] {
+        auto next = std::make_unique<Context>();
+        if (!next->init()) throw std::runtime_error("Vulkan matcher unavailable");
+        return next;
+    };
 #ifdef _WIN32
     // The host keeps this DLL loaded for the process lifetime. Calling the
     // driver from a static destructor during DLL_PROCESS_DETACH can crash.
     // Let Windows reclaim the single context when the process exits.
-    static Context* const instance = new Context;
-    return *instance;
+    static Context* const instance = create().release();
 #else
-    static Context instance;
-    return instance;
+    static const auto instance = create();
 #endif
+    return *instance;
 }
 } // namespace
 
 API int bsfm_vk_init_v1() {
-    try { return context().init(); } catch (...) { return 0; }
+    try { (void)context(); return 1; } catch (...) { return 0; }
 }
 
 API int bsfm_vk_nearest_v1(const uint8_t *a, size_t na, const uint8_t *b, size_t nb, uint32_t *out) {

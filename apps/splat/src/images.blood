@@ -23,11 +23,42 @@ priv fn camera(c: Calibration, w: u64, h: u64) -> spatial.camera.Sensor fails { 
 
 priv fn calibrated(sensor: spatial.camera.Sensor, w: u64, h: u64) -> Vec<u8> {
     let field = Vec.filled(w*h,0u8)
+    // For four columns or fewer the two searches can probe every pixel.
+    let (search,split) = if w > 4 && sensor.lens is .Equidistant { cx,.. } {
+        if !sensor.valid() { return move field }
+        // Split at the first sampled center on or right of cx. Keep the
+        // multiply before the divide even when the scale is fractional.
+        let split = 0u64
+        let end = w
+        while split < end {
+            let x = split+(end-split)/2
+            let px = (x.to_f64()+0.5)*sensor.width.to_f64()/w.to_f64()
+            if px < cx { split = x+1 } else { end = x }
+        }
+        (true,split)
+    } else { (false,w) }
     for y in 0..h {
-        for x in 0..w {
-            let p = spatial.geometry.Pixel { x:(x.to_f64()+0.5)*sensor.width.to_f64()/w.to_f64(),
-                                             y:(y.to_f64()+0.5)*sensor.height.to_f64()/h.to_f64() }
-            if sensor.ray(p).is_some() { field[y*w+x] = 255 }
+        let py = (y.to_f64()+0.5)*sensor.height.to_f64()/h.to_f64()
+        // For equidistant rays at fixed y, |px-cx| decreases then increases.
+        // Squaring, adding the fixed y term, sqrt and division by positive f
+        // preserve order. Find first acceptance on the left and first
+        // rejection on the right. Other lenses scan the whole row once.
+        let first = 0u64
+        for left in [true,false] {
+            let lo = if left { 0u64 } else { split }
+            let hi = if left { split } else { w }
+            while lo < hi {
+                let x = if search { lo+(hi-lo)/2 } else { lo }
+                let px = (x.to_f64()+0.5)*sensor.width.to_f64()/w.to_f64()
+                let accepted = sensor.ray(spatial.geometry.Pixel { x:px,y:py }).is_some()
+                if !search {
+                    if accepted { field[y*w+x] = 255 }
+                    lo += 1
+                } else if accepted == left { hi = x } else { lo = x+1 }
+            }
+            if !search { break }
+            if left { first = lo }
+            else { std.slice.fill(mut field[y*w+first..y*w+lo],255u8) }
         }
     }
     move field
@@ -246,15 +277,37 @@ priv fn decode_source(images: str, root: str, sample: spatial.storage.Photograph
 priv fn lens_mask(mask: [u8], side: u64, fine: u64) -> Vec<u8>
     requires side > 0 && fine > side && fine <= 3840 && mask.len == side*side {
     let out = Vec.filled(fine*fine,255u8)
-    for y in 0..fine {
-        let first = y*side/fine
-        let last = ((y+1)*side-1)/fine
-        for x in 0..fine {
-            let left = x*side/fine
-            let right = ((x+1)*side-1)/fine
-            if mask[first*side+left] < 128 || mask[first*side+right] < 128 ||
-               mask[last*side+left] < 128 || mask[last*side+right] < 128 {
-                out[y*fine+x] = 0
+    // Below 3:2, checking the parents directly avoids repeatedly filling
+    // overlapping rectangles for alternating single-pixel runs.
+    if 2*fine < 3*side {
+        for y in 0..fine {
+            let first = y*side/fine
+            let last = ((y+1)*side-1)/fine
+            for x in 0..fine {
+                let left = x*side/fine
+                let right = ((x+1)*side-1)/fine
+                if mask[first*side+left] < 128 || mask[first*side+right] < 128 ||
+                   mask[last*side+left] < 128 || mask[last*side+right] < 128 {
+                    out[y*fine+x] = 0
+                }
+            }
+        }
+        return move out
+    }
+    // Round each rejected run outwards to cover exactly the fine pixels
+    // with positive overlap. An aligned end edge excludes the next pixel.
+    for y in 0..side {
+        let top = y*fine/side
+        let bottom = ((y+1)*fine+side-1)/side
+        let x = 0u64
+        while x < side {
+            if mask[y*side+x] >= 128 { x += 1; continue }
+            let left = x*fine/side
+            x += 1
+            while x < side && mask[y*side+x] < 128 { x += 1 }
+            let right = (x*fine+side-1)/side
+            for v in top..bottom {
+                std.slice.fill(mut out[v*fine+left..v*fine+right],0u8)
             }
         }
     }
@@ -268,6 +321,7 @@ priv fn read_target(images: str, root: str, sample: spatial.storage.Photograph, 
     if !registered {
         if lens_side > 0 { let _ = decode_photo(images,sample,lens_side,lens_side,limit,true)? }
         else { let _ = read_source(images,sample,limit)? }
+        if sample.mask is .Some(key) { let _ = spatial.storage.get_object("$root/masks",key,".png",limit)? }
         if sky is .Some(f) { let _ = foreground_pixels(f,sample,sw,sh)? }
         return (Target {},0)
     }
@@ -502,7 +556,7 @@ priv fn training_bytes(seeds: u64, active: u64, capacity: u64, bands: spatial.sp
 
 priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pose>], o: Options,
              count: u64, active: u64, capacity: u64, buffer_limit: u64, metal: bool,
-             bands: spatial.splat.Bands, lens_side: u64) -> Dataset
+             bands: spatial.splat.Bands, lens_side: u64, pins: u64) -> Dataset
     needs { std.tasks.Tasks } fails { std.json.Bad, spatial.storage.Invalid } {
     let doc = std.json.Cursor.new(p.source.header)
     let spec = doc.field("sensors")?.decode<Vec<Calibration>>()?
@@ -548,7 +602,7 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         // Replay keeps both serialized and decoded coefficients.
         model_bytes(count,active,capacity,false)+capacity*8*bands.channels()
     }
-    let estimate = memory(std.num.min(cache_limit,cache)+spec.len()*w*h,w,h,model,sw*sh*base)
+    let estimate = pins+memory(std.num.min(cache_limit,cache)+spec.len()*w*h,w,h,model,sw*sh*base)
     if o.min_child_px > 0.0 { estimate += 4*count }
     if o.balance_exposure {
         let (_,links) = p.source.size()

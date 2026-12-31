@@ -4,6 +4,7 @@ Only project.json is mutable. An entry points to immutable capture, constraint
 and optional solution records. Scratch files and feature/link caches are never
 required to interpret an entry.
 """
+from bisect import bisect_left
 from copy import deepcopy
 from contextlib import contextmanager
 import fcntl
@@ -334,7 +335,8 @@ class Workspace:
         if rev["solution"]:
             archive = self.archive(number)
             archive.verify()
-            return dict(revision=number, registered=archive.header["registered"], points=archive.count)
+            registered = sum(v["registered"] for v in archive.header["views"])
+            return dict(revision=number, registered=registered, points=archive.count)
         return dict(revision=number, constraints=len(self._get(rev["constraints"])))
 
     def mask(self, rev, frame, sensor):
@@ -428,6 +430,48 @@ class Workspace:
             del cap["spec"]["frames"][i]
         return self._append("omit", parent, self._put(cap), self._put(masks), omitted=omitted)
 
+    def _check_omissions(self, rev, lenses, archive):
+        """Require direct measured support even after reopening or changing the selected frames."""
+        omitted = set()
+        while rev["id"]:
+            if rev["kind"] == "omit":
+                omitted.update(row["frame"] for row in rev["omitted"])
+            rev = self.revision(rev["parent"])
+        if not omitted:
+            return
+
+        # An insertion can replace either neighbor or restore the exposure itself.
+        slots = {row[0]["frame"]: i for i, row in enumerate(lenses)}
+        require(None not in slots and len(slots) == len(lenses), "Missing or repeated source frame after omission")
+        omitted.difference_update(slots)
+        if not omitted:
+            return
+        frames = sorted(slots)
+        right = {}
+        for frame in omitted:
+            k = bisect_left(frames, frame)
+            require(0 < k < len(frames), "Omission outside measured range")
+            right[slots[frames[k-1]]] = slots[frames[k]]
+        required = {tuple(sorted(pair)) for pair in right.items()}
+        for pair in archive.header.get("pairs", ()):
+            count = pair.get("shared_tracks")
+            if type(count) is int and count >= 20:
+                required.discard((pair["a"], pair["b"]))
+        require(not required, "Omission lacks a directly supported bridge")
+
+        # Count each landmark once per gap, independently of the reported totals.
+        remaining = dict.fromkeys(right, 20)
+        for track in archive.track_positions():
+            observed = set(track)
+            for left in observed:
+                if left in remaining and right[left] in observed:
+                    remaining[left] -= 1
+                    if not remaining[left]:
+                        del remaining[left]
+            if not remaining:
+                return
+        raise ValueError("Not enough measured tracks across an omission")
+
     def _runner(self, binary, images, settings, cached, account, execute=None):
         """Use the same command and cache policy before and after import."""
         def invoke(config, out, rig, budget=settings["window"]):
@@ -500,6 +544,8 @@ class Workspace:
                     settings = dict(settings, roll_retry=True)
                 require(code == 0, "Incomplete reconstruction")
                 report = header(path)
+                if adaptive and adaptive.omitted:
+                    adaptive.validate(report)
                 hits = reuse(report)
                 solution = arrays.save(self.root, path, ids(cap))
             require(same_frames(report["views"], spec["frames"]) and same_cameras(report, spec)
@@ -510,6 +556,7 @@ class Workspace:
             require(file_hash(binary) == solver, "Solver changed during reconstruction")
             archive = arrays.Archive(self.root, solution)
             require(archive.count > 0, "No points in reconstruction")
+            self._check_omissions(rev, cap["lenses"], archive)
             lineage = dict(settings=settings, binary_sha256=solver, detector_schema="rig-features/v1",
                            pair_schema="lens-links/v1", seed=report["seed"], backend=report["backend"],
                            reused=hits, cached=cached, points=archive.count, registered=report["registered"])

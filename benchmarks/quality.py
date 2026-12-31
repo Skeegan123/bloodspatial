@@ -8,9 +8,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from engines import matches_calibration
-from geometry import check_bearings, pair_error, sensor_poses
-from lenses import bearings, LensInversionError
+if __package__:
+    from . import room
+    from .engines import matches_calibration
+    from .geometry import check_bearings, pair_error, sensor_poses
+    from .lenses import bearings, LensInversionError, mask_pixels
+else:
+    import room
+    from engines import matches_calibration
+    from geometry import check_bearings, pair_error, sensor_poses
+    from lenses import bearings, LensInversionError, mask_pixels
 
 
 @dataclass
@@ -180,19 +187,24 @@ def score(cloud, spec, images, truth=None, *, feature_gray=False, penalize_inval
         raise ValueError("Nonfinite angular residual")
 
     masked = np.zeros(len(obs), dtype=bool)
-    if spec["frames"][0].get("masks"):
+    if any(frame.get("masks") for frame in spec["frames"]):
         order = np.argsort(slots)
         start = 0
         for index, size in enumerate(by_image):
             i, lens = divmod(index, count)
-            path = images / "masks" / spec["frames"][i]["masks"][lens]
             ids = order[start:start+size]
+            start += size
+            masks = spec["frames"][i].get("masks")
+            if not masks:
+                continue
+            if len(masks) != count:
+                raise ValueError("Expected one mask per lens on masked frames")
+            path = images / "masks" / masks[lens]
             x, y = uv[ids].astype(int).T
             with Image.open(path) as mask:
-                pixels = np.asarray(mask.convert("L"))[y, x]
+                pixels = mask_pixels(mask, x, y)
                 # Spirula can reserve 128 for training only, e.g. sky.
                 masked[ids] = pixels <= 128 if feature_gray else pixels < 128
-            start += size
 
     first = np.full(len(xyz), n*count)
     last = np.full(len(xyz), -1)
@@ -232,13 +244,18 @@ def score(cloud, spec, images, truth=None, *, feature_gray=False, penalize_inval
 class Truth:
     """Independent world-to-sensor rotations and sensor centers in meters."""
 
-    def __init__(self, path, frames, start, count):
+    def __init__(self, path, frames, start, count, *, source_frames=None):
         with np.load(path, allow_pickle=False) as source:
             images = source["images"]
             if not np.array_equal(images, [f["images"] for f in frames]):
                 raise ValueError("Reference images or sensor order differ from the fixture")
             r, c = source["rotations"], source["centers_m"]
             self.box = source.get("room_half_extent_m")
+            if "room_source" in source:
+                room.check_recording(source_frames, source["room_source"].item(), frames)
+            elif self.box is not None and np.array_equal(
+                    images, [room.frame("loop", i, clock=True)["images"] for i in range(len(frames))]):
+                raise ValueError("Regenerate clocked room truth with recording identity")
         if (r.shape != (*images.shape, 3, 3) or c.shape != (*images.shape, 3)
                 or not np.isfinite(c).all() or not np.isfinite(r).all()
                 or not np.allclose(r @ r.swapaxes(-1, -2), np.eye(3), atol=1e-6, rtol=0)
@@ -306,8 +323,6 @@ class PoseArchive:
             pairs, offsets = src["pairs"], src["offsets"]
             self.left, self.right = src["left"], src["right"]
         check_bearings(images, pairs, offsets, self.left, self.right)
-        if len(np.unique(np.sort(pairs, axis=1), axis=0)) != len(pairs):
-            raise ValueError("Duplicate bearing pairs")
         self.count = images.shape[1]
         self.pairs = pairs.astype(int) - start*self.count
         self.offsets = offsets.astype(int)

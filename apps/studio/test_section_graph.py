@@ -68,6 +68,16 @@ class SectionGraphTests(unittest.TestCase):
         np.testing.assert_allclose([s["scale"] for s in graph["transforms"]], [1, 1.3, 1.6])
         self.assertEqual([join["cut"] for join in graph["joins"]], [24, 40])
 
+    def test_regular_backbone_does_not_undo_a_measured_metric_scale(self):
+        path = np.zeros((320, 3))
+        path[:, 0] = np.arange(len(path))
+        sections = [(s, [view(i, path[i]) for i in range(s, s+192)]) for s in (0, 128)]
+        anchors = {i: view(i, path[i]) for i in range(0, len(path), 2)}
+        observations = [dict(section=i, scale=1.001, sigma=.01, gravity=[0, 1, 0]) for i in (0, 1)]
+        graph = align(sections, anchors, observations=observations)
+        self.assertTrue(graph["constraints"][0]["accepted"])
+        np.testing.assert_allclose(centers(graph), path*1.001, atol=1e-8)
+
     def test_sparse_constraints_reduce_accumulated_drift(self):
         t = np.linspace(0, 4, 164)
         path = np.column_stack((np.sin(t), np.cos(t), t/3))

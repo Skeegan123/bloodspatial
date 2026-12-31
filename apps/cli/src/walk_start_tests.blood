@@ -40,14 +40,55 @@ test "weak starts bracket a registration break once and remove only disputed pos
         route.push(RoutePose { frame:28,span:.Some(20),r:rows(spatial.geometry.identity()),relative_t:[1.0,0.0,0.0] })
         start_guidance(mut route,[b.clone()])
         assert route[6].r.is_empty() && route[6].relative_t.is_empty() && route[6].span.is_none()
-        r.starts = [b.clone()]
+        r.indices = [v.frame for v in route]
         r.history.windows = [Span { start:0,end:6 },Span { start:4,end:7 }]
+        remember_resections(mut r,[b.clone()])
         let slots = walk_slots(0,6,1)
         let rows = std.json.decode<Vec<RoutePose>>(section_route(route,slots,true,start_resections(r,slots)))?
         assert rows[5].metric_t.is_empty() && rows[5].relative_t.is_empty() && !rows[5].r.is_empty()
         assert start_resections(r,[4,5,6]).is_empty() && !route[5].metric_t.is_empty()
         assert !route[4].metric_t.is_empty()
     }
+}
+
+test "retry guidance clears only inserted exposures and links from them across sections" {
+    let turn = DirectTurn { from:11,r:rows(spatial.geometry.identity()),candidates:80,fitted:52,
+                            held:20,confirmed:18,front:26,rear:26,parallax:0.1 }
+    let ids: Vec<u64> = [11,23,35,47,59,71]
+    let route = [RoutePose { frame,span:.Some(11),r:turn.r.clone(),relative_t:[1.0,0.0,0.0],
+                             direct:.Some(turn.clone()),overlap_from:.Some(11) } for frame in ids]
+    route[0].direct = .None
+    route[0].overlap_from = .None
+    route[3].direct = .Some(DirectTurn { from:23,..turn.clone() })
+    route[4].overlap_from = .Some(35)
+    route[5].direct = .Some(DirectTurn { from:35,..turn.clone() })
+    route[5].overlap_from = .Some(23)
+    let expected = route.clone()
+    start_guidance(mut route,[])
+    assert std.json.encode(route) == std.json.encode(expected)
+    let resect = StartProbe { section:0,reason:.WeakHeldGeometry,resect:[11] }
+    start_guidance(mut route,[resect.clone()])
+    assert std.json.encode(route) == std.json.encode(expected)
+
+    expected[1] = RoutePose { frame:23,r:[] }
+    expected[2] = RoutePose { frame:35,r:[] }
+    expected[3].direct = .None
+    expected[4].overlap_from = .None
+    expected[5].direct = .None
+    expected[5].overlap_from = .None
+    let single = route.clone()
+    start_guidance(mut single,[StartProbe { section:0,reason:.WeakHeldGeometry,add:[23,35] }])
+    assert std.json.encode(single) == std.json.encode(expected)
+    let batched = route.clone()
+    let first = Vec.filled(GUIDANCE_BATCH,99u64)
+    first[0] = 35
+    start_guidance(mut batched,[StartProbe { section:0,reason:.WeakHeldGeometry,add:move first },
+                                StartProbe { section:1,reason:.WeakHeldGeometry,add:[99,23] }])
+    assert std.json.encode(batched) == std.json.encode(expected)
+    start_guidance(mut route,[resect.clone(),StartProbe { section:1,reason:.WeakHeldGeometry,add:[35,35] },
+                              StartProbe { section:2,reason:.WeakHeldGeometry,add:[23] },
+                              StartProbe { section:3,reason:.WeakHeldGeometry,add:[35] }])
+    assert std.json.encode(route) == std.json.encode(expected)
 }
 
 test "an apparently complete start retry cannot discard evidence or bend the original path" {
@@ -111,5 +152,60 @@ test "a retry crossing the lens trial boundary reuses the same section after pro
         keyframe_start(mut r,run,run.starts)
         let factory = section_request(r,slots,false,false,false,false,false)?
         assert !factory.refine && factory.key != trial.key
+    }
+}
+
+test "a retry splitting an earlier section keeps the same disputed pose out of the solver" {
+    provide { std.sys.MemFs } {
+        let r = rotation_fixture()?
+        let preview = preview_fixture(257)
+        for v in mut preview.views { v.reliable = true; v.t = [v.frame.to_f64(),0.0,0.0] }
+        r.indices = [v.frame for v in preview.views]
+        r.history.windows = windows(r.indices.len())
+        let run = solving_run(r.indices)?
+        run.selection = move preview
+        let old = r.history.windows[1]
+        let end = r.indices[old.end-1]
+        run.starts = [StartProbe { section:1,reason:.UnverifiedJointScale,resect:[end] }]
+        remember_resections(mut r,run.starts)
+        keyframe_start(mut r,run,run.starts)
+        let slots = walk_slots(old.start,old.end,1)
+        let accepted = section_route(r.route,slots,true,start_resections(r,slots))
+        assert accepted != section_route(r.route,slots)
+
+        // Densify only the first section until it splits. The last one is unchanged.
+        let frames = r.indices.clone()
+        for id in r.indices[0..80] { frames.push(id+2); frames.push(id+4) }
+        frames.sort()
+        r.history.windows = remap(r.history.windows,r.indices,frames)?
+        r.indices = move frames
+        let w = r.history.windows[r.history.windows.len()-1]
+        assert r.history.windows.len() > 2
+        keyframe_start(mut r,run,run.starts)
+        let moved = walk_slots(w.start,w.end,1)
+        assert section_route(r.route,moved,true,start_resections(r,moved)) == accepted
+    }
+}
+
+test "reopening a walk defers a disputed position only in its original section" {
+    provide { std.sys.MemFs } {
+        let r = rotation_fixture()?
+        let slots = walk_slots(0,138,1)
+        let other = walk_slots(122,257,1)
+        r.history.windows = [Span { start:0,end:138 },Span { start:122,end:257 }]
+        for i in r.indices { r.route[i].relative_t = [i.to_f64()*0.1,0.0,0.0] }
+        let before = section_request(r,slots,false,false,false,false,false)?
+        let neighbor = section_request(r,other,false,false,false,false,false)?
+        remember_resections(mut r,[StartProbe { section:0,reason:.UnverifiedJointScale,resect:[137] }])
+        let accepted = section_request(r,slots,false,false,false,false,false)?
+        assert accepted.key != before.key
+        let data = new_guidance(r,std.json.encode(r.route))?
+        let plan = std.json.decode<WalkPlan>(std.json.encode(record_plan(r,spatial.storage.digest(data))))?
+        let guide = std.json.decode<SavedRoute>(data)?
+        r.history = History { windows:inherited_windows(plan,r.indices),resections:move plan.resections }
+        r.route = inherited_route(guide,r.indices,r.source)?
+        assert section_request(r,slots,false,false,false,false,false)?.key == accepted.key
+        assert section_request(r,other,false,false,false,false,false)?.key == neighbor.key
+        assert start_resections(r,walk_slots(1,138,1)).is_empty()
     }
 }

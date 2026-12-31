@@ -139,6 +139,7 @@ _LONG_POINT = struct.Struct("<fffBBBBfHHH")
 _WIDE_POINT = struct.Struct("<fffBBBBfIII")
 _SAMPLE = struct.Struct("<ffffHHIf")
 _WIDE_SAMPLE = struct.Struct("<ffffIIIf")
+_MAX_FLOAT32 = float.fromhex("0x1.fffffep+127")
 
 
 def track(samples, index):
@@ -192,6 +193,8 @@ def from_points(report, records, *, summary_only=False):
     samples = [bytearray() for _ in range(n)]
     cloud = bytearray(n * 4)
     for point in records:
+        if not summary_only and not all(abs(x) <= _MAX_FLOAT32 for x in point["xyz"]):
+            raise ValueError("Point outside display range")
         observations = point["obs"]
         indices = {o["i"] for o in observations}
         first, last = min(indices), max(indices)

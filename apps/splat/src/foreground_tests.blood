@@ -73,8 +73,128 @@ test "splat foreground preserves both coarse masks across a fractional X5 enlarg
     }
 }
 
+test "splat pinning rejects a project record or solution replaced since opening photographs" {
+    for solution in [true,false] {
+        provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+            let (p,_) = entrance_visit(0)?
+            let path = if solution { "${p.source.root}/objects/${p.solution}" }
+                       else { "${p.source.root}/records/${p.record_hash}.json" }
+            std.sys.write_text(path,"{}")?
+            let inputs: Option<FitInputs> = try pin_inputs(p,.None)
+            assert inputs.is_none()
+        }
+    }
+}
+
+test "splat publication rejects changes to the streamed solution after seed extraction" {
+    for part in ["geometry","measurements"] {
+        provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+            suggestion_visit(false)?
+            let p = spatial.storage.photographs("/a",.Some(0))?
+            let index = std.sys.Fs.read("/a/objects/${p.solution}")?
+            let key = std.json.Cursor.new(index).field("chunks")?.index(0)?.field(part)?.as_str()?
+            let inputs = pin_inputs(p,.None)?
+            while !p.source.done() { let _ = p.source.read()? }
+            let _ = p.source.finish()?
+            verify_inputs(inputs)?
+            std.sys.write_text("/a/objects/$key","changed")?
+            let saved: Option<()> = try save("/model.ply",b"body",inputs)
+            assert saved.is_none() && !std.sys.Fs.exists("/model.ply")?
+        }
+    }
+}
+
+test "splat publication verifies the selected history prefix and allows later appends" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+        let (p,_) = entrance_visit(0)?
+        let root = p.source.root
+        let (_,rev) = spatial.storage.revision(spatial.storage.open_project(root)?,0)?
+        let original = std.sys.Fs.read_text("$root/project.json")?
+        let history: Vec<str> = [p.record_hash.clone()]
+        let initial = std.json.encode(history)
+        // All solves branch from the import. Only the first has it as its predecessor.
+        for id in 1..=4u64 {
+            rev.id = id
+            rev.kind = "rig"
+            rev.previous = .Some(history[id-1].clone())
+            rev.parent = .Some(0)
+            let text = std.json.encode(rev)
+            let key = spatial.storage.digest(text)
+            std.sys.write_text("$root/records/$key.json",text)?
+            history.push(move key)
+            if id == 3 { std.sys.write_text("$root/project.json",original.replace(initial,std.json.encode(history)))? }
+        }
+        let inputs = pin_inputs(spatial.storage.photographs(root,.Some(3))?,.None)?
+        let appended = original.replace(initial,std.json.encode(history))
+        std.sys.write_text("$root/project.json",appended)?
+        save("/valid.ply",b"body",inputs)?
+        assert std.sys.Fs.exists("/valid.ply")?
+        std.sys.write_text("$root/project.json",appended.replace(p.record_hash,spatial.storage.digest("changed")))?
+        let saved: Option<()> = try save("/model.ply",b"body",inputs)
+        assert saved.is_none() && !std.sys.Fs.exists("/model.ply")?
+        std.sys.write_text("$root/project.json",appended)?
+        for id in 0..3u64 {
+            let path = "$root/records/${history[id]}.json"
+            let text = std.sys.Fs.read_text(path)?
+            std.sys.write_text(path,"{}")?
+            let damaged: Option<()> = try save("/model.ply",b"body",inputs)
+            assert damaged.is_none() && !std.sys.Fs.exists("/model.ply")?
+            std.sys.write_text(path,text)?
+        }
+    }
+}
+
+test "splat authenticates the mask of an unregistered exposure" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+        let (p,_) = entrance_visit(0)?
+        let mask = spatial.storage.mask_png(119,81,Vec.filled(119*81,255u8))
+        let key = spatial.storage.digest(mask)
+        let path = "${p.source.root}/masks/$key.png"
+        std.sys.Fs.write_atomic(path,mask)?
+        p.samples[0].mask = .Some(move key)
+        let sample = p.samples[0]
+        let (_,n) = read_target(p.images,p.source.root,sample,false,119,81,[],119,81,.None)?
+        assert n == 0
+        std.sys.Fs.write_atomic(path,spatial.storage.mask_png(119,81,Vec.filled(119*81,0u8)))?
+        let changed: Option<(Target,u64)> = try read_target(p.images,p.source.root,sample,false,119,81,[],119,81,.None)
+        assert changed.is_none()
+    }
+}
+
+test "splat publication pins original photos, masks and revision while allowing new edits" {
+    for changed in ["photo","mask","index","record","solution"] {
+        provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+            let (p,_) = entrance_visit(0)?
+            let mask = spatial.storage.mask_png(119,81,Vec.filled(119*81,255u8))
+            let key = spatial.storage.digest(mask)
+            let path = "${p.source.root}/masks/$key.png"
+            std.sys.Fs.write_atomic(path,mask)?
+            p.samples[0].mask = .Some(move key)
+            let inputs = pin_inputs(p,.None)?
+            let sample = p.samples[0]
+            let (_,n) = read_target(p.images,p.source.root,sample,true,119,81,Vec.filled(119*81,255u8),119,81,.None)?
+            assert n > 0
+            let edit = spatial.storage.LensEdit { lens:0,brush:.Exclude { x:0,y:0,width:2,height:2 } }
+            let _ = spatial.storage.save_masks(p.source.root,p.revision,1,[move edit])?
+            verify_inputs(inputs)?
+            if changed == "photo" { std.sys.write_text(std.path.join(p.images,sample.name),"changed")? }
+            else if changed == "mask" { std.sys.write_text(path,"changed")? }
+            else if changed == "record" { std.sys.write_text("${p.source.root}/records/${p.record_hash}.json","changed")? }
+            else if changed == "solution" { std.sys.write_text("${p.source.root}/objects/${p.solution}","changed")? }
+            else {
+                let index = "${p.source.root}/project.json"
+                let original = std.sys.Fs.read_text(index)?
+                std.sys.write_text(index,original.replace(p.record_hash,spatial.storage.digest("changed")))?
+            }
+            let saved: Option<()> = try save("/model.ply",b"body",inputs)
+            assert saved.is_none() && !std.sys.Fs.exists("/model.ply")?
+        }
+    }
+}
+
 test "splat publication keeps a pending model private if a cached training photo changes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks } {
+        let (p,_) = entrance_visit(0)?
         std.sys.Fs.make_dir_all("/input/frames")?
         for leaf in ["preparation.json","png-manifest.json","rig.json","source-frames.json"] {
             std.sys.write_text("/input/$leaf","receipt")?
@@ -82,7 +202,7 @@ test "splat publication keeps a pending model private if a cached training photo
         let sample = spatial.storage.Photograph { slot:0,lens:0,id:"a",name:"lens.png",hash:"",mask:.None }
         std.sys.write_text("/input/frames/lens.png","original")?
         let poses = spatial.storage.TrainingLenses { images:"/input/frames",side:256,sha256:"",samples:[sample] }
-        let inputs = pin_inputs(.None,.Some(poses))?
+        let inputs = pin_inputs(p,.Some(poses))?
         verify_inputs(inputs)?
         std.sys.write_text("/input/frames/lens.png","replaced file")?
         let result: Option<()> = try save("/model.ply",b"body",inputs)

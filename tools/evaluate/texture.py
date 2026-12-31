@@ -51,11 +51,13 @@ def aperture(sensor, width, height):
     return np.hypot(y[:, None], x) <= radius
 
 
-def tiles(path, width, height):
+def tiles(path, width, height, *, mask=False):
     with Image.open(path) as im:
         if im.size != (width, height):
             raise ValueError(f"Wrong dimensions for {path}")
-        image = np.asarray(im.convert("L"), dtype=np.int16)
+        # Match the detector's RGB rounding at the mask cutoff. Keep photo luma unchanged.
+        weights = (77/256, 150/256, 29/256, 0) if mask and im.mode == "RGB" else None
+        image = np.asarray(im.convert("L", weights), dtype=np.int16)
     rows, cols = height // CELL, width // CELL
     return image[:rows*CELL, :cols*CELL].reshape(rows, CELL, cols, CELL)
 
@@ -77,7 +79,7 @@ def texture(run, root, width, height, cache):
     shape = len(run["views"]), len(sensors), height // CELL, width // CELL
     if cache:
         # Do not silently reuse classifications after a mask or frame edit.
-        key = hashlib.sha256(json.dumps([1, CELL, width, height, sensors],
+        key = hashlib.sha256(json.dumps([2, CELL, width, height, sensors],
                                         sort_keys=True).encode())
         for pair in paths:
             for path in pair:
@@ -94,7 +96,7 @@ def texture(run, root, width, height, cache):
         i, j = divmod(k, len(sensors))
         valid = disks[j].copy()
         if mask:
-            valid &= tiles(mask, width, height).min(axis=(1, 3)) >= 128
+            valid &= tiles(mask, width, height, mask=True).min(axis=(1, 3)) >= 128
         gray = tiles(image, width, height)
         dx = np.abs(gray[:, :, :, 2:] - gray[:, :, :, :-2]).mean(axis=(1, 3))
         dy = np.abs(gray[:, 2:] - gray[:, :-2]).mean(axis=(1, 3))

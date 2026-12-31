@@ -289,6 +289,14 @@ class NativeWalk(unittest.TestCase):
         if call.returncode:
             raise AssertionError(f"spatial {action} failed ({call.returncode}): {call.stderr.decode(errors='replace')}")
 
+    def test_missing_cache_path_cannot_consume_a_solver_flag(self):
+        with TemporaryDirectory() as tmp:
+            result = subprocess.run([self.binary, "rig", self.frames/"rig.json", self.frames, "trial",
+                                     "--backend", "cpu", "--cache", "--refine-lenses"],
+                                    cwd=tmp, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse((Path(tmp)/"--refine-lenses").exists())
+
     def test_export_and_audit_agree_with_the_native_archive(self):
         self.assertGreater(verify_export(self.project, self.root/"run.json"), 1000)
         with Project(self.project) as w:
@@ -300,7 +308,7 @@ class NativeWalk(unittest.TestCase):
                 archive.audit()
 
     def test_known_room_geometry(self):
-        result = room.score(self.root/"run.json", prefix=COUNT, clock=True)
+        result = room.score(self.root/"run.json", prefix=COUNT, clock=True, source_frames=self.frames/"source-frames.json")
         self.assertLess(result["rmse_cm"], 2.)
         self.assertLess(result["p95_rotation_deg"], .5)
         self.assertLess(result["all3"]["median_cm"], 5.)
@@ -363,7 +371,7 @@ class NativeWalk(unittest.TestCase):
                  if (a["i"], a["feature"], b["i"], b["feature"]) in samples}
         self.assertEqual(found, {0, 1})
         self.assertGreaterEqual(model["tracks3"], .9*control["tracks3"])
-        final = room.score(out/"run.json", prefix=COUNT, clock=True)
+        final = room.score(out/"run.json", prefix=COUNT, clock=True, source_frames=self.frames/"source-frames.json")
         self.assertLess(final["rmse_cm"], 2.)
         self.assertLess(final["p95_rotation_deg"], .5)
         index = out/"project"/"project.json"

@@ -3,6 +3,7 @@ from copy import deepcopy
 import errno
 import fcntl
 import hashlib
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -288,11 +289,16 @@ class Project:
 
     def _save(self):
         state = dict(version=1, name=self.name, source=self.fingerprint, jobs=self.jobs)
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False) as stream:
-            json.dump(state, stream, allow_nan=False, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(stream.name, self.index)
+        stream = tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False)
+        try:
+            with stream:
+                json.dump(state, stream, allow_nan=False, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(stream.name, self.index)
+        except BaseException:
+            Path(stream.name).unlink(missing_ok=True)
+            raise
 
     def _path(self, number):
         return self.root / f"job-{number:04}"
@@ -312,6 +318,12 @@ class Project:
                 require(manifest(spec, images) == job["fingerprint"], "Mask revision changed on disk")
                 self.revisions[number] = spec, images
             return self.revisions[number]
+
+    def _checked_source(self, number):
+        spec, images = self.source(number)
+        fingerprint = self._job(number)["fingerprint"] if number else self.fingerprint
+        require(manifest(spec, images) == fingerprint, "Source changed on disk. Start a new project.")
+        return spec, images
 
     def run(self, number):
         with self.lock:
@@ -347,13 +359,24 @@ class Project:
         self.source(settings["source"])
         number = len(self.jobs) + 1
         directory(self.root)
-        self._path(number).mkdir(mode=0o700)
+        path = self._path(number)
+        if path.exists():
+            # A crash between mkdir and saving the index can leave an unlisted job.
+            directory(path)
+            backup = Path(tempfile.mkdtemp(prefix="interrupted-", dir=self.root))
+            path.rename(backup / path.name)
+        path.mkdir(mode=0o700)
         self.stop.clear()
         self.started = time.monotonic()
         job = dict(id=number, settings=settings, status="running", started=time.time(), log=[], sides={},
                    stage="Preparing", progress={})
         self.jobs.append(job)
-        self._save()
+        try:
+            self._save()
+        except BaseException:
+            self.jobs.pop()
+            path.rmdir()
+            raise
         return job
 
     def start(self, settings):
@@ -403,25 +426,36 @@ class Project:
         bounded(frame, 1, self.count, "Frame")
         require(len(pixels) == self.width*self.height, "Expected one grayscale byte per pixel")
         with self.lock:
-            job = self._begin(dict(kind="brush", source=source, frame=frame))
-            spec, images = self.source(source)
+            spec, images = self._checked_source(source)
             spec = deepcopy(spec)
+            job = self._begin(dict(kind="brush", source=source, frame=frame))
             target = self._path(job["id"]) / "masked"
             output = target / "frames"
             masks = output / "masks"
+            inherited = {}
+            alternates = count(1)
+
+            def available(name):
+                # Distinct source names may alias on the destination filesystem.
+                while (masks / name).exists():
+                    name = f"brush-{job['id']}-alt-{next(alternates)}{Path(name).suffix}"
+                return name
+
             try:
                 masks.mkdir(parents=True, mode=0o700)
                 for i, view in enumerate(spec["frames"], 1):
                     for name in view["images"]:
                         link_media(images / name, output / name)
                     if i != frame:
-                        for name in view.get("masks", ()):
-                            if not (masks / name).exists():
-                                link_media(images / "masks" / name, masks / name)
+                        for j, name in enumerate(view.get("masks", ())):
+                            if name not in inherited:
+                                inherited[name] = available(name)
+                                link_media(images / "masks" / name, masks / inherited[name])
+                            view["masks"][j] = inherited[name]
                 w = spec["width"]
                 names = []
                 for j in range(len(spec["sensors"])):
-                    name = f"brush-{job['id']}-{frame}-{j}.png"
+                    name = available(f"brush-{job['id']}-{frame}-{j}.png")
                     start = w*j
                     rows = (pixels[x:x+w] for x in range(start, len(pixels), self.width))
                     with (masks / name).open("xb") as stream:
@@ -429,7 +463,9 @@ class Project:
                     names.append(name)
                 spec["frames"][frame - 1]["masks"] = names
                 write_json(target / "rig.json", spec)
-                self._finish(job, "done", "Mask saved", **self._revision(job))
+                revision = self._revision(job)
+                self._checked_source(source)
+                self._finish(job, "done", "Mask saved", **revision)
                 return job["id"]
             except Exception as error:
                 self._finish(job, "failed", str(error))
@@ -440,7 +476,13 @@ class Project:
             if self.stop.is_set():
                 status, stage, result = "cancelled", "Cancelled", {}
             job.update(status=status, stage=stage, elapsed=round(time.monotonic()-self.started, 2), **result)
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                for key in result:
+                    job.pop(key, None)
+                job.update(status="failed", stage="Could not save job")
+                raise
 
     def _work(self, job):
         try:
@@ -452,9 +494,7 @@ class Project:
         settings = job["settings"]
         kind = settings["kind"]
         work = directory(self._path(job["id"]))
-        spec, images = self.source(settings["source"])
-        fingerprint = self._job(settings["source"])["fingerprint"] if settings["source"] else self.fingerprint
-        require(manifest(spec, images) == fingerprint, "Source changed on disk. Start a new project.")
+        spec, images = self._checked_source(settings["source"])
         spec = deepcopy(spec)
         if kind == "mask":
             write_json(work / "rig.json", spec)

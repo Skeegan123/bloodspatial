@@ -56,27 +56,77 @@ priv fn start_probe(section: u64, ids: [u64], route: [RoutePose], init: spatial.
     .Some(move plan)
 }
 
-priv fn start_guidance(mut route: Vec<RoutePose>, probes: [StartProbe]) {
+// Limit the lookup buffer to 32 KiB even when many sections request inserts.
+priv const GUIDANCE_BATCH: u64 = 4096
+
+priv fn guidance_has(ids: [u64], frame: u64) -> bool {
+    let i = lower_frame(ids,frame)
+    i < ids.len && ids[i] == frame
+}
+
+priv fn clear_guidance(mut route: Vec<RoutePose>, mut ids: Vec<u64>) {
+    ids.sort()
     for row in mut route {
-        for p in probes {
-            if p.add.contains(row.frame) { row = RoutePose { frame:row.frame,r:[] }; break }
+        if guidance_has(ids,row.frame) { row = RoutePose { frame:row.frame,r:[] }; continue }
+        if row.direct is .Some(d) && guidance_has(ids,d.from) { row.direct = .None }
+        if row.overlap_from is .Some(id) && guidance_has(ids,id) { row.overlap_from = .None }
+    }
+    ids.clear()
+}
+
+priv fn start_guidance(mut route: Vec<RoutePose>, probes: [StartProbe]) {
+    if route.is_empty() || probes.is_empty() { return }
+    // A single section already has a short list of inserted exposures.
+    if probes.len == 1 {
+        let p = probes[0]
+        if p.add.is_empty() { return }
+        for row in mut route {
+            if p.add.contains(row.frame) { row = RoutePose { frame:row.frame,r:[] }; continue }
             if row.direct is .Some(d) && p.add.contains(d.from) { row.direct = .None }
             if row.overlap_from is .Some(id) && p.add.contains(id) { row.overlap_from = .None }
+        }
+        return
+    }
+    let capacity = 0u64
+    for p in probes {
+        capacity += std.num.min(GUIDANCE_BATCH-capacity,p.add.len())
+        if capacity == GUIDANCE_BATCH { break }
+    }
+    if capacity == 0 { return }
+    // Each batch only removes guidance, so duplicates and batch order do not matter.
+    let added = Vec.with_capacity<u64>(capacity)
+    for p in probes {
+        for id in p.add {
+            added.push(id)
+            if added.len() == GUIDANCE_BATCH { clear_guidance(mut route,mut added) }
+        }
+    }
+    if !added.is_empty() { clear_guidance(mut route,mut added) }
+}
+
+// Overlapping sections can disagree about the same boundary pose. Anchor
+// the exclusion to exposure IDs so an insertion cannot move it to a neighbor.
+@derive(Copy,std.Json)
+priv struct SectionResection { first: u64, last: u64, frame: u64 }
+
+priv fn remember_resections(mut r: Walk, probes: [StartProbe]) {
+    r.history.resections.clear()
+    for p in probes {
+        if p.section >= r.history.windows.len() { continue }
+        let w = r.history.windows[p.section]
+        let first = r.indices[w.start]
+        let last = r.indices[w.end-1]
+        for frame in p.resect {
+            r.history.resections.push(SectionResection { first,last,frame })
         }
     }
 }
 
-// Only the requesting section defers a disputed boundary. Its neighbor
-// can still use a valid seed at that same exposure.
 priv fn start_resections(r: Walk, slots: [u64]) -> Vec<u64> {
-    let ids = Vec.new<u64>()
-    for p in r.starts {
-        if p.section >= r.history.windows.len() || slots.is_empty() { continue }
-        let w = r.history.windows[p.section]
-        if w.start != slots[0] || w.end != slots[slots.len-1]+1 { continue }
-        for id in p.resect { ids.push(id) }
-    }
-    move ids
+    if slots.is_empty() || r.history.resections.is_empty() { return [] }
+    let first = r.indices[slots[0]]
+    let last = r.indices[slots[slots.len-1]]
+    [p.frame for p in r.history.resections if p.first == first && p.last == last && (p.frame == first || p.frame == last)]
 }
 
 // A newly accepted initialization does not excuse damage to the existing
@@ -155,7 +205,6 @@ priv fn keyframe_start(mut r: Walk, run: WalkRun, probes: Vec<StartProbe>) {
     r.refine_lenses = !run.report.options.factory_lenses && walk_lens_trial(r)
     r.route = route_for(run.selection,r.indices,run.selection.gyro_prediction && (r.motion.is_some() || !r.motion_runs.is_empty()))
     start_guidance(mut r.route,probes)
-    r.starts = probes.clone()
 }
 
 // Probe before changing the project. Import into scratch to verify the
@@ -216,6 +265,8 @@ priv fn try_start(mut run: WalkRun, mut pilot: Walk, folder: str) -> bool
     trial.motion_gaps = move motion.gaps
     trial.rig.walk_patch_retry = pilot.rig.walk_patch_retry
     x5_require(trial.indices == frames && trial.source == pilot.source,"Changed start retry input")?
+    // Probe indices refer to this plan only. Later repairs can split or trim its sections.
+    remember_resections(mut trial,probes)
     keyframe_start(mut trial,run,probes)
     pilot.row.insertion_s += seconds(start)
     trial.row = pilot.row.clone()
@@ -248,6 +299,7 @@ priv fn try_start(mut run: WalkRun, mut pilot: Walk, folder: str) -> bool
         run.opts = move opts
         run.insertion = move proof
     }
+    pilot.history.resections = move trial.history.resections
     pilot.row.added = move add
     run.starts = move probes
     true

@@ -80,8 +80,9 @@ class _Json:
                 result, end = _decode(self.text, self.at)
             except json.JSONDecodeError:
                 end = None
-            # A number touching the end of the buffer may be cut in half.
-            if (end is None or end == len(self.text)) and self._more():
+            # raw_decode can also stop before a split decimal or exponent (e.g. "1e-").
+            if (end is None or end == len(self.text)
+                    or end+2 >= len(self.text) and self.text[end] in ".eE") and self._more():
                 continue
             require(end is not None, "Incomplete or malformed JSON")
             self.at = end
@@ -258,7 +259,8 @@ class Archive:
                         and 0 <= o["error_deg"] <= 180, "Invalid observation")
                 if feature != UNKNOWN_FEATURE:
                     bounds = starts[i]
-                    require(feature < NO_FEATURE and (len(bounds) == 1 or bounds[s] <= feature < bounds[s+1]),
+                    require(feature < NO_FEATURE and feature < views[i].get("features", NO_FEATURE)
+                            and (len(bounds) == 1 or bounds[s] <= feature < bounds[s+1]),
                             "Detection outside its lens")
                     key = i << 32 | feature
                     require(key not in owned, "Detection claimed by two landmarks")

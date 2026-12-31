@@ -37,7 +37,7 @@ def compare(binary, root, spec, masked):
         subprocess.run(cmd, check=True, env=dict(os.environ, BLOOD_THREADS="8"))
         path = out / "run.json"
         report = json.loads(path.read_bytes())
-        metrics = room.score(path, variant="oblique", clock=True)
+        metrics = room.score(path, variant="oblique", clock=True, source_frames=root / "images" / "source-frames.json")
         print(prefix, mode, json.dumps(dict(
             **metrics, points=len(report["points"]), tracks3=report["tracks3"],
             rejected={k: v for k, v in report.items() if k.endswith("_rejected_tracks")},

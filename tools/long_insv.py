@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+from stat import S_ISREG
 import struct
 import sys
 from tempfile import TemporaryDirectory
@@ -293,11 +294,18 @@ def prepare(args, out, *, consume=None, require_manifest=False):
                           elapsed_s=0, workers=0)
             (out / "masking.json").write_text(json.dumps(report, indent=2) + "\n")
     masked = perf_counter()
+    expected = {name for frame in frames for name in frame["images"]}
+    if args.mask_mode:
+        if any(frame.get("masks") != frame["images"] for frame in frames):
+            raise ValueError("Missing prepared mask pair")
+        expected |= {"masks/" + name for name in expected}
     hashes = {}
     sizes = []
     for path in images.rglob("*.png"):
         leaf = path.relative_to(images).as_posix()
         stat = path.lstat()
+        if not S_ISREG(stat.st_mode) or leaf not in expected:
+            raise ValueError(f"Unexpected prepared PNG: {leaf}")
         if pipeline:
             # Only private, newly created PNGs can have a staged hash.
             # Reject any change before publishing it in the manifest.
@@ -310,7 +318,7 @@ def prepare(args, out, *, consume=None, require_manifest=False):
         if leaf in verified and verified[leaf] != hashes[leaf]:
             raise ValueError(f"Prepared PNG changed during extraction: {leaf}")
         sizes.append(stat)
-    if fingerprints:
+    if fingerprints or hashes.keys() != expected:
         raise ValueError("Missing prepared PNG after extraction")
     # A fingerprint taken today cannot retroactively establish the recipe of a legacy exposure.
     table = dict(version=1, recipe=recipe, legacy_frames=sorted(legacy), sha256=hashes)

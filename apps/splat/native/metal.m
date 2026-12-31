@@ -350,12 +350,23 @@ int bsplat_gather(const uint32_t *sources, size_t n, float *rows, size_t nr) {
 int bsplat_replace(const uint32_t *slots, size_t n, const float *rows, size_t nr, uint32_t active) {
     if (!training || !slots || !rows || n>maxActive || nr!=16*n || active<shape.n || active>maxActive) return 0;
     // The Blood planner sends a parent slot followed by its other child.
-    if (n%2) return 0;
+    if (n%2 || n>active) return 0;
+    // A destination cannot also be a parent. Check the entire batch before
+    // touching model, optimizer or harmonic data. One bit per active slot.
+    uint8_t *used=calloc((active+7u)/8u,1);
+    if (!used) return 0;
     uint32_t next=shape.n;
     for (size_t i=0;i<n;i++) {
-        if (slots[i]>next || slots[i]>=active || (!(i%2) && slots[i]>=shape.n)) return 0;
-        if (slots[i]==next) next++;
+        uint32_t id=slots[i];
+        uint8_t bit=1u<<(id%8);
+        if (id>next || id>=active || (!(i%2) && id>=shape.n) || (used[id/8]&bit)) {
+            free(used);
+            return 0;
+        }
+        used[id/8]|=bit;
+        if (id==next) next++;
     }
+    free(used);
     if (next!=active) return 0;
     float *model=buffers[0].contents;
     if (shape.geometry) for (size_t i=0;i<n;i+=2) {

@@ -32,7 +32,14 @@ priv fn solve(a: Vec<str>) -> u8
         std.sys.Clock.sleep(std.time.millis(30000))
         return 0
     }
-    if a[0] == "spatial" { std.sys.Stdio.eprintln("Progress features 1/2") }
+    if a[0] == "publish" {
+        std.sys.Stdio.write_out("Progress features 1/2\n${a[1]}\r\n")?
+        return 0
+    }
+    if a[0] == "spatial" {
+        if std.sys.Fs.exists("$here/fail")? { return 2 }
+        std.sys.Stdio.eprintln("Progress features 1/2")
+    }
     else {
         if a.len() < 4 { return 1 }
         std.sys.Stdio.eprintln("Matcher cpu")
@@ -232,6 +239,59 @@ priv fn versioned_case(base: str, mut s: Session, mut c: Control)
     need(s.input == 0 && s.frames[2].masks.is_empty(),"Could not browse during a job")?
     cancel(mut s,mut c,job)?
     need(gone(pid) && s.jobs[s.jobs.len()-1].status == .Cancelled,"Wrong cancelled solve")?
+    std.sys.write_text("$base/fail","")?
+    let failed = start(mut s,mut c,defaults(s,.Reconstruct))?
+    let change = spatial.storage.LensEdit { lens:0,brush:.Pixels { data:move pixels } }
+    let _ = spatial.storage.save_masks(s.root,0,1,[move change])?
+    need(settle(mut s,mut c)? == failed && s.jobs[failed-1].status == .Failed,"Failure lost its job")?
+    need(s.jobs[failed].status == .Done && s.jobs[failed].input == .Some(2),"Failure changed a concurrent edit")?
+}
+
+test "editing a legacy mask preserves inherited brush filenames after reopening" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("brush")?
+        defer temp.close_quiet()
+        let base = std.sys.Fs.resolve(temp.path())?
+        std.sys.Fs.make_dir_all("$base/frames/masks")?
+        let original = Vec.filled(1024,202u8)
+        let edited = Vec.filled(1024,57u8)
+        let png = spatial.storage.mask_png(32,32,original).into_vec()
+        for file in ["a.png","b.png","c.png","masks/brush-1-1-0.png","masks/BRUSH-1-1-0-1.PNG"] {
+            std.sys.Fs.write("$base/frames/$file",png)?
+        }
+        std.sys.write_text("$base/rig.json","""
+            {"width":32,"height":32,"sensors":[{"model":"mei"}],"frames":[
+             {"name":"a","images":["a.png"]},{"name":"b","images":["b.png"],"masks":["brush-1-1-0.png"]},
+             {"name":"c","images":["c.png"],"masks":["BRUSH-1-1-0-1.PNG"]}]}
+            """)?
+        let o = Options { root:"$base/project",rig:"$base/rig.json",frames:"$base/frames",binary:std.sys.Process.self_path()? }
+        {
+            let (s,c) = open(o,false)?
+            defer close(mut s,move c)
+            let edit = LensMask { lens:0,pixels:edited.clone() }
+            // Reproduce an inherited filename alias without requiring two different filesystems.
+            let masks = "$base/alias/masked/frames/masks"
+            std.sys.Fs.make_dir_all(masks)?
+            std.sys.Fs.write("$masks/brush-1-1-0.png",spatial.storage.mask_png(32,32,edited).into_vec())?
+            let text = std.sys.Fs.read_text("$base/rig.json")?
+            let bad: Option<()> = try write_revision(s,"$base/alias",text,"$base/frames",1,0,[move edit],[0])
+            assert bad.is_none() && !std.sys.Fs.exists("$base/alias/masked/rig.json")?
+            let _ = save_mask(mut s,mut c,0,0,[LensMask { lens:0,pixels:edited.clone() }])?
+            assert read_mask(s,0,0)? == edited && read_mask(s,1,0)? == original
+        }
+        let (again,held) = open(Options { root:o.root.clone(),binary:o.binary.clone() },false)?
+        defer close(mut again,move held)
+        assert read_mask(again,0,0)? == edited && read_mask(again,1,0)? == original && read_mask(again,2,0)? == original
+        assert std.sys.Fs.read("$base/frames/masks/brush-1-1-0.png")? == png
+
+        // A source may be replaced between validation and linking the inherited frames.
+        let (text,images) = checked_source(again,0)?
+        let id = begin(mut again,mut held,Settings { kind:.Brush,input:0,frame:1 })?
+        std.sys.Fs.write_atomic("$base/frames/b.png",spatial.storage.mask_png(32,32,edited))?
+        write_revision(again,held.work.folder,text,images,id,0,[LensMask { lens:0,pixels:edited.clone() }],[0])?
+        let saved: Option<()> = try complete_masks(mut again,held.work.job)
+        assert saved.is_none() && again.jobs[held.work.job].input.is_none()
+    }
 }
 
 test "repair reuses unchanged sections, rebuilds after a mask edit and reopens" {
@@ -323,7 +383,7 @@ test "versioned masks save both lenses atomically and cancellation cleans up" {
             need(std.sys.Fs.list("$base/scene/scratch")?.is_empty(),"Left scratch files")?
             std.sys.write_text("$base/frames/3-0.png","changed pixels")?
             let (again,held) = open(options)?
-            let kept = again.input == 1 && again.jobs.len() == 1
+            let kept = again.input == 2 && again.jobs.len() == 2
             let photo: Option<std.bytes.Bytes> = try read_photo(again,3,0)
             close(mut again,move held)
             need(kept && photo.is_none(),"Wrong reopened revision")?
@@ -343,19 +403,89 @@ priv fn history_session() -> Session {
 }
 
 priv fn save_test_revision(mut history: Vec<str>, kind: str, parent: Option<u64>, capture: str, constraints: str,
-                           solution: Option<str> = .None) needs { std.sys.Fs } fails { std.sys.IoError } {
+                           solution: Option<str> = .None, token: str = "", root: str = "/scene")
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let id = history.len()
     let row = spatial.storage.Revision { id, kind:kind.clone(), parent,
         previous:if id == 0 { .None } else { .Some(history[id-1].clone()) },
         capture:spatial.storage.digest(capture), constraints:spatial.storage.digest(constraints), solution:solution.clone() }
     let text = std.json.encode(row)
+    if !token.is_empty() { text = "{\"studio_job\":\"$token\",${text[1..text.len()]}" }
     let key = spatial.storage.digest(text)
-    std.sys.Fs.make_dir_all("/scene/records")?
-    std.sys.write_text("/scene/records/$key.json",text)?
+    std.sys.Fs.make_dir_all("$root/records")?
+    std.sys.write_text("$root/records/$key.json",text)?
     history.push(move key)
-    std.sys.write_text("/scene/project.json","""
+    std.sys.write_text("$root/project.json","""
         {"format":"bloodspatial","version":1,"cache_mib":0,"history":${std.json.encode(history)}}
         """)?
+}
+
+test "a queued final record survives cancellation and a later corrupt row cannot erase a solve" {
+    provide { std.sys.Host,std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("publication")?
+        defer temp.close_quiet()
+        let base = std.sys.Fs.resolve(temp.path())?
+        fixture(base)?
+        for mode in ["cancel","damaged","cancel-damaged"] {
+            let s = history_session()
+            s.root = "$base/$mode"
+            s.binary = solver(base)
+            let c = Control { lock:.None,child:.None,work:Work { line:std.bytes.Bytes.new() },scratch:"" }
+            defer close(mut s,move c)
+            let history: Vec<str> = []
+            save_test_revision(mut history,"import",.None,"c","m",.None,"",s.root)?
+            assert refresh(mut s)?
+            let id = begin(mut s,mut c,Settings { window:7 })?
+            let token = spatial.storage.digest("mine")
+            c.work.solve = .Some(PendingSolve { parent:0,token:token.clone() })
+            let tag = if mode == "cancel" { "" } else { token.clone() }
+            save_test_revision(mut history,"rig",.Some(0),"c","m",.Some(spatial.storage.digest("solution")),tag,s.root)?
+            let (record,_) = spatial.storage.revision(spatial.storage.open_project(s.root)?,1)?
+            c.work.stages = [Stage { phase:"Solve",args:["publish",move record] }]
+            spawn(mut s,mut c)?
+            if mode == "cancel" {
+                let taken = std.mem.replace(mut c.child,.None)
+                let .Some(child) = move taken else { fail spatial.storage.Invalid { message:"Missing solver" } }
+                let exit = child.wait_within(10000000000) ?? .None
+                hold(mut c,move child)
+                assert exit == .Some(.Code(0))
+                cancel(mut s,mut c,id)?
+                assert s.jobs.len() == 1
+            } else {
+                save_test_revision(mut history,"brush",.Some(1),"c","next",.None,"",s.root)?
+                save_test_revision(mut history,"insert",.Some(3),"other","next",.None,"",s.root)?
+                if mode == "cancel-damaged" { cancel(mut s,mut c,id)? }
+                else { assert settle(mut s,mut c)? == id }
+                assert s.jobs.len() == 2 && s.jobs[1].input == .Some(2) && s.history.len() == 3
+                assert s.jobs[0].stage.contains("history")
+            }
+            assert c.work.solve.is_none() && c.work.stages.is_empty()
+            assert s.jobs[0].status == .Done && s.jobs[0].solution == .Some(1) && s.jobs[0].settings.window == 7
+        }
+    }
+}
+
+test "a failed final mask index write cannot make the edit selectable on reopen" {
+    provide { std.sys.MemFs,std.sys.Clock.Fixed,std.sys.Process.Test } {
+        let s = history_session()
+        s.format = .Legacy
+        s.inputs.push(Input { id:0,label:"Original" })
+        std.sys.Fs.make_dir_all(job_dir(s.root,1))?
+        let c = Control { lock:.None,child:.None,work:Work { line:std.bytes.Bytes.new() },scratch:"" }
+        defer close(mut s,move c)
+        let _ = begin_in(mut s,mut c,Settings { kind:.Brush },job_dir(s.root,1))?
+        s.jobs[0].input = .Some(1)
+        std.sys.Fs.rename("/scene/studio.json","/scene/previous")?
+        std.sys.Fs.make_dir_all("/scene/studio.json")?
+        let saved: Option<()> = try finish(mut s,mut c,.Done,"Mask saved")
+        assert saved.is_none()
+        std.sys.Fs.remove("/scene/studio.json")?
+        finish(mut s,mut c,.Failed,"Could not save")?
+        let text = std.sys.Fs.read_text("/scene/studio.json")?
+        s.jobs.clear()
+        read_jobs(mut s,std.json.Cursor.new(text))?
+        assert s.inputs.len() == 1 && s.jobs[0].status == .Failed && s.jobs[0].input.is_none()
+    }
 }
 
 test "storage and Studio reject self-parent frame edits but accept a branch from an older revision" {
@@ -398,6 +528,71 @@ test "Studio rejects a malformed solution digest and a replacement for an accept
     }
 }
 
+test "legacy replay skips interrupted jobs when resolving sparse mask inputs" {
+    provide { std.sys.MemFs } {
+        let s = history_session()
+        s.format = .Legacy
+        s.inputs.push(Input { id:0, label:"Original" })
+        for id in 1..5u64 { std.sys.Fs.make_dir_all(job_dir(s.root,id))? }
+        let stopped = job_text(Job { id:1, settings:Settings {}, status:.Running, stage:"" })
+        let mask = job_text(Job { id:2, settings:Settings { kind:.Brush }, input:.Some(2), status:.Done, stage:"" })
+        let solve = job_text(Job { id:3, settings:Settings { input:2 }, solution:.Some(3), status:.Done, stage:"" })
+        let saved = "{\"jobs\":[$stopped,$mask,$solve]}"
+        read_jobs(mut s,std.json.Cursor.new(saved))?
+        assert s.jobs[0].status == .Interrupted && s.inputs.len() == 2 && s.solutions[0].input == 2
+        let missing = job_text(Job { id:4, settings:Settings { input:1 }, status:.Running, stage:"" })
+        let bad = "{\"jobs\":[$missing]}"
+        let loaded: Option<()> = try read_jobs(mut s,std.json.Cursor.new(bad))
+        assert loaded.is_none() && s.jobs.len() == 3
+    }
+}
+
+test "refresh inherits an imported solve and follows old branches after reordering" {
+    provide { std.sys.MemFs } {
+        let s = history_session()
+        let history: Vec<str> = []
+        let key = spatial.storage.digest("solution")
+        save_test_revision(mut history,"import",.None,"c","m",.Some(key.clone()))?
+        save_test_revision(mut history,"brush",.Some(0),"c","m1")?
+        save_test_revision(mut history,"rig",.Some(1),"c","m1",.Some(move key))?
+        assert refresh(mut s)? && s.inputs[1].solution == .Some(0)
+        s.inputs.swap(0,1)
+        s.solutions.swap(0,1)
+        save_test_revision(mut history,"brush",.Some(2),"c","m2")?
+        save_test_revision(mut history,"brush",.Some(0),"c","m3")?
+        assert refresh(mut s)?
+        assert s.jobs[2].settings.input == 1 && s.inputs[2].solution == .Some(2)
+        assert s.jobs[3].settings.input == 0 && s.inputs[3].solution == .Some(0)
+    }
+}
+
+test "cancelling a solve leaves concurrent edits and solves of the same parent intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        for kind in ["brush","rig","damaged"] {
+            let s = history_session()
+            let history: Vec<str> = []
+            save_test_revision(mut history,"import",.None,"c","m")?
+            assert refresh(mut s)?
+            let c = Control { lock:.None,child:.None,work:Work { line:std.bytes.Bytes.new() },scratch:"" }
+            defer close(mut s,move c)
+            let id = begin_in(mut s,mut c,Settings {},"/scene/job")?
+            c.work.solve = .Some(PendingSolve { parent:0,token:spatial.storage.digest("local") })
+            if kind == "rig" {
+                save_test_revision(mut history,"rig",.Some(0),"c","m",.Some(spatial.storage.digest("external")))?
+            } else {
+                save_test_revision(mut history,"brush",.Some(0),"c","new masks")?
+            }
+            if kind == "damaged" {
+                save_test_revision(mut history,"insert",.Some(2),"c","new masks")?
+                let cancelled: Option<()> = try cancel(mut s,mut c,id)
+                assert cancelled.is_none()
+            } else { cancel(mut s,mut c,id)? }
+            assert s.jobs[0].status == .Cancelled && s.jobs[0].revision.is_none()
+            assert s.jobs.len() == 2 && s.jobs[1].status == .Done && s.jobs[1].revision == .Some(1)
+        }
+    }
+}
+
 test "history follows parents instead of newest solutions" {
     provide { std.sys.MemFs } {
         let s = history_session()
@@ -416,12 +611,39 @@ test "history follows parents instead of newest solutions" {
         assert revision_input(s,3)? == 2 && s.inputs[3].frame_set == 5
         s.solution = .Some(3)
         assert active_revision(s,2) == 3 && active_revision(s,4) == 4
-        // The solve started here owns its revision. An unrelated one does not.
-        s.jobs.push(Job { id:s.jobs.len()+1, settings:Settings { input:4 }, status:.Running, stage:"" })
-        let owner = s.jobs.len()-1
+        // A pre-token solver still prints the full committed record.
+        let owner = s.jobs.len()
+        s.jobs.push(Job { id:owner+1,settings:Settings { input:4 },status:.Running,stage:"" })
+        save_test_revision(mut history,"rig",.Some(4),"c","m2",.Some(key.clone()))?
         save_test_revision(mut history,"rig",.Some(4),"c","m2",.Some(move key))?
-        let mine = read_history(mut s,.Some(4))?
-        assert mine && s.jobs.len() == owner+1 && s.jobs[owner].solution == .Some(6)
+        let (record,_) = spatial.storage.revision(spatial.storage.open_project(s.root)?,7)?
+        std.sys.write_text("/solve.log","Progress prepare 1/1\n$record\n")?
+        let pending = PendingSolve { parent:4,token:spatial.storage.digest("local") }
+        assert read_history(mut s,.Some(move pending),"/solve.log")?
+        assert s.jobs[owner].solution == .Some(7) && s.jobs[owner+1].solution == .Some(6)
+    }
+}
+
+test "a committed solve survives cancellation between two external revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let s = history_session()
+        let history: Vec<str> = []
+        let key = spatial.storage.digest("solution")
+        save_test_revision(mut history,"import",.None,"c","m")?
+        save_test_revision(mut history,"brush",.Some(0),"c","new")?
+        assert refresh(mut s)?
+        let c = Control { lock:.None,child:.None,work:Work { line:std.bytes.Bytes.new() },scratch:"" }
+        defer close(mut s,move c)
+        let id = begin_in(mut s,mut c,Settings { input:1,window:8 },"/scene/job")?
+        let token = spatial.storage.digest("local")
+        c.work.solve = .Some(PendingSolve { parent:1,token:token.clone() })
+        save_test_revision(mut history,"rig",.Some(1),"c","new",.Some(key.clone()),spatial.storage.digest("external"))?
+        save_test_revision(mut history,"rig",.Some(1),"c","new",.Some(key.clone()),token)?
+        save_test_revision(mut history,"brush",.Some(3),"c","latest")?
+        cancel(mut s,mut c,id)?
+        assert s.jobs.len() == 4 && s.jobs[1].status == .Done && s.jobs[1].solution == .Some(3)
+        assert s.jobs[1].settings.window == 8 && s.jobs[2].settings.window == 5 && s.jobs[2].solution == .Some(2)
+        assert s.jobs[3].status == .Done && s.jobs[3].input == .Some(4) && s.jobs[3].stage == "Saved revision 4"
     }
 }
 
