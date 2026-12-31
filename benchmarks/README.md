@@ -39,6 +39,9 @@ across experiments and leave 80 GiB free on the volume. Set `--budget-gib`
 and `--keep-free-gib` consistently for a different machine. Creation takes a
 directory lock, checks both limits and refuses an existing name. It prints
 only the new directory path to standard output. Pass fresh child paths to solvers.
+An existing name or reservations alone can rule out a request before scanning
+the files. Run without arguments for the full report. Every request that could
+fit still checks current file sizes before approval.
 
 Each directory counts against the budget for as long as it exists. The charge
 is the greater of its `.reserve-gib` amount and its current logical file sizes.
