@@ -14,9 +14,10 @@ RESERVATION = ".reserve-gib"
 
 def usage(path, seen):
     """Logical bytes per experiment. Count hard links once and never follow symlinks."""
-    info = path.lstat()
+    info = path.stat(follow_symlinks=False)
     if stat.S_ISDIR(info.st_mode):
-        return sum(usage(child, seen) for child in path.iterdir())
+        with os.scandir(path) as children:
+            return sum(usage(child, seen) for child in children)
     identity = info.st_dev, info.st_ino
     if identity in seen:
         return 0
@@ -42,14 +43,23 @@ def reserved(path):
 def plan(root, args):
     used = charged = 0
     out = sys.stderr if args.create else sys.stdout
+    paths = sorted(root.iterdir()) if root.exists() else []
+    if args.name:
+        target = root / args.name
+        if os.path.lexists(target):
+            raise ValueError(f"Choose a new experiment name. Already exists at {target}")
+        # Reservations are a lower bound. They can rule out a request but
+        # cannot approve one, since unreserved files and overruns also count.
+        if sum(reserved(path) for path in paths) + args.reserve_gib * GIB > args.budget_gib * GIB:
+            raise ValueError("Reservation exceeds the experiment budget based on reservations alone. "
+                             "Run without arguments for the full usage report.")
     print(f"{root}\n  Used GiB  Budgeted GiB  Experiment", file=out)
-    if root.exists():
-        for path in sorted(root.iterdir()):
-            size = usage(path, set())
-            charge = max(size, reserved(path))
-            print(f"{size/GIB:10.3f}  {charge/GIB:12.3f}  {path.name}", file=out)
-            used += size
-            charged += charge
+    for path in paths:
+        size = usage(path, set())
+        charge = max(size, reserved(path))
+        print(f"{size/GIB:10.3f}  {charge/GIB:12.3f}  {path.name}", file=out)
+        used += size
+        charged += charge
     volume = root
     while not volume.exists():
         volume = volume.parent
@@ -60,7 +70,6 @@ def plan(root, args):
           f"{max(0, room)//GIB} GiB available for new runs", file=out)
     if not args.name:
         return
-    target = root / args.name
     if os.path.lexists(target):
         raise ValueError(f"Choose a new experiment name. Already exists at {target}")
     if args.reserve_gib * GIB > room:
