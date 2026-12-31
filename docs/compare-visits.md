@@ -98,6 +98,41 @@ with `bsfm spatial track PROJECT INDEX --revision N` on both projects. Verify
 the same physical details. Good overlap at an entrance says little about
 drift far from it.
 
+## Review competing placements
+
+To find a few landmarks to inspect after an ambiguous match, request a new
+private file outside both projects. The command never replaces a file.
+
+~~~sh
+bin/bsfm spatial compare-visits "$current" "$earlier" --auto --review-ambiguity "$out/review.json"
+~~~
+
+Only a competing placement reported on stderr produces a review. Alignment
+still fails with a nonzero exit, empty stdout and no cloud. A successful
+alignment returns its usual report. Success, other refusals and malformed
+inputs leave the review path untouched.
+
+**Every pair is unverified. Neither placement was accepted.** The version 1
+file contains a `warning`, both revision numbers and SHA-256 digests, and
+the template's `points` array. Each row has a unique `name`, an empty
+`role` and zero-based Strict landmark IDs in `current` and `reference`.
+The names identify two groups from the same trial as the diagnostic.
+
+- `leader-1` through `leader-8` fit the leading placement only.
+- `rival-1` through `rival-8` fit the rival and count as conflicts.
+  Shared and near-boundary rival pairs are excluded.
+
+Either group can be shorter or absent. Each starts with its highest-ranked
+match, then favors points far from earlier selections in both visits.
+The file contains no transform, photos or project paths. Keep the IDs private.
+
+Inspect each candidate in both pinned revisions as described below. Discard
+uncertain matches. The groups represent competing explanations, so don't
+combine them on the strength of their labels. To prepare a separate
+`--points` file, copy only verified pairs into a template with the same pins,
+or remove `warning` from a copy of the review. Assign roles deliberately,
+include independent checks and change `max_error` from zero to your tolerance.
+
 ## Choose landmarks manually
 
 Use this mode to identify stable landmarks yourself or measure differences at
