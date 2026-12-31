@@ -7,9 +7,9 @@ test "a bare fit and a named Preview agree, without changing explicit low-level 
     let .Some(defaults)=resolve_preset(o,bare)? else {assert false;return}
     apply_preset(mut o,defaults,bare,split,2,1024,1024,90354)?
     validate(o)?
-    assert o.steps==1000 && o.size==256 && o.max_splats==.Some(150000) && o.memory_mib==2048
+    assert o.steps==15000 && o.size==256 && o.max_splats==.Some(1000000) && o.memory_mib==4096
     assert o.detail && o.geometry && o.surface && o.clearance && o.limit_stretch && o.checkpoint
-    assert o.backend=="prefer-gpu" && o.checkpoint_every==125 && o.holdout==8 && o.offset==4
+    assert o.backend=="prefer-gpu" && o.checkpoint_every==1000 && o.holdout==8 && o.offset==4
     assert split.training==200 && split.held==29
     let args:Vec<str>=["train","project","new","--preset","preview","--backend","cpu","--steps","63"]
     let manual=cli.parse<Options>(args)?
@@ -29,7 +29,7 @@ test "a Studio preset honors the native edge and a short solved subset" {
     let .Some(p)=resolve_preset(o,args)? else {assert false;return}
     apply_preset(mut o,p,args,split,2,128,128,90354)?
     validate(o)?
-    assert o.size==128 && o.steps==30000 && o.sh_degree==.Some(3) && o.memory_mib==8192
+    assert o.size==128 && o.steps==60000 && o.sh_degree==.Some(3) && o.memory_mib==32768
     assert o.offset==6 && o.holdout==11 && !o.geometry && !o.surface && !o.clearance
     assert split.training==1 && split.held==1
     let invalid:Vec<str>=["render","p","out","--preset","balanced"]
@@ -81,4 +81,51 @@ test "a seed limit above capacity still budgets the smaller actual landmark set"
     apply_preset(mut o,recipe,args,split,2,1024,1024,90354)?
     assert o.limit==150000 && o.max_splats==.Some(100000)
     assert o.output_mib>=split.held*2*12
+}
+
+// Exercise the actual preflight without allocating the models or decoding
+// images. A long dual-lens walk fills the cache for every preset.
+test "named fits budget the full requested capacity on CPU and wide GPU buffers" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let count=2958u64
+        let lens=std.json.encode(spatial.splatfile.Calibration {model:"equidistant",cx:512.0,cy:512.0,f:325.0,max_angle_deg:90.0})
+        let views=Vec.new<str>()
+        let samples=Vec.new<spatial.storage.Photograph>()
+        let poses=Vec.new<Option<spatial.geometry.Pose>>()
+        for i in 0..count {
+            views.push("""
+                {"name":"frame-$i","images":["$i-0.png","$i-1.png"],"registered":true,
+                 "r":[1,0,0,0,1,0,0,0,1],"t":[$i,0,0]}
+                """)
+            poses.push(.Some(spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(i.to_f64(),0.0,0.0)}))
+            for j in 0..2u64 {
+                samples.push(spatial.storage.Photograph {slot:i,lens:j,id:"$i/$j",name:"$i-$j.png",hash:"",mask:.None})
+            }
+        }
+        let rows=std.text.join(views,",")
+        std.sys.write_text("/run.json","""
+            {"schema":2,"model":"rig","layout":"separate","width":2048,"height":1024,
+             "sensors":[$lens,$lens],"views":[$rows],"points":[]}
+            """)?
+        let input=spatial.storage.Photographs {source:spatial.storage.inspection_run("/run.json")?,images:"",original:"",
+            revision:0,record_hash:"",solution:"",capture:"",constraints:"",samples:move samples}
+        let split=spatial.splatfile.fit_split(count) {i => i<count}
+        for name in ["preview","balanced","detail"] {
+            let args:Vec<str>=["train","p","out","--preset",name.clone()]
+            let o=cli.parse<Options>(args)?
+            let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+            apply_preset(mut o,p,args,split,2,1024,1024,150000)?
+            validate(o)?
+            let bands=spatial.splat.bands(o.sh_degree ?? 0)?
+            let capacity=reachable(o.limit,o.max_splats ?? 0,o.steps)
+            assert capacity==p.capacity && o.checkpoint_every==p.interval && bands.degree()==p.degree
+            for backend in ["cpu","metal","vulkan"] {
+                o.backend=backend.clone()
+                let limit=if backend=="cpu" {0u64} else {4294967295u64}
+                let data=load(input,poses,o,o.limit,o.limit,capacity,limit,backend=="metal",bands,0)?
+                assert data.estimate<=o.memory_mib*1048576 && data.export_bytes<=o.output_mib*1048576
+                assert data.may_spill && data.references>=4*capacity
+            }
+        }
+    }
 }

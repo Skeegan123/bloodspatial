@@ -124,11 +124,20 @@ access, use **Cancel** and select the file through **New walk**.
    the nearest whole source-frame spacing. The displayed count is the initial
    selection. A solve retry can add or omit positions. Neither mode truncates
    the walk at a preset frame count.
-3. Choose photo detail and a people model, or switch masking off. Studio prefers built-in X5 seam recovery on macOS and installed SAM 2.1 Tiny then Base+ elsewhere. **Maximum** uses
-   up to 3,840 pixels per lens and stops at the original resolution.
-4. Start reconstruction. The header and left sidebar follow the current
-   operation and its local counter. A counter can restart for each batch,
-   section or retry. The final check verifies the saved project and inputs.
+3. Choose **Preview** (768 px per lens), **Standard** (1,024 px, the default)
+   or **High** (1,536 px). Under High, **Use maximum detail** goes up to
+   3,840 px. Every setting stops at the original resolution.
+   **Mask people** starts on when a supported model is installed. Turn it
+   off to hide model choices. Studio prefers Vision with X5 seam recovery on
+   macOS and installed SAM 2.1 Tiny then Base+ elsewhere. Sky segmentation
+   requires a prepared rig.
+4. **Verify loops** checks return visits. **Refine lenses** tests calibration
+   on eligible SLAM sections. Both start enabled. Turning them off corresponds
+   to `--no-loops` and `--factory-lenses` respectively. Fixed interval uses
+   factory calibration.
+5. Start reconstruction. The header and sidebar show the current phase and
+   measured counts when available. The Log tab retains the individual batch
+   and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
    If you cancel after it starts, the dialog reports the retained files and
    folder. **Show folder** and **Copy path** help you inspect partial results.
@@ -166,9 +175,15 @@ in the tracking and mapping views. Moving the view disables automatic fitting.
 starts. Both lens images and their source timestamps must be complete. When
 two decoders run together, the counter includes both ranges and the displayed
 frame identifies the pictured pair. Masking has a separate counter.
-Red areas are excluded from matching. Full photo review becomes available
+SLAM publishes its selected positions before preparation so you can see
+sampled pairs with the masks applied. Red areas are excluded from matching. Full photo review becomes available
 when the preparation receipt matches the selection. During reconstruction
-each live section shows its registered cameras and a sample of its points.
+Studio shows sampled front-lens features alongside a map of tested pairs.
+The map uses one row and column per position. Green means verified, amber
+means rejected and blank means no result. A cached frame can show feature
+locations without a thumbnail. As the local map becomes available, the view
+switches to cameras and points. Use **Matches** to review the map and
+**3D view** to return to the current section.
 Provisional positions can change before the final check.
 
 To follow an external solve, use `bsfm walk VIDEO.insv NEW_DIR --slam --keyframes --live`
@@ -209,23 +224,31 @@ To move a versioned project, close Studio and run `bsfm spatial localize PROJECT
 Open a solved versioned project and choose **Train splats** in the upper right.
 With a standalone executable, keep `bsplat` beside `bsfm` or supply `--trainer PATH`.
 
-| Preset | Long edge (px) | Steps | Gaussian budget | Working buffers (MiB) | Save interval |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | 256 | 1,000 | 150,000 | 2,048 | 125 |
-| Balanced | 512 | 5,000 | 500,000 | 4,096 | 250 |
-| Detail | 1,024 | 30,000 | 2,000,000 | 8,192 | 500 |
+| Preset | Long edge (px) | Steps | Gaussian limit | SH degree | Working buffers (MiB) | Save interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preview | 256 | 15,000 | 1,000,000 | 0 | 4,096 | 1,000 |
+| Balanced | 512 | 30,000 | 3,000,000 | 3 | 10,240 | 1,500 |
+| Detail | 1,024 | 60,000 | 10,000,000 | 3 | 32,768 | 3,000 |
 
-Presets stop at the native lens resolution. Click a value to type an exact number.
+Presets stop at the native lens resolution. Click a number to select all
+digits. Click again or use the arrow keys to place the caret. Shift extends
+the selection. The commas appear automatically. Return applies an edit,
+Escape cancels it and Tab moves focus. Choose SH degree 0, 1, 2 or 3
+directly. Degree 0 uses constant color. Higher degrees model changes with
+viewing direction.
+
 New fits use detailed seed spacing, geometry and surface support, clearance
 and stretch limits. The Gaussian budget allows growth from up to 150,000
 seeds. **Auto** prefers an available compatible GPU. Select CPU under
 **Advanced settings** for a portable checkpoint. Total steps, the splat limit,
 image size and spherical harmonic degree are editable in the main panel.
-**Detail** starts at SH degree 3 for view-dependent color. Preview and Balanced
-start at degree 0. **Balance exposure** is optional. The
+**Balance exposure** is optional. The
 working budget includes a target cache of one quarter of that amount.
 The trainer applies the same allowance separately to output. Allow extra
-space for the viewer, driver and other application memory.
+space for the viewer, driver and other application memory. A Gaussian limit
+is a ceiling. The final count depends on training. Detail can require
+substantial RAM and disk space. Studio allows up to 4,096 MiB for the
+viewer model by default. Use `--model-mib` to set an explicit limit.
 
 **Train splats · Version** starts a separate process and leaves the selected
 solution intact. Studio checks the revision digest and reserves a folder

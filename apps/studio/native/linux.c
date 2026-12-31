@@ -215,6 +215,9 @@ static unsigned key_code(guint key) {
         case GDK_KEY_Escape: return 53;
         case GDK_KEY_Return: case GDK_KEY_KP_Enter: return 36;
         case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab: return 48;
+        case GDK_KEY_End: return 119;
+        case GDK_KEY_Home: return 115;
+        case GDK_KEY_Delete: return 117;
         case GDK_KEY_BackSpace: return 51;
         case GDK_KEY_Left: return 123;
         case GDK_KEY_Right: return 124;

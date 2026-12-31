@@ -9,7 +9,8 @@ priv struct RigMeasurements {
     edges: Vec<spatial.sfm.Edge> = [], keys: Vec<Keyframe> = [], gallery: spatial.vision.ReturnIndex
 }
 
-priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut motion: RigMotion, mut report: RigReport)
+priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut motion: RigMotion, mut report: RigReport,
+                   live: bool, publish: |RigReport, MatchTile| -> ())
     -> RigMeasurements needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { FrameError, RigStop } {
     let input = scene.input
     let sensors = scene.sensors
@@ -33,16 +34,28 @@ priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut 
     let prefix = if plan.visits.is_empty() || !offered { 0u64 } else { 128u64/sensors.len() }
     let first: u64 = 0
     let window = RigWindow {}
+    let last = 0u64
+    let tile = MatchTile {}
     while first < n {
         let end = std.num.min(n, first+batch)
-        let ready = rig_feature_batch(scene,options,first,end,colors,mut report)?
+        let sample = live && (last == 0 || end == n || std.perf.now_ns()-last >= SOLVING_INTERVAL)
+        if sample { tile = MatchTile {} }
+        let ready = rig_feature_batch(scene,options,first,end,colors,mut report,sample,mut tile)?
         collect_rig_features(scene,plan.constraints,prefix,move ready,mut window,mut data,mut report)?
+        if sample {
+            let front = report.views[end-1].features_per_sensor[0]
+            tile.xy = match_features(data.samples[end-1][0..front],input.width,input.height)
+            last = std.perf.now_ns()
+        }
         first = end
         std.sys.Stdio.eprintln("Progress features $end/$n")
         // Match complete rows in the original lexicographic order. Once
         // the right edge of the window is available, retire its left frame.
         let limit = if end == n { n } else if end > reach { end-reach } else { 0u64 }
-        if limit <= window.base { continue }
+        if limit <= window.base {
+            if sample { publish(report,tile) }
+            continue
+        }
         let begin = report.pairs.len()
         let matches = match_rig_rows(scene,options,plan,motion,window,limit,data.rays,mut report)?
         let start = std.perf.now_ns()
@@ -50,6 +63,7 @@ priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut 
         data.edges.append_move(move verified)
         retire_rig_frames(scene,plan.visits,limit,!options.repair.left.is_empty(),mut plan.pending,mut window,mut data)
         report.verify_ms += elapsed(start)
+        if sample && end < n { publish(report,tile) }
         profile_stage(options.profiling,"verify",window.base)
         std.sys.Stdio.eprintln("Progress verify ${report.pairs.len()}/${plan.expected_pairs}")
     }
@@ -60,10 +74,12 @@ priv fn stream_rig(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut 
         plan.expected_pairs += plan.pending.len()
     }
     report.verified_pairs = data.edges.len()
+    if live { publish(report,tile) }
     move data
 }
 
-priv fn rig_feature_batch(scene: RigScene, options: RigRequest, first: u64, end: u64, colors: bool, mut report: RigReport)
+priv fn rig_feature_batch(scene: RigScene, options: RigRequest, first: u64, end: u64, colors: bool, mut report: RigReport,
+                          sample: bool, mut tile: MatchTile)
     -> Vec<Option<FrameFeatures>> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FrameError } {
     let input = scene.input
     let sensors = scene.sensors
@@ -85,6 +101,9 @@ priv fn rig_feature_batch(scene: RigScene, options: RigRequest, first: u64, end:
     let detect = std.perf.now_ns()
     let found = std.tasks.par_map(frames) { lenses =>
         frame_features(sensors,lenses,input.high_detail,report.adaptive,options.cache,scene.domain)
+    }
+    if sample && !missing.is_empty() && missing[missing.len()-1] == end-1 {
+        tile.rgba = match_thumbnail(frames[frames.len()-1][0].image)
     }
     frames.clear()
     report.features_ms += elapsed(detect)

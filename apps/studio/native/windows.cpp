@@ -291,6 +291,9 @@ static unsigned navigation(WPARAM key) {
     case VK_ESCAPE: return 53;
     case VK_RETURN: return 36;
     case VK_TAB: return 48;
+    case VK_END: return 119;
+    case VK_HOME: return 115;
+    case VK_DELETE: return 117;
     case VK_BACK: return 51;
     case VK_LEFT: return 123;
     case VK_RIGHT: return 124;

@@ -52,8 +52,14 @@ static NSAccessibilityElement *focused, *nextFocused;
 @end
 
 @interface StudioContent : NSView
+@property(nonatomic, copy) NSArray<NSValue *> *numberFields;
 @end
 @implementation StudioContent
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    for (NSValue *field in self.numberFields)
+        [self addCursorRect:field.rectValue cursor:NSCursor.IBeamCursor];
+}
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
@@ -518,6 +524,16 @@ void bst_end(void) {
             BOOL changed = ![controls isEqualToArray:nextControls];
             controls = nextControls;
             nextControls = nil;
+            StudioContent *canvas = (StudioContent *)window.contentView;
+            NSMutableArray *fields = [NSMutableArray array];
+            for (NSAccessibilityElement *element in controls) {
+                if ([element.accessibilityIdentifier hasPrefix:@"entry."])
+                    [fields addObject:[NSValue valueWithRect:element.accessibilityFrameInParentSpace]];
+            }
+            if (![canvas.numberFields isEqualToArray:fields]) {
+                canvas.numberFields = fields;
+                [window invalidateCursorRectsForView:canvas];
+            }
             BOOL moved = focused != nextFocused;
             focused = nextFocused;
             nextFocused = nil;

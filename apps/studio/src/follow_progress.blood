@@ -15,6 +15,7 @@ priv fn activity_percent(a:WalkActivity) -> str {
     if a.total==0 {return ""}
     if a.done==a.total {return "100%"}
     let percent=(a.done.to_f64()*100.0/a.total.to_f64()).floor().to_u64()
+    if a.done>0 && percent==0 {return "<1%"}
     "${std.num.min(percent,99u64)}%"
 }
 
@@ -27,7 +28,7 @@ priv fn section_counter(name:str) -> bool {
 
 priv fn photo_activity(w:Follow) -> WalkActivity {
     let c=w.preparation
-    let a=WalkActivity {step:2,title:w.stage.clone(),detail:"photo pairs"}
+    let a=WalkActivity {step:2,title:w.stage.clone()}
     if w.owned && c.name=="import" {a.title="Importing checked images";return move a}
     if w.media {return move a}
     if w.fixed && (if w.owned {c.name=="photos" && c.total==w.picks} else {w.decoding}) {
@@ -35,12 +36,18 @@ priv fn photo_activity(w:Follow) -> WalkActivity {
         a.done=if w.owned {c.done} else {w.decoded}
         a.total=w.picks
     } else if w.masks_done>0 && w.masks_done<=w.picks {
-        a.title=if w.masks_done==w.picks {"Checking prepared photos"} else {"Masking people"}
+        a.title=if w.masks_done==w.picks {"Checking prepared photos"} else {"Applying masks"}
         a.done=w.masks_done;a.total=w.picks
+        // Mask tiles are sampled. The worker can verify many more pairs
+        // between successive tiles, but only on the same selection.
+        if w.owned && (c.name=="images" || c.name=="masks") && c.total==w.picks {
+            a.done=std.num.max(a.done,c.done)
+        }
     } else if w.owned && (c.name=="images" || c.name=="masks") && c.total==w.preparation_total {
-        a.title=if c.name=="masks" {"Masking people"} else {"Preparing lens images"}
+        a.title=if c.name=="masks" {"Applying masks"} else {"Preparing lens images"}
         a.done=c.done;a.total=c.total
     }
+    if a.total>0 {a.detail="photo pairs"}
     move a
 }
 
@@ -145,6 +152,53 @@ priv fn walk_activity(w:Follow) -> WalkActivity {
     move a
 }
 
+// Each section runs its own feature, match, mapping and refinement jobs.
+// A local 496/496 followed by 0/6 is not a change in overall progress.
+// The section index counts completed passes before the current one, even
+// when the solver widens the search or tries another fit for that section.
+priv fn section_activity(w:Follow,overlap:bool) -> WalkActivity {
+    let a=WalkActivity {step:3,overlap,title:"Building 3D sections"}
+    let name=w.counter.name
+    if name=="join" || name=="align" || name=="fusion" {
+        a.title="Combining sections"
+    } else if name=="loops" || w.section.starts_with("Solving loop-") {
+        a.title="Checking return visits"
+    } else if w.section.starts_with("Solving join-") || w.section.starts_with("Solving bridge-") ||
+              w.section.starts_with("Solving backbone ") {
+        a.title="Combining sections"
+    } else if w.section.starts_with("Solving section-") {
+        let fields=w.section.split(" ")
+        if fields.len()==8 && fields[2]=="·" && fields[4]=="positions" && fields[5]=="·" && fields[7]=="sections" {
+            let part=fields[1].split("-")
+            let index=std.num.parse_u64(part[1]) ?? std.u64.MAX
+            let total=std.num.parse_u64(fields[6]) ?? 0
+            if index<total && total<=100000000 {
+                if index==0 {a.detail="Section 1 of ${number(total)}"}
+                else {a.done=index;a.total=total;a.detail="sections complete"}
+            }
+        }
+    }
+    move a
+}
+
+// Use the same phase and measured units for the header, sidebar and
+// accessibility status. Stage timers still observe the actual active work.
+priv fn display_activity(w:Follow,raw:WalkActivity) -> WalkActivity {
+    if raw.failed || raw.complete || raw.preview || w.checking || w.stage=="Preparing retry" {return raw.clone()}
+    if raw.step==3 {return section_activity(w,raw.overlap)}
+    let a=raw.clone()
+    if a.step==2 && !w.media && w.preparation.name!="import" && a.title!="Decoding photo pairs" {
+        a.title=if w.auto_mask {"Preparing photos and masks"} else {"Preparing photos"}
+    }
+    // A start notification is not a measurement. Some batches only
+    // publish their start and end. Give their size without a stuck 0%.
+    if a.done==0 && a.total>0 {
+        a.detail="${number(a.total)} ${a.detail}"
+        a.total=0
+    }
+    move a
+}
+
 priv fn walk_header(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     let width=w.screen.w
     rect(0.0,0.0,width,56.0,0xff141415u32)
@@ -196,11 +250,11 @@ priv fn notice_for(w:Follow,a:WalkActivity) -> str {
         if w.preparation.name=="import" {return "Checking the prepared pairs before starting the full reconstruction."}
         if w.fixed && !w.media && (w.preparation.name=="photos" || w.decoding || (w.masks_done==0 && w.preparation.name=="images")) {
             return if w.auto_mask {"Reading paired photos at fixed intervals. Each batch is masked after decoding."}
-                   else {"Reading paired photos at fixed intervals. People masking is off."}
+                   else {"Reading paired photos at fixed intervals. Masking is off."}
         }
-        if !w.auto_mask {return "Preparing full-color photos for reconstruction. People masking is off."}
+        if !w.auto_mask {return "Preparing full-color photos for reconstruction. Masking is off."}
         if w.media || w.masks_done>0 {return "Inspect both photos. The red overlay marks pixels excluded from matching."}
-        return "Preparing both lenses and detecting people. The first mask will appear here."
+        return "Preparing both lenses. Preview masks show which pixels are excluded."
     }
     if a.overlap {
         let prep=photo_activity(w)
@@ -208,20 +262,10 @@ priv fn notice_for(w:Follow,a:WalkActivity) -> str {
         return "${prep.title}$count. Early sections use the pairs already prepared."
     }
     if a.step==4 {return "Saving the result and checking the project before opening it."}
-    if !w.section.is_empty() && section_counter(w.counter.name) {return w.section.clone()}
-    if !w.solving.is_empty() && a.title=="Placing cameras in 3D" {return "Adding cameras and points using details seen from several positions."}
-    if !w.solving.is_empty() && (a.title=="Aligning cameras and points" || a.title=="Refining 3D points") {
-        return "Adjusting positions to align the same details across photos."
-    }
-    match w.counter.name {
-        "match" | "verify" => "Finding features shared by different views and checking their geometry.",
-        "features" => "Finding distinctive details that can be located in other photos.",
-        "mapping" => "Adding camera positions and locating shared details in 3D.",
-        "refine" => "Adjusting points and camera positions to line up with the photos.",
-        "align" | "join" | "fusion" | "loops" => "Combining overlapping sections in a common 3D space.",
-        "export" => "Writing cameras, points and image measurements.",
-        _ => if w.fixed {"The first cameras will appear when enough photos match."} else {"The camera path is provisional until the reconstruction is checked."},
-    }
+    if a.title=="Checking return visits" {return "Checking whether the camera returned to an earlier part of the walk."}
+    if a.title=="Combining sections" {return "Aligning overlapping sections in one 3D space."}
+    if a.total>0 {return "Section ${number(a.done+1)} of ${number(a.total)}. Each section matches features and adjusts cameras and points."}
+    "Matching features across photos to place cameras and refine 3D points."
 }
 
 priv fn log_rail(w:Follow,mut u:UI,rail:f64) needs {Desktop} {
@@ -278,6 +322,7 @@ priv fn walk_sidebar(w:Follow,mut u:UI,a:WalkActivity) needs {Desktop} {
     let positions=if w.plan.is_empty() || a.preview {0u64} else {walk_positions(w.plan[0]).len}
     let done=if a.total>0 {"${number(a.done)} / ${number(a.total)} ${a.detail}"} else if a.complete {"Ready to inspect"}
         else if a.step==1 && a.done>0 {"${number(a.done)} ${a.detail}"}
+        else if !a.detail.is_empty() {a.detail.clone()}
         else if a.step==2 && !a.failed && w.picks==0 && w.preparation_total>0 {"${number(w.preparation_total)} pairs selected"}
         else if w.owned && !a.failed {"In progress"} else if positions>0 {"${number(positions)} selected positions"} else {""}
     label(done,20.0,184.0,if a.total>0 {room-50.0} else {room},12.5,DIM)

@@ -21,9 +21,10 @@ bin/bsplat render "$scene" "$out-replay" --model "$out/model.ply"
 ~~~
 
 A bare `train PROJECT NEW_DIR` starts the same **Preview** fit as
-[Studio](../apps/studio/README.md). Preview is a quick check of coverage.
-Choose **Balanced** to inspect detail or **Detail** for a longer fit with
-directional color. Use a new output directory for each fit.
+[Studio](../apps/studio/README.md). Preview uses 15,000 steps and up to
+1 million Gaussians with SH degree 0. **Balanced** uses 30,000 steps and
+up to 3 million Gaussians. **Detail** uses 60,000 steps and up to 10 million.
+Both use SH degree 3 for directional color. Use a new output directory for each fit.
 
 ~~~sh
 bin/bsplat train "$scene" "$out-balanced" --preset balanced
