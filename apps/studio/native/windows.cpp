@@ -627,9 +627,10 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
         ? L"PLY files (*.ply)\0*.ply\0All files\0*.*\0"
         : L"BloodSplat models (*.ply, *.bspc)\0*.ply;*.bspc\0All files\0*.*\0";
     dialog.lpstrDefExt = L"ply";
-    dialog.lpstrTitle = save ? L"Save landmarks" : L"Open splats";
+    dialog.lpstrTitle = save ? L"Save landmarks to a new .ply file" : L"Open splats";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
-                   (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_HIDEREADONLY);
+                   OFN_HIDEREADONLY;
+    if (!save) dialog.Flags |= OFN_FILEMUSTEXIST;
     if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) return 0;
     return copy_path(path,out,n);
 }

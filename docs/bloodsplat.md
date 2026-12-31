@@ -897,13 +897,13 @@ blocked by the threshold in the corresponding `density` round. Compare
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--revision` | latest | Require an accepted solution on this exact revision. Pending edits stop the run. |
-| `--size` | 256 | Output long edge in pixels, 16–1024 and at most the native resolution. |
+| `--size` | 256 | Output long edge in pixels, from 16 through the native long edge of the selected lens images. |
 | `--steps` | 256 | One training photograph per step, from 1 to 100,000. |
 | `--seed` | 3571 | Shuffle the training pool without replacement within each epoch. |
 | `--holdout`, `--offset` | 8, 4 | Reserve all lenses at slots whose remainder is 4 modulo 8. |
 | `--holdout-width` | 1 | Reserve this many consecutive positions starting at the offset. The block must fit within the period and leave a training position. |
-| `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Maximum 1,000,000. |
-| `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Maximum 4,000,000. |
+| `--limit` | 150000 | Keep up to this many evenly spaced landmark ordinals. Accepts 1 through 33,554,431. |
+| `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Accepts 1 through 33,554,431. Training requires room for all selected seeds. |
 | `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3. Automatic selection uses CPU for these degrees. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
 | `--balance-exposure` | off | Estimate relative brightness from shared training tracks before fitting. |
@@ -915,7 +915,8 @@ blocked by the threshold in the corresponding `density` round. Compare
 | `--backend` | auto | Try Metal on macOS or a configured Vulkan plugin on Windows and Linux, then CPU. Explicit `metal` or `vulkan` requires a working device. |
 | `--cache-mib` | 64 | Maximum retained target payload in RAM. Zero forces all targets into private temporary storage. |
 | `--compact-cache` | off | Compress native-size RGB targets in memory when that saves space. Applies to training and replay. |
-| `--memory-mib` | 2048 | Preflight ceiling applied separately to working buffers and worst-case target storage. |
+| `--memory-mib` | 2048 | Preflight ceiling for working buffers. By default, worst-case target storage must also fit this amount. |
+| `--scratch-mib` | memory budget | Set a separate limit on temporary target files. This permits total target storage above `--memory-mib`. |
 | `--output-mib` | 512 | Preflight allocation for PLYs, masks, logs and images. |
 
 For a smaller capture, choose a split with at least one registered position on
@@ -938,6 +939,9 @@ counts skipped lenses in `empty_training_views`, separately from
 next usable images from the same shuffle. Training still requires at
 least one usable view. An empty held-out image, an empty unmasked image,
 a changed photograph or a damaged mask fails the run before export.
+Before publishing a checkpoint, trained model or replay report, the trainer
+rechecks the original photo and mask file stamps and the selected revision.
+You can append newer revisions while a fit runs.
 
 The trainer uses spare working memory to decode images and encode
 previews in batches of up to twelve, subject to the worker count.
@@ -982,22 +986,30 @@ The file is unlinked before the first pixel is written. Its space is
 released when the process exits, even on interruption. Reads verify each
 block's length and SHA-256. Allow room for this scratch space in addition
 to the export budget. A degree-zero PLY uses 68 bytes per Gaussian
-plus its header. Reduce `--size` first if a long walk exceeds a
-budget. Each image can use up to 2,097,152 ellipse-to-tile references,
-or 4,194,304 above 262,144 output pixels. The larger ceiling adds 128 MiB
-to the preflight estimate. Above a 300,000-Gaussian cap, allow 16 times
-the cap in tile references, up to 16 million. The preflight uses this
-upper bound even before training starts. A view that exceeds the ceiling
-stops the run. Increasing `--max-splats` beyond one million cannot
-raise the per-view ceiling. Reduce `--size` or the number of splats
-if a view exceeds it.
+plus its header. Reduce `--size` first if a long walk exceeds a budget.
 
-For short runs the GPU reserves space for only the splats that can
-exist by the last split window. Each window can add at most 5% of the
-current count, rounded up. Recycled splats occupy existing slots. This
-saves optimizer memory while keeping both budget checks and the reported
-model cap based on the requested maximum. Rebuild the optional Vulkan
-plugin before using models above one million splats.
+Both count options share a 32-bit buffer limit. Memory, output space and
+device buffer sizes can lower the practical maximum. Training budgets for
+the splats reachable by the last split window. Each window can add at most
+5% of the current count, rounded up. Recycled splats occupy existing slots.
+Replay uses the PLY vertex count. In `run.json`, compare `planned_splats`
+with the requested `max_splats`.
+
+Each ellipse uses one reference per 8 × 8 tile it touches. The per-view
+ceiling in `run.json` (`reference_limit`) is the smallest of the following
+limits.
+
+* The number of tiles in the image times `planned_splats`.
+* The shared indexing limit of 89,478,485 references.
+* The GPU buffer limit, when using a GPU.
+* The remaining working budget at 64 bytes per reference.
+
+Preflight requires space for the larger of a full image of tiles and
+four references per planned splat, capped by the grid, indexing and device
+limits. A view that exceeds its ceiling stops the run. Reduce `--size` or
+the splat count, or raise `--memory-mib` if memory sets the ceiling.
+Rebuild the optional Vulkan plugin before using models above one million
+splats.
 
 Vulkan grows edit buffers on demand. Before copying the final model
 back to the host, it releases the optimizer state and allocates any

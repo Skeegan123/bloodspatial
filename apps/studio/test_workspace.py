@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -34,6 +36,27 @@ class WorkspaceTests(unittest.TestCase):
     def prepare(self, frames):
         self.rig.write_text(json.dumps(dict(width=32, height=32, frames=frames,
                                             sensors=[dict(model="mei")]*2)))
+
+    def test_verify_and_read_poses_without_optional_report_fields(self):
+        folder = self.rig.parent
+        project = folder / "legacy"
+        views = [dict(self.frames[0], registered=True, r=[1,0,0,0,1,0,0,0,1], t=[-1,0,0]),
+                 dict(self.frames[2], registered=False)]
+        report = dict(schema=2, model="rig", layout="separate", width=64, height=32,
+                      sensors=[dict(model="mei")]*2, views=views)
+        with Workspace(project, create=True) as w:
+            (folder / "run.json").write_text(json.dumps(dict(report, registered=2, points=[])))
+            with self.assertRaisesRegex(ValueError, "registered count"):
+                w.import_rig(self.rig, self.images, run=folder)
+            (folder / "run.json").write_text(json.dumps(dict(report, points=[])))
+            w.import_rig(self.rig, self.images, run=folder)
+            self.assertEqual(w.verify(0)["registered"], 1)
+        cli = Path(__file__).resolve().parents[1] / "cli" / "spatial.py"
+        result = json.loads(subprocess.check_output([sys.executable, "-B", cli, "poses", project]))
+        self.assertEqual((result["registered"], result["pairs"]), (1, []))
+        self.assertEqual(result["views"][0]["t"], views[0]["t"])
+        self.assertIsNone(result["views"][1]["r"])
+        self.assertIsNone(result["views"][1]["t"])
 
     def test_inserting_same_frames_in_two_branches_keeps_their_masks_separate(self):
         self.prepare(self.frames)

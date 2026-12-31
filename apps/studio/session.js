@@ -274,14 +274,6 @@ async function session() {
             throw err;
         }
     }
-    async function cancel(id) {
-        try {
-            await post("cancel",{id});
-            await update();
-        } catch (err) {
-            error(err.message);
-        }
-    }
     function jobCard(job) {
         const s = job.settings;
         const card = document.createElement("article");
@@ -312,7 +304,16 @@ async function session() {
             return b;
         };
         if (job.status === "running") {
-            const stop = button("Cancel",() => { stop.disabled = true; return cancel(job.id); });
+            const stop = button("Cancel",async () => {
+                stop.disabled = true;
+                try {
+                    await post("cancel",{id:job.id});
+                } catch (err) {
+                    if (stop.isConnected && running()?.id === job.id) stop.disabled = false;
+                    throw err;
+                }
+                await update();
+            });
         } else {
             if (job.run) button(job.id === runId ? "Inspect" : "Open run",() => job.id === runId ? panel("inspect") : openRun(job.id));
             if (job.revision) button("Use masks",async () => { await useSource(job.id); panel("repair"); });
