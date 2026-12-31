@@ -1,0 +1,159 @@
+namespace studio
+
+// Open the same timed rig through both project formats, without running a solver.
+priv fn join_project(base:str,legacy:bool) -> (App,spatial.session.Control)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    std.sys.Fs.make_dir_all("$base/frames")?
+    std.sys.Fs.make_dir_all("$base/run")?
+    let rec=spatial.storage.Recording {source:spatial.storage.digest("clip"),count:13,streams:[
+        spatial.x5.Stream {index:0,width:512,height:256,num:1,den:30,ticks:[i.to_i64() for i in 0..13u64]}]}
+    let ids=[0u64,1,2,4,10,11,12]
+    std.sys.write_text("$base/source-frames.json",spatial.storage.exposure_data(rec,ids)?.sidecar)?
+    let sensors=r#"[{"model":"mei"},{"model":"mei"}]"#
+    let frames=Vec.new<str>()
+    let views=Vec.new<str>()
+    for i in ids {
+        let name=spatial.storage.video_name(i)
+        let images:Vec<str>=["$name-0.png","$name-1.png"]
+        let png=spatial.storage.mask_png(256,256,Vec.filled(65536,i.to_u8())).into_vec()
+        for file in images {std.sys.Fs.write("$base/frames/$file",png)?}
+        let row="\"name\":\"$name\",\"images\":${std.json.encode(images)}"
+        frames.push("{$row}")
+        views.push("{$row,\"registered\":true,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[-$i,0,0]}")
+    }
+    std.sys.write_text("$base/rig.json","""
+        {"width":256,"height":256,"sensors":$sensors,"frames":[${std.text.join(frames,",")}]}
+        """)?
+    let tracks:Vec<spatial.storage.Landmark>=[cut_track([0,1,2]),cut_track([2,3]),cut_track([3,4,5])]
+    std.sys.write_text("$base/run/run.json","""
+        {"schema":2,"model":"rig","width":512,"height":256,"layout":"separate","sensors":$sensors,
+         "registered":7,"threshold_deg":0.5,"views":[${std.text.join(views,",")}],"points":${std.json.encode(tracks)}}
+        """)?
+    let o=spatial.session.Options {root:"$base/project",binary:std.sys.Process.self_path()?}
+    if legacy {o.rig="$base/rig.json";o.frames="$base/frames";o.run="$base/run"}
+    else {
+        let prepared=spatial.storage.Prepared {rig:"$base/rig.json",images:"$base/frames"}
+        let _=spatial.storage.initialize(o.root,prepared,"$base/run",0)?
+    }
+    let (s,c)=spatial.session.open(o,false)?
+    let a=App {session:move s,settings:spatial.session.Settings {},screen:Screen {w:1024.0,h:720.0},
+        orbit:spatial.viewport.frame([],[],.None,false),raster:spatial.viewport.Raster.new()}
+    errdefer spatial.session.close(mut a.session,move c)
+    open_data(mut a)?
+    first_cloud(mut a)?
+    load_all(mut a)?
+    switch_panel(mut a,"review")
+    (move a,move c)
+}
+
+test "Links opens both originals without moving the cut or handing a versioned project to gap repair" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks,Desktop} {
+        let dir=std.r#test.TempDir.with_prefix("studio-join")?
+        defer dir.close_quiet()
+        let (a,c)=join_project(std.sys.Fs.resolve(dir.path())?,false)?
+        defer spatial.session.close(mut a.session,move c)
+        let repair:Option<()>=try change(mut a,mut c,Command {op:"range"})
+        assert !a.session.can_repair && repair.is_none()
+        a.stats.walk=.Some(Walk {})
+        assert Desktop.open(a.screen.w,a.screen.h,0)!=0
+        defer Desktop.close()
+        a.screen.scroll=200.0
+        change(mut a,mut c,Command {op:"cut",id:3})?
+        assert a.screen.scroll==0.0
+        for id in [4u64,3] {
+            load_photo(mut a)?
+            render(mut a)?
+            let .Some(k)=a.screen.zones.view_of().find_index { z => z.op=="join-photo" && z.id==id } else {assert false;return}
+            let z=a.screen.zones[k].clone()
+            assert available(a.screen,k) && z.caption.contains("4 and 10")
+            assert !activate(mut a,mut c,z,false)?
+            load_photo(mut a)?
+            assert a.source && a.selection==id && a.cut==3 && a.filter.cut.is_none()
+            assert a.photos.pixels[0]==(if id==4 {10u8} else {4u8})
+        }
+        // A zero measurement offers a way back from an enlarged photo.
+        change(mut a,mut c,Command {op:"review",value:"cloud"})?
+        change(mut a,mut c,Command {op:"cut",id:5})?
+        change(mut a,mut c,Command {op:"photo"})?
+        load_photo(mut a)?
+        render(mut a)?
+        let .Some(k)=a.screen.zones.view_of().find_index { z => z.caption=="Show full cloud" } else {assert false;return}
+        let back=a.screen.zones[k].clone()
+        assert !activate(mut a,mut c,back,false)? && !a.screen.wide && !a.source && a.cut==5
+        // With no measurement, still offer the two originals without a zero-count filter.
+        a.scene[0].crossing3.clear()
+        render(mut a)?
+        let photos=0u64
+        for z in a.screen.zones {
+            if z.op=="join-photo" {photos+=1}
+            assert z.op!="review-gap" && !(z.op=="filter" && z.value=="cut")
+        }
+        assert photos==2
+    }
+}
+
+test "Links keeps range repair on eligible legacy rigs" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let dir=std.r#test.TempDir.with_prefix("studio-legacy")?
+        defer dir.close_quiet()
+        let (a,c)=join_project(std.sys.Fs.resolve(dir.path())?,true)?
+        defer spatial.session.close(mut a.session,move c)
+        let inspect:Option<()>=try change(mut a,mut c,Command {op:"join-photo",id:0})
+        assert a.session.can_repair && inspect.is_none()
+        change(mut a,mut c,Command {op:"range"})?
+        assert a.settings.kind==.Repair && a.screen.panel=="settings"
+    }
+}
+
+test "Join guidance separates disconnected, two-view and long-range support from absent local counts" {
+    assert join_advice(0,0,.None,true).contains("Disconnected")
+    assert join_advice(3,0,.Some(0),true).contains("two-view")
+    assert join_advice(3,2,.Some(0),true).contains("distant")
+    assert !join_advice(3,2,.None,false).contains("distant")
+    assert join_advice(3,2,.Some(1),true).contains("weakest")
+}
+
+test "Join source gaps require both saved lens indices in increasing order" {
+    let first=spatial.session.Clock {frame:.Some(0)}
+    let next=spatial.session.Clock {frame:.Some(1)}
+    let last=spatial.session.Clock {frame:.Some(10)}
+    let gap=join_sources([first,first],[last,last])
+    assert gap.summary.contains("9 in between") && gap.next.contains("bsfm spatial insert")
+    let adjacent=join_sources([first,first],[next,next])
+    assert adjacent.summary.contains("consecutive") && !adjacent.next.contains("insert")
+    assert join_sources([first,next],[last,last]).summary.contains("unavailable")
+    assert join_sources([],[last,last]).summary.contains("unavailable")
+    assert join_sources([last,last],[first,first]).summary.contains("unavailable")
+}
+
+test "A pinned join refuses stale or edited inputs and rechecks even the currently displayed photo" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let dir=std.r#test.TempDir.with_prefix("studio-evidence")?
+        defer dir.close_quiet()
+        let (a,c)=join_project(std.sys.Fs.resolve(dir.path())?,false)?
+        defer spatial.session.close(mut a.session,move c)
+        let path="${a.session.root}/project.json"
+        let before=spatial.storage.file_hash(path)?
+        change(mut a,mut c,Command {op:"review-gap",id:3})?
+        change(mut a,mut c,Command {op:"join-photo",id:4})?
+        load_photo(mut a)?
+        assert a.source && a.filter.cut==.Some(3) && a.cut==3 && a.visible==1
+        let outside:Option<()>=try change(mut a,mut c,Command {op:"join-photo",id:5})
+        assert outside.is_none() && a.selection==4
+        a.photos.older=true
+        let pending_edit:Option<()>=try change(mut a,mut c,Command {op:"join-photo",id:3})
+        assert pending_edit.is_none() && a.selection==4 && pending(a)
+        a.photos.older=false
+        a.scene[0].revision=.Some(1)
+        let stale:Option<()>=try change(mut a,mut c,Command {op:"join-photo",id:3})
+        assert stale.is_none() && a.selection==4
+        a.scene[0].revision=a.session.solution
+        // Another valid PNG of the same dimensions must still fail the digest check.
+        std.sys.Fs.write(a.session.frames[4].images[0],std.sys.Fs.read(a.session.frames[3].images[0])?)?
+        change(mut a,mut c,Command {op:"join-photo",id:4})?
+        let changed:Option<()>=try load_photo(mut a)
+        assert changed.is_none() && a.photos.frame.is_none()
+        assert a.session.jobs.is_empty() && spatial.storage.file_hash(path)?==before
+    }
+}
