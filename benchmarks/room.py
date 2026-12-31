@@ -5,12 +5,16 @@ scoring stay here. All distances use meters. Two back-to-back Mei lenses look
 at the walls of a 6 m cube from a rig 32 mm deep.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+if __package__:
+    from .source_clock import read_clocks, seal
+else:
+    from source_clock import read_clocks, seal
 
 COUNT = 81
 SIDE = 500
@@ -49,7 +53,7 @@ def path(variant="loop", count=COUNT):
 
 
 def frame(variant, i, count=COUNT, clock=False):
-    """Name one position. Distinct names stop another route's reference from matching."""
+    """Clocked routes use X5 names and distinguish recordings in the sidecar."""
     if clock:
         name = f"frame-{i*STEP:08d}"
         return dict(name=name, images=[f"{name}-{j}.png" for j in range(2)])
@@ -57,6 +61,20 @@ def frame(variant, i, count=COUNT, clock=False):
     if count != COUNT:
         prefix += f"{count}-"
     return dict(name=str(i), images=[f"{prefix}{i:03}-{j}.png" for j in range(2)])
+
+
+def recording(variant, count):
+    return seal(["rendered-room", variant, count])
+
+
+def clocks(i):
+    return [[j, i*STEP*TICKS, [1, TIMESCALE]] for j in range(2)]
+
+
+def check_recording(sidecar, source, frames):
+    table = read_clocks(sidecar, source)
+    if any(table.get(f["name"]) != clocks(i) for i, f in enumerate(frames)):
+        raise ValueError("Missing or mismatched room clocks")
 
 
 def _texture(variant):
@@ -116,11 +134,8 @@ def generate(root, variant="loop", count=COUNT, *, prefix=None, clock=False):
     (root/"rig.json").write_text(json.dumps(spec, indent=2)+"\n")
     if clock:
         # Synthetic clocks in the sidecar format of a prepared X5 recording.
-        def seal(value):
-            return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-        data = dict(version=1, source=seal(["rendered-room", variant, count]), clocks={
-            f["name"]: [[j, i*STEP*TICKS, [1, TIMESCALE]] for j in range(2)] for i, f in enumerate(frames)})
+        data = dict(version=1, source=recording(variant, count),
+                    clocks={f["name"]: clocks(i) for i, f in enumerate(frames)})
         (root/"source-frames.json").write_text(json.dumps(dict(data, sha256=seal(data)), separators=(",", ":")))
 
 
@@ -130,18 +145,21 @@ def write_truth(file, variant="loop", count=COUNT, *, prefix=None, clock=False):
     images = np.array([frame(variant, i, count, clock)["images"] for i in range(len(position))])
     rotations = np.stack([orientation, FLIP @ orientation], axis=1)
     offsets = np.einsum("si,nij->nsj", [[0., 0., HALF], [0., 0., -HALF]], orientation)
+    metadata = dict(room_source=recording(variant, count)) if clock else {}
     with file.open("xb") as output:
         np.savez(output, images=images, rotations=rotations, centers_m=position[:, None]+offsets,
-                 room_half_extent_m=np.full(3, 3.))
+                 room_half_extent_m=np.full(3, 3.), **metadata)
 
 
-def score(file, variant="loop", count=COUNT, *, prefix=None, clock=False):
+def score(file, variant="loop", count=COUNT, *, prefix=None, clock=False, source_frames=None):
     run = json.loads(file.read_bytes())
     views = run["views"]
     # A prefix ends at its real position on the original path. Never refit
     # it to a complete, shorter loop.
     truth, orientation = (a[:prefix] for a in path(variant, count))
     expected = [frame(variant, i, count, clock) for i in range(len(truth))]
+    if clock:
+        check_recording(source_frames or file.with_name("source-frames.json"), recording(variant, count), expected)
     if ([dict(name=v["name"], images=v["images"]) for v in views] != expected
             or not all(v["registered"] for v in views)):
         raise ValueError(f"Expected {len(truth)} ordered poses of this route, got {run['registered']} registered")
@@ -189,6 +207,7 @@ def main():
     cli.add_argument("--prefix", type=int, help="render or score only the first N positions of that loop")
     cli.add_argument("--clock", action="store_true",
                      help="use X5 frame names and synthetic source clocks, for the walk comparisons")
+    cli.add_argument("--source-frames", type=Path, help="source-frames.json for --clock --score (default beside report)")
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generate", type=Path, metavar="NEW_DIR")
     mode.add_argument("--truth", type=Path, metavar="NEW_NPZ", help="write ground truth for rig.py --truth")
@@ -198,13 +217,16 @@ def main():
         cli.error("A closed walk needs at least three distinct positions and a return")
     if args.prefix is not None and not 3 <= args.prefix <= args.positions:
         cli.error("--prefix requires a length between 3 and --positions")
+    if args.source_frames and not (args.score and args.clock):
+        cli.error("--source-frames requires --clock --score")
     options = dict(prefix=args.prefix, clock=args.clock)
     if args.generate:
         generate(args.generate, args.variant, args.positions, **options)
     elif args.truth:
         write_truth(args.truth, args.variant, args.positions, **options)
     else:
-        print(json.dumps(score(args.score, args.variant, args.positions, **options), indent=2, allow_nan=False))
+        result = score(args.score, args.variant, args.positions, source_frames=args.source_frames, **options)
+        print(json.dumps(result, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

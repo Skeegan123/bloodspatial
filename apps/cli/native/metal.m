@@ -29,6 +29,8 @@ static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString *na
 }
 
 int bsfm_metal_probe(void) {
+    static bool ready;
+    if (ready) return 1;
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;
@@ -47,8 +49,9 @@ int bsfm_metal_probe(void) {
         queue = [device newCommandQueue];
         for (unsigned i = 0; i < depth; ++i) slots[i].lock = [NSLock new];
         // The matrix kernel partitions the tile across two 32-lane SIMD groups.
-        return queue && searchTiles && finishRows && searchTiles.threadExecutionWidth == 32 &&
-               searchTiles.maxTotalThreadsPerThreadgroup >= 64 && finishRows.maxTotalThreadsPerThreadgroup >= 64;
+        ready = queue && searchTiles && finishRows && searchTiles.threadExecutionWidth == 32 &&
+                searchTiles.maxTotalThreadsPerThreadgroup >= 64 && finishRows.maxTotalThreadsPerThreadgroup >= 64;
+        return ready;
     }
 }
 

@@ -90,7 +90,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         }
         evidence[id]=float4(prev.x+score,max(prev.y,peak),hits,prev.w+1.0f);
     }
-    if (all(color==0) && b.z==0) return;
+    if (all(a==0) && all(b==0) && all(color==0)) return;
     Gaussian g=model[id];
     float3 u=float3(jacobians[id].du), v=float3(jacobians[id].dv);
     float3x3 basis=axes(g);

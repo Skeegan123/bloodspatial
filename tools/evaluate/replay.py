@@ -29,7 +29,8 @@ def replay(binary, root):
     edited = "0005.png"
     for name, digest in fixture["images"].items():
         source = Path("datasets/local/images") / name
-        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest, name
+        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Fixture checksum mismatch for {name}")
         if name != edited:
             shutil.copyfile(source, images / name)
 
@@ -43,7 +44,10 @@ def replay(binary, root):
             raise RuntimeError(result.stderr)
         data = json.loads((out / "run.json").read_bytes())
         reuse = data["features_reused"], data["pairs_reused"]
-        assert reuse == (hits or (0, 0)) and not data["cache_write_failures"], (label, reuse)
+        expected = hits or (0, 0)
+        if reuse != expected or data["cache_write_failures"]:
+            raise RuntimeError(f"{label}: reused {reuse}, expected {expected}, "
+                               f"cache write failures {data['cache_write_failures']}")
         print(label, reuse, "points", len(data["points"]), flush=True)
         return data["views"], data["pairs"], data["points"], (out / "cloud.ply").read_bytes()
 
@@ -52,12 +56,16 @@ def replay(binary, root):
     before = {path.name: path.read_bytes() for path in accepted.iterdir()}
     shutil.copyfile(Path("datasets/local/images") / edited, images / edited)
     inserted = solve("insert", (4, 6))
-    assert inserted == solve("insert-cold")
+    if inserted != solve("insert-cold"):
+        raise RuntimeError("Inserting a photo disagrees with the cold solve")
     (images / "masks").mkdir()
     k = fixture["calibration"]
     (images / "masks" / edited).write_bytes(mask(k["width"], k["height"]))
     masked = solve("mask", (4, 6))
-    assert masked != inserted and masked == solve("mask-cold")
+    if masked == inserted:
+        raise RuntimeError("Masking did not change the result")
+    if masked != solve("mask-cold"):
+        raise RuntimeError("Masking disagrees with the cold solve")
     k["fx"] += 1
     camera = root / "changed.json"
     camera.write_text(json.dumps(fixture))
@@ -66,12 +74,17 @@ def replay(binary, root):
     cancel = root / "cancel"
     with subprocess.Popen([binary, config, images, cancel, "--cache", root / "cache"],
                           stderr=subprocess.PIPE) as process:
-        assert process.stderr.readline() and process.poll() is None
+        if not process.stderr.readline() or process.poll() is not None:
+            raise RuntimeError("Solve ended before cancellation")
         process.terminate()
-        assert process.wait(timeout=10) != 0
-    assert not (cancel / "run.json").exists()
-    assert subprocess.run([binary, config, images, accepted], capture_output=True).returncode != 0
-    assert {p.name: p.read_bytes() for p in accepted.iterdir()} == before
+        if process.wait(timeout=10) == 0:
+            raise RuntimeError("Cancelled solve reported success")
+    if (cancel / "run.json").exists():
+        raise RuntimeError("Cancelled solve published a run")
+    if subprocess.run([binary, config, images, accepted], capture_output=True).returncode == 0:
+        raise RuntimeError("Solver accepted an existing output directory")
+    if {p.name: p.read_bytes() for p in accepted.iterdir()} != before:
+        raise RuntimeError("Replay modified the accepted run")
     print("Cold replay, invalidation, cancellation and preservation passed.")
 
 

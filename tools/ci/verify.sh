@@ -101,6 +101,11 @@ if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
     blood --db "$work/store" --frozen lint
 fi
 export PYTHONDONTWRITEBYTECODE=1
+if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
+    for suite in apps/studio tools tools/ci tools/evaluate; do
+        python3 -m unittest discover -s "$suite"
+    done
+fi
 if [ "${1:-}" = --unit ]; then
     # Keep both release builds in manual runs. CI shards only probe devices.
     mode=--dev

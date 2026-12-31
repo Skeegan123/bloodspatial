@@ -13,9 +13,9 @@ def section(rig, track, result, start, stop, relative):
     if not 0 <= start < stop <= len(ids):
         raise ValueError("Expected a nonempty half-open range of selected frames")
     views = {v['frame']: v for v in track['views']}
-    adjusted = {v['frame']: v for v in result['poses']}
-    if list(adjusted) != [k for k, span in zip(ids, spans) if span >= 0]:
+    if [v['frame'] for v in result['poses']] != [k for k, span in zip(ids, spans) if span >= 0]:
         raise ValueError("Global result does not match the prepared exposure IDs")
+    adjusted = {v['frame']: v for v in result['poses']}
     measured = {m['anchor'] for m in track['submaps'] if m['scale_source'] == 'visual-inertial'}
     raw, corrected = [], []
     for k in ids[start:stop]:

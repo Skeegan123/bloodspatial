@@ -109,7 +109,7 @@ def score(file, variant="loop", count=COUNT, prefix=None):
     angles = np.degrees(np.arccos(np.clip(
         (np.sum((rotation_est@r)*orientation, axis=(1, 2))-1)/2, -1, 1)))
     points = [p for p in run["points"] if len(p["obs"]) >= 3]
-    xyz = align(np.array([p["xyz"] for p in points]))
+    xyz = align(np.array([p["xyz"] for p in points]).reshape(len(points), 3))
     excess = np.abs(xyz)-3
     err = np.where(excess.max(1) <= 0, -excess.max(1), np.linalg.norm(np.maximum(excess, 0), axis=1))
     # UV[0] is the first remaining coordinate after deleting the face normal.

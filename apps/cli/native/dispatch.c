@@ -15,13 +15,14 @@ static bsfm_search_fn vulkan_search;
 typedef int (*probe_fn)(void);
 
 static int probe_vulkan(void) {
+    if (vulkan_search) return 1;
 #ifdef _WIN32
     const wchar_t *path = _wgetenv(L"BSFM_VULKAN_LIBRARY");
     if (!path || !path[0] || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return 0;
     HMODULE lib = LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) return 0;
     probe_fn init = (probe_fn)GetProcAddress(lib, "bsfm_vk_init_v1");
-    vulkan_search = (bsfm_search_fn)GetProcAddress(lib, "bsfm_vk_nearest_v1");
+    bsfm_search_fn search = (bsfm_search_fn)GetProcAddress(lib, "bsfm_vk_nearest_v1");
 #else
     const char *path = getenv("BSFM_VULKAN_LIBRARY");
     if (!path || path[0] != '/') return 0;
@@ -31,9 +32,18 @@ static int probe_vulkan(void) {
         return 0;
     }
     probe_fn init = (probe_fn)dlsym(lib, "bsfm_vk_init_v1");
-    vulkan_search = (bsfm_search_fn)dlsym(lib, "bsfm_vk_nearest_v1");
+    bsfm_search_fn search = (bsfm_search_fn)dlsym(lib, "bsfm_vk_nearest_v1");
 #endif
-    return init && vulkan_search && init();
+    if (!init || !search || !init()) {
+#ifdef _WIN32
+        FreeLibrary(lib);
+#else
+        dlclose(lib);
+#endif
+        return 0;
+    }
+    vulkan_search = search;
+    return 1;
 }
 
 int bsfm_gpu_probe(uint32_t backend) {

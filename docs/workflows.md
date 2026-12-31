@@ -474,6 +474,8 @@ The solve records a digest of the sky mask names and contents as `geometry_masks
 
 Start with a single ordered rig manifest including the frames you want to restore. Choose the gap using **one-based, inclusive** frame numbers. This example withholds frames 175–182 of a 256-frame walk. Use a new working directory.
 
+Use the original capture manifest. `split-rig` resamples visit keys for each shorter selection. It rejects internal walk manifests with gyro measurements, swapped visits or explicit pair offsets because repair cannot apply those settings to the new frame order.
+
 ```sh
 w=runs/repair
 images=runs/walk/frames
