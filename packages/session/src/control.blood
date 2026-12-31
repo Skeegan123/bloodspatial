@@ -4,9 +4,11 @@ priv struct Stage {
     phase: str, args: Vec<str>, binary: str = "", frames: u64 = 0, partial: bool = false, side: str = ""
 }
 
+priv struct PendingSolve { parent: u64, token: str }
+
 priv struct Work {
-    folder: str = "", stages: Vec<Stage> = [], at: u64 = 0, log: str = "", line: std.bytes.Bytes
-    rays: u64 = 0, began: u64 = 0, threads: u64 = 1, parent: Option<u64> = .None
+    job: u64 = 0, folder: str = "", stages: Vec<Stage> = [], at: u64 = 0, log: str = "", line: std.bytes.Bytes
+    rays: u64 = 0, began: u64 = 0, threads: u64 = 1, solve: Option<PendingSolve> = .None
 }
 
 /// Owns the legacy project or training record lock and one child. Keep it in the
@@ -27,7 +29,7 @@ pub struct LensMask { pub lens: u64, pub pixels: Vec<u8> }
 
 priv fn finish(mut s: Session, mut c: Control, status: Status, stage: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let i = s.jobs.len()-1
+    let i = c.work.job
     // Cancellation can stop the progress pipe between publication and
     // notification, even when the viewer is showing a different solution.
     if s.jobs[i].settings.kind == .Train {
@@ -35,13 +37,19 @@ priv fn finish(mut s: Session, mut c: Control, status: Status, stage: str)
                      else { checkpoint_marker(s.jobs[i],false) ?? "" }
         s.jobs[i].checkpoint_digest = move digest
     }
+    if status == .Failed {
+        // A failed final index write can leave a completed mask in memory.
+        s.jobs[i].solution = .None
+        s.jobs[i].input = .None
+        s.jobs[i].fingerprint = ""
+    }
     s.jobs[i].status = status
     s.jobs[i].stage = stage.clone()
     s.jobs[i].elapsed = seconds(c)
     s.jobs[i].raw = ""
     if s.jobs[i].settings.kind == .Train { end_training_history(s.root,mut s.jobs[i],mut c) }
     c.work.stages = []
-    c.work.parent = .None
+    c.work.solve = .None
     save_index(s)?
 }
 
@@ -72,7 +80,7 @@ priv fn begin_in(mut s: Session, mut c: Control, o: Settings, folder: str) -> u6
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let id = s.jobs.len()+1
     let wall = std.sys.Clock.wall().ns.to_f64()/1000000000.0
-    c.work = Work { folder:folder.clone(), line:std.bytes.Bytes.new(), began:std.sys.Clock.now(), threads:o.threads }
+    c.work = Work { job:id-1, folder:folder.clone(), line:std.bytes.Bytes.new(), began:std.sys.Clock.now(), threads:o.threads }
     s.jobs.push(Job { id, settings:o.clone(), status:.Running, stage:"Preparing", started:wall })
     errdefer s.jobs.truncate(id-1)
     save_index(s)?
@@ -92,16 +100,18 @@ priv fn spawn(mut s: Session, mut c: Control)
     cmd.args = c.work.stages[c.work.at].args.clone()
     let env: Vec<str> = []
     for (key,value) in std.sys.Env.vars() {
-        if key != "BLOOD_THREADS" && key != "BSFM_STUDIO_PROGRESS" && !key.starts_with("BLOOD_PROFILE") { env.push("$key=$value") }
+        if key != "BLOOD_THREADS" && key != "BSFM_STUDIO_PROGRESS" && key != "BSFM_STUDIO_JOB" &&
+           !key.starts_with("BLOOD_PROFILE") { env.push("$key=$value") }
     }
     env.push("BLOOD_THREADS=${c.work.threads}")
     env.push("BSFM_STUDIO_PROGRESS=1")
+    if c.work.solve is .Some(solve) { env.push("BSFM_STUDIO_JOB=${solve.token}") }
     cmd.env = .Some(move env)
     c.work.log = "${c.work.folder}/${std.text.ascii_lower_str(phase).replace(" ","-")}.log"
     c.work.rays = 0
     c.work.line.clear()
     std.sys.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.work.log),.CreateNew,0o600)?)
-    let i = s.jobs.len()-1
+    let i = c.work.job
     s.jobs[i].stage = move phase
     s.jobs[i].progress = []
     s.jobs[i].raw = ""
@@ -177,7 +187,7 @@ priv fn accept_line(mut job: Job, phase: str, frames: u64, mut rays: u64, line: 
 priv fn take_line(mut s: Session, mut c: Control) {
     let line = c.work.line.to_str() ?? ""
     c.work.line.clear()
-    let i = s.jobs.len()-1
+    let i = c.work.job
     let stage = c.work.stages[c.work.at]
     let phase = stage.phase.clone()
     let frames = stage.frames
@@ -226,10 +236,12 @@ priv fn clean_scratch(s: Session, pid: u32) needs { std.sys.Fs } {
     }
 }
 
-priv fn stop_child(s: Session, mut c: Control) needs { std.sys.Fs, std.sys.Process } {
+priv fn stop_child(mut s: Session, mut c: Control) needs { std.sys.Fs, std.sys.Process } {
     let child = std.mem.replace(mut c.child,.None)
     if move child is .Some(process) {
         let pid = process.pid()
+        // A pre-token solver may have printed its committed revision since the last poll.
+        if c.work.solve.is_some() { drain(mut s,mut c,mut process,false) ?? () }
         std.sys.IoChild.abort(move process)
         clean_scratch(s,pid)
     }
@@ -239,10 +251,13 @@ priv fn stop_child(s: Session, mut c: Control) needs { std.sys.Fs, std.sys.Proce
 priv fn fail_job(mut s: Session, mut c: Control, message: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    stop_child(s,mut c)
-    let i = s.jobs.len()-1
-    s.jobs[i].solution = .None
-    s.jobs[i].input = .None
+    stop_child(mut s,mut c)
+    let i = c.work.job
+    if c.work.solve.is_some() && s.jobs[i].solution is .Some(revision) {
+        s.jobs[i].history_incomplete = true
+        finish(mut s,mut c,.Done,"Saved revision $revision. Could not load later history: $message")?
+        return
+    }
     finish(mut s,mut c,.Failed,message)?
 }
 
@@ -277,7 +292,7 @@ priv fn start_versioned(mut s: Session, mut c: Control, o: Settings) -> u64
     let args: Vec<str> = ["spatial","solve",s.root.clone(),"--revision","$parent","--backend",o.backend.clone(),
         "--window","${o.window}","--threads","${o.threads}","--detector",o.detector.clone(),"--binary",s.binary.clone()]
     let id = begin(mut s,mut c,o)?
-    c.work.parent = .Some(parent)
+    c.work.solve = .Some(PendingSolve { parent,token:spatial.storage.digest(c.work.folder) })
     c.work.stages = [Stage { phase:"Reconstruct", args:move args, frames:s.frames.len() }]
     try { spawn(mut s,mut c)? } catch {
         std.sys.IoError { path, .. } => fail_job(mut s,mut c,"Could not start $path")?,
@@ -294,7 +309,7 @@ priv fn active_revision(s: Session, input: u64) -> u64 {
 }
 
 priv fn note_sides(mut s: Session, c: Control) {
-    let i = s.jobs.len()-1
+    let i = c.work.job
     if s.jobs[i].settings.kind != .Repair { return }
     // Sections without a build stage were reused.
     s.jobs[i].left = "saved"
@@ -365,13 +380,16 @@ priv fn complete_masks(mut s: Session, i: u64)
     let base = std.json.decode<Rig>(s.rig)?
     need(same_shots(base.frames,rig.frames,false) && base.width == rig.width && base.height == rig.height &&
          std.json.encode(base.sensors) == std.json.encode(rig.sensors),"Masking changed frame order or calibration")?
-    s.jobs[i].fingerprint = fingerprint(text,images)?
+    let stamp = fingerprint(text,images)?
+    // The inherited files were linked after the source was first checked.
+    let _ = checked_source(s,s.jobs[i].settings.input)?
+    s.jobs[i].fingerprint = move stamp
     s.jobs[i].input = .Some(id)
 }
 
 priv fn complete(mut s: Session, mut c: Control, code: u8)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let i = s.jobs.len()-1
+    let i = c.work.job
     let id = s.jobs[i].id
     if s.jobs[i].settings.kind == .Automask {
         complete_masks(mut s,i)?
@@ -398,14 +416,14 @@ priv fn complete(mut s: Session, mut c: Control, code: u8)
 priv fn advance(mut s: Session, mut c: Control, exit: std.sys.Exit) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let i = s.jobs.len()-1
+    let i = c.work.job
     if s.jobs[i].settings.kind == .Train {
         finish_training(mut s,mut c,exit)?
         return true
     }
     if s.format is .Versioned {
         // The project index decides whether a solve was saved.
-        if read_history(mut s,c.work.parent)? {
+        if read_history(mut s,c.work.solve,c.work.log)? {
             let revision = s.jobs[i].revision ?? 0
             finish(mut s,mut c,.Done,"Saved revision $revision")?
             return true
@@ -482,13 +500,27 @@ pub fn cancel(mut s: Session, mut c: Control, id: u64)
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let .Some(i) = running(s) else { fail spatial.storage.Invalid { message:"Job is no longer active" } }
     need(s.jobs[i].id == id,"Job is no longer active")?
-    stop_child(s,mut c)
-    if s.format is .Versioned && s.jobs[i].settings.kind != .Train && read_history(mut s,c.work.parent)? {
-        let revision = s.jobs[i].revision ?? 0
-        finish(mut s,mut c,.Done,"Saved revision $revision")?
-    } else {
-        finish(mut s,mut c,.Cancelled,"Cancelled")?
+    stop_child(mut s,mut c)
+    if c.work.solve.is_some() {
+        // Once the child is gone a malformed external row cannot leave this job running.
+        errdefer {
+            if s.jobs[i].status == .Running { finish(mut s,mut c,.Cancelled,"Cancelled") ?? () }
+        }
+        let saved = read_history(mut s,c.work.solve,c.work.log) catch {
+            spatial.storage.Invalid { .. } | std.sys.IoError { .. } | std.json.Bad { .. }
+                if s.jobs[i].solution.is_some() => {
+                fail_job(mut s,mut c,"Reopen the project to retry.")?
+                return
+            },
+            _ => ?,
+        }
+        if saved {
+            let revision = s.jobs[i].revision ?? 0
+            finish(mut s,mut c,.Done,"Saved revision $revision")?
+            return
+        }
     }
+    finish(mut s,mut c,.Cancelled,"Cancelled")?
 }
 
 /// Consume the controller. This cancels active work and releases the lock.
@@ -497,11 +529,11 @@ pub fn close(mut s: Session, move c: Control) needs { std.sys.Fs, std.sys.Clock,
         let id = s.jobs[i].id
         let _: Option<()> = try cancel(mut s,mut c,id)
     }
-    release(s,move c)
+    release(mut s,move c)
 }
 
-priv fn release(s: Session, move c: Control) needs { std.sys.Fs, std.sys.Process } {
-    stop_child(s,mut c)
+priv fn release(mut s: Session, move c: Control) needs { std.sys.Fs, std.sys.Process } {
+    stop_child(mut s,mut c)
     let Control { lock, child, work: _, scratch } = move c
     if move child is .Some(process) { std.sys.IoChild.abort(move process) }
     if !scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(scratch) }

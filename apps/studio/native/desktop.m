@@ -107,7 +107,7 @@ static NSAccessibilityElement *focused, *nextFocused;
 }
 @end
 
-@interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
+@interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate, NSOpenSavePanelDelegate>
 @end
 @implementation StudioDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; invoked = nil; closed = true; return NO; }
@@ -126,6 +126,15 @@ static NSAccessibilityElement *focused, *nextFocused;
     return NSTerminateCancel;
 }
 - (void)project:(NSMenuItem *)sender { projectCommand = sender.tag; held = pressed = 0; }
+- (NSString *)panel:(id)sender userEnteredFilename:(NSString *)filename confirmed:(BOOL)confirmed {
+    NSSavePanel *panel = sender;
+    NSURL *url = [panel.directoryURL URLByAppendingPathComponent:filename];
+    if (confirmed && url && [NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        panel.message = @"That name is already in use. Choose a new .ply file.";
+        return nil;
+    }
+    return filename;
+}
 - (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)files {
     BOOL ok = files.count == 1 && accept_path(files.firstObject);
     [application replyToOpenOrPrint:ok ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
@@ -638,6 +647,7 @@ uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) {
         if (!window) return 0;
         held = pressed = 0;
         NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.delegate = delegate;
         panel.identifier = @"ExportPLY";
         panel.message = gaussians ? @"Export all Gaussians and colors without the sky layer. Choose a new file." :
             @"Export filtered landmarks. Choose a new file.";

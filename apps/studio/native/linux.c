@@ -635,7 +635,6 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
     }
     if (save) {
         gtk_file_chooser_set_current_name(picker,purpose==-2?"gaussians.ply":"landmarks.ply");
-        gtk_file_chooser_set_do_overwrite_confirmation(picker,TRUE);
     }
     gint response=gtk_dialog_run(GTK_DIALOG(dialog));
     uint64_t size=purpose>=0 && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;

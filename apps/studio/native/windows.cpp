@@ -817,7 +817,8 @@ static uint64_t choose(uint8_t *out, size_t n, bool save, bool gaussians = false
     dialog.lpstrDefExt = L"ply";
     dialog.lpstrTitle = save ? (gaussians ? L"Export Gaussian splats to a new PLY" : L"Export landmarks to a new PLY") : L"Open splats";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
-                   (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_HIDEREADONLY);
+                   OFN_HIDEREADONLY;
+    if (!save) dialog.Flags |= OFN_FILEMUSTEXIST;
     if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) return 0;
     return copy_path(path,out,n);
 }

@@ -92,7 +92,7 @@ function setupReview(view, runId, run, canRepair, setGap) {
     const n = run.views.length;
     const cutName = i => (i+1) + " → " + (i+2);
     const currentCut = () => Math.max(0, view.selected-1);
-    let current, previous, loading = 0;
+    let current, previous, shownOverlap, loading = 0;
     const buttons = new Map();
 
     function list(options) {
@@ -108,6 +108,18 @@ function setupReview(view, runId, run, canRepair, setGap) {
     function draw() {
         if (!current || get("review").hidden) return;
         paths.draw();
+        const overlap = get("overlap").valueAsNumber;
+        if (!Object.is(overlap,shownOverlap)) {
+            shownOverlap = overlap;
+            buttons.clear();
+            get("review-cuts").replaceChildren();
+            for (const i of lowestCuts(current.crossing3,overlap)) {
+                const button = add(get("review-cuts"),"button",cutName(i));
+                add(button,"span",number(current.crossing3[i])+" tracks");
+                button.onclick = () => view.select(i+1);
+                buttons.set(i,button);
+            }
+        }
         const i = currentCut();
         for (const [cut, button] of buttons) pressed(button, cut === i);
         get("review-selected").textContent = "Frames " + cutName(i);
@@ -118,7 +130,6 @@ function setupReview(view, runId, run, canRepair, setGap) {
             "Isolate " + number(current.crossing3[i]) + " crossing tracks";
         // One-based inclusive interval. Include the two frames at the cut,
         // then up to two neighbors on either side within the local budget.
-        const overlap = get("overlap").valueAsNumber;
         const side = Math.min(2, 31-overlap);
         const first = Math.max(overlap+1,i+1-side);
         const last = Math.min(n-overlap,i+2+side);
@@ -175,14 +186,6 @@ function setupReview(view, runId, run, canRepair, setGap) {
             previous = other;
             const path = other && compareCameraPaths(run.views,other.poses);
             paths.update(path);
-            if (!buttons.size) {
-                for (const i of lowestCuts(current.crossing3,get("overlap").valueAsNumber)) {
-                    const button = add(get("review-cuts"),"button",cutName(i));
-                    add(button,"span",number(current.crossing3[i])+" tracks");
-                    button.onclick = () => view.select(i+1);
-                    buttons.set(i,button);
-                }
-            }
             get("review-details").hidden = false;
             state.textContent = other && !path ? "Path comparison needs shared, distinct camera positions." : "";
             draw();
@@ -200,10 +203,13 @@ function setupReview(view, runId, run, canRepair, setGap) {
     }
     tab.addEventListener("click", () => {
         if (!current) load(jumpOnOpen);
-        else if (jumpOnOpen) jumpToWeakest();
-        else draw();
+        else {
+            draw();
+            if (jumpOnOpen) jumpToWeakest();
+        }
         jumpOnOpen = false;
     });
+    get("overlap").addEventListener("input",draw);
     compare.onchange = () => load(false);
     const shortcut = add(get("spans"),"button","Lowest support","review");
     shortcut.onclick = () => {

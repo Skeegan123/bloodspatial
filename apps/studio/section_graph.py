@@ -249,7 +249,7 @@ def _optimize(chain, adjacent, controls, observations=()):
                             retry = True
             if retry:
                 continue
-            return solution[:len(chain)], "backbone" if fixed else "first-section"
+            return solution[:len(chain)], solution[fixed] if fixed else None
 
 
 def _drift(slots, residual, count, max_change, max_shift):
@@ -273,7 +273,7 @@ def _drift(slots, residual, count, max_change, max_shift):
     return change
 
 
-def _correct(centers, rotations, anchors, status):
+def _correct(centers, rotations, anchors, status, transform):
     """Correct measured poses only with a fully supported regular backbone."""
     slots = np.array(sorted(anchors))
     count = len(centers)
@@ -284,6 +284,8 @@ def _correct(centers, rotations, anchors, status):
             count-1-slots[-1] >= stride):
         return
     x, r = _cameras([anchors[k] for k in slots])
+    # The metric fit also rescales the fixed backbone node.
+    x, r = transform.apply(x), r @ transform.q.T
     # Bound center shifts by a quarter of one typical coarse step and
     # changes to each measured displacement by five percent of its length.
     steps = np.linalg.norm(np.diff(centers, axis=0), axis=1)
@@ -299,7 +301,7 @@ def _correct(centers, rotations, anchors, status):
         rotations[:] = rotations @ Rotation.from_rotvec(turn, degrees=True).inv().as_matrix()
 
 
-def _blend(sections, cameras, transforms, anchors, constraints):
+def _blend(sections, cameras, transforms, anchors, constraints, backbone):
     count = sections[-1][0] + len(sections[-1][1])
     centers, rotations = np.zeros((count, 3)), np.zeros((count, 3, 3))
     weights = np.zeros(count)
@@ -324,10 +326,10 @@ def _blend(sections, cameras, transforms, anchors, constraints):
     rotations = u @ vt
     if (np.linalg.det(rotations) < 0).any():
         raise ValueError("Ambiguous orientation in overlap")
-    if anchors:
+    if backbone is not None:
         status, links = constraints[0]
-        if status["accepted"] and len(links) == len(sections) and all(len(e.x) >= 8 for e, _ in links):
-            _correct(centers, rotations, anchors, status)
+        if len(links) == len(sections) and all(len(e.x) >= 8 for e, _ in links):
+            _correct(centers, rotations, anchors, status, backbone)
     return [dict(r=r.ravel().tolist(), t=(-r @ x).tolist()) for x, r in zip(centers, rotations)]
 
 
@@ -400,7 +402,8 @@ def align(sections, anchors=None, bridges=None, *, loop=None, observations=()):
                 failures.append(dict(section=i, reason=str(exc)))
         constraints.append((dict(name=label, rejected=failures), links))
 
-    solution, gauge = _optimize(initial, edges, constraints, observations)
+    solution, backbone = _optimize(initial, edges, constraints, observations)
+    gauge = "backbone" if backbone is not None else "first-section"
     if observations:
         gauge += "+imu-scale"
     for join, edge in zip(joins, edges):
@@ -408,5 +411,6 @@ def align(sections, anchors=None, bridges=None, *, loop=None, observations=()):
             join.update(edge.check(solution[edge.left], solution[edge.right]))
         except ValueError as exc:
             raise ValueError(f"Rejected global join {edge.left}/{edge.right}: {exc}") from exc
-    return dict(transforms=[a.record() for a in solution], poses=_blend(sections, cameras, solution, anchors, constraints),
+    poses = _blend(sections, cameras, solution, anchors, constraints, backbone)
+    return dict(transforms=[a.record() for a in solution], poses=poses,
                 joins=joins, constraints=[status for status, _ in constraints], gauge=gauge)
