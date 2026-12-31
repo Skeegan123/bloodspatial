@@ -182,7 +182,10 @@ def measure(run, ref, dataset):
     pairs = []
     for pair in run["pairs"]:
         if pair["valid"]:
-            a, b = names[pair["a"]], names[pair["b"]]
+            i, j = pair["a"], pair["b"]
+            if i == j or any(type(k) is not int or not 0 <= k < len(names) for k in (i, j)):
+                raise ValueError(f"Invalid initial pair indices {i}, {j} for {len(names)} views")
+            a, b = names[i], names[j]
             pairs.append(dict(a=a, b=b, **errors(pose(pair), relative(ref[a], ref[b]))))
     final = [dict(a=a, b=b, **errors(relative(registered[a], registered[b]),
                                     relative(ref[a], ref[b])))

@@ -57,7 +57,7 @@ def smoke(binary, root):
     subprocess.run([binary, "rig", frames / "rig.json", frames, output, "--backend", "cpu",
                     "--window", "5"], env=env, check=True)
     # The same route and tolerances as test_harness.NativeWalk.
-    metrics = room.score(output / "run.json", prefix=24, clock=True)
+    metrics = room.score(output / "run.json", prefix=24, clock=True, source_frames=frames / "source-frames.json")
     print(json.dumps(metrics, allow_nan=False))
     if not (metrics["rmse_cm"] < 2 and metrics["p95_rotation_deg"] < .5
             and metrics["all3"]["median_cm"] < 5):

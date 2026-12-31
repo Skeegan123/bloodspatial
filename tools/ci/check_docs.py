@@ -20,13 +20,13 @@ def prose(path):
     fence = None
     lines = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        marker = line.lstrip()[:3]
+        marker = re.match(r"\s*(`{3,}|~{3,})(.*)", line)
         if fence:
-            if marker == fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
                 fence = None
             lines.append("")
-        elif marker in ("```", "~~~"):
-            fence = marker
+        elif marker:
+            fence = marker[1]
             lines.append("")
         else:
             lines.append(line)

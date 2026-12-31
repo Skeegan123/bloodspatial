@@ -284,7 +284,8 @@ def run(args):
     archive = None
     if args.archive:
         archive = PoseArchive(args.archive, fixture.all_frames, args.start, fixture.n, fixture=fixture)
-    truth = Truth(args.truth, fixture.all_frames, args.start, fixture.n) if args.truth else None
+    truth = Truth(args.truth, fixture.all_frames, args.start, fixture.n,
+                  source_frames=args.images/"source-frames.json") if args.truth else None
     settings = dict(schema=1, started=datetime.now(timezone.utc).isoformat(), cwd=str(Path.cwd()),
                     argv=[sys.executable, *sys.argv], environment=env, variants=builds, label=args.label,
                     protocol=args.protocol, window=fixture.window, threads=args.threads, timeout_seconds=args.timeout,

@@ -9,7 +9,10 @@ import sqlite3
 import numpy as np
 from PIL import Image
 
-from lenses import fit_camera
+if __package__:
+    from .lenses import fit_camera
+else:
+    from lenses import fit_camera
 
 
 def write_json(path, value):

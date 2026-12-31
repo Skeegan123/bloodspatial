@@ -46,6 +46,22 @@ class Retry(unittest.TestCase):
         decision = plan(self.rig, self.route, self.report)
         self.assertEqual((decision['add'], decision['resect']), ([], []))
 
+    def test_new_pair_inherits_prepared_masks_and_rejects_mixed_inputs(self):
+        for frame in self.rig['frames']:
+            frame['masks'] = frame['images']
+        with self.assertRaisesRegex(ValueError, 'masks'):
+            plan(self.rig, self.route, self.report)
+        for view in self.report['views']:
+            view['masks'] = view['images']
+        decision = plan(self.rig, self.route, self.report)
+        data = export(self.rig, self.route, decision)
+        self.assertEqual(data['indices'][2], 22)
+        for frame in data['rig']['frames']:
+            self.assertEqual(frame['masks'], frame['images'])
+        del self.rig['frames'][0]['masks']
+        with self.assertRaisesRegex(ValueError, 'masks'):
+            export(self.rig, self.route, decision)
+
     def test_early_failure_can_request_a_real_image_before_adjustment(self):
         self.rel.clear()
         self.rel.update(status='weak starting geometry', training=dict(cut=3))
@@ -66,3 +82,7 @@ class Retry(unittest.TestCase):
         self.report['slam_route']['frames'].reverse()
         with self.assertRaises(ValueError):
             plan(self.rig, self.route, self.report)
+
+
+if __name__ == '__main__':
+    unittest.main()

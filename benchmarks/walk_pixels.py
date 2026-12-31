@@ -5,7 +5,7 @@ from scipy.sparse import csr_matrix
 from scipy.spatial.transform import Rotation
 
 from geometry import pair_error, sensor_poses
-from lenses import bearings
+from lenses import bearings, mask_pixels
 from match_compare import image_index, model_files, source_rate, unpack
 from project_reader import Project, require
 
@@ -31,7 +31,7 @@ def external(path, common, masks=None):
         coords = uv[central][indices[counts == 1]]
         with Image.open(masks[key]) as im:
             x, y = (coords*im.size).astype(int).T
-            allowed = np.asarray(im.convert("L"))[y, x] >= 128
+            allowed = mask_pixels(im, x, y) >= 128
         result[key] = ids[counts == 1][allowed], coords[allowed]
 
     with model_files(path) as member:

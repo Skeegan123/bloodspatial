@@ -19,8 +19,8 @@ def plan(section, route, report):
         raise ValueError('Mismatched exposure sequence')
     for frame, view, k in zip(frames, report['views'], ids):
         if (frame['name'] != f'frame-{k:08d}' or frame['name'] != view['name']
-                or frame['images'] != view['images']):
-            raise ValueError('Mismatched source images')
+                or frame['images'] != view['images'] or frame.get('masks', []) != view.get('masks', [])):
+            raise ValueError('Mismatched source images or masks')
     if not section.get('walk_roll') or section['layout'] != 'separate':
         raise ValueError('Run the pilot with --roll on separate lens images')
     if (report['layout'] != section['layout'] or report['width'] != 2*section['width']
@@ -94,12 +94,17 @@ def without_position(row):
 
 def export(section, route, decision):
     frames = {r['frame']: f for r, f in zip(route, section['frames'], strict=True)}
+    masked = any(f.get('masks') for f in frames.values())
+    if decision['add'] and masked and any(f.get('masks') != f['images'] for f in frames.values()):
+        raise ValueError('Adding exposures requires prepared X5 masks on every image or none')
     updated = {r['frame']: dict(r) for r in route}
     for k in decision['resect']:
         updated[k] = without_position(updated[k])
     for k in decision['add']:
         name = f'frame-{k:08d}'
         frames[k] = dict(name=name, images=[f'{name}-{lens}.png' for lens in (0, 1)])
+        if masked:
+            frames[k]['masks'] = frames[k]['images'].copy()
         updated[k] = dict(frame=k, span=None, r=[], metric_t=[], direct=None, check_rotation=[])
     ids = sorted(updated)
     return dict(rig=dict(section, frames=[frames[k] for k in ids]), indices=ids,
