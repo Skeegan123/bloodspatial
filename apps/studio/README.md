@@ -146,22 +146,30 @@ access, use **Cancel** and select the file through **New walk**.
    measured counts when available. The Log tab retains the individual batch
    and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
-   If you cancel after it starts, the dialog reports the retained files and
-   folder. **Show folder** and **Copy path** help you inspect partial results.
-   A restart uses a new folder. The original recording and partial work
-   stay in place.
 
-If the solver finished but the final check was canceled or failed, choose
-**Verify…** in the recovery dialog or Projects and select the original
-recording. Keep the walk in its original folder and use the same solver
-for this check. Studio compares
-the recording, selected positions, timestamps and saved solution before
-enabling **Open**. **Reveal** opens the folder when no complete result is
-available to check. The private `.studio-verification.json` file in the
-project tracks this state for new Studio walks. Keep it with the project.
-Use the matching `bsfm` for new Studio walks. Older solvers reject the
-verification option before creating a project. Independent CLI projects
-and existing walks do not need this file.
+If a walk stops, **Show folder** and **Copy path** locate the retained files.
+The next step depends on how far the walk got.
+
+- **Partial walk kept** — Choose **Back to setup** to keep your settings and
+  get an unused folder. **Start reconstruction** runs the walk from the
+  beginning. Studio leaves the partial files in place.
+- **Final check needed** — Choose **Verify…** here or in **Projects** and
+  select the original `.insv`. Only verification runs again. Keep the walk in
+  its original folder and use the same solver. Canceling the check or
+  selecting a different recording leaves the saved result available to check.
+- **Verified walk saved** — If Studio could not open the checked version,
+  choose **Open project** to try that version again.
+
+If Studio cannot confirm the saved result, inspect the folder and use
+**Open project…** to check it again. In Projects, **Reveal** shows files
+without opening a solution.
+
+Studio compares the recording, selected positions, timestamps and saved
+solution before enabling **Open**. Keep the private
+`.studio-verification.json` file with the project. It tracks verification
+for new Studio walks. Use the matching `bsfm` for new walks. Older solvers
+reject the verification option before creating a project. Independent CLI
+projects and existing walks do not need this file.
 
 Tracking previews can fill their own rolling window before the recording
 ends. Follow the source-frame count for coverage. **Quality → Timing** shows
