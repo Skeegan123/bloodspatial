@@ -259,18 +259,49 @@ Only planning accepts `--cut`.
 
 In the [generated walk](../benchmarks/README.md#check-a-section-repair),
 cut 54 separates slots 53 and 54 in the accepted walk. After inserting
-six exposures, the same cut maps to slots 53 and 60. Use a denser manifest
-that keeps every existing camera in order with the same pixels and clocks.
+six exposures, the same cut maps to slots 53 and 60. The boundary frames
+stay at 848 and 960. The number of unselected indices drops from 111 to
+105, and the suggested frame changes from 904 to 856.
+
+On timed walks with strictly increasing source IDs, `connection.source_gap`
+reports `left_frame` and `right_frame` as zero-based display indices in the
+original recording. `unselected_count` and `unselected_ranges` cover only
+indices strictly between them, excluding all current selections. Each range
+includes both `first` and `last`. `candidate_frame` is the lower midpoint of
+the first widest range, or null when the ranges are empty. These are gaps
+in the selection. The plan does not check whether a decoder can read those
+frames or whether they will match. Untimed or out-of-order walks omit
+`source_gap`.
+
+To try one candidate on X5 footage, close the project and set `trial` to
+a fresh private directory outside it. [Copy the whole project](project-storage.md)
+to `$trial/project`. Set `video` to the original INSV and `prepared` to the
+original preparation. Match the original size, decoder and masking settings.
+This example uses the defaults and requires `jq`. It stops before preparation
+if the plan has no candidate.
 
 ~~~sh
-bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
-bin/bsfm spatial insert "$scene" "$denser/rig.json" "$denser/frames"
-bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
-bin/bsfm spatial solve "$scene" --threads 8 --all-sections
+(
+  set -eu
+  bin/bsfm spatial solve "$trial/project" --threads 8 --plan --cut 54 > "$trial/plan.json"
+  jq -e '.source_frames' "$trial/plan.json" > "$trial/current.json"
+  jq -e '.connection.source_gap.candidate_frame | select(. != null) | [.]' \
+    "$trial/plan.json" > "$trial/extra.json"
+  denser="$trial/denser"
+  bin/bsfm x5 prepare "$video" "$denser" --reuse "$prepared" \
+    --indices "$trial/current.json" --extra "$trial/extra.json"
+  bin/bsfm spatial insert "$trial/project" "$denser/rig.json" "$denser/frames" --video "$video"
+  bin/bsfm spatial solve "$trial/project" --threads 8 --plan --cut 54
+)
 ~~~
 
+Review the new plan before running
+`bin/bsfm spatial solve "$trial/project" --threads 8 --all-sections`
+on the copy. Keep the denser preparation available. Insertion requires
+every existing camera in order with the same pixels and clocks.
+
 `connection.left_slot` and `right_slot` index the current capture.
-Look up their original exposures in `source_frames` on timed recordings.
+The full `source_frames` array remains available on timed recordings.
 `connection.sections` lists the sections spanning any part of that
 interval. Each section's `edited_slots` lists insertions and mask changes
 within it, including edits shared by overlapping sections.
