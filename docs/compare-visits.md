@@ -77,6 +77,16 @@ with `bsfm spatial track PROJECT INDEX --revision N` on both projects. Verify
 the same physical details. Good overlap at an entrance says little about
 drift far from it.
 
+**An isolated patch can block export.** Three matches can each miss the
+alignment by more than three times the tolerance. If the average displacement
+of the other two predicts each miss within one tolerance, the matcher checks
+for a separate patch. It refuses alignment if the three form a resolved
+triangle in both walks, no wider than the winning controls, and every
+supporting match is more than that control span away in both walks.
+Moved objects or repeated details can also cause this refusal. Check
+permanent landmarks at both ends before drawing conclusions about drift.
+More scattered or less isolated disagreements can go undetected.
+
 ## Choose landmarks manually
 
 Use this mode to identify stable landmarks yourself or measure differences at
