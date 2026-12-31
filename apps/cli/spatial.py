@@ -111,11 +111,11 @@ def run(args):
         frames = capture["lenses"]
         if action == "poses":
             h = w.archive(number).header
-            views = [dict(name=v["name"], registered=v["registered"], r=v["r"], t=v["t"],
+            views = [dict(name=v["name"], registered=v["registered"], r=v.get("r"), t=v.get("t"),
                           frame=row[0]["frame"], pts=row[0]["pts"], time_base=row[0]["time_base"])
                      for row, v in zip(frames, h["views"], strict=True)]
             return dict(h.get("walk", {}), status="accepted", views=views, sensors=h["sensors"],
-                        pairs=h["pairs"], registered=h["registered"], revision=number)
+                        pairs=h.get("pairs", []), registered=sum(v["registered"] for v in views), revision=number)
         if action == "track":
             point = w.archive(number).point(args.index)
             for o in point["obs"]:

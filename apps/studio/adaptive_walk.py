@@ -12,7 +12,7 @@ from time import perf_counter
 
 from buffers import read
 from workspace import MAX_IMAGE, Workspace, digest, encode, file_hash, publish, require, solver_input
-from long_walk import MIN_RETAINED, boundaries
+from long_walk import MIN_RETAINED, boundaries, merge_pair
 from insv_seek import extract_extra
 from masking.prepare import mask_people
 from source_frames import write_sidecar
@@ -184,11 +184,7 @@ class Retry:
         for (a,b), p in pairs.items():
             key = self.frames[a], self.frames[b]
             best = self.pairs.setdefault(key, dict(p))
-            if best["candidates"] < p["candidates"]:
-                best.setdefault("first_candidates",best["candidates"])
-                best["candidates"] = p["candidates"]
-            if p.get("verified_inliers") is not None:
-                best["verified_inliers"] = max(best.get("verified_inliers") or 0,p["verified_inliers"])
+            merge_pair(best, p)
         slots = {x:i for i,x in enumerate(self.frames)}
         pairs.clear()
         for (a,b), row in self.pairs.items():
@@ -199,7 +195,7 @@ class Retry:
     def validate(self, report):
         require(report["p95_deg"] <= .2, "Excessive final angular residual")
         require(report["tracks3"] >= 120*len(self.frames), "Insufficient three-view density")
-        direct = {(p["a"],p["b"]):p["shared_tracks"] for p in report["pairs"]}
+        direct = {(p["a"],p["b"]):p["shared_tracks"] for p in report.get("pairs", [])}
         for row in self.omitted:
             k = bisect_left(self.frames,row["frame"])
             require(0 < k < len(self.frames), "Omission outside measured range")

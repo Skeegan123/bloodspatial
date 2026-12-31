@@ -19,9 +19,10 @@ test "PNG photos allow split IDATs but keep chunk and pixel limits" (seed:u64,mu
     assert (try decode_photo(data,64*32-1)) is .Err(.PixelLimit {..})
 }
 
-priv fn check_brush(mut p:Photos,x:f64,y:f64,x2:f64,y2:f64,r:f64,erase:bool) {
-    let bounds = spatial.viewport.brush_pixels(mut p.masks[p.lens].view_of_mut(),13,7,x,y,x2,y2,r,erase)
-    tint_brush(mut p,13,bounds)
+priv fn check_brush(mut p:Photos,x:f64,y:f64,x2:f64,y2:f64,r:f64,erase:bool,w:u64=13) {
+    let h = p.masks[p.lens].len()/w
+    let rows = spatial.viewport.brush_rows(mut p.masks[p.lens].view_of_mut(),w,h,x,y,x2,y2,r,erase)
+    tint_brush(mut p,w,rows)
     let full = Photos {pixels:p.pixels.clone(),masks:[p.masks[p.lens].clone()]}
     tint(mut full)
     assert p.overlay==full.overlay
@@ -56,11 +57,117 @@ test "a brush refresh writes only the clipped rows and columns" (seed:u64,mut t:
     let w = if seed==0 {6u64} else {t.uint_span(6u64,12u64)}
     let h = if seed==0 {4u64} else {t.uint_span(3u64,8u64)}
     let p = Photos {pixels:Vec.filled(w*h*4,200u8),masks:[Vec.filled(w*h,255u8)],overlay:Vec.filled(w*h*4,0u8)}
-    let bounds = spatial.viewport.brush_pixels(mut p.masks[0].view_of_mut(),w,h,7.0,2.25,3.5,2.5,1.0,false)
-    tint_brush(mut p,w,bounds)
+    let rows = spatial.viewport.brush_rows(mut p.masks[0].view_of_mut(),w,h,7.0,2.25,3.5,2.5,1.0,false)
+    tint_brush(mut p,w,rows)
     for i in 0..(w*h) {
         let inside = i%w>=2 && i%w<8 && i/w>=1 && i/w<4
         assert p.overlay[4*i+3]==(if inside {200u8} else {0u8})
         if !inside { assert p.overlay[4*i]==0 }
+    }
+}
+
+test "diagonal refresh skips untouched corners and matches a full tint after erase or a stale overlay" {
+    let w = 128u64; let h = 96u64
+    let p = Photos {pixels:Vec.filled(w*h*4,200u8),masks:[Vec.filled(w*h,255u8)],overlay:Vec.filled(w*h*4,200u8)}
+    // Mark one pixel inside the bounding rectangle but far from the stroke.
+    p.overlay[4*90+3]=0
+    let rows = spatial.viewport.brush_rows(mut p.masks[0].view_of_mut(),w,h,-20.0,-20.0,110.0,110.0,3.0,false)
+    tint_brush(mut p,w,rows)
+    assert p.overlay[4*90+3]==0
+    p.overlay[4*90+3]=200
+    check_brush(mut p,96.0,0.0,0.0,96.0,4.0,true,w)
+    p.overlay=[0u8]
+    check_brush(mut p,110.0,110.0,-20.0,-20.0,3.0,true,w)
+    assert p.overlay==p.pixels
+}
+
+priv fn photo_editor(root:str) -> (App,spatial.session.Control)
+    needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    std.sys.Fs.make_dir_all("$root/frames/masks")?
+    let png=spatial.storage.mask_png(64,32,Vec.filled(64*32,255u8)).into_vec()
+    for name in ["a","b"] {std.sys.Fs.write("$root/frames/$name.png",png)?}
+    std.sys.Fs.write("$root/frames/masks/left.png",spatial.storage.mask_png(32,32,Vec.filled(1024,200u8)).into_vec())?
+    std.sys.write_text("$root/rig.json","""
+        {"width":32,"height":32,"layout":"insp","sensors":[{"model":"mei"},{"model":"mei"}],"frames":[
+         {"name":"a","images":["a.png"]},{"name":"b","images":["b.png"],"masks":["left.png","left.png"]}]}
+        """)?
+    std.sys.write_text("$root/run.json","""
+        {"model":"rig","schema":2,"width":64,"height":32,"sensors":[{},{}],"views":[
+         {"name":"a","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+         {"name":"b","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]}],"points":[]}
+        """)?
+    let r=spatial.inspection.open_run("$root/run.json")?
+    spatial.inspection.preview(mut r)?
+    let o=spatial.session.Options {root:"$root/project",rig:"$root/rig.json",frames:"$root/frames",binary:std.sys.Process.self_path()?}
+    let (s,c)=spatial.session.open(o,false)?
+    let a=App {session:move s,settings:spatial.session.Settings {},screen:Screen {w:800.0,h:540.0},
+        orbit:spatial.viewport.frame([],[],.None,false),raster:spatial.viewport.Raster.new(),scene:[move r]}
+    layout(mut a)
+    (move a,move c)
+}
+
+test "painting from the match map cannot publish a previous frame's mask" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("studio-mask")?
+        defer temp.close_quiet()
+        let (a,c)=photo_editor(std.sys.Fs.resolve(temp.path())?)?
+        defer spatial.session.close(mut a.session,move c)
+        load_photo(mut a)?
+        assert a.photos.masks[0][0]==255
+        change(mut a,mut c,Command {op:"panel",value:"pairs"})?
+        change(mut a,mut c,Command {op:"select",id:1})?
+        load_photo(mut a)?
+        let brush=Command {op:"brush",x:30.0,y:30.0,radius:1.0}
+        let refused:Option<()>=try change(mut a,mut c,brush)
+        assert refused.is_none() && !pending(a)
+        change(mut a,mut c,Command {op:"pair-photo",id:1,value:"1"})?
+        change(mut a,mut c,brush)?
+        change(mut a,mut c,Command {op:"save"})?
+        assert spatial.session.read_mask(a.session,0,1)?[0]==255
+        assert spatial.session.read_mask(a.session,1,0)?[30*32+30]==200
+        let edited=spatial.session.read_mask(a.session,1,1)?
+        assert edited[0]==200 && edited[30*32+30]==0
+    }
+}
+
+test "pair photos refuse unknown INSP lenses before leaving the match map" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("studio-insp")?
+        defer temp.close_quiet()
+        let (a,c)=photo_editor(std.sys.Fs.resolve(temp.path())?)?
+        defer spatial.session.close(mut a.session,move c)
+        change(mut a,mut c,Command {op:"panel",value:"pairs"})?
+        for lens in ["2","bad"] {
+            let refused:Option<()>=try change(mut a,mut c,Command {op:"pair-photo",id:1,value:lens.clone()})
+            assert refused.is_none()
+            assert matching(a) && a.selection==0 && a.lens==0
+        }
+        let pixels:Option<Vec<u8>>=try photo_pixels(a.session,0,2)
+        assert pixels.is_none()
+    }
+}
+
+test "a zoomed mask cannot intercept sidebar clicks or paint through the viewport edge" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks,Desktop} {
+        let temp=std.r#test.TempDir.with_prefix("studio-zoom")?
+        defer temp.close_quiet()
+        let (a,c)=photo_editor(std.sys.Fs.resolve(temp.path())?)?
+        defer spatial.session.close(mut a.session,move c)
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        edit_mask(mut a)
+        a.scale=1024.0/168.0
+        a.brush=1.0
+        load_photo(mut a)?
+        render(mut a)?
+        assert hit(a.screen,140.0,88.0).op=="panel"
+        let d=[0.0f64;12]
+        d[0]=549.0;d[1]=214.0
+        assert !handle(mut a,mut c,1,d)? && a.photos.masks[0][16*32+16]==0
+        d[0]=140.0;d[1]=88.0
+        assert !handle(mut a,mut c,3,d)? && a.photos.masks[0][12*32+3]==255
+        d[0]=420.0;d[1]=214.0
+        assert !handle(mut a,mut c,2,d)? && a.photos.masks[0][16*32+12]==255
     }
 }
