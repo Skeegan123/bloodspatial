@@ -1,5 +1,4 @@
-// Standalone AppKit adapter check. Run without holding shortcut modifiers.
-// clang -fobjc-arc -framework AppKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework UniformTypeIdentifiers desktop_tests.m -o input
+// Run sh tools/macos/test-input.sh without holding shortcut modifiers.
 #import "desktop.m"
 #include <assert.h>
 

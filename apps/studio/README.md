@@ -22,6 +22,15 @@ To install the local build, quit Studio and drag the app from `bin` into
 Applications. Open it from Finder or Spotlight. Updates are manual. Keep
 projects and training checkpoints outside the application bundle.
 
+When testing a build without installing it, quit any open copy with ⌘Q
+first. In **Projects**, click the **Build** identifier to reveal the running
+app in Finder. Its ten characters are the start of the Studio executable's
+SHA-256 digest.
+
+A single click on the green button enters full screen. Hovering or holding
+can show the macOS layout menu. Use ⌃⌘F to toggle full screen,
+**Window → Zoom** to resize, or ⌘W to close.
+
 Set `BLOOD_DISTRIBUTION` to the unpacked compiler directory if its license
 notices aren't beside `blood`. Local builds use ad hoc signing unless
 `STUDIO_SIGN_IDENTITY` names an available signing identity. The script never
@@ -76,12 +85,10 @@ Studio opens a window for one project. The solver defaults to the `bsfm` executa
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5
-`.insv` recording into the Mac window. Use **File → New Project** (⌘N)
+`.insv` recording into the Mac window. Use **File → New Walk…** (⌘N)
 from any view. **Projects** returns to the library. **Open project…**
 accepts an existing project or its enclosing walk folder. You can also launch
-`studio VIDEO.insv`, `studio WALK` or `studio WALK/project`. Click the
-**Build** identifier in Projects to reveal the running application. Its ten
-characters are the start of the Studio executable's SHA-256 digest.
+`studio VIDEO.insv`, `studio WALK` or `studio WALK/project`.
 
 Tab and Shift-Tab move the visible focus ring through available controls.
 Return or Space activates a focused button. Escape clears the focus. A text
