@@ -1,12 +1,16 @@
 """Exercise the benchmark budget in a fake home, including simultaneous requests."""
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from experiments import GIB, RESERVATION, usage
+from experiments import GIB, RESERVATION, plan, usage
 
 
 class Experiments(unittest.TestCase):
@@ -41,6 +45,43 @@ class Experiments(unittest.TestCase):
         cmd.communicate()
         self.assertNotEqual(cmd.returncode, 0)
         self.assertTrue((self.root / "door").is_symlink())
+
+    def test_usage_counts_links_without_following_them(self):
+        first = self.root / "first"
+        nested = first / "nested"
+        nested.mkdir(parents=True)
+        data = first / "data"
+        data.write_bytes(b"data")
+        os.link(data, nested / "alias")
+        link = nested / "cycle"
+        link.symlink_to(first)
+        self.assertEqual(usage(first, set()), 4 + link.lstat().st_size)
+        data.write_bytes(b"changed")
+        self.assertEqual(usage(first, set()), 7 + link.lstat().st_size)
+
+    @patch("experiments.shutil.disk_usage", return_value=SimpleNamespace(free=4 * GIB))
+    def test_only_impossible_requests_skip_the_tree_walk(self, _disk_usage):
+        first = self.root / "first"
+        first.mkdir(parents=True)
+        (first / RESERVATION).write_text("2\n")
+        args = SimpleNamespace(name="next", create=False, reserve_gib=1, budget_gib=2, keep_free_gib=0)
+        with redirect_stdout(StringIO()), patch("experiments.usage", wraps=usage) as scan:
+            with self.assertRaisesRegex(ValueError, "Reservation exceeds"):
+                plan(self.root, args)
+            scan.assert_not_called()
+            with redirect_stdout(StringIO()) as report:
+                args.name = None
+                plan(self.root, args)
+                args.name = "next"
+            self.assertIn("first", report.getvalue())
+            scan.reset_mock()
+            args.budget_gib = 3
+            plan(self.root, args)
+            scan.assert_called()
+            with (first / "overrun").open("wb") as stream:
+                stream.truncate(2 * GIB)
+            with self.assertRaisesRegex(ValueError, "Reservation exceeds"):
+                plan(self.root, args)
 
     def test_reservations_compete_and_cannot_be_overwritten(self):
         jobs = [self.command(name, "--reserve-gib", "1", "--budget-gib", "1", "--create")
