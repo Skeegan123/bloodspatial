@@ -127,6 +127,15 @@ def check_connection(report, quality, right):
     require(link["left_slot"] == MISSING.start-1 and link["right_slot"] == right
             and report["source_frames"][link["left_slot"]] == (MISSING.start-1)*room.STEP
             and report["source_frames"][right] == MISSING.stop*room.STEP, "Rebound a gap endpoint")
+    left_frame = (MISSING.start-1)*room.STEP
+    right_frame = MISSING.stop*room.STEP
+    stride = right_frame-left_frame if right == MISSING.start else room.STEP
+    gap = link["source_gap"]
+    require(gap["left_frame"] == left_frame and gap["right_frame"] == right_frame
+            and gap["unselected_count"] == right_frame-left_frame-(right-link["left_slot"])
+            and gap["unselected_ranges"] == [dict(first=i+1, last=i+stride-1)
+                                              for i in range(left_frame, right_frame, stride)]
+            and gap["candidate_frame"] == left_frame+stride//2, "Wrong remaining source coverage")
 
 
 def check_plan(project, path, quality):
