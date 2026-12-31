@@ -19,10 +19,23 @@ the copy has passed the checks below. The commands use the [native executables](
 
 ~~~sh
 project="$HOME/BloodSpatial/Projects/doorway"
+bin/bsfm spatial localize "$project" --plan
 bin/bsfm spatial localize "$project"
 bin/bsfm spatial verify "$project"
 bin/studio "$project"
 ~~~
+
+`--plan` checks all revisions without creating media or publishing captures.
+It counts published and unpublished captures. `staged_images` counts verified
+files in unpublished captures. Only captures still missing files count toward
+`captures_needing_source`, even when all the missing files would be hard links.
+The command stops at a missing or changed required image and reports its path.
+
+`would_localize` previews the usual JSON result. `existing` includes staged files,
+`copied_bytes` counts each new image digest once and `linked` counts new hard
+links. The plan does not test write access or hard-link support.
+`external_video_referenced` means at least one capture references an original
+recording. Neither command checks or copies that recording.
 
 `localize` visits the **entire history**, including earlier selections and branches.
 It checks the revision chain, capture records, lens identities, clocks, mask

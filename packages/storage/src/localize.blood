@@ -6,6 +6,13 @@ priv struct Localized {
     linked: u64 = 0, existing: u64 = 0
 }
 
+@derive(std.Json)
+priv struct LocalizationPlan {
+    revisions: u64, published_captures: u64 = 0, unpublished_captures: u64 = 0
+    staged_images: u64 = 0, captures_needing_source: u64 = 0
+    external_video_referenced: bool = false, would_localize: Localized = Localized {}
+}
+
 priv fn published_media(root: str, key: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
     require(valid_key(key),"Invalid capture digest")?
@@ -41,42 +48,61 @@ pub fn copy_image(source: str, path: str, expected: str, limit: u64 = IMAGE_LIMI
     data.len()
 }
 
-// The digest map names only verified files inside this project. In particular
-// a later edit in an external preparation directory cannot change a new copy.
-priv fn stage_capture(root: str, key: str, cap: SavedCapture, mut copies: Map<str,str>, mut report: Localized) -> bool
+priv fn planned_image_size(path: str, expected: str, origin: str) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let (hash,meta) = hash_and_stat(path,IMAGE_LIMIT) catch {
+        std.sys.IoError { kind:.NotFound, .. } => fail Invalid { message:"$origin image missing: $path" },
+        _ => ?,
+    }
+    require(meta.len > 0 && hash == expected,"$origin image changed: $path")?
+    meta.len
+}
+
+// Visit destinations in the same order in both modes. The digest map names
+// project paths only, including prospective destinations during a plan.
+priv fn stage_capture(root: str, key: str, cap: SavedCapture, mut copies: Map<str,str>, mut report: Localized,
+                      plan: bool) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
     let complete = published_media(root,key)?
     let folder = "$root/media/$key"
-    if !complete { ensure_dir(folder)? }
+    if !complete {
+        if !plan { ensure_dir(folder)? }
+        else if std.sys.Fs.exists(folder)? { check_dir(folder)? }
+    }
     for frame in cap.spec.frames {
         for name in frame.images {
             let .Some(hash) = cap.hashes.get_view(name) else { fail Invalid { message:"Missing image digest" } }
             let path = "$folder/$name"
             if complete || std.sys.Fs.exists(path)? {
+                if plan { let _ = planned_image_size(path,hash,"Local")? }
                 report.existing += 1
             } else if copies.get_view(hash) is .Some(prior) {
-                // Missing files may be staged only from an intact preparation.
-                // A restore without it must supply even the shared names.
-                require(image_hash(cap.images,name)? == hash,"Source image changed: ${cap.images}/$name")?
-                std.sys.Fs.link_os(std.path.OsPath.from_str(prior),std.path.OsPath.from_str(path))?
+                // Every missing name needs an intact source, even for a link.
+                if plan { let _ = planned_image_size("${cap.images}/$name",hash,"Source")? }
+                else {
+                    require(image_hash(cap.images,name)? == hash,"Source image changed: ${cap.images}/$name")?
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(prior),std.path.OsPath.from_str(path))?
+                }
                 report.linked += 1
             } else {
-                report.copied_bytes += copy_image("${cap.images}/$name",path,hash)?
+                let source = "${cap.images}/$name"
+                report.copied_bytes += if plan { planned_image_size(source,hash,"Source")? }
+                                       else { copy_image(source,path,hash)? }
                 report.copied += 1
             }
-            require(image_hash(folder,name)? == hash,"Local image changed: $path")?
+            if !plan { require(image_hash(folder,name)? == hash,"Local image changed: $path")? }
             if !copies.contains(hash) { copies.insert(hash.to_owned(),move path) }
             report.images += 1
         }
     }
-    if !complete { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+    if !plan && !complete { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
     report.captures += 1
     !complete
 }
 
 // Operate holds the project lock. Leave unmarked files resumable on failure.
 // Publish only after checking every revision, including masks on older branches.
-priv fn localize(p: Project) -> str
+priv fn localize(p: Project, plan: bool = false) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
     let media = "${p.root}/media"
     let keys = Set.new<str>()
@@ -85,15 +111,31 @@ priv fn localize(p: Project) -> str
         check_capture(p.root,s.capture,s.constraints,.Offline)?
         let _ = keys.insert(s.rev.capture.clone())
     }
-    ensure_dir(media)?
+    if !plan { ensure_dir(media)? }
     let copies = Map.new<str,str>()
     let report = Localized {}
+    let preview = LocalizationPlan { revisions:p.index.history.len() }
     let pending = Vec.new<str>()
     for key in keys.items_view() {
         let cap = std.json.decode<SavedCapture>(record(p.root,key)?)?
-        if stage_capture(p.root,key,cap,mut copies,mut report)? { pending.push(key.clone()) }
+        let before = report
+        let publish = stage_capture(p.root,key,cap,mut copies,mut report,plan)?
+        if plan {
+            if cap.video.is_some() { preview.external_video_referenced = true }
+            if publish {
+                preview.unpublished_captures += 1
+                preview.staged_images += report.existing-before.existing
+                if report.copied != before.copied || report.linked != before.linked {
+                    preview.captures_needing_source += 1
+                }
+            } else { preview.published_captures += 1 }
+        } else if publish { pending.push(key.clone()) }
     }
     require(open_project(p.root)?.original == p.original,"Project changed during localization")?
+    if plan {
+        preview.would_localize = report
+        return std.json.encode(preview)
+    }
     if !pending.is_empty() {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p.root))?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media))?
