@@ -63,7 +63,7 @@ function makeCloud(run, bytes, axes) {
             for (const o of p.obs) {
                 first = Math.min(first, o.i);
                 last = Math.max(last, o.i);
-                samples[o.i].push({sample: o, count, id:i});
+                samples[o.i].push({sample: o, id:i});
                 squared += rig ? o.error_deg**2 : (o.x - o.u)**2 + (o.y - o.v)**2;
             }
             // One contribution per cut, even for tracks crossing many frames.

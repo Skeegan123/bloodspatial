@@ -107,16 +107,20 @@ class ExtensionTests(unittest.TestCase):
         np.testing.assert_array_equal(pooled, expected)
         np.testing.assert_array_equal(source, [0, 2, -1])
 
+    def revisit_wall(self, path, features=(0, 0), *, room=10, refined=False):
+        obs = [dict(i=i, feature=j, error_deg=.01) for i, j in enumerate(features)]
+        wall = dict(xyz=self.points.xyz[0], obs=obs)
+        batches = [(self.folder, range(len(self.poses)))]
+        revisit_extensions([wall], batches, self.spec, self.poses, self.tracks, self.desc,
+                           self.peers, {}, 1, path, room, refined=refined)
+
     def test_second_pass_requires_depth_and_a_supported_remote_neighborhood(self):
         # A two-view wall point has enough parallax at a 30 cm baseline.
         # The same observations from effectively one center cannot seed a return.
-        wall = dict(xyz=self.points.xyz[0], obs=[dict(i=i, feature=0, error_deg=.01) for i in (0, 1)])
         for baseline, expected in ((.30, 1), (.01, 0)):
             self.poses[0]["t"] = [baseline-.25, 0., 0.]
             path = self.folder/f"extra-{baseline}"
-            batches = [(self.folder, range(len(self.poses)))]
-            revisit_extensions([wall], batches, self.spec, self.poses, self.tracks, self.desc,
-                               self.peers, {}, 1, path, 10)
+            self.revisit_wall(path)
             self.assertEqual(path.stat().st_size, 32*expected)
             if expected:
                 ids = np.fromfile(path, dtype="<u4", count=4)
@@ -124,11 +128,8 @@ class ExtensionTests(unittest.TestCase):
 
     def test_refined_preview_retests_nearby_frames_without_opening_unverified_returns(self):
         self.poses[0]["t"] = [.05, 0., 0.]
-        wall = dict(xyz=self.points.xyz[0], obs=[dict(i=i, feature=0, error_deg=.01) for i in (0, 1)])
         path = self.folder/"refined"
-        batches = [(self.folder, range(len(self.poses)))]
-        revisit_extensions([wall], batches, self.spec, self.poses, self.tracks, self.desc,
-                           self.peers, {}, 1, path, 32, refined=True)
+        self.revisit_wall(path, room=32, refined=True)
         frames = np.fromfile(path, dtype="<u4").reshape(-1, 8)[:, 2]
         self.assertIn(2, frames)
         self.assertNotIn(1, frames)
@@ -179,12 +180,8 @@ class ExtensionTests(unittest.TestCase):
         # The median detector on frame 1 came from the first extension.
         # Only the retained local measurement on frame 0 supplies appearance.
         for first, expected in ((0, 1), (2, 0)):
-            obs = [dict(i=i, feature=j, error_deg=.01) for i, j in enumerate((first, 2))]
-            wall = dict(xyz=self.points.xyz[0], obs=obs)
             path = self.folder/f"roll-{first}"
-            batches = [(self.folder, range(len(self.poses)))]
-            revisit_extensions([wall], batches, self.spec, self.poses, self.tracks, self.desc,
-                               self.peers, {}, 1, path, 10)
+            self.revisit_wall(path, (first, 2))
             self.assertEqual(path.stat().st_size, 32*expected)
             if expected:
                 self.assertEqual(np.fromfile(path, dtype="<u4", count=4).tolist(), [1, 2, 16, 3])

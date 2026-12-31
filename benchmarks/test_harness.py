@@ -386,11 +386,13 @@ class NativeWalk(unittest.TestCase):
         self.assertFalse((out/"slam.json").exists())
         self.assertFalse((out/"run.json").exists())
 
+    def require_x264(self):
+        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
+            self.skipTest("Synthetic tagged video needs libx264")
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video selection needs FFmpeg")
     def test_slam_selects_video_before_preparation_and_verifies_the_route(self):
-        encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"])
-        if b"libx264 " not in encoders:
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         route = list(range(COUNT))+list(range(COUNT-2, COUNT-12, -1))
         video = self.root/"curved.insv"
         dest = self.root/"keyframes"
@@ -476,8 +478,7 @@ class NativeWalk(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video selection needs FFmpeg")
     def test_slam_preview_keeps_a_new_room_separate_and_recovers_the_original(self):
-        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         # Different wall textures, then a return. No shared points in either blackout.
         other = self.root/"other-room"
         room.generate(other, "oblique", prefix=16, clock=True)
@@ -570,8 +571,7 @@ class NativeWalk(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video tracking needs FFmpeg")
     def test_slam_temporal_poses_use_intermediate_images_and_exact_segment_clocks(self):
-        if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
-            self.skipTest("Synthetic tagged video needs libx264")
+        self.require_x264()
         video = self.root/"temporal.insv"
         route = list(range(COUNT))+list(range(COUNT-2, COUNT-12, -1))
         room_video.make(video, self.frames, route)

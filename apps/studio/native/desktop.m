@@ -76,6 +76,13 @@ static NSString *utf8(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+static uint64_t copy_utf8(NSString *text, uint8_t *out, size_t n, uint64_t empty) {
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return empty;
+    if (data.length <= n) memcpy(out,data.bytes,data.length);
+    return data.length;
+}
+
 // Loading an SF Symbol registers the process with WindowServer. An
 // offscreen capture must also work in a session without that service.
 uint32_t bst_system_icons(void) { return window != nil; }
@@ -102,10 +109,7 @@ uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
         [alert addButtonWithTitle:@"Cancel"];
         alert.window.initialFirstResponder = field;
         if ([alert runModal] != NSAlertFirstButtonReturn) return 0;
-        NSData *data = [field.stringValue dataUsingEncoding:NSUTF8StringEncoding];
-        if (!data.length) return UINT64_MAX;
-        if (data.length <= n) memcpy(out,data.bytes,data.length);
-        return data.length;
+        return copy_utf8(field.stringValue,out,n,UINT64_MAX);
     }
 }
 
@@ -476,9 +480,7 @@ uint64_t bst_save(uint8_t *out, size_t n) {
         NSSavePanel *panel = NSSavePanel.savePanel;
         panel.nameFieldStringValue = @"landmarks.ply";
         if ([panel runModal] != NSModalResponseOK) return 0;
-        NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
-        if (data.length <= n) memcpy(out, data.bytes, data.length);
-        return data.length;
+        return copy_utf8(panel.URL.path,out,n,0);
     }
 }
 
@@ -491,19 +493,16 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = NO;
         if ([panel runModal] != NSModalResponseOK) return 0;
-        NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
-        if (data.length <= n) memcpy(out, data.bytes, data.length);
-        return data.length;
+        return copy_utf8(panel.URL.path,out,n,0);
     }
 }
 
 uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
     @autoreleasepool {
         if (purpose == 3) {
-            NSData *bytes = [droppedPath dataUsingEncoding:NSUTF8StringEncoding];
+            uint64_t length = copy_utf8(droppedPath,out,n,0);
             droppedPath = nil;
-            if (bytes.length && bytes.length <= n) memcpy(out,bytes.bytes,bytes.length);
-            return bytes.length;
+            return length;
         }
         if (!out || !n || !window || purpose > 2) return UINT64_MAX;
         bst_discard_movement();
@@ -518,10 +517,7 @@ uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
         NSModalResponse result = [panel runModal];
         if (result == NSModalResponseCancel) return 0;
         if (result != NSModalResponseOK || !panel.URL.isFileURL) return UINT64_MAX;
-        NSData *data = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
-        if (!data.length) return UINT64_MAX;
-        if (data.length <= n) memcpy(out, data.bytes, data.length);
-        return data.length;
+        return copy_utf8(panel.URL.path,out,n,UINT64_MAX);
     }
 }
 

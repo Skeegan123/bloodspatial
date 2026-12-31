@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 from scipy.ndimage import gaussian_filter
 
-from insp import FOCALS, SIDE, render, rotation
+from insp import SIDE, mei_sensors, render, rotation
 
 COUNT = 81
 
@@ -66,11 +66,7 @@ def generate(root, variant="loop", count=COUNT):
     contrast = np.full((1, 800, 1), 480.)
     contrast[:, 264:528] = 82.
     walls = np.clip((gaussian_filter(noise, (0, 1.2, 1.2)) - .5)*contrast + 128, 0, 255)
-    frames, sensors = [], []
-    for j, focal in enumerate(FOCALS):
-        sign = 1-2*j
-        sensors.append(dict(model="mei", xi=2., fx=focal, fy=focal, cx=SIDE/2, cy=SIDE/2,
-                            max_angle_deg=97., d=[0.]*13, r=[sign,0,0,0,1,0,0,0,sign], t=[0,0,-.016]))
+    frames = []
     for i, (position, orientation) in enumerate(zip(*path(variant, count))):
         names = []
         for j in range(2):
@@ -81,7 +77,7 @@ def generate(root, variant="loop", count=COUNT):
                 pixels = np.clip(pixels*gain + rng.normal(0, 1.5, pixels.shape), 0, 255).astype(np.uint8)
             Image.fromarray(pixels).save(root/names[-1])
         frames.append(dict(name=str(i), images=names))
-    spec = dict(width=SIDE, height=SIDE, sensors=sensors, frames=frames)
+    spec = dict(width=SIDE, height=SIDE, sensors=mei_sensors(), frames=frames)
     (root/"rig.json").write_text(json.dumps(spec, indent=2)+"\n")
 
 

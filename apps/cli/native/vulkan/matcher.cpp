@@ -2,7 +2,6 @@
 // an SDK or a loader. One context per CLI run, shared read-only pipelines,
 // and three bounded sets of in-flight buffers for the Blood worker pool.
 #include <vulkan/vulkan.h>
-#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>

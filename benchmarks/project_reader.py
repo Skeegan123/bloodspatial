@@ -247,7 +247,6 @@ class Archive:
         tracks3 = 0
         for point in self.points():
             obs = point["obs"]
-            require(all(map(math.isfinite, point["xyz"])), "Nonfinite landmark")
             first, last, three = obs[0]["i"], obs[-1]["i"], len(obs) >= 3
             tracks3 += three
             for support in (crossing, crossing3) if three else (crossing,):

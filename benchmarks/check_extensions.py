@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from check_fusion import boundaries, landmark
+from check_fusion import boundaries, landmark, project
 from process_stats import rss_command
 from project_reader import BINARY, digest, fusion_points, require
 
@@ -68,15 +68,6 @@ def make_graph(folder):
                     pairs=[], views=views[start:end], registered=end-start, points=rows))
         sections.append(dict(start=start, r=identity, t=[0., 0., 0.], scale=1., path=path))
     return emit("fusion.json", dict(poses=poses, sections=sections, rig=rig, extensions=str(links)))
-
-
-def project(xyz, pose):
-    # Continuous pixel coordinates, optical axis at (128, 128), y down.
-    x, y, z = xyz
-    x += pose["t"][0]
-    radius = math.hypot(x, y)
-    scale = 100*math.atan2(radius, z)/radius if radius else 0
-    return 128+x*scale, 128+y*scale
 
 
 def verify(out):
