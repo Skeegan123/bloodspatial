@@ -15,7 +15,7 @@ A row of identical doorways can give a consistent but wrong alignment.
 Use an independently recognizable feature for each check.
 
 In [Studio](../apps/studio/README.md#inspect-and-edit), open each solved
-revision, choose the Strict filter, press **P** and pick a landmark. Follow
+revision, choose **Low error in 3+ views** (Strict), press **P** and pick a landmark. Follow
 its observations through several photos to confirm the same physical detail
 in both projects. Record the zero-based **Point** number from each card.
 The two projects assign their own point IDs. Ignore thousands separators.
