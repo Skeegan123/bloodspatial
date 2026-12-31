@@ -1,0 +1,124 @@
+namespace spatial.walk
+
+@derive(Copy,Eq,Hash)
+priv struct Voxel { x:i64,y:i64,z:i64 }
+
+priv struct DetailSpace {
+    radius:f64, heads:Map<Voxel,u64> = Map.new<Voxel,u64>()
+    points:Vec<spatial.geometry.V3> = [], links:Vec<u64> = []
+}
+
+priv fn voxel(p:spatial.geometry.V3,r:f64) -> Option<Voxel> {
+    let q = p.scale(1.0/r)
+    if !(q.norm() < 1e18) { return .None }
+    .Some(Voxel { x:q.x.floor().to_i64(),y:q.y.floor().to_i64(),z:q.z.floor().to_i64() })
+}
+
+priv fn occupy(mut space:DetailSpace,key:Voxel,p:spatial.geometry.V3) {
+    space.points.push(p)
+    space.links.push(space.heads.lookup(key) ?? 0u64)
+    space.heads.insert(key,space.points.len())
+}
+
+priv fn detail_occupied(space:DetailSpace,key:Voxel,p:spatial.geometry.V3) -> bool {
+    for x in key.x-1..key.x+2 {
+        for y in key.y-1..key.y+2 {
+            for z in key.z-1..key.z+2 {
+                let i = space.heads.lookup(Voxel { x,y,z }) ?? 0u64
+                while i > 0 {
+                    let d = space.points[i-1].sub(p)
+                    if d.dot(d) < space.radius*space.radius { return true }
+                    i = space.links[i-1]
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn detail_radius(m:DetailMap,tracks:[DetailTrack]) -> f64 {
+    let lo = m.poses[0].center()
+    let hi = lo
+    for pose in m.poses {
+        let c = pose.center()
+        lo = spatial.geometry.v(std.num.min(lo.x,c.x),std.num.min(lo.y,c.y),std.num.min(lo.z,c.z))
+        hi = spatial.geometry.v(std.num.max(hi.x,c.x),std.num.max(hi.y,c.y),std.num.max(hi.z,c.z))
+    }
+    let depths = [t.depth for t in tracks]
+    depths.sort_by { a,b => a.cmp(b) }
+    std.num.min(0.0005*hi.sub(lo).norm(),0.002*depths[depths.len()/2])
+}
+
+priv fn detail_local(m:DetailMap,o:Observation) -> spatial.geometry.Pixel {
+    spatial.geometry.Pixel { x:o.x-(o.sensor*m.width).to_f64(),y:o.y }
+}
+
+// A single near-exact pixel or two close measurements of one accepted
+// candidate already claim this feature, even at a different depth.
+priv fn claimed(g:DetailGrid,p:spatial.geometry.Pixel,mut neighbors:Vec<u64>) -> bool {
+    let x = p.x.to_u64()+48
+    let y = p.y.to_u64()+48
+    for j in (y-5)/48-1..std.num.min((y+5)/48,g.rows) {
+        for i in (x-5)/48-1..std.num.min((x+5)/48,g.cols) {
+            let k = g.heads[j*g.cols+i]
+            while k > 0 {
+                let s = g.samples[k-1]
+                let d = detail_distance(p,s.p)
+                if d < 4.0 { return true }
+                if d <= 25.0 {
+                    for id in neighbors { if id == s.id { return true } }
+                    neighbors.push(s.id)
+                }
+                k = s.link
+            }
+        }
+    }
+    false
+}
+
+priv fn redundant(m:DetailMap,used:[DetailGrid],point:Landmark,mut neighbors:Vec<u64>) -> bool {
+    neighbors.clear()
+    let close = 0u64
+    for o in point.obs {
+        let i = o.i*m.lenses+o.sensor
+        let p = detail_local(m,o)
+        if grid_near(m.grids[i],p,4) {
+            close += 1
+            if close >= 2 || grid_near(m.grids[i],p,2) { return true }
+        }
+        if claimed(used[i],p,mut neighbors) { return true }
+    }
+    false
+}
+
+/// Resolve collisions in a deterministic order independent of task scheduling.
+pub fn detail_select(m:DetailMap,move tracks:Vec<DetailTrack>) -> Vec<Landmark> {
+    if tracks.is_empty() { return [] }
+    let radius = detail_radius(m,tracks)
+    if !(radius > 0.0) { return [] }
+    let space = DetailSpace { radius }
+    for p in m.points {
+        if voxel(p,radius) is .Some(key) { occupy(mut space,key,p) }
+    }
+    tracks.sort_by { a,b =>
+        if a.point.obs.len() != b.point.obs.len() { b.point.obs.len().cmp(a.point.obs.len()) }
+        else { b.quality.cmp(a.quality) }
+    }
+    let used = [detail_grid(m.width,m.height) for _ in 0..m.grids.len()]
+    let out:Vec<Landmark> = []
+    let neighbors:Vec<u64> = []
+    for t in move tracks {
+        if redundant(m,used,t.point,mut neighbors) { continue }
+        let xyz = t.point.xyz
+        let p = spatial.geometry.v(xyz[0],xyz[1],xyz[2])
+        let .Some(key) = voxel(p,radius) else { continue }
+        if detail_occupied(space,key,p) { continue }
+        occupy(mut space,key,p)
+        for o in t.point.obs {
+            grid_add(mut used[o.i*m.lenses+o.sensor],DepthSample { p:detail_local(m,o),depth:t.depth,
+                prev:false,next:false,id:out.len() })
+        }
+        out.push(move t.point)
+    }
+    move out
+}

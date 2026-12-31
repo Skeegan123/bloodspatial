@@ -1,0 +1,138 @@
+namespace bsfm
+
+priv fn depth_map(scene:spatial.walk.Scene,poses:[FusionPose]) -> spatial.walk.DetailMap
+    fails { spatial.storage.Invalid } {
+    let views:Vec<spatial.geometry.Pose> = []
+    for pose in poses {
+        let .Some(v) = fusion_pose(pose.r,pose.t) else {
+            fail spatial.storage.Invalid { message:"Invalid walk pose for density" }
+        }
+        views.push(v)
+    }
+    spatial.walk.detail_map(scene,views)
+}
+
+// The mask is consumed before the photograph. A single worker owns one
+// decode buffer across both inputs and all separate lenses in the frame.
+priv fn detail_decode(path: str, mut scratch: image.Image)
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error, spatial.storage.Invalid } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,256*1024*1024)?
+    scratch.pixels.clear()
+    let limit = scratch.w.to_u64()*scratch.h.to_u64()
+    let src = image.decode_into(bytes,spatial.storage.photo_caps(bytes,limit),mut scratch.pixels)?
+    x5_require(src.w == scratch.w && src.h == scratch.h,"Unexpected density image dimensions at $path")?
+}
+
+priv fn separate_detail(rig: RigInput, scene: spatial.walk.Scene, m: spatial.walk.DetailMap, i: u64,
+                        mut scratch: image.Image, mut lenses: Vec<spatial.walk.DetailLens>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, image.Error, spatial.storage.Invalid } {
+    let frame = rig.frames[i]
+    for j in 0..rig.sensors.len() {
+        let mask: Vec<u8> = []
+        if !frame.masks.is_empty() {
+            detail_decode(std.path.join(scene.masks,frame.masks[j]),mut scratch)?
+            mask = luminance(scratch)
+        }
+        detail_decode(std.path.join(scene.images,frame.images[j]),mut scratch)?
+        let slot = i*rig.sensors.len()+j
+        let .Some(lens) = spatial.walk.detail_lens(m,scene,slot,scratch.pixels,mask) else {
+            fail spatial.storage.Invalid { message:"Invalid image dimensions for density" }
+        }
+        lenses.push(move lens)
+    }
+}
+
+priv enum DetailWork {
+    Loaded { frames: Vec<spatial.walk.DetailLens> },
+    Matched { tracks: Vec<spatial.walk.DetailTrack> },
+    Failed { message: str }
+}
+
+priv fn detail_load(rig: RigInput, media: RigMedia, scene: spatial.walk.Scene, m: spatial.walk.DetailMap,
+                    begin: u64, end: u64) -> DetailWork needs { std.sys.Fs } {
+    let frames: Vec<spatial.walk.DetailLens> = []
+    let scratch = image.Image { w:rig.width.to_u32(),h:rig.height.to_u32(),pixels:[] }
+    for i in begin..end {
+        if rig.layout == "separate" {
+            separate_detail(rig,scene,m,i,mut scratch,mut frames) catch {
+                spatial.storage.Invalid { message } => return .Failed { message:move message },
+                std.sys.IoError { path,.. } => return .Failed { message:"Cannot read $path" },
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } =>
+                    return .Failed { message:"Cannot decode density frame $i" }
+            }
+            continue
+        }
+        // INSP stores the pair together. Decode it once with the normal splitter.
+        match load_frame(rig,media,"",i,0) {
+            .Err(e) => return .Failed { message:move e.message },
+            .Ok(images) => {
+                for j in 0..images.len() {
+                    let slot = i*images.len()+j
+                    let .Some(lens) = spatial.walk.detail_lens(m,scene,slot,images[j].image.pixels,images[j].allowed) else {
+                        return .Failed { message:"Invalid image dimensions for density" }
+                    }
+                    frames.push(move lens)
+                }
+            }
+        }
+    }
+    .Loaded { frames:move frames }
+}
+
+// Load the next batch alongside matching the previous one. Limit full-size
+// decodes independently of pair matching. Only compact working lenses cross
+// the batch boundary. Ordered results preserve the tie order for selection.
+priv fn walk_detail(r:Walk,m:spatial.walk.DetailMap) -> Vec<spatial.walk.Landmark>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let media = RigMedia { images:r.scene.images.clone(),masks:r.scene.masks.clone() }
+    let n = r.indices.len()
+    let lenses = r.scene.sensors.len()
+    let batch = std.num.max(1u64,std.num.min(std.num.min(r.options.threads,8u64),70000000/(r.scene.width*r.scene.height)))
+    let window:Vec<spatial.walk.DetailLens> = []
+    let tracks:Vec<spatial.walk.DetailTrack> = []
+    let start = 0u64
+    let first = 0u64
+    let next = 0u64
+    while next+1 < n {
+        let end = std.num.min(start+batch,n)
+        let readers = std.num.min(3u64,end-start)
+        // Delay the final adjacent pair until its right witness is available.
+        let stop = if start == n { n-1 } else { std.num.max(2u64,start)-2 }
+        let ids = [i for i in 0..readers+(stop-next)*lenses]
+        let grain = if std.tasks.Tasks.width() > r.options.threads {
+            std.num.max(1u64,(ids.len()+r.options.threads-1)/r.options.threads)
+        } else { 1u64 }
+        let rows = std.tasks.par_map_dynamic(ids,grain) { i =>
+            if i < readers {
+                let begin = start+i*(end-start)/readers
+                let limit = start+(i+1)*(end-start)/readers
+                detail_load(r.rig,media,r.scene,m,begin,limit)
+            } else {
+                let left = (next-first)*lenses+i-readers
+                DetailWork.Matched { tracks:spatial.walk.detail_pair(m,r.scene,window,left) }
+            }
+        }
+        next = stop
+        // Keep the preceding witness, the pending pair and the new frames.
+        while first+1 < next {
+            for _ in 0..lenses { let _ = window.try_remove(0) }
+            first += 1
+        }
+        for row in move rows {
+            match move row {
+                .Failed { message } => fail spatial.storage.Invalid { message:move message },
+                .Loaded { frames } => { for lens in move frames { window.push(move lens) } },
+                .Matched { tracks:found } => { for track in move found { tracks.push(move track) } }
+            }
+        }
+        start = end
+    }
+    spatial.walk.detail_select(m,move tracks)
+}
+
+priv fn store_detail(move p:spatial.walk.Landmark) -> spatial.storage.Landmark {
+    let obs = [spatial.storage.Observation { i:o.i,sensor:o.sensor,x:o.x,y:o.y,u:o.u,v:o.v,error_deg:o.error_deg }
+               for o in p.obs]
+    spatial.storage.Landmark { xyz:move p.xyz,rgb:move p.rgb,obs:move obs }
+}

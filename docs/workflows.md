@@ -187,6 +187,21 @@ bin/bsfm spatial verify runs/new-walk/project
 bin/studio runs/new-walk/project
 ~~~
 
+For more sparse points, pass `--density` to `bsfm walk` or to
+`bsfm spatial solve PROJECT` on a prepared dual-lens walk. The pass runs
+after the original solve meets its support checks. It reads the images and
+masks again, tracks corners in adjacent views of the same lens and keeps
+points confirmed from three or four rig positions. It leaves the solved
+cameras and original landmarks in place. Extra points can increase solve
+time, memory use and project size.
+
+New walks start with density off. A prepared walk inherits its saved choice
+unless you specify `--density` or `--no-density`. Preview, planning and
+specialized short solves do not generate extra points. In the saved
+`walk` report and video walk’s `measurements.json`, `density_added` counts appended points and `density_seconds`
+covers image processing through recounting the extra tracks. Time the
+whole command to include indexing the original points and saving the project.
+
 Run `bin/bsfm walk VIDEO.insv OUT --slam --keyframes --preview-only --track-step 4 --step 19` for a [per-exposure X5 trajectory](slam.md). The tracker uses paired grayscale images at video rate, updates its 3D map every four frames or sooner and selects full-size images on a separate grid. Inspect `OUT/keyframes.json` for paired clocks, measured poses, support, lost frames, map changes and scale estimates. Omit `--preview-only` to prepare the retained exposures and guide full-resolution reconstruction. Plain `--slam` tracks the full prepared selection and reports extra verified pairs in `slam.json`.
 
 If the walk passes through the same area again, add [`--revisits`](slam.md#check-a-return-on-an-x5-walk) to the preview command above to check for drift. This experimental preview correction requires explicit `--slam --keyframes --track-step 4`. Check `OUT/revisits.json` for the decision. For a comparison, keep the full solver's `--loops` setting the same in both runs. A long solve may also report [estimated metres per scene unit](slam.md#interpret-solved-distances) for distances between rig centers only.
