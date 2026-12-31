@@ -212,11 +212,14 @@ priv fn visit_conflict(rows: [VisitMatch], winner: spatial.geometry.CenterFit, o
     (votes,votes >= 4 || (votes >= 2 && total >= 6 && 7*total >= controls))
 }
 
+@derive(Copy,std.Eq)
+priv enum VisitVerdict { Clear, Stable, Degenerate, Unstable }
+
 // Four observations more than three radii from the winner have disjoint
 // prediction balls even allowing a radius of error in the rival. For a
 // marginal quartet or a shared edge, require two leave-one-out predictions.
 priv fn visit_edge_conflict(rows: [VisitMatch], ids: [u64], winner: spatial.geometry.CenterFit,
-                            other: spatial.geometry.CenterFit, tolerance: f64) -> bool {
+                            other: spatial.geometry.CenterFit, tolerance: f64) -> VisitVerdict {
     let confirmed = 0u64
     let clear = 0u64
     for i in ids {
@@ -224,11 +227,11 @@ priv fn visit_edge_conflict(rows: [VisitMatch], ids: [u64], winner: spatial.geom
         if other.apply(p.x).sub(winner.apply(p.x)).norm() <= 2.0*tolerance { continue }
         if visit_distance(winner,p) > 3.0*tolerance { clear += 1 }
         let rest = [j for j in ids if j != i]
-        let .Some(predicted) = visit_fit(rows,rest) else { return true }
+        let .Some(predicted) = visit_fit(rows,rest) else { return .Degenerate }
         if visit_distance(predicted,p) <= tolerance { confirmed += 1 }
-        if confirmed >= 2 { return true }
+        if confirmed >= 2 { return .Stable }
     }
-    clear >= 4
+    if clear >= 4 { .Stable } else { .Clear }
 }
 
 // A tiny feature can absorb many landmarks by collapsing the scale.
@@ -244,36 +247,82 @@ priv fn visit_rival_baseline(rows: [VisitMatch], ids: [u64], scale: f64, toleran
     false
 }
 
-priv fn visit_rival(rows: [VisitMatch], trials: [spatial.geometry.CenterFit], winner: spatial.geometry.CenterFit,
-                    tolerance: f64, controls: u64) -> u64 fails { spatial.storage.Invalid } {
-    let rival = 0u64
-    for other in trials {
-        let (votes,conflict) = visit_conflict(rows,winner,other,tolerance,controls)
-        if conflict {
-            // A noisy triple can borrow many points from the winning
-            // placement and move two distant points just past the boundary.
-            // Require the alternative to survive refitting to its own
-            // supporters. A veto may use checks, but cannot move the winner.
-            let ids = [i for i in 0..rows.len if visit_distance(other,rows[i]) <= tolerance]
-            for _ in 0..8u64 {
-                let .Some(refit) = visit_fit(rows,ids) else { break }
-                let (support,distinct) = visit_conflict(rows,winner,refit,tolerance,controls)
-                votes = support
-                conflict = distinct
-                if !conflict { break }
-                let next = [i for i in 0..rows.len if visit_distance(refit,rows[i]) <= tolerance]
-                if next == ids {
-                    conflict = visit_rival_baseline(rows,ids,refit.scale.min(winner.scale),tolerance)
-                    if !conflict { votes = 0 }
-                    if conflict && support <= 4 { conflict = visit_edge_conflict(rows,ids,winner,refit,tolerance) }
-                    break
-                }
-                ids = move next
-            }
+// Checks may veto but never move the winning fit. A failed refit leaves
+// uncertainty, not proof that a second placement is stable.
+priv fn visit_challenge(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                        tolerance: f64, controls: u64) -> (VisitVerdict,spatial.geometry.CenterFit,u64) {
+    let fit = other
+    let (votes,conflict) = visit_conflict(rows,winner,fit,tolerance,controls)
+    if !conflict { return (.Clear,fit,votes) }
+    let ids = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+    for _ in 0..8u64 {
+        let .Some(refit) = visit_fit(rows,ids) else { return (.Degenerate,fit,votes) }
+        fit = refit
+        let (support,distinct) = visit_conflict(rows,winner,fit,tolerance,controls)
+        votes = support
+        if !distinct { return (.Clear,fit,votes) }
+        let next = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+        if next == ids {
+            if !visit_rival_baseline(rows,ids,fit.scale.min(winner.scale),tolerance) { return (.Clear,fit,0) }
+            if votes <= 4 { return (visit_edge_conflict(rows,ids,winner,fit,tolerance),fit,votes) }
+            return (.Stable,fit,votes)
         }
-        rival = std.num.max(rival,votes)
-        spatial.storage.require(!conflict,"Ambiguous visit alignment with competing placements. Check for repeated areas or drift.")?
+        ids = move next
     }
+    (.Unstable,fit,votes)
+}
+
+// Both support counts cover every sampled pair, including held-out and
+// extra pairs. Compare predictions at the same separated winner checks.
+priv fn visit_ambiguity(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                        result: VisitConsensus, reason: str, votes: u64) -> str {
+    let tolerance = result.tolerance
+    let leading = 0u64
+    let rival = 0u64
+    let shared = 0u64
+    for p in rows {
+        let hit = visit_distance(winner,p) <= tolerance
+        if hit { leading += 1 }
+        if visit_distance(other,p) <= tolerance {
+            rival += 1
+            if hit { shared += 1 }
+        }
+    }
+    let gap = 0.0f64
+    for i in result.checks {
+        let x = rows[i].x
+        gap = gap.max(winner.apply(x).sub(other.apply(x)).norm())
+    }
+    let pool = std.num.min(rows.len,VISIT_LIMIT)-result.tested
+    let message = "Ambiguous visit alignment with competing placements. Leading fit supports $leading/${rows.len} pairs"
+    message.push(" (${result.controls.len()}/$pool controls, ${result.checks.len()}/${result.tested} separated checks).")
+    message.push(" $reason supports $rival pairs ($shared shared, $votes conflicts).")
+    message.push(" Maximum prediction gap on checks $gap, tolerance $tolerance in reference units.")
+    message.push(" Check for repeated areas or drift. Use --template with widely spaced landmarks and independent checks.")
+    message
+}
+
+priv fn visit_rival(rows: [VisitMatch], trials: [spatial.geometry.CenterFit], winner: spatial.geometry.CenterFit,
+                    result: VisitConsensus) -> u64 fails { spatial.storage.Invalid } {
+    let rival = 0u64
+    let unresolved: Option<str> = .None
+    for other in trials {
+        let (verdict,fit,votes) = visit_challenge(rows,winner,other,result.tolerance,result.controls.len())
+        rival = std.num.max(rival,votes)
+        let reason = match verdict {
+            .Clear => continue,
+            .Stable => "Stable rival",
+            .Unstable => "Unresolved rival (refit limit)",
+            .Degenerate => "Unresolved rival (degenerate fit)"
+        }
+        // Prefer the first stable veto. An unresolved trial still blocks
+        // publication even if every later trial is dismissed.
+        if verdict == .Stable {
+            fail spatial.storage.Invalid { message:visit_ambiguity(rows,winner,fit,result,reason,votes) }
+        }
+        if unresolved.is_none() { unresolved = .Some(visit_ambiguity(rows,winner,fit,result,reason,votes)) }
+    }
+    if unresolved is .Some(message) { fail spatial.storage.Invalid { message:move message } }
     rival
 }
 
@@ -326,7 +375,9 @@ priv fn visit_consensus(rows: [VisitMatch]) -> VisitConsensus fails { spatial.st
         limited = visit_edge_trials(mut trials,rows,rejected,shared,tolerance)
         complete = visit_rejected_trials(mut trials,rows,rejected,tolerance)
     }
-    let rival = visit_rival(rows,trials,fit,tolerance,controls.len())?
+    let result = VisitConsensus { controls:move controls,checks:move checks,tested:held.len(),rival:0,
+                                  tolerance,scale:fit.scale,rival_limit:limited }
+    result.rival = visit_rival(rows,trials,fit,result)?
     spatial.storage.require(complete,"Too many unresolved competing visit placements. Select manual landmarks.")?
-    VisitConsensus { controls:move controls,checks:move checks,tested:held.len(),rival,tolerance,scale:fit.scale,rival_limit:limited }
+    move result
 }

@@ -65,6 +65,20 @@ fit has controls. For a marginal group of four or fewer conflicts, the
 matcher tests whether the other supporting pairs can predict each match
 when it is left out.
 
+On a competing-placement refusal, read the counts on stderr. Both fits
+count all sampled pairs within tolerance, including extra pairs and checks
+too close to another point to count independently. Shared pairs support
+both fits. Conflicts support the rival where the two predictions differ by
+more than twice the tolerance. The maximum gap compares predictions at the
+leading fit's separated checks in reference scene units. The rival can use
+these checks during fitting.
+
+A stable rival kept the same supporters after refitting. The command reports
+the first such veto, or an unresolved rival if refitting hit its limit or
+the geometry was degenerate. Neither establishes a repeated room. Use
+`--template` to fit distinctive landmarks across the overlap and reserve
+checks near both ends to test for drift.
+
 When `rival_limit` is true, the matcher sampled combinations of two rejected
 pairs and one supporting pair to look for a second rotation about a shared
 edge. The command refuses alignment if the separate search of triples of
