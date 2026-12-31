@@ -10,6 +10,14 @@ case "$version" in
     *) echo 'Expected Blood 0.0.26 as pinned in workspace.blood.' >&2; exit 1 ;;
 esac
 python3 --version
+reuse=0
+if [ "${1:-}" = --reuse ]; then
+    shift
+    case "${1:-}" in
+        --focused|--unit) reuse=1 ;;
+        *) echo 'Use --reuse with --focused or --unit.' >&2; exit 1 ;;
+    esac
+fi
 unit=all
 if [ "${1:-}" = --unit ]; then
     unit=${2:-all}
@@ -28,6 +36,22 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodspatial-ci.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+store="$work/store"
+if [ "$reuse" = 1 ]; then
+    # Keep the check and its frozen consumers on the same accepted head.
+    store="$PWD/.blood/verify"
+    if [ -L .blood ] || [ -L "$store" ]; then
+        echo 'Use a checkout-local directory for --reuse. Linked stores are unsupported.' >&2
+        exit 1
+    fi
+    mkdir -p .blood
+    if ! mkdir "$store.lock"; then
+        echo 'Local verification store busy. Retry without --reuse for a fresh store.' >&2
+        exit 1
+    fi
+    trap 'rmdir "$store.lock"; rm -rf "$work"' EXIT
+    echo "Reusing local Blood store at $store"
+fi
 BLOOD_THREADS=$(python3 -c 'import os; print(min(4, os.cpu_count() or 1))')
 export BLOOD_THREADS
 echo "Testing with up to $BLOOD_THREADS CPU threads"
@@ -48,13 +72,13 @@ run_tests() (
         esac
     fi
     case "$unit" in
-        cli-tests|solver-tests|package-tests|app-tests) python3 tools/ci/test_shard.py "$work/store" "$unit" ;;
-        *) blood --db "$work/store" --frozen test "$@" ;;
+        cli-tests|solver-tests|package-tests|app-tests) python3 tools/ci/test_shard.py "$store" "$unit" ;;
+        *) blood --db "$store" --frozen test "$@" ;;
     esac
 )
 
-# A new store needs one accepted head before frozen verdicts can run.
-blood --db "$work/store" check
+# Always sync current sources before any frozen verdict, even with a warm store.
+blood --db "$store" check
 if [ "${1:-}" = --focused ]; then
     shift
     test "$#" -gt 0
@@ -90,7 +114,7 @@ if [ "${1:-}" = --focused ]; then
         echo 'No matching tests. Running all Blood tests.'
         run_tests
     fi
-    blood --db "$work/store" --frozen lint
+    blood --db "$store" --frozen lint
     cmp "$work/package.lock" package.lock
     exit 0
 fi
@@ -98,7 +122,7 @@ case "$unit" in
     all|cli-tests|solver-tests|package-tests|app-tests) run_tests ;;
 esac
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
-    blood --db "$work/store" --frozen lint
+    blood --db "$store" --frozen lint
 fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
@@ -111,11 +135,11 @@ if [ "${1:-}" = --unit ]; then
     mode=--dev
     if [ "$unit" = all ]; then mode=--release; fi
     if [ "$unit" = all ] || [ "$unit" = bsfm ]; then
-        blood --db "$work/store" --frozen build "$mode" bsfm.main -o "$work/bsfm"
+        blood --db "$store" --frozen build "$mode" bsfm.main -o "$work/bsfm"
         BSFM_VULKAN_LIBRARY='' "$work/bsfm" --devices
     fi
     if [ "$unit" = all ] || [ "$unit" = bsplat ]; then
-        blood --db "$work/store" --frozen build "$mode" bsplat.main -o "$work/bsplat"
+        blood --db "$store" --frozen build "$mode" bsplat.main -o "$work/bsplat"
         BSPLAT_VULKAN_LIBRARY='' "$work/bsplat" --devices
     fi
     if [ "$unit" = all ] || [ "$unit" = lint-python ]; then
@@ -127,7 +151,7 @@ if [ "${1:-}" = --unit ]; then
 fi
 
 # Build and test the release, even if the caller normally tests another binary.
-blood --db "$work/store" --frozen build --release --opt 3 --lto full bsfm.main -o "$work/bsfm"
+blood --db "$store" --frozen build --release --opt 3 --lto full bsfm.main -o "$work/bsfm"
 cmp "$work/package.lock" package.lock
 BSFM_BINARY="$work/bsfm" python3 benchmarks/ci_smoke.py
 
