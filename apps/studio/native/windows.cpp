@@ -68,8 +68,24 @@ struct Control {
     bool text, focused;
     uint8_t key[1];
 };
-static Control *controls, **cursor, *invoked;
+static Control *controls, **cursor, *invoked, *requestedFocus;
 static const UINT controlEvent = WM_APP+1;
+
+static bool studioTarget(HWND handle) {
+    return window && (handle == window || IsChild(window,handle));
+}
+
+// UI Automation queries the actual keyboard target. Restore it only inside
+// Studio, after the new control list is complete and outside WM_SETFOCUS.
+static void syncFocus() {
+    HWND current = GetFocus();
+    if (cursor || requestedFocus || closing || !studioTarget(current) || !IsWindowEnabled(window)) return;
+    HWND target = window;
+    for (Control *c = controls; c; c = c->next) {
+        if (c->focused) { target = c->handle; break; }
+    }
+    if (target != current) SetFocus(target);
+}
 
 static LRESULT CALLBACK controlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Control *c = (Control *)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
@@ -85,13 +101,22 @@ static LRESULT CALLBACK controlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case BM_CLICK:
         if (c && !c->text && !invoked && IsWindowEnabled(window)) {
             // Do not enter a native modal dialog in an automation callback.
+            // The click supersedes earlier focus, never a subsequent request.
+            requestedFocus = nullptr;
             invoked = c;
             PostMessageW(window,controlEvent,0,0);
         }
         return 0;
     case WM_SETFOCUS:
-        SetFocus(window);
-        return 0;
+        if (!c->text && (!c->focused || invoked)) {
+            requestedFocus = c;
+            PostMessageW(window,controlEvent,0,0);
+        }
+        break;
+    case WM_KILLFOCUS:
+        if (requestedFocus == c) requestedFocus = nullptr;
+        if (!studioTarget((HWND)wp)) held = pressed = 0;
+        break;
     }
     return CallWindowProcW(c->native,hwnd,msg,wp,lp);
 }
@@ -100,6 +125,8 @@ static void removeControl(Control **link) {
     Control *c = *link;
     *link = c->next;
     if (invoked == c) invoked = nullptr;
+    if (requestedFocus == c) requestedFocus = nullptr;
+    if (GetFocus() == c->handle) SetFocus(window);
     DestroyWindow(c->handle);
     free(c->caption);
     free(c);
@@ -109,26 +136,27 @@ extern "C" void bst_control(const uint8_t *key, size_t k, const uint8_t *name, s
                             double x, double y, double w, double h, uint32_t flags) {
     if (!window || !cursor || !k || !n || k>SIZE_MAX-sizeof(Control) || n>INT_MAX) return;
     bool text = (flags&4) != 0;
-    Control *c = *cursor;
-    if (c && (c->text != text || c->length != k || memcmp(c->key,key,k))) {
-        removeControl(cursor);
-        c = nullptr;
-    }
+    // A mode change can add controls before the current keyboard target.
+    // Reuse its HWND by key and retire only unused controls at frame end.
+    Control **link = cursor;
+    while (*link && ((*link)->text != text || (*link)->length != k || memcmp((*link)->key,key,k)))
+        link = &(*link)->next;
+    Control *c = *link;
     if (!c) {
         c = (Control *)calloc(1,sizeof(Control)+k);
         if (!c) return;
-        c->handle = CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_NOPARENTNOTIFY,
-            text ? L"STATIC" : L"BUTTON",L"",WS_CHILD|(text ? SS_OWNERDRAW : BS_OWNERDRAW),
+        c->handle = CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOPARENTNOTIFY,
+            text ? L"STATIC" : L"BUTTON",L"",WS_CHILD|(text ? SS_OWNERDRAW : BS_OWNERDRAW|WS_TABSTOP),
             0,0,0,0,window,nullptr,GetModuleHandleW(nullptr),nullptr);
         if (!c->handle) {free(c);return;}
-        c->next = *cursor;
         c->text = text;
         c->length = k;
         memcpy(c->key,key,k);
         SetWindowLongPtrW(c->handle,GWLP_USERDATA,(LONG_PTR)c);
         c->native = (WNDPROC)SetWindowLongPtrW(c->handle,GWLP_WNDPROC,(LONG_PTR)controlProc);
-        *cursor = c;
-    }
+    } else *link = c->next;
+    c->next = *cursor;
+    *cursor = c;
     cursor = &c->next;
     // Use the physical window DPI, even when the backing surface is capped.
     const double scale = GetDpiForWindow(window)/96.0;
@@ -142,20 +170,28 @@ extern "C" void bst_control(const uint8_t *key, size_t k, const uint8_t *name, s
     if (label && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)name,(int)n,label,(int)n) &&
         (!c->caption || wcscmp(c->caption,label))) {
         if (invoked == c) invoked = nullptr;
+        if (requestedFocus == c) requestedFocus = nullptr;
         free(c->caption);
         c->caption = label;
         label = nullptr;
         SetWindowTextW(c->handle,c->caption);
     }
     free(label);
-    bool focus = (flags&2)!=0;
-    if (focus && !c->focused) NotifyWinEvent(EVENT_OBJECT_FOCUS,c->handle,OBJID_CLIENT,CHILDID_SELF);
-    c->focused = focus;
+    c->focused = !text && (flags&2)!=0;
 }
 
 static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_KILLFOCUS: case WM_CANCELMODE: case WM_ENTERMENULOOP: case WM_ENTERSIZEMOVE:
+    case WM_SETFOCUS:
+        if (controls) PostMessageW(hwnd,controlEvent,0,0);
+        break;
+    case controlEvent:
+        syncFocus();
+        return 0;
+    case WM_KILLFOCUS:
+        if (!studioTarget((HWND)wp)) held = pressed = 0;
+        break;
+    case WM_CANCELMODE: case WM_ENTERMENULOOP: case WM_ENTERSIZEMOVE:
         held = pressed = 0;
         break;
     case WM_CLOSE:
@@ -268,7 +304,7 @@ void bst_discard_movement() { held = pressed = 0; }
 
 uint32_t bst_movement() {
     if (!(held | pressed)) return 0;
-    if (!window || closing || GetForegroundWindow() != window || GetFocus() != window ||
+    if (!window || closing || GetForegroundWindow() != window || !studioTarget(GetFocus()) ||
         GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 ||
         GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) return held = pressed = 0;
     // Sample each fresh press once even if already released. Discard old taps
@@ -296,7 +332,7 @@ static unsigned input(const MSG &m, double *v) {
         GetKeyboardState(keys);
         v[4] = (keys[VK_SHIFT] >> 7) + 4*(keys[VK_CONTROL] >> 7) + 8*alt;
         if (alt || ((keys[VK_CONTROL] | keys[VK_LWIN] | keys[VK_RWIN]) & 128)) held = pressed = 0;
-        else if (!(m.lParam & (1L<<30)) && GetFocus() == window) {
+        else if (!(m.lParam & (1L<<30)) && studioTarget(GetFocus())) {
             for (unsigned i=0; i<_countof(movementKeys); ++i) {
                 if (flags != movementKeys[i]) continue;
                 held |= (1u<<i) | ((keys[VK_SHIFT] & 128) ? 64 : 0);
@@ -372,13 +408,17 @@ void bst_dimensions(double *out, size_t n) {
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n < 12) return 9;
     memset(out, 0, 12*sizeof(double));
-    if (wait && !closing && !lost && !invoked)
+    if (wait && !closing && !lost && !invoked && !requestedFocus)
         MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     unsigned kind = 0;
     MSG m;
-    for (int i=0; i<32 && !closing && !lost && !invoked && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
+    for (int i=0; i<32 && !closing && !lost && !invoked && !requestedFocus && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
         if (m.message == WM_QUIT) { closing = true; break; }
-        if (m.hwnd == window && (kind = input(m, out))) break;
+        // Keyboard and wheel messages follow focus. Client mouse coordinates
+        // belong to the canvas alone, so never reinterpret a child click.
+        bool routed = (m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST) ||
+                      m.message == WM_MOUSEWHEEL || m.message == WM_MOUSEHWHEEL;
+        if ((m.hwnd == window || (routed && IsChild(window,m.hwnd))) && (kind = input(m, out))) break;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
@@ -389,13 +429,15 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         out[0] = last.x/out[11]; out[1] = last.y/out[11];
         return 2;
     }
-    if (!kind && invoked) {
-        RECT r = invoked->rect;
-        invoked = nullptr;
+    if (!kind && (invoked || requestedFocus)) {
+        bool click = invoked != nullptr;
+        RECT r = (click ? invoked : requestedFocus)->rect;
+        if (click) invoked = nullptr;
+        else requestedFocus = nullptr;
         out[0] = (r.left+r.right)/(2*out[11]);
         out[1] = (r.top+r.bottom)/(2*out[11]);
-        out[6] = 1;
-        return 1;
+        out[6] = click ? 1 : 0;
+        return click ? 1 : 11;
     }
     return kind;
 }
@@ -438,6 +480,7 @@ void bst_end() {
     cursor = nullptr;
     delete pen; pen = nullptr;
     if (window) {
+        syncFocus();
         InvalidateRect(window, nullptr, FALSE);
         UpdateWindow(window);
     }
@@ -780,6 +823,15 @@ uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) { return choose(ou
 uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
 
 static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint32_t purpose) {
+    // The shell otherwise shares a last folder by executable. Assign a
+    // stable identity before configuring project, recording and destination
+    // dialogs. A shell without this optional preference can still open files.
+    static const GUID locations[] = {
+        {0x7e4a02b1,0x16f2,0x4020,{0xa0,0x16,0x6c,0x01,0x3e,0xbb,0x82,0xa7}},
+        {0xd32968f5,0x1869,0x4f32,{0xa3,0x84,0xde,0xd8,0xb8,0x6e,0x9b,0x0a}},
+        {0x06e85386,0xa5f4,0x41a8,{0xbb,0x98,0x6e,0x04,0x9e,0x11,0xd1,0x57}},
+    };
+    dialog->SetClientGuid(locations[purpose]);
     const COMDLG_FILTERSPEC video = {L"Insta360 X5 recording", L"*.insv"};
     if (purpose == 1 && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
     const WCHAR *title = purpose == 1 ? L"Choose X5 recording" :
