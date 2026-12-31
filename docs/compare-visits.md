@@ -77,6 +77,41 @@ with `bsfm spatial track PROJECT INDEX --revision N` on both projects. Verify
 the same physical details. Good overlap at an entrance says little about
 drift far from it.
 
+## Inspect held-out pairs privately
+
+Save the automatic JSON report as above. To compare actual photographs
+side by side, use the same two projects in the same order and choose a
+new HTML file outside both projects.
+
+~~~sh
+bin/bsfm spatial visit-checks "$current" "$earlier" "$out/report.json" "$out/checks.html"
+~~~
+
+Open the file offline. **Keep it private.** It embeds parts of the saved
+photographs. The first pair has the largest accepted check error. Each
+subsequent pair is as far as possible from the nearest displayed point
+in reference 3D coordinates, up to six pairs in total. Errors are distances
+in reference scene units, which may have no physical scale.
+
+Look inside each ring for the same corner, marking or other fixed detail.
+Compare the surroundings too. Similar floors can agree at every sampled
+point. Check further views in Studio or with `spatial track` if a crop is
+ambiguous. This is a visual spot check and cannot establish survey accuracy.
+
+The report identifies points, so the gallery chooses a visible observation
+from each walk's matching sample with as much room around it as possible.
+It may differ from the view that produced a match. Positions start at one,
+points and lenses at zero. The 161 × 161 crops use recorded measurements
+in each lens, with the first pixel centered at (0.5, 0.5). Black fills areas
+outside the image, transparent pixels and exclusions from the pinned masks.
+Later mask edits do not apply to earlier revisions.
+
+Use the original automatic report (up to 1 MiB) and the same build for
+both commands. The gallery checks the pinned solved revisions, replays
+the fit and errors, and verifies saved photos and masks. It does not rerun
+matching or authenticate who made a report. Use reports you trust. Missing
+or changed inputs or an existing destination prevent publication.
+
 ## Choose landmarks manually
 
 Use this mode to identify stable landmarks yourself or measure differences at
