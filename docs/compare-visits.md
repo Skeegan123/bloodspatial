@@ -15,8 +15,8 @@ A row of identical doorways can give a consistent but wrong alignment.
 Use an independently recognizable feature for each check.
 
 In [Studio](../apps/studio/README.md#inspect-and-edit), open each solved
-revision, choose **Low error in 3+ views** (Strict), press **P** and pick a landmark. Follow
-its observations through several photos to confirm the same physical detail
+revision, choose **Low error in 3+ views** (Strict), press **P** and pick
+a landmark. Follow its observations through several photos to confirm the same physical detail
 in both projects. Record the zero-based **Point** number from each card.
 The two projects assign their own point IDs. Ignore thousands separators.
 You can also inspect an ID with `bsfm spatial track PROJECT INDEX --revision N`.
@@ -28,6 +28,9 @@ earlier reference second. The template uses the latest revision of each
 project. If a mask edit is pending, select a solved revision explicitly
 with `--revision N` for the current visit or `--reference-revision N` for
 the reference. Find the revision numbers with `bsfm spatial history PROJECT`.
+Both commands reject two copies of the same saved solution and solutions
+flagged for unreliable scale. Distinct solutions can still cover the same
+recording. Confirm the dates from your own capture records.
 
 ~~~sh
 bin/bsfm spatial compare-visits "$current" "$earlier" --template > "$out/points.json"
@@ -53,7 +56,11 @@ within its own project must be unique. A Strict point needs at least
 three rig positions, at most 0.15° angular error at every observation,
 and 2–178° parallax between the first and last observations.
 Space fit and check points farther apart than the tolerance in both
-visits after scaling. Use additional checks to expose local drift.
+visits after scaling. In each visit, find the two fit points farthest
+apart. Another fit point must lie more than twice the tolerance away
+from the line through them. A row of points down a narrow hallway can
+otherwise allow a rotated alignment to pass. Reserve extra checks away
+from the hallway and at the far end of the building to expose drift.
 
 ~~~sh
 bin/bsfm spatial compare-visits "$current" "$earlier" --points "$out/points.json"

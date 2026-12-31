@@ -6,7 +6,7 @@ priv const VISIT_USAGE: str = """
     Save the template, keep its revision hashes and set max_error in reference scene units.
     Fill points with zero-based Strict point IDs from each project, for example
       {"name":"west door","role":"fit","current":42,"reference":17}
-    Choose at least three non-collinear fit points and a separate check point.
+    Spread at least three fit points well away from one line. Use a separate check point.
     Optional measure points report differences without affecting alignment or acceptance.
     """
 
@@ -59,6 +59,29 @@ priv fn validate_visits(input: VisitComparison) fails { spatial.storage.Invalid 
     spatial.storage.require(controls >= 3 && checks > 0,"Choose at least three fit points and one independent check")?
 }
 
+// With all controls near one line, a half turn about that line can pass
+// even a distant check along it. Use the longest baseline so all projections
+// fall between its endpoints. Allow one tolerance for the baseline and one
+// for the off-axis point, in the same units.
+priv fn spread_controls(points: [spatial.geometry.V3], scale: f64, tolerance: f64) -> bool {
+    let longest = 0.0f64
+    let a = 0u64
+    let b = 0u64
+    for i in 0..points.len {
+        for j in 0..i {
+            let length = points[i].sub(points[j]).norm()
+            if length > longest { longest = length; a = j; b = i }
+        }
+    }
+    if !(longest > 0.0 && longest.is_finite()) { return false }
+    let axis = points[b].sub(points[a]).scale(1.0/longest)
+    for p in points {
+        let offset = p.sub(points[a]).cross(axis).norm()*scale
+        if offset.is_finite() && offset > 2.0*tolerance { return true }
+    }
+    false
+}
+
 // Only stable controls define the similarity. A held-out check can veto it.
 // A measured feature may have moved and must never influence either decision.
 priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3], reference: [spatial.geometry.V3],
@@ -73,6 +96,8 @@ priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3]
     let .Some(fit) = spatial.geometry.fit_centers(x,y) else {
         fail spatial.storage.Invalid { message:"Use well-separated, non-collinear fit points in both visits" }
     }
+    spatial.storage.require(spread_controls(x,fit.scale,input.max_error) && spread_controls(y,1.0,input.max_error),
+                            "Choose a fit point farther from the line through the two most distant fit points in each visit")?
     let fit_sum = 0.0f64
     let check_sum = 0.0f64
     let checks = 0u64
@@ -106,18 +131,22 @@ priv fn visit_differences(input: VisitComparison, current: [spatial.geometry.V3]
                   points:move differences }
 }
 
-priv fn visit_revision(path: str, selected: Option<u64>) -> VisitRevision
+priv fn visit_sources(paths: [str], left: Option<u64>, right: Option<u64>)
+    -> (spatial.storage.InspectionSource,spatial.storage.InspectionSource)
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let project = spatial.storage.open_project(spatial.storage.absolute(path)?)?
-    let id = selected ?? (project.history().len-1)
-    let (_,rev) = spatial.storage.revision(project,id)?
-    spatial.storage.require(rev.solution.is_some(),"Revision $id has no solution. Choose a solved revision.")?
-    VisitRevision { revision:id,revision_sha256:project.history()[id].clone() }
+    let (current,a) = spatial.storage.landmark_source(paths[0],left)?
+    let (reference,b) = spatial.storage.landmark_source(paths[1],right)?
+    spatial.storage.require(a != b,"Both visits use the same saved solution. Choose two distinct solutions.")?
+    (move current,move reference)
 }
 
-priv fn visit_positions(path: str, pin: VisitRevision, ids: [u64], label: str) -> Vec<spatial.geometry.V3>
-    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let source = spatial.storage.inspection_project(path,.Some(pin.revision))?
+priv fn visit_pin(source: spatial.storage.InspectionSource) -> VisitRevision fails { spatial.storage.Invalid } {
+    let .Some(id) = source.revision else { fail spatial.storage.Invalid {message:"Expected a saved revision"} }
+    VisitRevision { revision:id,revision_sha256:source.record_hash.clone() }
+}
+
+priv fn visit_positions(source: spatial.storage.InspectionSource, pin: VisitRevision, ids: [u64], label: str) -> Vec<spatial.geometry.V3>
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     spatial.storage.require(source.revision == .Some(pin.revision) && source.record_hash == pin.revision_sha256,
                             "$label revision differs from the points file")?
     source.strict_points(ids) catch {
@@ -132,16 +161,23 @@ priv fn compare_visits(mut a: SpatialArgs) -> str
         let left = spatial_optional(mut a.flags,"--revision")?
         let right = spatial_optional(mut a.flags,"--reference-revision")?
         spatial.storage.require(a.flags.is_empty(),VISIT_USAGE)?
-        let current = visit_revision(a.paths[0],left)?
-        let reference = visit_revision(a.paths[1],right)?
+        let (now,earlier) = visit_sources(a.paths,left,right)?
+        let current = visit_pin(now)?
+        let reference = visit_pin(earlier)?
         return std.json.encode(VisitComparison { version:1,current:move current,reference:move reference,max_error:0.0,points:[] })
     }
     let .Some(file) = a.flags.remove("--points") else { fail spatial.storage.Invalid { message:VISIT_USAGE } }
     spatial.storage.require(a.flags.is_empty(),VISIT_USAGE)?
     let bytes = spatial.storage.read_file(spatial.storage.absolute(file)?,1048576)?
-    let input = std.json.decode_bytes<VisitComparison>(bytes)?
+    let input = std.json.decode_bytes<VisitComparison>(bytes) catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let name = field ?? "value"
+            fail spatial.storage.Invalid { message:"Invalid points file $file at byte $at in $name. Expected $expected." }
+        }
+    }
     validate_visits(input)?
-    let current = visit_positions(a.paths[0],input.current,[p.current for p in input.points],"Current")?
-    let reference = visit_positions(a.paths[1],input.reference,[p.reference for p in input.points],"Reference")?
+    let (now,earlier) = visit_sources(a.paths,.Some(input.current.revision),.Some(input.reference.revision))?
+    let current = visit_positions(now,input.current,[p.current for p in input.points],"Current")?
+    let reference = visit_positions(earlier,input.reference,[p.reference for p in input.points],"Reference")?
     std.json.encode(visit_differences(input,current,reference,spatial.storage.digest(bytes))?)
 }
