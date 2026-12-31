@@ -3,12 +3,15 @@
 Uses bin/bsfm, or the executable named by BSFM_BINARY. Only this directory and
 that executable are needed. The native cases are skipped without a build.
 """
+import base64
 from contextlib import redirect_stdout
 import hashlib
 import io
+from itertools import combinations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -757,12 +760,23 @@ class NativeWalk(unittest.TestCase):
         self.assertEqual((frames.tolist(), (tracks != cloud).nnz), (other.tolist(), 0))
         self.assertAlmostEqual(float(fps), 60000/1001)
         summary, html = match_compare.report((frames, tracks, None), (other, cloud, None), fps)
-        data, _ = json.JSONDecoder().raw_decode(html.partition("const D=")[2])
+        assignment = re.search(r"\bconst\s+D\s*=\s*", html)
+        self.assertIsNotNone(assignment)
+        data, _ = json.JSONDecoder().raw_decode(html, assignment.end())
         self.assertEqual(data["common"], frames.tolist())
-        left, right = data["models"]
-        self.assertEqual((left["frames"], right["frames"]), (frames.tolist(), other.tolist()))
-        self.assertTrue(left["cloud"])
-        self.assertEqual(left["cloud"], right["cloud"])
+        # Count shared landmarks directly in this small room, independently of the sparse projection.
+        visible = tracks.toarray().astype(bool)
+        expected = []
+        for i, j in combinations(range(len(frames)), 2):
+            count = np.count_nonzero(visible[:, i] & visible[:, j])
+            if count:
+                expected.append((frames[i], frames[j], count))
+        self.assertTrue(expected)
+        self.assertEqual(len(data["models"]), 2)
+        for model in data["models"]:
+            self.assertEqual(model["frames"], frames.tolist())
+            payload = base64.b64decode(model["cloud"], validate=True)
+            self.assertEqual(sorted(struct.iter_unpack("<III", payload)), expected)
         self.assertEqual(summary["blood"]["cloud"], summary["spirula"]["cloud"])
 
     def test_support_density_and_ownership_on_an_unchanged_project(self):
