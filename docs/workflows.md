@@ -166,6 +166,11 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 ### Longer X5 walks
 
+For separate indoor and outdoor recordings with a shared entrance, use
+[`bsfm align-walks`](align-walks.md) to solve both videos and place their
+sparse clouds together. You can also pass an earlier project and a new video.
+If both walks are already solved, [compare the projects](compare-visits.md).
+
 The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. Choose [a video decoder](#native-x5-video) independently of the matcher. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
 For an X5 video, build the release binary above and choose a fresh destination.

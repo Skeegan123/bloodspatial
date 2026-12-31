@@ -1,0 +1,160 @@
+namespace bsfm
+
+test "align walks separates the saved revision from reusable SLAM options" {
+    provide { std.os.Libc } {
+        let opts = align_options(["earlier project","second walk.insv","my output","--threads","1",
+                                  "--size","512","--reference-revision","0","--step","6","--backend","cpu","--decoder","smear"])?
+        assert opts.revision == .Some(0)
+        assert opts.flags == ["--threads","1","--size","512","--step","6","--backend","cpu","--decoder","smear"]
+        assert align_options(["first","second","new"])?.flags.is_empty()
+        assert align_options(["first","second","new","--mask","none"])?.flags == ["--mask","none"]
+        assert (try align_options(["first","second"])).is_err()
+        assert (try align_options(["first","second","--size","512"])).is_err()
+        assert (try align_options(["a","b","c","--threads"])).is_err()
+        assert (try align_options(["a","b","c","--size","512","--size","1024"])).is_err()
+        for pair in [["--threads","0"],["--size","255"],["--step","256"],["--reference-revision","-1"],
+                     ["--decoder","script"],["--mask","mistyped"],["--reuse","prepared"],["--cloud","elsewhere"],["--binary","other"]] {
+            assert (try align_options(["a","b","c",pair[0].clone(),pair[1].clone()])).is_err()
+        }
+    }
+}
+
+test "align walks protects saved project paths and rejects aliases before demux" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old project/records")?
+        std.sys.write_text("/old project/project.json","original")?
+        std.sys.write_text("/clip.insv","recording")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/clip.insv"),std.path.OsPath.from_str("/other.insv"))?
+        for paths in [["/old project","/clip.insv","/old project/records/../new"],
+                      ["/old project","/clip.insv","/old project"],["/old project","/clip.insv","/clip.insv"],
+                      ["/clip.insv","/other.insv","/new"],["/clip.insv","/clip.insv","/new"]] {
+            let reason = try { let _ = align_inputs(paths,.None)?; "" } catch {
+                spatial.storage.Invalid { message } => move message,
+                _ => ?
+            }
+            assert reason == "Export outside the project" || reason == "Export destination already exists" ||
+                   reason == "Choose two distinct recordings."
+        }
+        assert !std.sys.Fs.exists("/old project/new")? && !std.sys.Fs.exists("/new")?
+        assert std.sys.Fs.read_text("/old project/project.json")? == "original"
+    }
+}
+
+// Exercise real command vectors and publication on a private filesystem.
+// The stand-in writes a marker for each completed walk instead of decoding video.
+priv layer AlignProcess: std.sys.Process needs { std.sys.Fs } {
+    fn self_path() -> str { "/tools with spaces/bsfm.exe" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/tools with spaces/bsfm.exe" && cmd.stderr == .Inherit && cmd.stdout == .Capture
+        let a = cmd.args
+        let failed = std.sys.Output { status:.Code(2),stdout:"partial",stderr:"" }
+        if a[0] == "walk" {
+            let folder = a[2]
+            std.sys.Fs.create_dir(folder)?
+            std.sys.write_text("$folder/args",std.json.encode(a))?
+            if folder.ends_with("/fail second/current") { return move failed }
+            std.sys.Fs.create_dir("$folder/project")?
+            std.sys.write_text("$folder/project/marker",a[1])?
+            if folder.ends_with("/changed/reference") { std.sys.write_text("/in side.insv","replaced recording")? }
+            let id = if folder.ends_with("/current") { 2u64 } else { 4u64 }
+            return std.sys.Output { status:.Code(0),stdout:"{\"revision\":$id}",stderr:"" }
+        }
+        assert a[0] == "spatial" && a[1] == "compare-visits"
+        let dir = spatial.storage.project_parent(a[6])
+        std.sys.write_text("$dir/compare",std.json.encode(a))?
+        if dir == "/fail alignment" { return move failed }
+        if dir != "/no cloud" { std.sys.write_text(a[6],"ply")? }
+        if dir == "/bad report" { return std.sys.Output { status:.Code(0),stdout:"{",stderr:"" } }
+        if dir == "/collision" { std.sys.write_text("$dir/alignment.json","other report")? }
+        std.sys.Output { status:.Code(0),stdout:"{\"fit\":true}\n",stderr:"" }
+    }
+}
+
+priv fn align_fixture(output: str) -> AlignInputs needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/in side.insv","current")?
+    AlignInputs { reference:"/out side.insv",current:"/in side.insv",output:output.clone(),
+                  original:std.sys.Fs.lstat("/in side.insv")? }
+}
+
+test "align walks solves twice with identical settings then publishes only comparison stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, AlignProcess } {
+        let inputs = align_fixture("/new folder")?
+        let result = align_stages(inputs,["--threads","1","--size","512"])?
+        for name in ["reference","current"] {
+            let path = "/new folder/$name"
+            let args = std.json.decode<Vec<str>>(std.sys.Fs.read_text("$path/args")?)?
+            let video = if name == "reference" { "/out side.insv" } else { "/in side.insv" }
+            assert args == ["walk",video.clone(),path.clone(),"--threads","1","--size","512"]
+        }
+        let compare = std.json.decode<Vec<str>>(std.sys.Fs.read_text("/new folder/compare")?)?
+        assert compare == ["spatial","compare-visits","/new folder/current/project","/new folder/reference/project",
+                           "--auto","--cloud","/new folder/aligned.ply","--reference-revision","4","--revision","2"]
+        assert result == "{\"fit\":true}\n" && std.sys.Fs.read_text("/new folder/alignment.json")? == result
+        assert std.sys.Fs.read_text("/new folder/aligned.ply")? == "ply"
+        let again: Option<str> = try align_stages(inputs,[])
+        assert again.is_none() && std.sys.Fs.read_text("/new folder/alignment.json")? == result
+    }
+}
+
+test "align walks stops at a failed second solve or changed recording and preserves completed work" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, AlignProcess } {
+        for dir in ["/fail second","/changed","/fail alignment","/collision","/no cloud","/bad report"] {
+            let inputs = align_fixture(dir)?
+            let result: Option<str> = try align_stages(inputs,[])
+            assert result.is_none()
+            assert std.sys.Fs.read_text("$dir/reference/project/marker")? == "/out side.insv"
+            if dir == "/fail second" || dir == "/changed" {
+                assert std.sys.Fs.exists("$dir/current/args")? == (dir == "/fail second")
+                assert !std.sys.Fs.exists("$dir/compare")?
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("Reuse $dir/reference/project with --reference-revision 4")
+            } else {
+                assert std.sys.Fs.read_text("$dir/current/project/marker")? == "/in side.insv"
+                assert std.sys.Fs.exists("$dir/compare")?
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("compare-visits CURRENT REFERENCE --auto --cloud NEW.ply --reference-revision 4")
+            }
+            if dir == "/collision" { assert std.sys.Fs.read_text("$dir/alignment.json")? == "other report" }
+            else { assert !std.sys.Fs.exists("$dir/alignment.json")? }
+            assert std.sys.Fs.exists("$dir/aligned.ply")? == (dir == "/collision" || dir == "/bad report")
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+    }
+}
+
+test "align walks reuses only an exact solved reference and keeps pending edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+        colmap_fixture()?
+        let inputs = align_fixture("/later")?
+        inputs.reference = "/project"
+        let pin = align_saved("/project",.None,"/later","fresh")?
+        assert pin.revision == 0
+        inputs.saved = .Some(pin.clone())
+        let edit = spatial.storage.LensEdit { lens:0,brush:.Exclude { x:2,y:2,width:1,height:1 } }
+        let _ = spatial.storage.save_masks("/project",0,1,[edit])?
+        let index = std.sys.Fs.read_text("/project/project.json")?
+        let pending: Option<VisitRevision> = try align_saved("/project",.None,"/later","fresh")
+        let inside: Option<VisitRevision> = try align_saved("/project",.Some(0),"/frames/new","fresh")
+        assert pending.is_none() && inside.is_none()
+        assert align_saved("/project",.Some(0),"/later","fresh")?.revision_sha256 == pin.revision_sha256
+        let _ = align_stages(inputs,[])?
+        assert !std.sys.Fs.exists("/later/reference")?
+        let compare = std.json.decode<Vec<str>>(std.sys.Fs.read_text("/later/compare")?)?
+        assert compare[3] == "/project" && compare[8] == "0" && compare[10] == "2"
+        assert compare[11..compare.len()] == ["--reference-sha256",pin.revision_sha256.clone()]
+        assert std.sys.Fs.read_text("/project/project.json")? == index
+        inputs.output = "/fail alignment"
+        let failed: Option<str> = try align_stages(inputs,[])
+        assert failed.is_none() && !std.sys.Fs.exists("/fail alignment/alignment.json")?
+        assert !std.sys.Fs.exists("/fail alignment/aligned.ply")? && std.sys.Fs.exists("/fail alignment/current/project/marker")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--reference-revision 0 --revision 2 --reference-sha256 ${pin.revision_sha256}")
+        // Replacing revision zero is different from appending a pending edit.
+        inputs.output = "/replaced"
+        std.sys.write_text("/project/project.json",index.replace(pin.revision_sha256,spatial.storage.digest("other")))?
+        let changed: Option<str> = try align_stages(inputs,[])
+        assert changed.is_none() && !std.sys.Fs.exists("/replaced/compare")?
+        assert std.sys.Fs.exists("/replaced/current/project/marker")?
+    }
+}
