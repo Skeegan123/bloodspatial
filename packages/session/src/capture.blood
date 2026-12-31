@@ -1,5 +1,6 @@
 namespace spatial.session
 
+@derive(std.Json)
 pub struct CaptureResult {
     pub ok: bool, pub message: str
     /// Identity of the verified solution. Empty on failure.
@@ -23,10 +24,11 @@ pub linear struct Capture {
 // verification input crosses the task boundary.
 priv struct CaptureRecord {
     report: str = ""
+    generation:u64=0, finished:Option<std.sys.Stat>=.None
     source: str, original: std.sys.Stat, binary: str, solver: std.sys.Stat
     root: str, parent: std.sys.FileId, folder: Option<std.sys.FileId> = .None
-    limit: Option<u64>, lens_size: u64, step: u64 = 19, people: Option<bool> = .None
-    slam: bool = true, mask_model: str = ""
+    limit: Option<u64>, lens_size: u64, step: u64 = spatial.x5.WALK_STEP, people: Option<bool> = .None
+    slam: bool = true, mask_model: str = "", loops:bool=true, factory_lenses:bool=false
 }
 
 /// An exited process is not yet a verified project. Call check_capture before opening it.
@@ -40,15 +42,24 @@ priv fn capture_folder(path: str) -> std.sys.FileId
     id
 }
 
+priv struct DecoderSearch {
+    program: str = "", path: str = ""
+}
+
 // bsfm invokes ffmpeg by name, sometimes with a decode directory as cwd.
 // Never let an empty or relative search entry turn that into a program path.
-priv fn capture_path(raw: str, source: str, root: str, app: str) -> str needs { std.sys.Fs } {
-    let host = std.path.host_flavor()
+priv fn capture_path(raw: str, source: str, root: str, app: str) -> DecoderSearch needs { std.sys.Fs } {
     let paths = std.path.split_paths(raw)
     if std.os.macos() { paths.append_move(["/opt/homebrew/bin","/usr/local/bin"]) }
     // Portable installs can keep an optional decoder beside Studio.
     paths.push(app.clone())
+    decoder_search(paths,source,root)
+}
+
+priv fn decoder_search(paths:[str],source:str,root:str) -> DecoderSearch needs {std.sys.Fs} {
+    let host = std.path.host_flavor()
     let safe: Vec<str> = []
+    let first = ""
     let media = spatial.storage.project_parent(source)
     let separator = if host == .Windows { ";" } else { ":" }
     let name = if host == .Windows { "ffmpeg.exe" } else { "ffmpeg" }
@@ -59,13 +70,30 @@ priv fn capture_path(raw: str, source: str, root: str, app: str) -> str needs { 
         if dir.contains(separator) || std.path.is_under_in(host,program,media) || std.path.is_under_in(host,program,root) { continue }
         let .Ok(target) = try std.sys.Fs.resolve(program) else { continue }
         let .Ok(info) = try std.sys.Fs.stat(target) else { continue }
-        if info.kind != .File || safe.contains(dir) { continue }
-        if !std.path.is_under_in(host,target,media) && !std.path.is_under_in(host,target,root) { safe.push(move dir) }
+        if !executable_file(program,info) || safe.contains(dir) { continue }
+        if std.path.is_under_in(host,target,media) || std.path.is_under_in(host,target,root) { continue }
+        if safe.is_empty() { first = move program }
+        safe.push(move dir)
     }
-    std.text.join(safe,separator)
+    DecoderSearch {program:move first,path:std.text.join(safe,separator)}
 }
 
-priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
+/// Discovery uses the same trusted solver and decoder paths as launch.
+/// The selected files are checked again before the child starts.
+pub fn capture_tools(source:str,root:str,binary:str) -> (bool,bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+    let solver:Option<str>=try solver_path(binary)
+    let .Ok(program)=try std.sys.Process.self_path() else {return (false,false)}
+    let path=""
+    for (key,value) in std.sys.Env.vars() {
+        if key=="PATH" || (std.path.host_flavor()==.Windows && std.text.ascii_upper_str(key)=="PATH") {
+            path=value.clone()
+        }
+    }
+    (solver.is_some(),!capture_path(path,source,root,spatial.storage.project_parent(program)).program.is_empty())
+}
+
+priv fn capture_env(source: str, root: str, app: str) -> (str,Vec<str>)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { spatial.storage.Invalid } {
     let env: Vec<str> = []
     let path = ""
@@ -76,23 +104,56 @@ priv fn capture_env(source: str, root: str, app: str) -> Vec<str>
            name == "BSFM_STUDIO_WALK_GROUP" || name == "OMP_NUM_THREADS" { continue }
         env.push("$key=$value")
     }
-    let threads = std.num.min(std.os.cpu_count(),8u64)
+    let threads = std.num.min(std.os.cpu_count(),spatial.x5.WALK_THREADS)
     // An empty PATH can also request a search of the current directory.
     let search = capture_path(path,source,root,app)
-    need(!search.is_empty(),"FFmpeg was not found. Install it on PATH or place it beside Studio, then try again.")?
-    env.push("PATH=$search")
+    need(!search.program.is_empty(),"FFmpeg was not found. Install it on PATH or place it beside Studio, then try again.")?
+    env.push("PATH=${search.path}")
     env.append_move(["BLOOD_THREADS=$threads","BSFM_STUDIO_WALK_GROUP=1","BSFM_STUDIO_PROGRESS=1","OMP_NUM_THREADS=1"])
-    move env
+    (move search.program,move env)
+}
+
+// Resolve automatic selection once, before starting the child. Validation
+// must use the same requested model even if installed assets change later.
+priv fn capture_mask(people:Option<bool>,model:str,automatic:str) -> str fails {spatial.storage.Invalid} {
+    if people is .Some(enabled) {
+        let mode=if model.is_empty() {if enabled {"x5"} else {"none"}} else {model.clone()}
+        need(if enabled {mode=="x5" || spatial.masking.sam(mode)} else {mode=="none"},"Invalid walk mask model")?
+        return move mode
+    }
+    need(model.is_empty(),"Missing walk mask setting")?
+    automatic.clone()
+}
+
+/// Pin the chosen preview to the recording used when the user presses Start.
+/// APFS access grants may update ctime, but never its data-write generation.
+pub fn preview_identity(info:std.sys.Stat,generation:u64) -> str {
+    let changed=if generation==0 {info.changed.ns} else {0i64}
+    spatial.storage.digest("video/1/${info.dev}/${info.inode}/${info.inode_hi}/${info.len}/${info.mode}/${info.nlink}/${info.modified.ns}/$changed/$generation")
+}
+
+/// Choices for new solves. Fixed-interval walks always use factory lenses.
+@derive(Copy)
+pub struct WalkRefinement {
+    pub loops:bool=true, pub refine_lenses:bool=true
 }
 
 /// Start bsfm beside Studio, or use an explicitly supplied trusted executable.
 /// Path, validation and spawn errors occur before a handle is returned.
-pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, lens_size: u64 = 1024,
-                     step: u64 = 19, people: Option<bool> = .None, slam:bool=true, mask_model:str="") -> Capture
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, lens_size: u64 = spatial.x5.WALK_SIZE,
+                     step: u64 = spatial.x5.WALK_STEP, people: Option<bool> = .None, slam:bool=true, mask_model:str="", preview:str="",
+                     observed:Option<RecordingStamp> = .None, refinement:WalkRefinement=WalkRefinement {}) -> Capture
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, spatial.volume.Host }
     fails { std.sys.IoError, spatial.storage.Invalid } {
-    let video = spatial.storage.absolute(source)?
-    let original = std.sys.Fs.lstat(video)?
+    // Studio just confirmed access in its interruptible preview child.
+    // Resolve and stat synchronously only for callers without that child.
+    let video = if observed.is_some() {source.clone()} else {spatial.storage.absolute(source)?}
+    let (original,generation) = if observed is .Some(stamp) {
+        need(std.path.OsPath.from_str(video).is_absolute() && !preview.is_empty(),"Check the original recording again.")?
+        (recording_stat(stamp),stamp.generation)
+    } else {spatial.volume.read(video)?}
+    need(preview.is_empty() || preview_identity(original,generation)==preview,
+         "The recording changed after preview. Choose it again with New walk.")?
     need(std.text.ascii_lower_str(video).ends_with(".insv") && original.kind == .File && original.len > 0,
          "Choose a nonempty X5 .insv recording")?
     need((limit ?? 2) >= 2,"Choose at least two source frames")?
@@ -112,20 +173,24 @@ pub fn begin_capture(source: str, root: str, binary: str, limit: Option<u64>, le
     // Keep the exposure grid independent of motion used during reconstruction.
     if slam {cmd.args.append_move(["--slam","--keyframes"])}
     else {cmd.args.append_move(["--fixed-interval","--imu","auto"])}
-    cmd.args.append_move(["--live","--loops","--backend","auto"])
+    let loops=refinement.loops
+    let factory_lenses=slam && !refinement.refine_lenses
+    if factory_lenses {cmd.args.push("--factory-lenses")}
+    cmd.args.append_move(["--live",if loops {"--loops"} else {"--no-loops"},"--backend",spatial.x5.WALK_BACKEND.clone()])
     if limit is .Some(n) { cmd.args.append_move(["--limit","$n"]) }
-    if step != 19 { cmd.args.append_move(["--step","$step"]) }
-    if people is .Some(enabled) {
-        let mode = if mask_model.is_empty() { if enabled { "x5" } else { "none" } } else { mask_model.clone() }
-        need(if enabled { mode=="x5" || spatial.masking.sam(mode) } else { mode=="none" },"Invalid walk mask model")?
-        cmd.args.append_move(["--mask",move mode])
-    } else { need(mask_model.is_empty(),"Missing walk mask setting")? }
-    if lens_size != 1024 { cmd.args.append_move(["--size","$lens_size"]) }
-    cmd.env = .Some(capture_env(video,dest,cmd.cwd)?)
+    if step != spatial.x5.WALK_STEP { cmd.args.append_move(["--step","$step"]) }
+    let mode=capture_mask(people,mask_model,spatial.masking.walk_modes()[0])?
+    cmd.args.append_move(["--mask",mode.clone()])
+    if lens_size != spatial.x5.WALK_SIZE { cmd.args.append_move(["--size","$lens_size"]) }
+    let (_,env)=capture_env(video,dest,cmd.cwd)?
+    // A solver predating the verification protocol must reject this walk
+    // before creating a folder. Unknown environment variables are ignored.
+    if observed.is_some() {cmd.args.push("--studio-verify-v1")}
+    cmd.env = .Some(move env)
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
                                                             own_group:true,reset_sigpipe:true })?
     Capture { child:.Some(move child),output:CaptureOutput { line:std.bytes.Bytes.new() },
-              record:CaptureRecord { source:move video,original,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people,slam,mask_model:mask_model.clone() } }
+              record:CaptureRecord { source:move video,original,generation,binary:move exe,solver,root:move dest,parent,limit,lens_size,step,people:.Some(mode!="none"),slam,loops,factory_lenses,mask_model:move mode } }
 }
 
 /// Drain in publication order. Coalesce preparation and solver updates
@@ -211,18 +276,23 @@ priv fn capture_progress(mut c: Capture, mut child: std.sys.IoChild) -> Option<s
 }
 
 @derive(std.Json)
+priv struct CaptureStartProbe { status: str, add: Vec<u64>, resect: Vec<u64> }
+
+@derive(std.Json)
 priv struct CaptureAttempt {
     positions: u64, revision: u64, error: str, added: Vec<u64>, omitted: Vec<spatial.storage.Omission>
+    start_probes: Vec<CaptureStartProbe> = []
 }
 
 @derive(std.Json)
 priv struct CaptureOptions {
     loops: bool, limit: Option<u64>, decoder: str, mask: str, backend: str
-    step: u64 = 19, imu: str = "", fixed_interval: bool = false
+    step: u64 = 19, imu: str = "", fixed_interval: bool = false, factory_lenses:bool=false
 }
 
 @derive(std.Json)
 priv struct CaptureMeasurements {
+    media_changed_ns:Option<i64> = .None
     status: str, error: str = "", slam: bool=false, keyframes: bool=false, track_only: bool=false, preview_only: bool = false
     binary_sha256: str, source_frames: u64, options: CaptureOptions, tracking: str=""
     interval:Option<spatial.storage.IntervalGrid>=.None
@@ -299,7 +369,7 @@ priv fn capture_calibration(source: str,edge:u64=384) -> str needs { std.sys.Fs 
 }
 
 priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,str)
-    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    needs { std.sys.Fs, spatial.volume.Host } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let root = c.root
     spatial.storage.check_dir(root)?
     let files:Vec<str> = ["$root/measurements.json","$root/project/project.json"]
@@ -309,7 +379,7 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     let m = std.json.decode_bytes<CaptureMeasurements>(data)?
     let report = std.json.decode<CaptureReport>(c.report)?
     need(m.status == "accepted" && m.error.is_empty() && m.slam==c.slam && m.keyframes==c.slam && !m.track_only && !m.preview_only &&
-         m.options.loops && m.options.fixed_interval == !c.slam && m.options.limit == c.limit &&
+         m.options.loops==c.loops && m.options.factory_lenses==c.factory_lenses && m.options.fixed_interval == !c.slam && m.options.limit == c.limit &&
          m.options.step == c.step && !m.attempts.is_empty() &&
          report == std.json.decode_bytes<CaptureReport>(data)? && report.points > 0 &&
          report.registered == m.selected.len() && m.selected.len() >= 2,"Missing or inconsistent accepted walk report")?
@@ -334,7 +404,7 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     need(rec.count==m.source_frames && length<=rec.count && m.attempts.len()<=11 &&
          m.initial == plan.selected.len() && m.initial >= 2 && plan.selected[m.initial-1] < length &&
          m.measured == m.selected.len()+m.omitted.len() && m.measured <= length &&
-         m.distinct_lens_images == 2*m.measured && m.options.backend == "auto" &&
+         m.distinct_lens_images == 2*m.measured && m.options.backend == spatial.x5.WALK_BACKEND &&
          (c.people.is_none() || c.people == .Some(m.options.mask != "none")) &&
          (if c.mask_model.is_empty() { !spatial.masking.sam(m.options.mask) } else { c.mask_model == m.options.mask }) &&
          ((m.options.mask == "none" && (decoder == "cpu" || (c.people == .Some(false) && decoder == "videotoolbox")) && m.masks == 0) ||
@@ -344,8 +414,10 @@ priv fn verify_capture(c: CaptureRecord, stop: std.tasks.CancelSource) -> (u64,s
     let initial = std.json.Cursor.new(data).field("preparation")?.raw()?
     need(spatial.storage.file_hash(c.binary)? == m.binary_sha256,"The solver changed during the walk")?
     let identity = capture_project(c,m,report,rec,plan,initial,stop)?
-    need(std.sys.Fs.lstat(c.binary)? == c.solver &&
-         std.sys.Fs.lstat(c.source)? == c.original,"The solver or recording changed during the walk")?
+    let current=spatial.volume.current(c.source,c.original,c.generation)?
+    let checked=spatial.storage.recheck_recording(c.source,c.finished ?? c.original,rec)?
+    need(std.sys.Fs.lstat(c.binary)? == c.solver && current==.Some(checked),
+         "The solver or recording changed during the walk")?
     need(capture_folder(spatial.storage.project_parent(root))? == c.parent && c.folder == .Some(capture_folder(root)?),
          "The walk folder changed")?
     for i in 0..files.len() { need(std.sys.Fs.lstat(files[i])? == stamps[i],"The walk changed during verification")? }
@@ -371,6 +443,11 @@ pub fn poll_capture(mut c: Capture) -> Option<CaptureCheck> needs { std.sys.Fs, 
     capture_line(mut c.output)
     if !failure.is_empty() { return .Some(CaptureCheck { error:move failure }) }
     if exit != .Some(.Code(0)) {
+        for line in c.output.recent {
+            if line.starts_with("Usage: bsfm walk ") {
+                return .Some(CaptureCheck {error:"The solver rejected Studio’s walk options. Use the bsfm supplied with this build of Studio."})
+            }
+        }
         let message = if c.output.message.is_empty() { "The walk stopped before completion" } else { c.output.message.clone() }
         return .Some(CaptureCheck { error:move message })
     }
@@ -380,16 +457,21 @@ pub fn poll_capture(mut c: Capture) -> Option<CaptureCheck> needs { std.sys.Fs, 
 
 /// Verify the accepted report, exposure clocks and saved revision without
 /// retaining a child handle. Suitable for a background file reader.
-pub fn check_capture(check: CaptureCheck) -> CaptureResult needs { std.sys.Fs } {
+pub fn check_capture(check: CaptureCheck) -> CaptureResult needs { std.sys.Fs, spatial.volume.Host } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
     check_capture_until(check,stop)
 }
 
 /// Stop between report pages, geometry chunks and photographs on window close.
-pub fn check_capture_until(check: CaptureCheck, stop: std.tasks.CancelSource) -> CaptureResult needs { std.sys.Fs } {
+pub fn check_capture_until(check: CaptureCheck, stop: std.tasks.CancelSource) -> CaptureResult needs { std.sys.Fs, spatial.volume.Host } {
     let .Some(record) = check.record else { return CaptureResult { ok:false,message:check.error.clone() } }
     try {
+        // Metadata reads on a detached provider must not stall the poll loop.
+        if record.finished.is_none() {
+            record.finished=spatial.volume.current(record.source,record.original,record.generation)?
+            need(record.finished.is_some(),"The recording changed or is a different file. Select the original recording used for this walk.")?
+        }
         let (revision,record_hash) = verify_capture(record,stop)?
         CaptureResult { ok:true,message:"Reconstruction accepted",revision,record_hash:move record_hash }
     } catch {

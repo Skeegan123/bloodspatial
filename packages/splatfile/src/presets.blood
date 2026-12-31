@@ -1,0 +1,92 @@
+namespace spatial.splatfile
+
+/// Shared starting points for a new Studio or command-line fit. Checkpoints
+/// always supply their own recipe.
+@derive(Copy)
+pub struct FitPreset {
+    pub steps:u64, pub capacity:u64, pub interval:u64, pub memory:u64, pub degree:u64=0
+}
+
+/// Scale the long edge of one training lens. Round to the nearest pixel,
+/// with ties up, and never silently enlarge a choice below the trainer minimum.
+pub fn fit_edge(native:u64, divisor:u64) -> Option<u64> {
+    if divisor!=1 && divisor!=2 && divisor!=4 && divisor!=8 {return .None}
+    let side=native/divisor + (2*(native%divisor))/divisor
+    if side<16 {.None} else {.Some(side)}
+}
+
+/// Large lens images need room for decoding, targets and optimizer buffers.
+/// Budget against the source so changing scale never resets a manual limit.
+pub fn FitPreset.memory_for(p:FitPreset,edge:u64) -> u64 {
+    p.memory + if edge>2048 && p.memory<12288 {2048u64} else {0u64}
+}
+
+pub fn fit_preset(name:str) -> Option<FitPreset> {
+    // Budget growth through the cap, including CPU fallback and the
+    // quarter-budget image cache. Save at most 20 full states per run.
+    match name {
+        "preview" => .Some(FitPreset {steps:15000,capacity:1000000,interval:1000,memory:4096}),
+        "balanced" => .Some(FitPreset {steps:30000,capacity:3000000,interval:1500,memory:10240,degree:3}),
+        "detail" => .Some(FitPreset {steps:60000,capacity:10000000,interval:3000,memory:32768,degree:3}),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct FitSplit {pub holdout:u64, pub offset:u64, pub training:u64, pub held:u64}
+
+/// Keep both lenses of a position together. With too few registered
+/// positions for a regular split, reserve the last registered one.
+pub fn fit_split(positions:u64,registered:u64 -> bool) -> FitSplit {
+    let count=0u64
+    let last=0u64
+    let held=0u64
+    for i in 0..positions {
+        if !registered(i) {continue}
+        if i%8==4 {held+=1}
+        count+=1
+        last=i
+    }
+    let fallback=held==0 || count-held<2
+    if fallback {held=std.num.min(count,1u64)}
+    FitSplit {holdout:if count<2 {0u64} else if fallback {positions} else {8u64},
+        offset:if fallback {last} else {4u64},training:count-held,held}
+}
+
+@derive(Copy)
+pub struct TempDisk { pub mib: u64, pub output_mib: u64, pub fits: bool }
+
+/// Budgets are per lens image, including the targets held out for evaluation.
+pub struct FitBudget {
+    pub train_views:u64, pub held_views:u64, pub memory:u64, pub steps:u64
+    pub capacity:u64, pub size:u64, pub degree:u64, pub interval:u64
+    pub scratch:u64, pub seeds:u64, pub cache:Option<u64> = .None
+}
+
+pub fn fit_disk(f: FitBudget, sw: u64, sh: u64) -> Option<TempDisk> {
+    if f.train_views == 0 || f.held_views == 0 || f.train_views > 4294967295 ||
+       f.held_views > 4294967295-f.train_views || f.memory > std.u64.MAX/1048576 ||
+       f.steps > 100000 || f.seeds > f.capacity || f.capacity > spatial.splat.MAX_SPLATS ||
+       !spatial.splat.valid_dimensions(sw,sh) || f.size < 16 || f.size > std.num.max(sw,sh) {
+        return .None
+    }
+    let .Ok(bands) = try spatial.splat.bands(f.degree) else { return .None }
+    let (w,h) = spatial.splat.target_dimensions(sw,sh,f.size)
+    let bytes = spatial.splat.target_grid(sw,sh,w,h).bytes
+    let all = (std.num.min(f.steps,f.train_views)+f.held_views)*bytes
+    let cache = f.cache ?? (f.memory/4)
+    if cache > std.u64.MAX/1048576 { return .None }
+    let temp = spatial.splat.scratch_bytes(all,cache*1048576,bytes)
+    let mib = (temp+1048575)/1048576
+    // Bound bsplat's export preflight before device selection and growth.
+    // A resumed recipe may have seeded up to its entire Gaussian budget.
+    let seeds = f.seeds
+    let models = (seeds+f.capacity)*spatial.splatfile.vertex_bytes(bands)+f.steps*192
+    let images = f.held_views*(12*w*h+4096)+(f.train_views+f.held_views)*1024+65536
+    // CPU rows with geometry and split history also cover the GPU layout.
+    // Atomic replacement can briefly keep two checkpoints on disk.
+    let stride = spatial.splatfile.state_stride(false,true,true,true,bands)
+    let checkpoint = 4096+384*f.steps+f.capacity*stride
+    let output = models+images+if f.interval < f.steps { 2*checkpoint } else { checkpoint }
+    .Some(TempDisk { mib,output_mib:(output+1048575)/1048576,fits:f.scratch == 0 || mib <= f.scratch })
+}

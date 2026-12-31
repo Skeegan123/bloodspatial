@@ -76,10 +76,11 @@ the combined result of the selected jobs.
 
 Use **Checks → Run workflow** for the hosted Apple silicon build. This
 also runs the Windows checks and builds Studio on Windows and Linux.
-The Apple job builds both CLIs
-and Studio, probes devices and checks all three shader policies when the
-offline Metal compiler is available. Test affected adapters locally before
-merging. The optional
+The Apple job builds both CLIs and Studio, probes devices, tests AppKit
+input and checks all three shader policies when the offline Metal compiler
+is available. Run `sh tools/macos/test-input.sh` in a logged-in Mac session
+to check title-bar clicks, canvas input and movement keys. Release shortcut
+modifiers during the tests. Test affected adapters locally before merging. The optional
 [Vulkan trainer](docs/bloodsplat.md#vulkan-on-windows-and-linux) needs a
 separate build and a hardware check.
 

@@ -169,7 +169,10 @@ priv fn capture_manifest(dir: str, c: CaptureRecord, options: CaptureOptions, p:
     let table = std.json.decode_bytes<CaptureManifest>(data)?
     let recipe = table.recipe
     let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
-    need(table.version == 2 && table.legacy_frames.is_empty() && recipe.media == capture_media(c.original) &&
+    let media=recipe.media==capture_media(c.original) ||
+        (c.generation!=0 && c.finished.is_some() && (recipe.media==capture_media(c.finished ?? c.original) ||
+         (!state.solver_media.is_empty() && recipe.media==state.solver_media)))
+    need(table.version == 2 && table.legacy_frames.is_empty() && media &&
          recipe.decode.side == p.lens_size && recipe.decode.decoder == p.decoder &&
          table.sha256.len() == p.frames*(if masked { 4 } else { 2 }),"Inconsistent walk PNG recipe")?
     let cached = 0u64
@@ -211,6 +214,7 @@ priv struct CaptureRecording {
 }
 
 priv struct CaptureInputs {
+    solver_media:str=""
     receipts: Vec<(str,std.sys.Stat)> = []
     project: spatial.storage.Project, next: u64 = 0, images: str = "", capture: str = "", constraints: str = ""
     hashes: Map<str,str> = Map.new<str,str>(), masks: Map<str,str> = Map.new<str,str>()
@@ -318,10 +322,35 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
     state.next += 1
 }
 
+// The first SLAM round can promote a better starting pose without a solver
+// error. Re-estimating an existing camera alone keeps the input revision.
+priv fn promoted_start(row: CaptureAttempt, frames: [u64]) -> bool {
+    if row.start_probes.is_empty() || !row.omitted.is_empty() { return false }
+    let added = Set.new<u64>()
+    let selected = Set.new<u64>()
+    for frame in frames { let _ = selected.insert(frame) }
+    for probe in row.start_probes {
+        if probe.status != "accepted" || (probe.add.is_empty() && probe.resect.is_empty()) { return false }
+        for frame in probe.resect { if !selected.contains(frame) { return false } }
+        for frame in probe.add { let _ = added.insert(frame) }
+    }
+    if added.len() != row.added.len() { return false }
+    for frame in row.added { if !added.contains(frame) { return false } }
+    true
+}
+
 priv fn capture_inputs(c: CaptureRecord, m: CaptureMeasurements, plan: CaptureSelection, rec: spatial.storage.Recording,
                        initial: [u8], photos: spatial.storage.Photographs, move project: spatial.storage.Project) -> Vec<(str,std.sys.Stat)>
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let state = CaptureInputs { project:move project }
+    // The child may have started between two file-picker grants. Its PNG
+    // recipe pins that exact intervening status time, never another inode.
+    if c.generation!=0 && m.media_changed_ns is .Some(ns) && c.finished is .Some(end) {
+        need(ns>=c.original.changed.ns && ns<=end.changed.ns,"Unexpected recording status time")?
+        let stamp=c.original
+        stamp.changed.ns=ns
+        state.solver_media=capture_media(stamp)
+    }
     let frames = plan.selected.clone()
     let seen = Set.new<u64>()
     for frame in frames { let _ = seen.insert(frame) }
@@ -335,7 +364,8 @@ priv fn capture_inputs(c: CaptureRecord, m: CaptureMeasurements, plan: CaptureSe
             let route=plan.attempts[i]
             need(route.frames==frames && route.status==(if last {"accepted"} else {"retry"}),"Inconsistent tracking attempt")?
         }
-        need(row.positions == frames.len() && row.revision == state.next-1 && row.error.is_empty() == last,
+        let promoted = c.slam && i == 0 && !last && promoted_start(row,frames)
+        need(row.positions == frames.len() && row.revision == state.next-1 && row.error.is_empty() == (last || promoted),
              "Inconsistent walk attempt or selection")?
         if last {
             need(frames == m.selected && row.omitted.is_empty() && row.added.is_empty(),"Unexpected final walk selection")?

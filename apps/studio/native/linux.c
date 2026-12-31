@@ -37,7 +37,90 @@ static Tap pressed_at[6];
 static gint64 last_drain;
 static gboolean drained;
 
+// GTK owns the accessibility nodes. An overlay keeps their allocation in
+// logical window units without sizing the canvas or intercepting its gestures.
+static GtkWidget *layer;
+static GPtrArray *controls;
+static guint used;
+static GtkWidget *invoked;
+
+static void activate_control(GtkWidget *button, gpointer user) {
+    if (window && !invoked && gtk_widget_is_sensitive(window) && !gtk_grab_get_current())
+        invoked=button;
+}
+
+static void remove_control(guint i) {
+    GtkWidget *widget=g_ptr_array_index(controls,i);
+    if (invoked==widget) invoked=NULL;
+    gtk_widget_destroy(widget);
+    g_ptr_array_remove_index(controls,i);
+}
+
+void bst_control(const uint8_t *key, size_t k, const uint8_t *name, size_t n,
+                 double x, double y, double w, double h, uint32_t flags) {
+    if (!layer || !k || !n) return;
+    gboolean text=(flags&4)!=0;
+    GtkWidget *widget=used<controls->len ? g_ptr_array_index(controls,used) : NULL;
+    gchar *id=g_strndup((const char *)key,k);
+    if (widget && (GTK_IS_LABEL(widget)!=text ||
+                   g_strcmp0(g_object_get_data(G_OBJECT(widget),"key"),id))) {
+        remove_control(used);
+        widget=NULL;
+    }
+    if (!widget) {
+        widget=text ? gtk_label_new(NULL) : gtk_button_new();
+        g_object_set_data_full(G_OBJECT(widget),"key",id,g_free);
+        gtk_widget_set_can_focus(widget,FALSE);
+        if (!text) g_signal_connect(widget,"clicked",G_CALLBACK(activate_control),NULL);
+        gtk_fixed_put(GTK_FIXED(layer),widget,(int)x,(int)y);
+        gtk_widget_show(widget);
+        g_ptr_array_insert(controls,used,widget);
+    } else g_free(id);
+    ++used;
+    GtkAllocation *prev=g_object_get_data(G_OBJECT(widget),"bounds");
+    GtkAllocation bounds={(int)x,(int)y,MAX(1,(int)w),MAX(1,(int)h)};
+    if (!prev || memcmp(prev,&bounds,sizeof(bounds))) {
+        if (!prev) {
+            prev=g_new(GtkAllocation,1);
+            g_object_set_data_full(G_OBJECT(widget),"bounds",prev,g_free);
+        }
+        *prev=bounds;
+        gtk_fixed_move(GTK_FIXED(layer),widget,bounds.x,bounds.y);
+        gtk_widget_set_size_request(widget,bounds.width,bounds.height);
+    }
+    gchar *title=g_strndup((const char *)name,n);
+    AtkObject *item=gtk_widget_get_accessible(widget);
+    if (g_strcmp0(atk_object_get_name(item),title)) {
+        if (invoked==widget) invoked=NULL;
+        atk_object_set_name(item,title);
+        if (text) gtk_label_set_text(GTK_LABEL(widget),title);
+    }
+    g_free(title);
+    guint old=GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget),"flags"));
+    if ((old^flags)&2) atk_object_notify_state_change(item,ATK_STATE_FOCUSED,(flags&2)!=0);
+    if ((old^flags)&1) atk_object_notify_state_change(item,ATK_STATE_SELECTED,(flags&1)!=0);
+    g_object_set_data(G_OBJECT(widget),"flags",GUINT_TO_POINTER(flags));
+}
+
 uint32_t bst_system_icons(void) { return 0; }
+
+uint32_t bst_share(const uint8_t *bytes, size_t n, uint32_t reveal) {
+    if (!window || !n || n>INT_MAX) return 0;
+    if (!reveal) {
+        GtkClipboard *clipboard=gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+        gtk_clipboard_set_text(clipboard,(const gchar *)bytes,(gint)n);
+        gtk_clipboard_store(clipboard);
+        return 1;
+    }
+    gchar *path=g_strndup((const gchar *)bytes,n);
+    gchar *dir=g_file_test(path,G_FILE_TEST_IS_DIR) ? g_strdup(path) : g_path_get_dirname(path);
+    gchar *uri=g_filename_to_uri(dir,NULL,NULL);
+    gboolean shown=uri && gtk_show_uri_on_window(GTK_WINDOW(window),uri,GDK_CURRENT_TIME,NULL);
+    g_free(uri);
+    g_free(dir);
+    g_free(path);
+    return shown;
+}
 
 void bst_title(const uint8_t *text, size_t n) {
     if (!window) return;
@@ -132,6 +215,9 @@ static unsigned key_code(guint key) {
         case GDK_KEY_Escape: return 53;
         case GDK_KEY_Return: case GDK_KEY_KP_Enter: return 36;
         case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab: return 48;
+        case GDK_KEY_End: return 119;
+        case GDK_KEY_Home: return 115;
+        case GDK_KEY_Delete: return 117;
         case GDK_KEY_BackSpace: return 51;
         case GDK_KEY_Left: return 123;
         case GDK_KEY_Right: return 124;
@@ -266,7 +352,14 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     gtk_widget_set_size_request(canvas,800,540);
     gtk_widget_add_events(canvas,GDK_POINTER_MOTION_MASK|GDK_BUTTON_PRESS_MASK|GDK_BUTTON_RELEASE_MASK|
                                  GDK_SCROLL_MASK|GDK_SMOOTH_SCROLL_MASK|GDK_TOUCHPAD_GESTURE_MASK);
-    gtk_container_add(GTK_CONTAINER(window),canvas);
+    GtkWidget *overlay=gtk_overlay_new();
+    layer=gtk_fixed_new();
+    controls=g_ptr_array_new();
+    gtk_widget_set_opacity(layer,0.0);
+    gtk_container_add(GTK_CONTAINER(overlay),canvas);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay),layer);
+    gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay),layer,TRUE);
+    gtk_container_add(GTK_CONTAINER(window),overlay);
     g_signal_connect(window,"delete-event",G_CALLBACK(event),NULL);
     g_signal_connect(window,"key-press-event",G_CALLBACK(event),NULL);
     g_signal_connect(window,"key-release-event",G_CALLBACK(event),NULL);
@@ -281,7 +374,9 @@ int32_t bst_open(double w, double h, uint32_t mode) {
 void bst_close(void) {
     clear_keys();
     if (window) gtk_widget_destroy(window);
-    window=canvas=NULL;
+    window=canvas=invoked=layer=NULL;
+    if (controls) g_ptr_array_free(controls,TRUE);
+    controls=NULL;
     g_queue_clear_full(&events,g_free);
     if (pen) cairo_destroy(pen);
     if (image) cairo_surface_destroy(image);
@@ -313,10 +408,10 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     gint64 poll_start=g_get_monotonic_time();
     if (g_queue_is_empty(&events) && !g_main_context_iteration(NULL,FALSE))
         last_drain=poll_start;
-    if (wait && g_queue_is_empty(&events)) {
+    if (wait && !invoked && g_queue_is_empty(&events)) {
         gboolean active=TRUE;
         guint timer=g_timeout_add(wait,expire,&active);
-        while (active && g_queue_is_empty(&events)) g_main_context_iteration(NULL,TRUE);
+        while (active && !invoked && g_queue_is_empty(&events)) g_main_context_iteration(NULL,TRUE);
         if (active) g_source_remove(timer);
     }
     gint64 start=g_get_monotonic_time();
@@ -334,6 +429,16 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         }
     }
     bst_dimensions(out,n);
+    if (invoked && g_queue_is_empty(&events)) {
+        GtkAllocation *b=g_object_get_data(G_OBJECT(invoked),"bounds");
+        invoked=NULL;
+        if (b) {
+            memset(out,0,9*sizeof(*out));
+            out[0]=b->x+0.5*b->width; out[1]=b->y+0.5*b->height;
+            out[6]=1;
+            return 1;
+        }
+    }
     Input *next=g_queue_pop_head(&events);
     if (!next) return 0;
     // GTK can dispatch a field click and a key in the same batch. Only
@@ -364,6 +469,7 @@ int32_t bst_begin(uint32_t w, uint32_t h, double ratio) {
     if (!image) image=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,w,h);
     if (cairo_surface_status(image)!=CAIRO_STATUS_SUCCESS) return 0;
     scale=ratio;
+    used=0;
     pen=cairo_create(image);
     cairo_scale(pen,ratio,ratio);
     cairo_set_line_cap(pen,CAIRO_LINE_CAP_ROUND);
@@ -371,6 +477,7 @@ int32_t bst_begin(uint32_t w, uint32_t h, double ratio) {
 }
 
 void bst_end(void) {
+    while (controls && controls->len>used) remove_control(controls->len-1);
     cairo_destroy(pen);
     pen=NULL;
     if (canvas) gtk_widget_queue_draw(canvas);
@@ -526,7 +633,9 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
         gtk_file_chooser_set_current_folder(picker,g_get_home_dir());
         gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_ACCEPT);
     }
-    if (save) gtk_file_chooser_set_current_name(picker,"landmarks.ply");
+    if (save) {
+        gtk_file_chooser_set_current_name(picker,purpose==-2?"gaussians.ply":"landmarks.ply");
+    }
     gint response=gtk_dialog_run(GTK_DIALOG(dialog));
     uint64_t size=purpose>=0 && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
     if (response==GTK_RESPONSE_ACCEPT) {
@@ -541,8 +650,9 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
     return size;
 }
 
-uint64_t bst_save(uint8_t *out, size_t n) {
-    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,"Save landmarks to a new .ply file",-1);
+uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) {
+    return choose(out,n,GTK_FILE_CHOOSER_ACTION_SAVE,
+        gaussians?"Export Gaussian splats to a new PLY":"Export landmarks to a new PLY",gaussians?-2:-1);
 }
 
 uint64_t bst_choose_splats(uint8_t *out, size_t n) {

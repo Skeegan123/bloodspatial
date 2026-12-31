@@ -14,6 +14,7 @@ static NSInteger projectCommand;
 static NSString *droppedPath;
 static NSGraphicsContext *saved;
 static uint32_t held, pressed;
+static NSMutableArray<NSEvent *> *input;
 static CGKeyCode movementCodes[6];
 static NSTimeInterval pressedAt[6];
 static const NSEventModifierFlags shortcuts = NSEventModifierFlagCommand |
@@ -33,9 +34,64 @@ static BOOL accept_path(NSString *path) {
     return YES;
 }
 
+// Blood publishes the visible actions in paint order. Keep objects alive
+// across identical paints so assistive clients can retain their targets.
+@interface StudioButton : NSAccessibilityElement
+@end
+static NSArray<NSAccessibilityElement *> *controls;
+static NSMutableArray<NSAccessibilityElement *> *nextControls;
+static StudioButton *invoked;
+static NSAccessibilityElement *focused, *nextFocused;
+@implementation StudioButton
+- (BOOL)accessibilityPerformPress {
+    if (!window || NSApp.modalWindow || invoked || ![controls containsObject:self]) return NO;
+    // Do not enter a modal file chooser in the middle of an AX callback.
+    invoked = self;
+    return YES;
+}
+@end
+
 @interface StudioContent : NSView
+@property(nonatomic, copy) NSArray<NSValue *> *numberFields;
 @end
 @implementation StudioContent
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    for (NSValue *field in self.numberFields)
+        [self addCursorRect:field.rectValue cursor:NSCursor.IBeamCursor];
+}
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
+- (NSArray *)accessibilityChildren { return controls; }
+- (id)accessibilityFocusedUIElement { return focused ?: self; }
+- (id)accessibilityHitTest:(NSPoint)point {
+    for (NSAccessibilityElement *element in controls.reverseObjectEnumerator)
+        if (NSPointInRect(point,element.accessibilityFrame)) return element;
+    return self;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+
+// Only events delivered to the content view belong to the canvas. AppKit
+// must process activation, title-bar tracking, menus and sheets first.
+- (void)mouseDown:(NSEvent *)e {
+    [self.window makeFirstResponder:self];
+    [input addObject:e];
+}
+- (void)rightMouseDown:(NSEvent *)e { [self mouseDown:e]; }
+- (void)otherMouseDown:(NSEvent *)e { [self mouseDown:e]; }
+- (void)mouseUp:(NSEvent *)e { [input addObject:e]; }
+- (void)rightMouseUp:(NSEvent *)e { [input addObject:e]; }
+- (void)otherMouseUp:(NSEvent *)e { [input addObject:e]; }
+- (void)mouseDragged:(NSEvent *)e { [input addObject:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { [input addObject:e]; }
+- (void)otherMouseDragged:(NSEvent *)e { [input addObject:e]; }
+- (void)mouseMoved:(NSEvent *)e { [input addObject:e]; }
+- (void)scrollWheel:(NSEvent *)e { [input addObject:e]; }
+- (void)magnifyWithEvent:(NSEvent *)e { [input addObject:e]; }
+- (void)keyDown:(NSEvent *)e { [input addObject:e]; }
+- (void)keyUp:(NSEvent *)e { [input addObject:e]; }
+- (void)flagsChanged:(NSEvent *)e { [input addObject:e]; }
 - (NSURL *)fileFrom:(id<NSDraggingInfo>)sender {
     NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
         options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
@@ -54,8 +110,16 @@ static BOOL accept_path(NSString *path) {
 @interface StudioDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate, NSOpenSavePanelDelegate>
 @end
 @implementation StudioDelegate
-- (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; closed = true; return NO; }
-- (void)windowDidResignKey:(NSNotification *)note { held = pressed = 0; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { held = pressed = 0; invoked = nil; closed = true; return NO; }
+- (void)windowDidResignKey:(NSNotification *)note {
+    held = pressed = 0;
+    [input removeAllObjects];
+}
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    if (!window.firstResponder || window.firstResponder == window)
+        [window makeFirstResponder:window.contentView];
+}
+- (void)applicationDidResignActive:(NSNotification *)note { held = pressed = 0; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     // The Blood loop confirms unsaved edits and reaps an owned solver.
     held = pressed = 0; closed = true;
@@ -96,11 +160,66 @@ static uint64_t copy_utf8(NSString *text, uint8_t *out, size_t n, uint64_t empty
 // offscreen capture must also work in a session without that service.
 uint32_t bst_system_icons(void) { return window != nil; }
 
+void bst_control(const uint8_t *key, size_t k, const uint8_t *name, size_t n,
+                 double x, double y, double w, double h, uint32_t flags) {
+    @autoreleasepool {
+        if (!window || !nextControls || !n) return;
+        NSString *identifier = utf8(key,k), *caption = utf8(name,n);
+        NSUInteger i = nextControls.count;
+        BOOL text = (flags & 4) != 0;
+        NSAccessibilityElement *item = i < controls.count ? controls[i] : nil;
+        if (![item.accessibilityIdentifier isEqualToString:identifier] ||
+            (!text && ![item.accessibilityLabel isEqualToString:caption])) {
+            item = text ? [NSAccessibilityElement new] : [StudioButton new];
+            item.accessibilityParent = window.contentView;
+            item.accessibilityIdentifier = identifier;
+            item.accessibilityRole = text ? NSAccessibilityStaticTextRole : NSAccessibilityButtonRole;
+            if (!text) item.accessibilityLabel = caption;
+        }
+        item.accessibilityEnabled = YES;
+        if (text) item.accessibilityValue = caption;
+        item.accessibilityFrameInParentSpace = NSMakeRect(x,window.contentView.bounds.size.height-y-h,w,h);
+        item.accessibilitySelected = (flags & 1) != 0;
+        item.accessibilityFocused = (flags & 2) != 0;
+        if (flags & 2) nextFocused = item;
+        [nextControls addObject:item];
+    }
+}
+
+uint32_t bst_share(const uint8_t *bytes, size_t n, uint32_t reveal) {
+    @autoreleasepool {
+        NSString *text = utf8(bytes,n);
+        if (!text.length) return 0;
+        if (reveal) {
+            NSURL *url = [NSURL fileURLWithPath:text];
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+            return 1;
+        }
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        [board clearContents];
+        return [board setString:text forType:NSPasteboardTypeString];
+    }
+}
+
 void bst_title(const uint8_t *text, size_t n) {
     @autoreleasepool {
         if (!window) return;
         window.title = n ? [utf8(text,n) stringByAppendingString:@" — BloodSpatial Studio"] : @"BloodSpatial Studio";
     }
+}
+
+// A modal panel can leave no key window, in particular when the action
+// was invoked by an accessibility client while Studio was inactive.
+static NSModalResponse finish_modal(NSModalResponse response) {
+    [input removeAllObjects];
+    held = pressed = 0;
+    if (!closed && window.visible && !window.miniaturized) {
+        [window makeKeyWindow];
+        [window makeMainWindow];
+        [window makeFirstResponder:window.contentView];
+        [NSApp updateWindows];
+    }
+    return response;
 }
 
 uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
@@ -117,7 +236,7 @@ uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
         [alert addButtonWithTitle:@"Save"];
         [alert addButtonWithTitle:@"Cancel"];
         alert.window.initialFirstResponder = field;
-        if ([alert runModal] != NSAlertFirstButtonReturn) return 0;
+        if (finish_modal([alert runModal]) != NSAlertFirstButtonReturn) return 0;
         return copy_utf8(field.stringValue,out,n,UINT64_MAX);
     }
 }
@@ -142,7 +261,7 @@ static void install_menus(void) {
     [app addItemWithTitle:@"Quit BloodSpatial Studio" action:@selector(terminate:) keyEquivalent:@"q"];
 
     NSMenu *file = group(@"File");
-    NSArray *titles = @[@"Projects", @"New Project…", @"Open Project…", @"Rename Project…"];
+    NSArray *titles = @[@"Projects", @"New Walk…", @"Open Project…", @"Rename Project…"];
     NSArray *keys = @[@"O", @"n", @"o", @"R"];
     for (NSUInteger i = 0; i < titles.count; i++) {
         NSMenuItem *item = [file addItemWithTitle:titles[i] action:@selector(project:) keyEquivalent:keys[i]];
@@ -200,7 +319,10 @@ int32_t bst_open(double w, double h, uint32_t mode) {
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         window.contentMinSize = NSMakeSize(800,540);
         window.acceptsMouseMovedEvents = YES;
+        input = [NSMutableArray new];
         window.contentView = [[StudioContent alloc] initWithFrame:window.contentView.bounds];
+        window.initialFirstResponder = window.contentView;
+        [window makeFirstResponder:window.contentView];
         [window.contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         window.contentView.wantsLayer = YES;
         window.contentView.layer.contentsGravity = kCAGravityResize;
@@ -240,8 +362,9 @@ void bst_close(void) {
     @autoreleasepool {
         held = pressed = 0;
         while (font_count) fonts[--font_count].font = nil;
+        invoked = nil; controls = nil; nextControls = nil; focused = nextFocused = nil;
         window.delegate = nil;
-        [window close]; window = nil;
+        [window close]; window = nil; input = nil;
         if (bitmap) CGContextRelease(bitmap);
         if (space) CGColorSpaceRelease(space);
         space = NULL; bitmap = NULL;
@@ -265,12 +388,18 @@ uint32_t bst_movement(void) {
         uint32_t taps = 0;
         for (unsigned i=0; i<6; ++i) {
             uint32_t bit = 1u<<i;
-            if ((held & bit) && !CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, movementCodes[i]))
-                held &= ~bit;
             if ((pressed & bit) && NSProcessInfo.processInfo.systemUptime-pressedAt[i] <= 0.25) taps |= bit;
         }
         pressed = 0;
         if (!(NSEvent.modifierFlags & NSEventModifierFlagShift)) held &= ~64u;
+        // After a slow frame the matching keyUp can still be queued behind
+        // keyDown. Let AppKit deliver it in order before moving on a stale hold.
+        if (held & ~taps & 63u) {
+            for (NSEvent *pending in input)
+                if (pending.type == NSEventTypeKeyUp) return taps;
+            if ([NSApp nextEventMatchingMask:NSEventMaskKeyUp untilDate:NSDate.distantPast
+                                      inMode:NSDefaultRunLoopMode dequeue:NO]) return taps;
+        }
         return held | taps;
     }
 }
@@ -311,10 +440,13 @@ static uint32_t translate(NSEvent *e, double *out, NSSize size) {
         case NSEventTypeKeyDown: {
             NSString *s = e.charactersIgnoringModifiers;
             if (m & shortcuts) held = pressed = 0;
-            else if (!e.isARepeat && window.isKeyWindow && NSApp.isActive && s.length == 1) {
+            else if (window.isKeyWindow && NSApp.isActive && s.length == 1) {
                 unichar letter = [s.lowercaseString characterAtIndex:0];
                 for (unsigned i=0; i<6; ++i) {
                     if (letter != "wasdqe"[i]) continue;
+                    // A repeat belongs to the original hold. Re-arming taps
+                    // would replay motion past a keyUp queued on a slow frame.
+                    if (e.isARepeat) continue;
                     movementCodes[i] = e.keyCode;
                     pressedAt[i] = e.timestamp;
                     pressed |= 1u<<i;
@@ -338,27 +470,40 @@ void bst_dimensions(double *out, size_t n) {
 
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     @autoreleasepool {
-        if (!window || n < 12) return 9;
-        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:wait/1000.0];
-        for (;;) {
+        if (!window || !out || n < 12) return 9;
+        memset(out,0,12*sizeof(*out));
+        NSDate *until = wait ? [NSDate dateWithTimeIntervalSinceNow:wait/1000.0] : NSDate.distantPast;
+        for (int i = 0; ; ++i) {
             bst_dimensions(out,n);
             if (closed) { closed=false; projectCommand=0; return 9; }
             if (projectCommand) { out[7] = projectCommand; projectCommand=0; return 10; }
+            if (invoked) {
+                StudioButton *button = invoked;
+                invoked = nil;
+                if (![controls containsObject:button]) continue;
+                NSRect rect = button.accessibilityFrameInParentSpace;
+                out[0] = NSMidX(rect);
+                out[1] = out[10]-NSMidY(rect);
+                out[6] = 1;
+                return 1;
+            }
+            if (input.count) {
+                NSEvent *event = input.firstObject;
+                [input removeObjectAtIndex:0];
+                uint32_t kind = translate(event,out,NSMakeSize(out[9],out[10]));
+                if (kind) return kind;
+                continue;
+            }
+            // Yield to rendering and jobs even during sustained native activity.
+            if (i >= 32) return 0;
             NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
                                                inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!e) {
-                if (closed || projectCommand) continue;
+                if (closed || projectCommand || invoked || input.count) continue;
+                bst_dimensions(out,n);
                 return 0;
             }
-            if (e.window == window) {
-                if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand) &&
-                    [NSApp.mainMenu performKeyEquivalent:e]) {
-                    until = NSDate.distantPast;
-                    continue;
-                }
-                uint32_t kind = translate(e,out,NSMakeSize(out[9],out[10]));
-                if (kind) return kind;
-            }
+            if (e.type == NSEventTypeKeyDown && (e.modifierFlags & shortcuts)) held = pressed = 0;
             [NSApp sendEvent:e];
             [NSApp updateWindows];
             until = NSDate.distantPast;
@@ -374,6 +519,7 @@ int32_t bst_begin(uint32_t w, uint32_t h, double ratio) {
         if (!bitmap) bitmap = CGBitmapContextCreate(NULL,w,h,8,4*(size_t)w,space,
             kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
         if (!bitmap) return 0;
+        if (window) nextControls = [NSMutableArray arrayWithCapacity:controls.count];
         CGContextSaveGState(bitmap);
         CGContextTranslateCTM(bitmap,0,h);
         CGContextScaleCTM(bitmap,ratio,-ratio);
@@ -388,6 +534,24 @@ void bst_end(void) {
         NSGraphicsContext.currentContext = saved; saved = nil;
         CGContextRestoreGState(bitmap);
         if (window) {
+            BOOL changed = ![controls isEqualToArray:nextControls];
+            controls = nextControls;
+            nextControls = nil;
+            StudioContent *canvas = (StudioContent *)window.contentView;
+            NSMutableArray *fields = [NSMutableArray array];
+            for (NSAccessibilityElement *element in controls) {
+                if ([element.accessibilityIdentifier hasPrefix:@"entry."])
+                    [fields addObject:[NSValue valueWithRect:element.accessibilityFrameInParentSpace]];
+            }
+            if (![canvas.numberFields isEqualToArray:fields]) {
+                canvas.numberFields = fields;
+                [window invalidateCursorRectsForView:canvas];
+            }
+            BOOL moved = focused != nextFocused;
+            focused = nextFocused;
+            nextFocused = nil;
+            if (moved) NSAccessibilityPostNotification(focused ?: window.contentView,NSAccessibilityFocusedUIElementChangedNotification);
+            if (changed) NSAccessibilityPostNotification(window.contentView,NSAccessibilityLayoutChangedNotification);
             CGImageRef image = CGBitmapContextCreateImage(bitmap);
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -482,15 +646,17 @@ void bst_raster(const uint32_t *p, size_t n, uint32_t sw, uint32_t sh,
 }
 
 // The caller validates the chosen destination and publishes without replacing.
-uint64_t bst_save(uint8_t *out, size_t n) {
+uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) {
     @autoreleasepool {
         if (!window) return 0;
         held = pressed = 0;
         NSSavePanel *panel = NSSavePanel.savePanel;
         panel.delegate = delegate;
-        panel.message = @"Save landmarks to a new .ply file.";
-        panel.nameFieldStringValue = @"landmarks.ply";
-        if ([panel runModal] != NSModalResponseOK) return 0;
+        panel.identifier = @"ExportPLY";
+        panel.message = gaussians ? @"Export all Gaussians and colors without the sky layer. Choose a new file." :
+            @"Export filtered landmarks. Choose a new file.";
+        panel.nameFieldStringValue = gaussians ? @"gaussians.ply" : @"landmarks.ply";
+        if (finish_modal([panel runModal]) != NSModalResponseOK) return 0;
         return copy_utf8(panel.URL.path,out,n,0);
     }
 }
@@ -500,10 +666,11 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
         if (!window) return 0;
         held = pressed = 0;
         NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.identifier = @"SplatModel";
         panel.title = @"Open BloodSplat model";
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = NO;
-        if ([panel runModal] != NSModalResponseOK) return 0;
+        if (finish_modal([panel runModal]) != NSModalResponseOK) return 0;
         return copy_utf8(panel.URL.path,out,n,0);
     }
 }
@@ -521,11 +688,12 @@ uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
         if (!panel) return UINT64_MAX;
         panel.message = purpose == 1 ? @"Choose X5 recording (.insv)" :
             purpose == 2 ? @"Choose a location for the new walk" : @"Open solved BloodSpatial project";
+        panel.identifier = purpose == 1 ? @"X5Recording" : purpose == 2 ? @"WalkDestination" : @"ProjectFolder";
         panel.canChooseFiles = purpose == 1;
         panel.canChooseDirectories = purpose != 1;
         panel.canCreateDirectories = purpose == 2;
         panel.allowsMultipleSelection = NO;
-        NSModalResponse result = [panel runModal];
+        NSModalResponse result = finish_modal([panel runModal]);
         if (result == NSModalResponseCancel) return 0;
         if (result != NSModalResponseOK || !panel.URL.isFileURL) return UINT64_MAX;
         return copy_utf8(panel.URL.path,out,n,UINT64_MAX);

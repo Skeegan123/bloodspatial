@@ -1,0 +1,155 @@
+namespace studio
+
+priv fn export_gaussians(a:App,path:str) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    write_gaussians(a,path,{_ => true})?
+}
+
+priv fn export_app(base:str) -> App
+    needs {std.sys.Fs,std.sys.Process,std.os.Libc,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    std.sys.Fs.make_dir_all("$base/images")?
+    for name in ["a","b"] { std.sys.write_text("$base/images/$name",name)? }
+    std.sys.write_text("$base/rig.json","""
+        {"width":128,"height":128,"sensors":[{"model":"mei"}],
+         "frames":[{"name":"a","images":["a"]},{"name":"b","images":["b"]}]}
+        """)?
+    std.sys.Fs.make_dir_all("$base/run")?
+    std.sys.write_text("$base/run/run.json","""
+        {"model":"rig","schema":2,"width":128,"height":128,"layout":"separate","sensors":[{"model":"mei"}],"views":[
+          {"name":"a","images":["a"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+          {"name":"b","images":["b"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]}],"points":[]}
+        """)?
+    let _=spatial.storage.initialize("$base/project",spatial.storage.Prepared {rig:"$base/rig.json",images:"$base/images"},"$base/run",0)?
+    // Disable device discovery. The session only checks that the path is executable.
+    let (session,c)=spatial.session.open(spatial.session.Options {root:"$base/project",binary:std.sys.Process.self_path()?},false)?
+    spatial.session.close(mut session,move c)
+    let a=App {session:move session,settings:spatial.session.Settings {},screen:Screen {},
+        raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
+    open_data(mut a)?
+    move a
+}
+
+test "Gaussian export retains the loaded SH rows and world geometry when the PLY is replaced" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.Tasks.Deterministic} {
+        let temp=std.r#test.TempDir.with_prefix("studio-export")?
+        defer temp.close_quiet()
+        let base=std.sys.Fs.resolve(temp.path())?
+        let a=export_app(base)?
+        let key=a.scene[0].record_hash.clone()
+        let path="$base/model.ply"
+        let dest="$base/copy.PLY"
+        let missing:Option<str>=try export_gaussians(a,dest)
+        assert missing.is_none() && !std.sys.Fs.exists(dest)?
+        let g=spatial.splat.seed(spatial.geometry.v(-1.25,2.5,3.75),spatial.geometry.v(0.0,0.5,1.0),0.25)
+        g.rotation=spatial.splat.Rotation {w:0.5,v:spatial.geometry.v(0.5,-0.5,0.5)}
+        let scene=Vec.filled(1025u64,g)
+        scene[1024].center.z=9.5
+        let bands=spatial.splat.bands(3)?
+        let sh=spatial.splat.Harmonics {bands,rest:[(i%97).to_f32()/32.0f32-1.5f32 for i in 0..(scene.len()*bands.channels())]}
+        let original=spatial.splatfile.encode(scene,key,sh)?
+        std.sys.Fs.write_atomic(path,original)?
+        open_splats(mut a,path)?
+        scene[1024].center.z=-99.0
+        let newer=spatial.splatfile.encode(scene,key,sh)?
+        std.sys.Fs.write_atomic(path,newer)?
+        let _=export_gaussians(a,dest)?
+        let (copy,digest)=spatial.splatfile.load_with_digest(dest,key,1048576)?
+        assert digest==spatial.storage.digest(original) && copy.sh.rest==sh.rest
+        assert copy.scene.len()==1025 && copy.scene[1024].center.z==9.5
+        assert copy.scene[0].center.x == -1.25 && copy.scene[0].center.y==2.5 && copy.scene[0].rotation.v.y == -0.5
+        let wrong:Option<spatial.splatfile.Model>=try spatial.splatfile.load(dest,spatial.storage.digest("other"),1048576)
+        assert wrong.is_none()
+        for blocked in [dest.clone(),path.clone(),"$base/project/copy.ply","$base/not-ply.xyz"] {
+            let refused:Option<str>=try export_gaussians(a,blocked)
+            assert refused.is_none()
+        }
+        assert !std.sys.Fs.exists("$base/project/copy.ply")? && !std.sys.Fs.exists("$base/not-ply.xyz")?
+        assert spatial.storage.file_hash(path)?==spatial.storage.digest(newer) && spatial.storage.file_hash(dest)?==digest
+    }
+}
+
+test "Gaussian export keeps the verified DC model after a corrupt reload until the solution reopens" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.Tasks.Deterministic} {
+        let temp=std.r#test.TempDir.with_prefix("dc-export")?
+        defer temp.close_quiet()
+        let base=std.sys.Fs.resolve(temp.path())?
+        let a=export_app(base)?
+        let key=a.scene[0].record_hash.clone()
+        let path="$base/initial.ply"
+        let g=spatial.splat.seed(spatial.geometry.v(1.0,2.0,3.0),spatial.geometry.v(0.25,0.5,0.75),0.25)
+        let bytes=spatial.splatfile.encode([g],key)?
+        std.sys.Fs.write_atomic(path,bytes)?
+        open_splats(mut a,path)?
+        // Change a finite coordinate while leaving the original vertex digest.
+        bytes.put_u32_le(bytes.len()-spatial.splatfile.BYTES,9.0f32.to_bits())
+        std.sys.Fs.write_atomic(path,bytes)?
+        let corrupt:Option<()>=try open_splats(mut a,path)
+        assert corrupt.is_none()
+        let stop:Option<str>=try write_gaussians(a,"$base/cancel.ply",{percent => percent<100})
+        assert stop.is_none() && !std.sys.Fs.exists("$base/cancel.ply")?
+        let note=export_gaussians(a,"$base/dc.ply")?
+        let rows=spatial.splatfile.decode(std.sys.Fs.read("$base/dc.ply")?,key,1)?
+        assert note=="Exported 1 Gaussian" && rows[0].center.x==1.0
+        assert spatial.storage.file_hash(path)?==spatial.storage.digest(bytes)
+        open_data(mut a)?
+        let stale:Option<str>=try export_gaussians(a,"$base/stale.ply")
+        assert stale.is_none() && !std.sys.Fs.exists("$base/stale.ply")?
+    }
+}
+
+// Only preview metadata and the CPU state are needed. No trainer is run.
+priv fn export_checkpoint(key:str,g:spatial.splat.Gaussian,sh:spatial.splat.Harmonics)
+    -> std.bytes.Bytes fails {spatial.splat.Invalid} {
+    let recipe=spatial.splatfile.Recipe {revision:0,project_hash:key.clone(),initial_hash:spatial.storage.digest("seed"),
+        backend:"cpu",size:128,seed:1,limit:1,degree:sh.bands.degree(),holdout:2,offset:0,holdout_width:1,
+        detail:true,geometry:false,surface:false,clearance:false,limit_stretch:true,min_child_px:0.5}
+    let header="""
+        {"version":${spatial.splatfile.recipe_version(recipe)},"recipe":${std.json.encode(recipe)},
+         "active":1,"capacity":1,"horizon":100,"history":false,"evidence":false,"training":[{"step":1}]}
+        """
+    let raw=std.bytes.Bytes.new()
+    raw.push_str(spatial.splatfile.STATE_TAG)
+    raw.push_u64_le(header.len())
+    raw.push_str(header)
+    spatial.splat.store_cpu(mut raw,g,spatial.splat.optimizer(g))
+    spatial.splat.store_harmonics(mut raw,sh,spatial.splat.harmonic_optimizer(sh.bands,1)?,0)
+    let hash=std.crypto.Sha256.new()
+    hash.update(raw)
+    raw.push_bytes(hash.finish())
+    move raw
+}
+
+test "Gaussian export uses the loaded checkpoint and rejects an unrepresentable replacement without a partial file" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.Tasks.Deterministic} {
+        let temp=std.r#test.TempDir.with_prefix("checkpoint-export")?
+        defer temp.close_quiet()
+        let base=std.sys.Fs.resolve(temp.path())?
+        let a=export_app(base)?
+        let key=a.scene[0].record_hash.clone()
+        let path="$base/checkpoint.bspc"
+        let g=spatial.splat.seed(spatial.geometry.v(1.25,-0.5,3.0),spatial.geometry.v(0.25,0.5,0.75),0.35)
+        let bands=spatial.splat.bands(1)?
+        let sh=spatial.splat.Harmonics {bands,rest:[0.5,-0.25,0.0,0.1,0.2,0.3,-0.1,-0.2,-0.3]}
+        std.sys.Fs.write_atomic(path,export_checkpoint(key,g,sh)?)?
+        open_splats(mut a,path)?
+        let loaded=a.checkpoint.digest.clone()
+        let expected=spatial.splatfile.encode([g.clone()],key,sh)?
+        // Checkpoints allow log scales down to -32, while PLY requires magnitudes below 30.
+        g.log_scale.x= -31.0
+        let next=export_checkpoint(key,g,sh)?
+        std.sys.Fs.write_atomic(path,next)?
+        let dest="$base/snapshot.ply"
+        let _=export_gaussians(a,dest)?
+        let actual=std.sys.Fs.read(dest)?
+        let (rows,color)=spatial.splatfile.decode_harmonics(actual,key,1,bands,0)?
+        assert std.bytes.eq(actual,expected) && color.rest==sh.rest && rows[0].logit == -1.25
+        assert a.checkpoint.digest==loaded && a.models[0].scene[0].logit == -1.25
+        open_splats(mut a,path)?
+        assert a.checkpoint.digest!=loaded && a.models[0].scene[0].log_scale.x == -31.0
+        let before=std.sys.Fs.list(base)?.len()
+        let refused:Option<str>=try export_gaussians(a,"$base/invalid.ply")
+        assert refused.is_none() && !std.sys.Fs.exists("$base/invalid.ply")? && std.sys.Fs.list(base)?.len()==before
+        assert spatial.storage.file_hash(path)?==spatial.storage.digest(next)
+    }
+}

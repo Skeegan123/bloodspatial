@@ -1,0 +1,158 @@
+namespace studio
+
+// Report only the directory from a capture that actually started. Bound
+// the count on unusually large directories and never visit symbolic links.
+@derive(Copy)
+priv struct KeptFiles {
+    files:u64=0, bytes:u64=0, incomplete:bool=false, remaining:u64=8192
+}
+
+priv fn count_kept(mut kept:KeptFiles,path:str,depth:u64) needs {std.sys.Fs} {
+    if depth>12 || kept.remaining==0 {kept.incomplete=true;return}
+    let .Ok(entries)=try std.sys.Fs.list(path) else {kept.incomplete=true;return}
+    for entry in entries {
+        if kept.remaining==0 {kept.incomplete=true;break}
+        kept.remaining-=1
+        let item="$path/${entry.name}"
+        let .Ok(stat)=try std.sys.Fs.lstat(item) else {kept.incomplete=true;continue}
+        if stat.kind==.Dir {count_kept(mut kept,item,depth+1)}
+        else if stat.kind==.File {
+            kept.files+=1
+            kept.bytes=kept.bytes.saturating_add(stat.len)
+        }
+    }
+}
+
+priv fn kept_label(kept:KeptFiles) -> str {
+    let amount=if kept.bytes<1048576 {"${number(kept.bytes)} bytes"}
+               else {"${dec(kept.bytes.to_f64()/1048576.0,1)} MiB"}
+    let prefix=if kept.incomplete {"At least "} else {""}
+    let count=if kept.files==1 {"1 file"} else {"${number(kept.files)} files"}
+    "${prefix}$count · $amount"
+}
+
+// A solver may publish files before the final checks reject the recording.
+// Only a verified receipt may authorize opening a result from recovery.
+priv fn verified_walk(root:str,result:spatial.session.CaptureResult) -> Option<Launch> fails {spatial.storage.Invalid} {
+    if !result.ok {return .None}
+    need(spatial.storage.valid_key(result.record_hash),"Missing saved walk identity")?
+    let path="$root/project"
+    let .Some(request)=picked_project(path,path.len())? else {return .None}
+    request.project.revision=.Some(result.revision)
+    request.project.expected_record=result.record_hash.clone()
+    .Some(move request)
+}
+
+priv fn dismiss_recovery(mut s:Welcome) {
+    s.next=std.mem.replace(mut s.after_notice,Destination {})
+    s.retained=""
+    s.kept=""
+    s.verified=.None
+    s.rejected=false
+    s.retry_key=""
+}
+
+priv fn retained_walk(mut s:Welcome) needs {std.sys.Fs} {
+    if !s.started || s.next.op=="quit" {return}
+    s.started=false
+    let .Ok(root)=try std.sys.Fs.lstat(s.root) else {return}
+    if root.kind!=.Dir {return}
+    let kept=KeptFiles {}
+    count_kept(mut kept,s.root,0)
+    s.kept=kept_label(kept)
+    s.retained=s.root.clone()
+    s.after_notice=std.mem.replace(mut s.next,Destination {})
+}
+
+priv fn setup_checks(mut s:Welcome,binary:str) needs {std.sys.Fs,std.sys.Process,std.sys.Env,spatial.volume.Host} {
+    if s.root.is_empty() || s.source.is_empty() {return}
+    let (solver,decoder)=spatial.session.capture_tools(s.source,s.root,binary)
+    let free=spatial.volume.Host.available(std.bytes.of_str(s.folder))
+    s.movie.available=if free==0 {"Unknown"} else {"${dec(free.to_f64()/1073741824.0,1)} GiB"}
+    s.movie.tools=if !solver {"Solver missing"} else if !decoder {"FFmpeg missing"} else {"Solver and FFmpeg found"}
+    s.issue=if !solver {"Reinstall Studio with bsfm beside the app executable."}
+        else if !decoder {"Install FFmpeg on PATH or place it beside Studio, then check again."} else {""}
+}
+
+priv fn setup_mask(s:Welcome) -> str {
+    if s.masking && s.model<s.modes.len() {s.modes[s.model].clone()} else {"none"}
+}
+
+priv fn setup_option(mut s:Welcome,op:str) {
+    match op {
+        "auto"=>{s.rate=0},
+        "fixed"=>{s.rate=s.last_rate},
+        "fps1" | "fps2" | "fps4"=>{
+            s.rate=match op {"fps1"=>1,"fps2"=>2,_=>4}
+            s.last_rate=s.rate
+        },
+        "preview"=>{s.lens_size=768},
+        "standard"=>{s.lens_size=spatial.x5.WALK_SIZE},
+        "high"=>{s.lens_size=1536},
+        "maximum"=>{s.lens_size=if s.lens_size==3840 {1536} else {3840}},
+        "people"=>{s.masking=!s.masking},
+        "mask-help"=>{s.message="Set BSFM_SAM_LIBRARY and BSFM_SAM2_MODELS, then reopen Studio."},
+        "loops"=>{s.loops=!s.loops},
+        "refine"=>{if s.rate==0 {s.refine=!s.refine}},
+        _=>{
+            if s.masking && op.starts_with("model-") {
+                for i in 0..s.modes.len() {
+                    if op[6..]==s.modes[i] {s.model=i;break}
+                }
+            }
+        },
+    }
+}
+
+priv fn setup_summary(s:Welcome) -> str {
+    if !s.issue.is_empty() {return "${s.movie.tools} · ${s.issue}"}
+    if s.movie.info.is_empty() {return "Choose a recording"}
+    let n=s.movie.info[0].count
+    let mode=if s.rate>0 {"Fixed · ${s.rate} fps"} else {"SLAM keyframes"}
+    let mask=setup_mask(s)
+    let people=if mask=="none" {"People masks off"} else {"Mask people · ${spatial.masking.title(mask)}"}
+    let loops=if s.loops {"Verify loops"} else {"Loop search off"}
+    let lens=if s.rate==0 && s.refine {"Test lens refinement"} else {"Factory lenses"}
+    "${spatial.session.walk_title(s.root)} · Whole X5 recording · ${number(n)} frames · ${display_clock(n.to_f64()/s.movie.rate)} · $mode · ${photo_edge(s)} px per lens · $people · $loops · $lens · ${s.movie.tools} · ${s.movie.available} free"
+}
+
+priv fn recovery_note(s:Welcome) -> str {
+    if s.verified.is_some() {"Studio checked this version. Reopen it or start a separate walk."}
+    else if !s.retry_key.is_empty() {"Choose Verify and select the original .insv to check this version again."}
+    else if s.rejected {"No result passed the final check. Review the files or start a new walk."}
+    else {"This partial walk cannot resume. Start again to use a new folder."}
+}
+
+priv fn recovery_panel(s:Welcome,mut u:UI) needs {Desktop} {
+    let width=std.num.min(650.0,s.screen.w-56.0)
+    let left=(s.screen.w-width)*0.5
+    let room=width-48.0
+    let x=left+24.0
+    let lines=path_breaks(s.message,(room/8.0).to_u64())
+    let rows=std.num.min(5u64,lines.len()-1)
+    let height=215.0+rows.to_f64()*19.0
+    let y=(s.screen.h-height)*0.5
+    u.zones.clear()
+    rect(0.0,0.0,s.screen.w,s.screen.h,0xaa09090au32)
+    zone(mut u,box(0.0,0.0,s.screen.w,s.screen.h),"block")
+    rect(left,y,width,height,RAISED,11.0)
+    label("Walk files kept",x,y+28.0,room,17.0,INK,2)
+    y+=58.0
+    for i in 0..rows {
+        label(s.message[lines[i]..lines[i+1]],x,y,room,13.0,GOLD)
+        y+=19.0
+    }
+    label(s.kept,x,y+10.0,room,13.5,INK,2)
+    label(path_caption(s.retained,(room/8.5).to_u64()),x,y+34.0,room,12.0,DIM)
+    label(recovery_note(s),x,y+62.0,room,13.0,INK,1)
+    y+=98.0
+    button(mut u,box(x,y,114.0,35.0),"Show folder","reveal-kept")
+    button(mut u,box(x+122.0,y,105.0,35.0),"Copy path","copy-kept")
+    if s.verified.is_some() {button(mut u,box(x+235.0,y,115.0,35.0),"Open project","open-kept")}
+    else if !s.retry_key.is_empty() {button(mut u,box(x+235.0,y,115.0,35.0),"Verify…","verify-kept")}
+    let back=match s.after_notice.op {
+        "projects"=>"Projects", "recording"=>"New walk…", "open"=>"Open project…",
+        "drop-video" | "drop-folder"=>"Continue", _=>"Back to setup",
+    }
+    button(mut u,box(x+room-141.0,y,141.0,35.0),back,"dismiss","",false,0,true)
+}

@@ -1,0 +1,201 @@
+namespace studio
+
+priv fn saved_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64]) -> WalkTiming
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let (_,timing)=walk_evidence(project,r,ids)?
+    let .Some(t)=move timing else {fail spatial.storage.Invalid {message:"Other solution"}}
+    move t
+}
+
+// A second solve may reuse all the same photos, even producing the same
+// geometry. The later result must not claim the first run's elapsed time.
+priv fn test_resolved_range(root:str) needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let p=spatial.storage.open_project(root)?
+    let first=p.history()[0]
+    let prev=p.history()[1]
+    let (text,old)=spatial.storage.revision(p,1)?
+    let solve=text.replace(r#""id":1"#,r#""id":2"#).replace(first,prev)
+    let hash=spatial.storage.digest(solve)
+    std.sys.write_text("$root/records/$hash.json",solve)?
+    let saved=spatial.storage.read_file("$root/project.json",4096)?
+    std.sys.write_text("$root/project.json","""
+        {"format":"bloodspatial","version":1,"cache_mib":0,"history":["$first","$prev","$hash"]}
+        """)?
+    let reader=spatial.inspection.open_project(root,.Some(2))?
+    let (span,timing)=walk_evidence(root,reader,[0,589])?
+    assert span.frames==600 && span.source_frames==4086 && timing.is_none()
+    let changed:Option<(WalkCoverage,Option<WalkTiming>)>=try walk_evidence(root,reader,[0,590])
+    assert changed.is_none()
+    let other=solve.replace(old.capture,spatial.storage.digest("other capture"))
+    let key=spatial.storage.digest(other)
+    std.sys.write_text("$root/records/$key.json",other)?
+    std.sys.write_text("$root/project.json","""
+        {"format":"bloodspatial","version":1,"cache_mib":0,"history":["$first","$prev","$key"]}
+        """)?
+    reader.record_hash=key.clone()
+    let unrelated:Option<(WalkCoverage,Option<WalkTiming>)>=try walk_evidence(root,reader,[0,589])
+    assert unrelated.is_none()
+    std.sys.write_text("$root/project.json",saved.to_str() ?? "")?
+}
+
+// Import two timed positions and publish a one-point archive. No movie,
+// decoder or solver is needed to reopen the saved records.
+priv fn timed_project(source:str,solver:str)
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let root="/walk/project"
+    let dir="/walk/prepared"
+    std.sys.Fs.make_dir_all("$dir/frames")?
+    let rec=spatial.storage.Recording {source:source.clone(),count:4086,streams:[
+        spatial.x5.Stream {index:0,width:512,height:256,num:1,den:30,ticks:[i.to_i64() for i in 0..4086u64]}]}
+    let ids=[0u64,589]
+    let evidence=spatial.storage.exposure_data(rec,ids)?
+    std.sys.write_text("$dir/source-frames.json",evidence.sidecar)?
+    let sensors=r#"[{"model":"mei"},{"model":"mei"}]"#
+    let frames=Vec.new<str>()
+    let views=Vec.new<str>()
+    for i in ids {
+        let name=spatial.storage.video_name(i)
+        let images:Vec<str>=["$name-0.png","$name-1.png"]
+        for image in images {std.sys.write_text("$dir/frames/$image",image)?}
+        let row="\"name\":\"$name\",\"images\":${std.json.encode(images)}"
+        frames.push("{$row}")
+        views.push("{$row,\"registered\":true,\"r\":[1,0,0,0,1,0,0,0,1],\"t\":[$i,0,0]}")
+    }
+    std.sys.write_text("$dir/rig.json","""
+        {"width":256,"height":256,"sensors":$sensors,"frames":[${std.text.join(frames,",")}]}
+        """)?
+    let input=spatial.storage.Prepared {rig:"$dir/rig.json",images:"$dir/frames"}
+    let original=spatial.storage.initialize(root,input,"",0)?
+    let row=std.json.decode<spatial.storage.Revision>(original)?
+    let capture=spatial.storage.get_object("$root/records",row.capture,".json",65536)?
+    std.sys.write_text("$dir/run.json","""
+        {"schema":2,"model":"rig","width":512,"height":256,"layout":"separate","sensors":$sensors,
+         "registered":2,"views":[${std.text.join(views,",")}],"points":[{"xyz":[0,0,2],"rgb":[0,0,0],"obs":[
+         {"i":0,"sensor":0,"x":2,"y":3,"u":2,"v":3,"error_deg":0.1},
+         {"i":1,"sensor":0,"x":3,"y":3,"u":3,"v":3,"error_deg":0.1}]}]}
+        """)?
+    let key=spatial.storage.save_archive(root,"$dir/run.json",spatial.storage.capture_ids(capture.to_str() ?? "")?)?
+    let before=spatial.storage.digest(original)
+    let solve="""
+        {"id":1,"kind":"rig","previous":"$before","parent":0,"capture":"${row.capture}",
+         "constraints":"${row.constraints}","solution":"$key","points":1,"registered":2,"binary_sha256":"$solver"}
+        """
+    let after=spatial.storage.digest(solve)
+    std.sys.write_text("$root/records/$after.json",solve)?
+    std.sys.write_text("$root/project.json","""
+        {"format":"bloodspatial","version":1,"cache_mib":0,"history":["$before","$after"]}
+        """)?
+}
+
+test "walk progress reopens selection time and source scope only for the matching saved capture" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks} {
+        let source=spatial.storage.digest("video")
+        let solver=spatial.storage.digest("solver")
+        timed_project(source,solver)?
+        let root="/walk/project"
+        let r=spatial.inspection.open_project(root,.Some(1))?
+        let proof=r#"{"masking_s":0,"decode_window_s":1,"frames":2,"start":0}"#
+        std.sys.write_text("/walk/prepared/preparation.json",proof)?
+        let report="""
+            {"status":"accepted","revision":1,"points":1,"registered":2,"slam":true,"keyframes":true,
+             "source_frames":4086,"binary_sha256":"$solver","initial":2,"selected":[0,589],"options":{"limit":600},
+             "seconds":110,"selection_s":89,"import_s":1,"preparation":$proof,"tracking":"continuous after bootstrap",
+             "attempts":[{"positions":2,"revision":0,"solve_s":15,"error":""}]}
+            """
+        let plan="""
+            {"version":2,"status":"accepted","source":"$source","binary_sha256":"$solver","tracking_s":83,
+             "tracking":"continuous after bootstrap","views":[{"frame":0},{"frame":599}],
+             "selected":[0,589],"attempts":[{"status":"accepted","frames":[0,589]}]}
+            """
+        std.sys.write_text("/walk/measurements.json",report)?
+        std.sys.write_text("/walk/keyframes.json",plan)?
+        let t=saved_walk_times(root,r,[0,589])?
+        assert t.selection==89.0 && t.total==110.0 && t.tracking==83.0
+        test_resolved_range(root)?
+        assert walk_status(t,true).contains("included in selection")
+        assert duration_label(t.selection)=="1m 29s" && duration_label(t.total)=="1m 50s"
+        assert walk_scope(t.coverage)=="First 600 of 4,086 source frames"
+        let changed:Option<WalkTiming>=try saved_walk_times(root,r,[0,588])
+        assert changed.is_none()
+        for bad in [report.replace(proof,r#"{"masking_s":0,"decode_window_s":2,"frames":2,"start":0}"#),
+                    report.replace(r#""revision":0"#,r#""revision":1"#),
+                    report.replace(r#""positions":2"#,r#""positions":3"#),
+                    report.replace(r#""error":"""#,r#""error":"Stopped""#)] {
+            std.sys.write_text("/walk/measurements.json",bad)?
+            let unrelated:Option<WalkTiming>=try saved_walk_times(root,r,[0,589])
+            assert unrelated.is_none()
+        }
+        let motion=report.replace(r#""slam":true,"keyframes":true,"#,"").replace(r#""tracking":"continuous after bootstrap","#,"")
+        let moving=motion.replace(r#""initial":2"#,r#""motion":{"profile":"x5-raw/v1","frames":4086},"initial":2"#)
+        std.sys.write_text("/walk/measurements.json",moving)?
+        std.sys.Fs.remove("/walk/keyframes.json")?
+        let direct=saved_walk_times(root,r,[0,589])?
+        assert direct.choice==.Motion && walk_scope(direct.coverage)=="First 600 of 4,086 source frames"
+        std.sys.write_text("/walk/measurements.json",motion.replace(r#""limit":600"#,r#""limit":600,"imu":"off""#))?
+        assert saved_walk_times(root,r,[0,589])?.choice==.Step
+        std.sys.write_text("/walk/measurements.json",motion)?
+        std.sys.write_text("/walk/prepared/source-frames.json","{\"source\":\"wrong\"}")?
+        let stale:Option<WalkTiming>=try saved_walk_times(root,r,[0,589])
+        assert stale.is_none()
+        std.sys.write_text("/walk/measurements.json",report)?
+        for bad in [plan.replace(source,spatial.storage.digest("another video")),
+                    plan.replace("bootstrap","loss"),plan.replace(r#""selected":[0,589]"#,r#""selected":[0,599]"#),
+                    plan[..plan.len()-12].clone()] {
+            std.sys.write_text("/walk/keyframes.json",bad)?
+            let unrelated:Option<WalkTiming>=try saved_walk_times(root,r,[0,589])
+            assert unrelated.is_none()
+        }
+    }
+}
+
+test "prepared photo SLAM reopens a partial run only for its own ordered tracking trace" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks} {
+        let source=spatial.storage.digest("source")
+        let solver=spatial.storage.digest("solver")
+        timed_project(source,solver)?
+        let root="/walk/project"
+        let r=spatial.inspection.open_project(root,.Some(1))?
+        let raw=spatial.storage.get_object("$root/records",r.record_hash,".json",spatial.storage.META_LIMIT)?
+        let capture=std.json.decode_bytes<TimingRecord>(raw)?.capture
+        let proof=r#"{"masking_s":0,"decode_window_s":1,"frames":2,"start":0}"#
+        std.sys.write_text("/walk/prepared/preparation.json",proof)?
+        let report="""
+            {"status":"accepted","revision":1,"points":1,"registered":2,"slam":true,
+             "source_frames":4086,"binary_sha256":"$solver","initial":2,"selected":[0,589],"options":{"limit":600},
+             "seconds":9,"selection_s":0.1,"import_s":1,"preparation":$proof,
+             "attempts":[{"positions":2,"revision":0,"solve_s":5,"error":""}]}
+            """
+        let trace="""
+            {"version":1,"status":"map constraints verified","mode":"visual","binary_sha256":"$solver","capture_sha256":"$capture",
+             "tracking_s":4,"localized":1,"views":[
+             {"index":0,"name":"frame-00000000","lenses":[{"frame":0,"sensor":0,"source":"$source"},{"frame":0,"sensor":1,"source":"$source"}]},
+             {"index":1,"name":"frame-00000589","lenses":[{"frame":589,"sensor":0,"source":"$source"},{"frame":589,"sensor":1,"source":"$source"}]}]}
+            """
+        std.sys.write_text("/walk/measurements.json",report)?
+        std.sys.write_text("/walk/slam.json",trace)?
+        let t=saved_walk_times(root,r,[0,589])?
+        assert t.choice==.TrackedPhotos && t.tracking==4.0 && t.selection==0.1 && t.solves==5.0
+        assert walk_status(t,true).contains("included in the last solve")
+        assert walk_scope(t.coverage)=="First 600 of 4,086 source frames"
+        for other in [trace.replace(capture,spatial.storage.digest("different")),trace.replace("589","590"),
+            trace.replace("map constraints verified","tracking only"),trace.replace(source,spatial.storage.digest("other")),
+            trace.replace(r#""tracking_s":4"#,r#""tracking_s":6"#)] {
+            std.sys.write_text("/walk/slam.json",other)?
+            let result:Option<WalkTiming>=try saved_walk_times(root,r,[0,589])
+            assert result.is_none()
+        }
+    }
+}
+
+test "coverage durations are estimated only when selected lens times have a stable source cadence" {
+    let ids=[0u64,19,38,589]
+    let frames:Vec<spatial.session.Clock>=[]
+    for i in ids {
+        let c=spatial.session.Clock {frame:.Some(i),pts:.Some(17+(1001*i).to_i64()),num:1,den:60000}
+        frames.push(c)
+    }
+    assert (source_cadence(ids) {i => frames[i]}*60000.0-1001.0).abs()<1e-9
+    frames[2].pts=.Some(49049)
+    assert source_cadence(ids) {i => frames[i]}==0.0
+}

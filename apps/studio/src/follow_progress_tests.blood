@@ -1,0 +1,181 @@
+namespace studio
+
+test "walk progress keeps source counts independent of the rolling preview and decoder batch" {
+    let w=selected_walk()
+    let p=w.plan[0].clone()
+    p.status="tracking";p.selected.clear()
+    p.processed=4085;p.total=4086;p.posed=4022
+    p.frames.clear();p.cameras.clear()
+    for i in p.processed-2048..p.processed {
+        p.frames.push(spatial.inspection.WalkFrame {frame:i,submap:.Some(0),key:false,selected:false,
+            state:"tracked",reliable:true,inliers:42,decision:"tracking only"})
+        p.cameras.push(preview_camera(i.to_f64(),0.0))
+    }
+    w.plan.clear()
+    apply_walk(mut w,WalkUpdate {files:WalkStamp {},plan:[move p],stage:"Tracking"})
+    assert w.poses==2048 && selected_exposure(w)==4084
+    follow_counter(mut w,spatial.session.Counter {name:"batch",done:1,total:4})
+    let live=walk_activity(w)
+    assert live.done==4085 && live.total==4086 && live.detail=="source frames"
+    assert activity_percent(live)=="99%"
+    assert notice_for(w,live).contains("batch")
+    pin_source(mut w,3000)
+    assert !tracking_only(w) && missing_pair(w).contains("tracking")
+    assert notice_for(w,walk_activity(w)).contains("3,001")
+    assert walk_activity(w).done==4085
+}
+
+test "walk progress does not announce selection as finished when the last source frame arrives" {
+    let w=selected_walk()
+    w.stage="Tracking";w.plan[0].status="tracking";w.plan[0].selected.clear()
+    w.plan[0].processed=w.plan[0].total
+    let a=walk_activity(w)
+    assert a.title=="Selecting keyframes" && stage_running(a,1)
+    assert a.total==0 && !a.complete
+    assert activity_percent(a).is_empty() && a.done==4 && a.detail=="source frames read"
+}
+
+test "walk progress reports reconstruction feature work in positions" {
+    let w=selected_walk()
+    follow_counter(mut w,spatial.session.Counter {name:"features",done:2,total:3})
+    let a=walk_activity(w)
+    assert a.step==3 && a.done==2 && a.total==3 && a.detail=="positions"
+    assert activity_percent(a)=="66%"
+    assert selected_exposure(w)==0
+}
+
+test "walk progress waits for the final preview and never claims a saved reconstruction" {
+    let w=selected_walk()
+    w.owned=false
+    w.plan[0].status="preview only"
+    w.stage="Finalizing preview"
+    let pending=walk_activity(w)
+    assert stage_running(pending,1) && !notice_for(w,pending).contains("complete")
+    w.stage="Preview complete"
+    let ready=walk_activity(w)
+    assert ready.complete && !stage_running(ready,1) && ready.step==1
+    assert notice_for(w,ready).contains("No reconstruction")
+}
+
+test "walk progress identifies a pinned tracking-only source frame and a retry that adds it" {
+    let w=selected_walk()
+    w.plan[0].selected=[0,2,3]
+    w.plan[0].frames[1].selected=false
+    w.picks=3
+    w.media=true
+    review_stage(mut w,.Some(1))
+    pin_source(mut w,1)
+    assert selected_exposure(w)==1 && walk_request(w,w.files).is_none()
+    assert notice_for(w,walk_activity(w)).contains("tracking only")
+    assert review_label(w)=="Tracking only" && missing_pair(w).contains("Tracking only")
+    w.plan[0].attempts=2
+    w.plan[0].last_frames=[0,1,3]
+    w.plan[0].status="incomplete";w.stage="Mapping retry";w.media=false
+    assert !notice_for(w,walk_activity(w)).contains("tracking only")
+    assert review_label(w)=="Position 2 of 3"
+    review_stage(mut w,.Some(3))
+    assert selected_exposure(w)==1
+    pin_source(mut w,2)
+    assert review_label(w)=="Omitted on retry"
+    review_stage(mut w,.None)
+    follow_counter(mut w,spatial.session.Counter {name:"features",done:2,total:3})
+    assert selected_exposure(w)==1
+}
+
+test "walk progress never substitutes a nearby thumbnail or live sample for a pinned exposure" {
+    let w=selected_walk()
+    review_stage(mut w,.Some(1))
+    pin_source(mut w,2)
+    let sample=LensPair {frame:1,side:1,pixels:[[1,2,3,4],[5,6,7,8]]}
+    let still=VideoStill {frame:3,side:1,rgba:[1,2,3,4,5,6,7,8]}
+    assert pair_source(w,sample,still)==.Missing
+    sample.frame=2
+    assert pair_source(w,sample,still)==.Tracking
+    still.frame=2
+    assert pair_source(w,sample,still)==.Recording
+    w.media=true
+    w.pw=1;w.ph=1
+    w.picture.pixels=[1,2,3,4];w.other.pixels=[5,6,7,8]
+    assert pair_source(w,sample,still)==.Prepared
+    pin_source(mut w,1)
+    assert pair_source(w,sample,still)==.Missing
+}
+
+test "walk progress rejects source limits excluding an accepted position" {
+    let source=spatial.storage.digest("recording")
+    let binary=spatial.storage.digest("solver")
+    let m=TimingReport {status:"accepted",revision:1,registered:2,points:20,slam:true,keyframes:true,
+        binary_sha256:binary.clone(),source_frames:4086,selected:[0,589],options:TimingOptions {limit:.Some(600)},
+        seconds:110.0,selection_s:89.0,import_s:1.0,preparation:TimingPreparation {masking_s:0.0},
+        attempts:[TimingSolve {solve_s:15.0}]}
+    let record=TimingRecord {id:1,binary_sha256:binary.clone(),capture:""}
+    let p=TimingPrefix {version:2,status:"accepted",source:source.clone(),binary_sha256:binary.clone(),tracking_s:83.0,
+        attempts:[TimingRoute {frames:m.selected.clone(),status:"accepted"}]}
+    let t=walk_clocks(m,p,record,source,2,20)?
+    assert t.coverage.frames==600 && t.coverage.source_frames==4086 && t.selection==89.0 && t.total==110.0
+    m.options.limit=.None
+    assert walk_scope(walk_clocks(m,p,record,source,2,20)?.coverage)=="All 4,086 source frames"
+    m.options.limit=.Some(589)
+    assert (try walk_clocks(m,p,record,source,2,20)).is_err()
+}
+
+test "the live photo count follows measured batches even before the next mask tile arrives" {
+    let w=selected_walk()
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:0,total:4})
+    let pending=display_activity(w,walk_activity(w))
+    assert activity_percent(pending).is_empty() && !pending.complete
+    w.masks_done=1
+    follow_counter(mut w,spatial.session.Counter {name:"masks",done:3,total:4})
+    let a=display_activity(w,walk_activity(w))
+    assert a.done==3 && a.total==4 && activity_percent(a)=="75%"
+    follow_counter(mut w,spatial.session.Counter {name:"images",done:4,total:4})
+    let b=display_activity(w,walk_activity(w))
+    assert b.title==a.title && b.done==4 && !b.complete
+    assert activity_percent(WalkActivity {title:"Tracking",done:1,total:4086})=="<1%"
+}
+
+test "the section count stays stable across rapid feature, pair and camera counters" {
+    let w=selected_walk()
+    w.section="Solving section-1-wide · 32 positions · 8 sections"
+    for counter in [spatial.session.Counter {name:"features",done:32,total:32},
+                    spatial.session.Counter {name:"match",done:0,total:496},
+                    spatial.session.Counter {name:"match",done:496,total:496},
+                    spatial.session.Counter {name:"mapping",done:5,total:32},
+                    spatial.session.Counter {name:"refine",done:0,total:1}] {
+        follow_counter(mut w,counter.clone())
+        let a=display_activity(w,walk_activity(w))
+        assert a.step==3 && a.overlap && a.title=="Building 3D sections"
+        assert a.done==1 && a.total==8 && !a.complete
+    }
+    w.section="Solving section-2 · 32 positions · 8 sections"
+    let next=display_activity(w,walk_activity(w))
+    assert next.done==2 && activity_percent(next)=="25%"
+    w.plan[0].attempts=1
+    w.plan[0].status="incomplete"
+    w.stage="Mapping started"
+    follow_counter(mut w,spatial.session.Counter {name:"loops",done:0,total:1})
+    let returns=display_activity(w,walk_activity(w))
+    w.section="Solving loop-2-check-1 · 4 positions"
+    follow_counter(mut w,spatial.session.Counter {name:"match",done:0,total:6})
+    let check=display_activity(w,walk_activity(w))
+    assert returns.title=="Checking return visits" && check.title==returns.title
+    assert check.total==0 && !check.complete
+}
+
+test "old or inconsistent section output cannot supply an overall percentage or hide a retry" {
+    let w=selected_walk()
+    follow_counter(mut w,spatial.session.Counter {name:"match",done:42,total:42})
+    for line in ["Solving section-0 · 4 positions","Solving section-7 · 4 positions · 2 sections",
+                 "Solving section-0 · 4 positions · 0 sections"] {
+        w.section=line.clone()
+        let a=display_activity(w,walk_activity(w))
+        assert a.total==0 && !a.complete
+    }
+    w.section="Solving section-2 · 4 positions · 3 sections"
+    w.stage="Preparing retry"
+    let retry=display_activity(w,walk_activity(w))
+    assert retry.step==2 && retry.title==w.stage && retry.total==0
+    w.stage="Reconstruction rejected"
+    let failed=display_activity(w,walk_activity(w))
+    assert failed.failed && failed.title==w.stage && failed.total==0
+}

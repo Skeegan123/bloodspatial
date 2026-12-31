@@ -22,6 +22,15 @@ To install the local build, quit Studio and drag the app from `bin` into
 Applications. Open it from Finder or Spotlight. Updates are manual. Keep
 projects and training checkpoints outside the application bundle.
 
+When testing a build without installing it, quit any open copy with ⌘Q
+first. In **Projects**, click the **Build** identifier to reveal the running
+app in Finder. Its ten characters are the start of the Studio executable's
+SHA-256 digest.
+
+A single click on the green button enters full screen. Hovering or holding
+can show the macOS layout menu. Use ⌃⌘F to toggle full screen,
+**Window → Zoom** to resize, or ⌘W to close.
+
 Set `BLOOD_DISTRIBUTION` to the unpacked compiler directory if its license
 notices aren't beside `blood`. Local builds use ad hoc signing unless
 `STUDIO_SIGN_IDENTITY` names an available signing identity. The script never
@@ -71,21 +80,39 @@ bin/studio runs/scene
 bin/studio runs/scene --smoke runs/inspect
 ~~~
 
-Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. A mask excludes features while leaving the original image visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
+Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. Saved masks exclude feature locations in new reconstructions and pixels in new fits. The original image stays visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5
-`.insv` recording into the Mac window. Use **File → New Project** (⌘N)
+`.insv` recording into the Mac window. Use **File → New Walk…** (⌘N)
 from any view. **Projects** returns to the library. **Open project…**
-accepts an existing project or its enclosing walk folder.
+accepts an existing project or its enclosing walk folder. You can also launch
+`studio VIDEO.insv`, `studio WALK` or `studio WALK/project`.
+
+Tab and Shift-Tab move the visible focus ring through available controls.
+Return or Space activates a focused button. Escape clears the focus. A text
+or number field, an open dialog and an inactive window suspend travel keys.
+Only the currently visible controls are published to assistive software.
+
+The [CLI defaults](../../docs/workflows.md#longer-x5-walks) match New walk.
+For fixed sampling from a 60 fps source at two positions per second, use
+`bsfm walk VIDEO.insv NEW_DIR --fixed-interval --step 30`. The separate
+`--no-slam` CLI option chooses positions using motion.
 
 Studio suggests an unused folder in `~/BloodSpatial/Projects`. Click the
 pencil to name a project, or change the parent folder if needed. Renaming
 an existing versioned project saves its display name without moving the
 folder or rewriting project history. Studio stores display names, recent
 paths and completed walk logs in private `.studio-*` files outside the
-version history.
+version history. Recent projects show the source filename, position count,
+resolution, version and time. If an interrupted import left no solution,
+**Reveal** opens its files for inspection. Studio leaves them in place.
+Studio checks external recent projects in the background. If a drive is
+unavailable, reconnect it and choose **Retry** on that project.
+
+If opening the recording by path stalls while the system decides file
+access, use **Cancel** and select the file through **New walk**.
 
 1. Press Space to play or pause. Drag the filmstrip to scrub the whole video.
    The arrow keys step by source frame. The photo label identifies the image
@@ -97,12 +124,44 @@ version history.
    the nearest whole source-frame spacing. The displayed count is the initial
    selection. A solve retry can add or omit positions. Neither mode truncates
    the walk at a preset frame count.
-3. Choose photo detail and a people model, or switch masking off. Studio prefers built-in X5 seam recovery on macOS and installed SAM 2.1 Tiny then Base+ elsewhere. **Maximum** uses
-   up to 3,840 pixels per lens and stops at the original resolution.
-4. Start reconstruction. The header and left sidebar follow the current
-   operation and its local counter. A counter can restart for each batch,
-   section or retry. The final check verifies the saved project and inputs.
+3. Choose **Preview** (768 px per lens), **Standard** (1,024 px, the default)
+   or **High** (1,536 px). Under High, **Use maximum detail** goes up to
+   3,840 px. Every setting stops at the original resolution.
+   **Mask people** starts on when a supported model is installed. Turn it
+   off to hide model choices. Studio prefers Vision with X5 seam recovery on
+   macOS and installed SAM 2.1 Tiny then Base+ elsewhere. Sky segmentation
+   requires a prepared rig.
+4. **Verify loops** checks return visits. **Refine lenses** tests calibration
+   on eligible SLAM sections. Both start enabled. Turning them off corresponds
+   to `--no-loops` and `--factory-lenses` respectively. Fixed interval uses
+   factory calibration.
+5. Start reconstruction. The header and sidebar show the current phase and
+   measured counts when available. The Log tab retains the individual batch
+   and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
+   If you cancel after it starts, the dialog reports the retained files and
+   folder. **Show folder** and **Copy path** help you inspect partial results.
+   A restart uses a new folder. The original recording and partial work
+   stay in place.
+
+If the solver finished but the final check was canceled or failed, choose
+**Verify…** in the recovery dialog or Projects and select the original
+recording. Keep the walk in its original folder and use the same solver
+for this check. Studio compares
+the recording, selected positions, timestamps and saved solution before
+enabling **Open**. **Reveal** opens the folder when no complete result is
+available to check. The private `.studio-verification.json` file in the
+project tracks this state for new Studio walks. Keep it with the project.
+Use the matching `bsfm` for new Studio walks. Older solvers reject the
+verification option before creating a project. Independent CLI projects
+and existing walks do not need this file.
+
+Tracking previews can fill their own rolling window before the recording
+ends. Follow the source-frame count for coverage. **Quality → Timing** shows
+the saved selection, preparation, retries and total when matching evidence
+is available. Some stages overlap. A recording prefix remains identified
+after reopening the saved version or solving the same photos again. A new
+solve does not inherit the earlier solve's timing.
 
 Click an earlier stage to review it without stopping the solve. **Go live**
 returns to the active operation. During tracking, examine both color lenses,
@@ -116,9 +175,15 @@ in the tracking and mapping views. Moving the view disables automatic fitting.
 starts. Both lens images and their source timestamps must be complete. When
 two decoders run together, the counter includes both ranges and the displayed
 frame identifies the pictured pair. Masking has a separate counter.
-Red areas are excluded from matching. Full photo review becomes available
+SLAM publishes its selected positions before preparation so you can see
+sampled pairs with the masks applied. Red areas are excluded from matching. Full photo review becomes available
 when the preparation receipt matches the selection. During reconstruction
-each live section shows its registered cameras and a sample of its points.
+Studio shows sampled front-lens features alongside a map of tested pairs.
+The map uses one row and column per position. Green means verified, amber
+means rejected and blank means no result. A cached frame can show feature
+locations without a thumbnail. As the local map becomes available, the view
+switches to cameras and points. Use **Matches** to review the map and
+**3D view** to return to the current section.
 Provisional positions can change before the final check.
 
 To follow an external solve, use `bsfm walk VIDEO.insv NEW_DIR --slam --keyframes --live`
@@ -129,6 +194,16 @@ when the solver has published the checksum of the original lens timestamps.
 In-app walks also have original-video seeking, process output and cancellation.
 Keep all walk outputs private. Preview files can contain unmasked lens images,
 timestamps and scene geometry.
+
+### Compare viewpoints
+
+Drag the divider between the side panel and the viewer to resize it.
+Double-click to restore the default width. The same width controls are in
+**Display → Camera bookmarks and panel** in the cloud and **Views** in the splat
+viewer. Choose **Bookmark this view** to save up to five camera positions
+and directions for the current session. Reopen a position in that menu
+to compare different models for the same solution. Loading a new solution
+or closing the project clears the bookmarks.
 
 ### Open a reconstruction or source frames
 
@@ -149,23 +224,42 @@ To move a versioned project, close Studio and run `bsfm spatial localize PROJECT
 Open a solved versioned project and choose **Train splats** in the upper right.
 With a standalone executable, keep `bsplat` beside `bsfm` or supply `--trainer PATH`.
 
-| Preset | Long edge (px) | Steps | Gaussian budget | Working buffers (MiB) | Save interval |
+| Preset | Steps | Gaussian limit | SH degree | Working buffers (MiB) | Save interval |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | 256 | 1,000 | 150,000 | 2,048 | 125 |
-| Balanced | 512 | 5,000 | 500,000 | 4,096 | 250 |
-| Detail | 1,024 | 30,000 | 2,000,000 | 8,192 | 500 |
+| Preview | 15,000 | 1,000,000 | 0 | 4,096 | 1,000 |
+| Balanced | 30,000 | 3,000,000 | 3 | 10,240 | 1,500 |
+| Detail | 60,000 | 10,000,000 | 3 | 32,768 | 3,000 |
 
-Presets stop at the native lens resolution. Click a value to type an exact number.
+For sources over 2,048 px per lens, Preview and Balanced allow an extra
+2,048 MiB each for image processing. You can override the budget in Advanced settings.
+
+**Image size** starts at **Native** for every new fit. Native uses the
+project's prepared image for each lens. A Standard walk with 1,024 px lenses
+offers **Native** (1,024 px), **1/2** (512 px), **1/4** (256 px) and **1/8**
+(128 px). The fraction applies to each dimension. Smaller sizes reduce
+training and storage costs. Sizes below a 16 px long edge are unavailable.
+Changing the preset keeps your chosen size. Use **Advanced settings** to enter
+an exact long edge in pixels. A resumed checkpoint keeps its original size.
+
+Click a number to select all
+digits. Click again or use the arrow keys to place the caret. Shift extends
+the selection. The commas appear automatically. Return applies an edit,
+Escape cancels it and Tab moves focus. Choose SH degree 0, 1, 2 or 3
+directly. Degree 0 uses constant color. Higher degrees model changes with
+viewing direction.
+
 New fits use detailed seed spacing, geometry and surface support, clearance
 and stretch limits. The Gaussian budget allows growth from up to 150,000
 seeds. **Auto** prefers an available compatible GPU. Select CPU under
 **Advanced settings** for a portable checkpoint. Total steps, the splat limit,
 image size and spherical harmonic degree are editable in the main panel.
-**Detail** starts at SH degree 3 for view-dependent color. Preview and Balanced
-start at degree 0. **Balance exposure** is optional. The
+**Balance exposure** is optional. The
 working budget includes a target cache of one quarter of that amount.
-The trainer applies the same allowance separately to output. Allow extra
-space for the viewer, driver and other application memory.
+The trainer budgets output separately based on the model, checkpoints and held-out images. Allow extra
+space for the viewer, driver and other application memory. A Gaussian limit
+is a ceiling. The final count depends on training. Detail can require
+substantial RAM and disk space. Studio allows up to 4,096 MiB for the
+viewer model by default. Use `--model-mib` to set an explicit limit.
 
 **Train splats · Version** starts a separate process and leaves the selected
 solution intact. Studio checks the revision digest and reserves a folder
@@ -175,8 +269,23 @@ such as `scene-splat` or `scene-splat-2` beside the project. Look in its
 Set `--training-root DIR` to use an
 existing output parent on another drive. The preview follows completed
 saves while you look around. Select a different solution to stop following.
-The Log tab lets you reopen a job's last save in this session. Studio
-checks its digest and refuses to show a replacement as that job's result.
+
+On reopening a version with a completed local fit, **Progress** offers
+a shortcut such as **View Preview splats**. Studio loads the checkpoint
+only when you choose it. Use **Log → History** to identify each fit by its preset,
+steps, start time and short ID. **View splats** reopens the last verified
+save. **Review settings** loads options without launching another job.
+**Show fit** locates the result. Studio keeps job receipts under
+`.studio-training` in the project, separate from the immutable revision
+records. A missing or replaced checkpoint stays identified as unavailable.
+With a separate training drive, supply the same `--training-root` on reopen.
+
+For older projects History also looks for `PROJECT-splat/fit/model.ply`
+and numbered siblings for the selected revision. It validates the header
+before listing a model and its full checksum before display. Saved settings
+are unknown for these models. **Open splats…** also accepts a model in a
+custom folder. To launch the same presets from the terminal use
+`bsplat train PROJECT NEW_DIR --preset preview`, `balanced` or `detail`.
 
 Training needs two or more registered positions. Studio holds out position
 five and every eighth position after it. If that split leaves fewer than
@@ -222,8 +331,21 @@ in reconstruction units. There is no collision model.
 **Orbit** uses the cloud’s pivot, pan and zoom to view the whole scene.
 It is the fallback for a frame without a solved pose. **Cloud** brings back
 the point filters and inspection controls. Press **P** to pick a landmark.
-The Export menu always writes sparse points. Changing solutions unloads the
-Gaussian model.
+**Compare photo** returns to the recorded lens and projects the prepared
+photograph into the same 70° view. **Split** shows the photo on the left and
+the model on the right. Toggle **Photo** and **Model** to check the same
+feature, then choose **Done**. Moving away from the camera exits comparison.
+Use this to inspect blur, gaps and streaks around windows and other edges.
+Use **Quality → Links** to jump to weak connections and see the crossing
+tracks in the point cloud.
+
+With a model visible, choose **Export → Gaussian splats PLY…**. Studio
+writes the complete loaded foreground model in its reconstruction frame,
+including spherical harmonics. A separate sky layer stays out of the file.
+Landmark export uses the point cloud and its filters. Choose a new filename.
+Use the Export menu to reveal the saved file or copy its path. Changing
+solutions unloads the model. **Log → Output** offers a diagnostic summary
+without paths or console logs.
 
 The CPU preview supports directional color up to SH degree 3. It renders up to
 320 pixels on the long edge during movement and up to 960 when still. These are
@@ -231,7 +353,7 @@ interactive samples. Large close-ups retry at motion resolution if the
 first draw fails. Use `bsplat render` to score a fit on withheld lens photos.
 Studio checks the exact revision and vertex digest before showing a model.
 It rejects transformed viewer exports and unrelated PLY layouts. Set
-`--model-mib` to change the 2,048 MiB allowance for reading and decoding one
+`--model-mib` to change the 4,096 MiB allowance for reading and decoding one
 model. The displayed scene, project, working buffers and window use additional
 memory. A model already open stays loaded while Studio checks a replacement.
 
@@ -252,7 +374,7 @@ assumption is needed.
   {"op":"snapshot","name":"preview-fit"},
   {"op":"wait"},
   {"op":"expect","value":"done"},
-  {"op":"settings","value":"resume","steps":800,"capacity":200000},
+  {"op":"settings","value":"resume","steps":800},
   {"op":"start"},
   {"op":"wait"},
   {"op":"expect","value":"done"}
@@ -264,7 +386,7 @@ assumption is needed.
 - **Move.** Left or middle drag orbits. Right drag or Shift plus drag pans. Scroll or pinch zooms around the pointer. Double-click a point to center it. Use **F** to include outliers, **0** to reset, **Top** for the overhead view and **Z** for focus. Arrows orbit when the cloud has focus and step through frames outside it. Select **Fly** and use WASD to move, Q/E to rise or descend and drag to look around. Press **Esc** to back out.
 - **Inspect.** Select a camera or thumbnail, enter a frame number or drag the support plot. Hover over a thumbnail for its source name and saved clock when available. Click the photo to enlarge it. Use the lens button to switch sensors. The top menu also opens **Source frames**.
 - **Follow a track.** Press **P** or use **Display → Inspect a point**, then pick a visible landmark or marked observation. Step through supporting photos on the point card. The filter options include **3+ views**, the low-error filter and tracks crossing a selected cut. Strict rig points need three views, 2–178° first-to-last parallax and angular errors no greater than 0.15° throughout. The chart retains the original counts.
-- **Review.** **Quality** lists missing registrations and known omitted source positions. **Review** ranks three interior cuts by 3+ support, separate from the minimum including endpoints. Select a cut to isolate tracks or prepare a repair. Compare saved results on the same frame set with the reference path and center-difference chart. A similarity fit removes translation, rotation and uniform scale. Differences measure agreement between runs. **Timing** separates SLAM time from selection and shows when SLAM was off. Section sums can include reused work. Open **Match map** to zoom into the matrix, select a pair and compare its paired photos or locate both cameras in 3D.
+- **Review.** **Quality** lists missing registrations and known omitted source positions. **Links** ranks three interior cuts by 3+ support, separate from the minimum including endpoints. Select a cut to isolate tracks or prepare a repair. Compare saved results on the same frame set with the reference path and center-difference chart. A similarity fit removes translation, rotation and uniform scale. Differences measure agreement between runs. **Timing** separates SLAM time from selection and shows when SLAM was off. Section sums can include reused work. Open **Match map** to zoom into the matrix, select a pair and compare its paired photos or locate both cameras in 3D.
 - **Change masks.** Choose the brush beside the photo, then **Exclude** or **Restore**. Use the radius controls and drag to paint. Right or Shift drag moves an enlarged image. Undo restores up to 16 recent strokes. Discard drops the pending edits. **Save mask** publishes one revision for the selected frame, including all changed lenses. **Run settings → Choose input** switches inputs independently of the visible solution. Reconstruct to see the effect. For compatible separate dual PNG legacy rigs, **Mask all frames** creates a new input using an installed [masking model](../../tools/masking/README.md#native-sam-21). Vision replaces earlier corrections in the new input. SAM and PP-MobileSeg preserve existing exclusions.
 - **Solve or repair.** In **Run settings**, choose the operation, threads, detector, backend and match window. **Repair gap** requires a legacy rig with refined tracks. Use one-based inclusive endpoints or Shift-click the last thumbnail. Leave 3–31 positions on each side. The range plus both overlaps must fit in 64 positions. **Reuse matching sections** checks prior inputs. A changed section is rebuilt. Disable reuse to compute both sides. **Progress** shows live counters where the solver supplies them. You can inspect the earlier result during a job. Use **Log → Output** for the latest console messages and **History** to review settings, failures or completed results. A failed join cannot replace your last solution. Closing the window during a job asks before cancelling it.
 - **Export.** Choose **Export** and a new filename ending in `.ply`. The binary PLY contains the current filtered points and their saved colors. World coordinates are the default. A saved or estimated floor enables a separate aligned export. Neither operation changes the project or establishes metric scale.

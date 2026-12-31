@@ -2,15 +2,22 @@ namespace spatial.session
 
 /// A job trains one existing, solved revision. Its output never becomes
 /// the active project revision and may outlive the current Studio session.
-@derive(std.Eq)
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Training {
+    pub preset: str = ""
     pub steps: u64 = 1500, pub capacity: u64 = 250000, pub size: u64 = 320
     pub interval: u64 = 200, pub degree: u64 = 0, pub exposure: bool = false
     pub memory: u64 = 2048, pub revision: Option<u64> = .None
     /// Temporary target files in MiB. Zero sizes the allowance from the selected views.
     pub scratch: u64 = 0
-    pub resume: str = "", pub digest: str = "", pub saved_steps: u64 = 0, pub horizon: u64 = 0, pub saved_capacity: u64 = 0
-    pub parent: str = "", pub trainer: str = ""
+    @std.Json(omit_empty)
+    pub resume: str = ""
+    pub digest: str = "", pub saved_steps: u64 = 0, pub horizon: u64 = 0, pub saved_capacity: u64 = 0
+    @std.Json(omit_empty)
+    pub parent: str = ""
+    @std.Json(omit_empty)
+    pub trainer: str = ""
     pub record_hash: str = "", pub holdout: u64 = 8, pub offset: u64 = 4
     pub single_position: bool = false
     /// Counts from the selected solution, in lens images. Zero for clients
@@ -20,35 +27,13 @@ pub struct Training {
 
 /// Upper bounds for temporary targets and exported files. An explicit
 /// temporary limit applies only to spill, never to checkpoints or images.
-@derive(Copy)
-pub struct TempDisk { pub mib: u64, pub output_mib: u64, pub fits: bool }
-
 priv fn seed_limit(f: Training) -> u64 { std.num.min(150000u64,f.capacity) }
 
-pub fn temp_disk(f: Training, sw: u64, sh: u64) -> Option<TempDisk> {
-    if f.train_views == 0 || f.held_views == 0 || f.train_views > 4294967295 ||
-       f.held_views > 4294967295-f.train_views || f.memory > std.u64.MAX/1048576 ||
-       f.steps > 100000 || f.capacity > spatial.splat.MAX_SPLATS ||
-       !spatial.splat.valid_dimensions(sw,sh) || f.size < 16 || f.size > std.num.max(sw,sh) {
-        return .None
-    }
-    let .Ok(bands) = try spatial.splat.bands(f.degree) else { return .None }
-    let (w,h) = spatial.splat.target_dimensions(sw,sh,f.size)
-    let bytes = spatial.splat.target_grid(sw,sh,w,h).bytes
-    let all = (std.num.min(f.steps,f.train_views)+f.held_views)*bytes
-    let temp = spatial.splat.scratch_bytes(all,(f.memory/4)*1048576,bytes)
-    let mib = (temp+1048575)/1048576
-    // Bound bsplat's export preflight before device selection and growth.
-    // A resumed recipe may have seeded up to its entire Gaussian budget.
+pub fn temp_disk(f: Training, sw: u64, sh: u64) -> Option<spatial.splatfile.TempDisk> {
     let seeds = if f.resume.is_empty() { seed_limit(f) } else { f.capacity }
-    let models = (seeds+f.capacity)*spatial.splatfile.vertex_bytes(bands)+f.steps*192
-    let images = f.held_views*(12*w*h+4096)+(f.train_views+f.held_views)*1024+65536
-    // CPU rows with geometry and split history also cover the GPU layout.
-    // Atomic replacement can briefly keep two checkpoints on disk.
-    let stride = spatial.splatfile.state_stride(false,true,true,true,bands)
-    let checkpoint = 4096+384*f.steps+f.capacity*stride
-    let output = models+images+if f.interval < f.steps { 2*checkpoint } else { checkpoint }
-    .Some(TempDisk { mib,output_mib:(output+1048575)/1048576,fits:f.scratch == 0 || mib <= f.scratch })
+    spatial.splatfile.fit_disk(spatial.splatfile.FitBudget {train_views:f.train_views,held_views:f.held_views,
+        memory:f.memory,steps:f.steps,capacity:f.capacity,size:f.size,degree:f.degree,
+        interval:f.interval,scratch:f.scratch,seeds},sw,sh)
 }
 
 priv fn training_problem(s: Session,o: Settings) -> Option<str> {
@@ -63,6 +48,9 @@ priv fn training_problem(s: Session,o: Settings) -> Option<str> {
     let id = f.revision ?? 0
     if id >= s.history.len() || f.record_hash != s.history[id] {
         return .Some("The project changed. Reopen the solution before training.")
+    }
+    if f.resume.is_empty() && !f.digest.is_empty() {
+        return .Some("Open the saved checkpoint before continuing training.")
     }
     if f.resume.is_empty() && (f.holdout < 2 || f.offset >= f.holdout) {
         return .Some("Training needs at least two registered positions.")
@@ -135,14 +123,19 @@ priv fn training_args(s: Session,o: Settings,dest: str) -> Vec<str> {
     move args
 }
 
+priv fn training_folder(root: str, slot: u64) -> str {
+    let name = "${last_name(root)}-splat"
+    if slot == 1 { move name } else { "$name-$slot" }
+}
+
 // The trainer publishes to a new child. Reserving its parent before
 // spawn keeps two windows from following the same trainer.
-priv fn training_output(s: Session,f: Training) -> (str,std.sys.FileId)
+priv fn training_output(s: Session,f: Training) -> (str,std.sys.FileId,u64)
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let dir = if f.parent.is_empty() { spatial.storage.project_parent(s.root) } else { spatial.storage.absolute(f.parent)? }
     spatial.storage.check_dir(dir)?
     let host = std.path.host_flavor()
-    let prefix = spatial.storage.absolute(std.path.join_in(host,dir,"${last_name(s.root)}-splat"))?
+    let prefix = spatial.storage.absolute(std.path.join_in(host,dir,training_folder(s.root,1)))?
     let path = prefix.clone()
     let index = 1u64
     loop {
@@ -160,7 +153,7 @@ priv fn training_output(s: Session,f: Training) -> (str,std.sys.FileId)
             let .Some(id) = std.sys.Fs.lstat(path)?.file_id() else {
                 fail spatial.storage.Invalid { message:"Cannot identify the training folder" }
             }
-            return ("$path/fit",id)
+            return ("$path/fit",id,index)
         }
         index += 1
         path = "$prefix-$index"
@@ -188,11 +181,12 @@ pub fn current_training_save(job: Job,digest: str,completed: bool) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     if !job.checkpoint_digest.is_empty() {
         need(job.checkpoint_digest == digest,"The checkpoint for this job has been replaced")?
-        return true
     }
     let text = text_of(spatial.storage.read_file("${job.output}/checkpoint.bspc.job",194)?)?
     let fields = text.split("\n")
-    need(fields.len() == 3 && fields[0] == job.checkpoint_tag && spatial.storage.valid_key(digest),
+    need(fields.len() == 3 && !job.checkpoint_tag.is_empty() && fields[0] == job.checkpoint_tag &&
+         spatial.storage.valid_key(digest) && spatial.storage.valid_key(fields[1]) &&
+         (fields[2].is_empty() || spatial.storage.valid_key(fields[2])),
          "Checkpoint belongs to a different training job")?
     // The trainer can save twice while the viewer is streaming a large
     // model. Discard that older preview and try again on the next poll.
@@ -230,23 +224,30 @@ pub fn trainer_ready(s:Session,trainer:str) -> bool needs {std.sys.Fs} {
     result
 }
 
-priv fn start_training(mut s: Session,mut c: Control,o: Settings) -> u64
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env }
+priv fn prepare_training(mut s: Session,mut c: Control,o: Settings) -> u64
+    needs { std.sys.Fs,std.sys.Clock }
     fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
     let binary=trainer_path(s,o.training.trainer)?
     need(std.sys.Fs.exists(binary)? && std.sys.Fs.stat(binary)?.kind == .File,
         "The splat trainer is missing. Reinstall the complete Studio app or select bsplat with --trainer.")?
-    let (dest,reservation) = training_output(s,o.training)?
-    let (pid,nonce) = std.sys.Fs.temp_seed("studio")
-    let tag = spatial.storage.digest("$pid-$nonce")
+    let _ = read_history(mut s,.None)?
+    let (dest,reservation,slot) = training_output(s,o.training)?
     let args = training_args(s,o,dest)
-    args.append_move(["--checkpoint-tag",tag.clone()])
     let id = begin_in(mut s,mut c,o,spatial.storage.project_parent(dest))?
     let job = s.jobs.len()-1
     s.jobs[job].output = move dest
     s.jobs[job].reservation = .Some(reservation)
-    s.jobs[job].checkpoint_tag = move tag
+    s.jobs[job].training_folder = training_folder(s.root,slot)
+    begin_training_history(s.root,mut s.jobs[job],mut c,slot,reservation)
+    args.append_move(["--checkpoint-tag",s.jobs[job].checkpoint_tag.clone()])
     c.work.stages = [Stage { phase:"Training",args:move args,binary:move binary }]
+    id
+}
+
+priv fn start_training(mut s: Session,mut c: Control,o: Settings) -> u64
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env }
+    fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let id = prepare_training(mut s,mut c,o)?
     try { spawn(mut s,mut c)? } catch {
         std.sys.IoError { path, .. } => fail_job(mut s,mut c,"Could not start $path")?,
     }
@@ -263,6 +264,7 @@ priv fn finish_training(mut s: Session,mut c: Control,exit: std.sys.Exit)
         need(std.sys.Fs.lstat("$dest/$file")?.kind == .File,"Missing training result $file")?
     }
     let total = s.jobs[i].settings.training.steps
+    s.jobs[i].saved_step = total
     count(mut s.jobs[i],"Steps",total,total)
     finish(mut s,mut c,.Done,"Training complete")?
 }

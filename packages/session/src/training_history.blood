@@ -1,0 +1,301 @@
+namespace spatial.session
+
+// One private pair per run, outside project.json and its immutable revision
+// chain. The digest of the launch record is also the trainer's checkpoint
+// tag. Neither file can supply a path or executable to a future session.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrainingStart {
+    format: str, started: f64, input: u64, threads: u64, backend: str, training: Training
+    parent_hash: str, slot: u64, dev: u64, low: u64, high: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TrainingEnd {
+    tag: str, status: str, elapsed: f64, backend: str, saved: u64, checkpoint: str
+}
+
+priv fn training_records(root: str) -> str { "$root/.studio-training" }
+
+/// Stable display identifier, including when two output drives have the same folder names.
+pub fn training_id(job: Job) -> str {
+    if spatial.storage.valid_key(job.checkpoint_tag) { job.checkpoint_tag[..8].clone() } else { "" }
+}
+
+/// Offer the latest completed, local fit for the exact selected record.
+/// Opening still verifies the checkpoint and its output folder. Incomplete
+/// fits, older versions and relocated runs remain accessible in History.
+pub fn latest_fit(jobs:[Job],version:u64,record:str) -> Option<u64> {
+    if !spatial.storage.valid_key(record) {return .None}
+    for back in 0..jobs.len {
+        let i=jobs.len-1-back
+        let j=jobs[i]
+        if j.settings.kind==.Train && j.status==.Done && j.settings.training.revision==.Some(version) &&
+           j.settings.training.record_hash==record && j.training_issue.is_empty() && !j.output.is_empty() &&
+           spatial.storage.valid_key(j.checkpoint_digest) {return .Some(i)}
+    }
+    .None
+}
+
+// Lock before the first byte becomes visible. Another window can reserve
+// its own run concurrently without touching this one.
+priv fn new_training_record(folder: str, name: str, text: str) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.check_dir(folder)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/$name"),.ReadWriteCreateNew,0o600)?
+    {
+        errdefer std.sys.close_quiet(move fd)
+        std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+        std.sys.Fs.write_all(fd,text)?
+        std.sys.Fs.sync(fd,.Ordered)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    }
+    move fd
+}
+
+priv fn begin_training_history(root: str, mut job: Job, mut c: Control, slot: u64, id: std.sys.FileId)
+    needs { std.sys.Fs } {
+    let f = job.settings.training.clone()
+    f.parent = ""
+    f.trainer = ""
+    f.resume = ""
+    job.training_parent = spatial.storage.digest(spatial.storage.project_parent(c.work.folder))
+    let record = std.json.encode(TrainingStart { format:"studio/training/1",started:job.started,
+        input:job.settings.input,threads:job.settings.threads,backend:job.settings.backend.clone(),
+        training:move f,parent_hash:job.training_parent.clone(),slot,dev:id.dev,low:id.low,high:id.high })
+    job.checkpoint_tag = spatial.storage.digest(record)
+    let folder = training_records(root)
+    try {
+        spatial.storage.check_dir(root)?
+        let created = try {
+            std.sys.Fs.create_dir_mode(folder,0o700)?
+            true
+        } catch {
+            std.sys.IoError { kind:.Exists,.. } => false,
+            _ => ?,
+        }
+        if created { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))? }
+        let fd = new_training_record(folder,"${job.checkpoint_tag}.json",record)?
+        let old = std.mem.replace(mut c.lock,.Some(move fd))
+        if move old is .Some(previous) { std.sys.close_quiet(move previous) }
+    } catch {
+        // A read-only project can still train to an independent writable
+        // drive. Keep this job usable and make the limitation visible.
+        std.sys.IoError { .. } | spatial.storage.Invalid { .. } =>
+            job.log.push("Could not save training history. Keep the output folder to reopen the checkpoint."),
+    }
+}
+
+priv fn publish_training_end(folder: str, job: Job, lock: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    spatial.storage.check_dir(folder)?
+    let tag = job.checkpoint_tag
+    let id = std.sys.Fs.stat_fd(lock)?.file_id()
+    need(id.is_some() && id == std.sys.Fs.lstat("$folder/$tag.json")?.file_id(),
+         "The training record was replaced")?
+    let text = std.json.encode(TrainingEnd { tag:tag.clone(),status:status_name(job.status),
+        elapsed:job.elapsed,backend:job.backend.clone(),saved:job.saved_step,checkpoint:job.checkpoint_digest.clone() })
+    // Publish only a complete outcome. A crash during the write leaves the
+    // launch recoverable as interrupted, even if the final checkpoint exists.
+    let path = "$folder/$tag.end"
+    let file = std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(text)?
+    }
+    spatial.storage.inspection_publish(move file,path)?
+}
+
+priv fn end_training_history(root: str, mut job: Job, mut c: Control) needs { std.sys.Fs } {
+    if job.checkpoint_digest.is_empty() { job.training_issue = "No saved checkpoint" }
+    let held = std.mem.replace(mut c.lock,.None)
+    if move held is .Some(fd) {
+        defer std.sys.close_quiet(move fd)
+        let published: Option<()> = try publish_training_end(training_records(root),job,fd)
+        if published.is_some() { return }
+    }
+    // Never turn a successful export into a failed job or retry publication.
+    job.stage.push(" · Could not save history")
+    if !job.checkpoint_digest.is_empty() {
+        job.log.push("Open checkpoint.bspc from the output folder to return to this save.")
+    }
+}
+
+priv fn training_backend(name: str) -> bool { name == "metal" || name == "cpu" || name == "vulkan" }
+
+priv fn saved_training_job(s: Session, launch: TrainingStart, tag: str) -> Job
+    fails { spatial.storage.Invalid } {
+    let f = launch.training
+    let .Some(id) = f.revision else { fail spatial.storage.Invalid { message:"Missing training revision" } }
+    let .Some(i) = find_solution(s,id) else { fail spatial.storage.Invalid { message:"Unknown training solution" } }
+    need(launch.format == "studio/training/1" && launch.slot > 0 && spatial.storage.valid_key(launch.parent_hash) &&
+        (launch.low != 0 || launch.high != 0) && launch.started.is_finite() && launch.started >= 0.0 &&
+        launch.threads > 0 && launch.threads <= 64 && (launch.backend == "auto" || training_backend(launch.backend)) &&
+        id < s.history.len() && f.record_hash == s.history[id] && s.solutions[i].input == launch.input &&
+        f.parent.is_empty() && f.trainer.is_empty() && f.resume.is_empty() &&
+        (f.digest.is_empty() || spatial.storage.valid_key(f.digest)) &&
+        (f.preset.is_empty() || f.preset == "preview" || f.preset == "balanced" || f.preset == "detail") &&
+        f.steps >= 1 && f.steps <= 100000 && f.saved_steps <= f.steps && f.horizon <= f.steps &&
+        f.capacity > 0 && f.capacity <= spatial.splat.MAX_SPLATS && f.degree <= 3 &&
+        f.size >= 16 && f.size <= 65535 && f.interval > 0 &&
+        f.memory >= 512 && f.memory <= std.u64.MAX/1048576 && f.scratch <= std.u64.MAX/1048576,
+        "Invalid training record")?
+    Job { id:0,status:.Interrupted,stage:"No final status was recorded",started:launch.started,
+        settings:Settings { kind:.Train,input:launch.input,threads:launch.threads,backend:launch.backend.clone(),training:f.clone() },
+        training_folder:training_folder(s.root,launch.slot),training_parent:launch.parent_hash.clone(),
+        reservation:.Some(std.sys.FileId { dev:launch.dev,low:launch.low,high:launch.high }),checkpoint_tag:tag.clone() }
+}
+
+priv fn read_training_end(mut job: Job, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind:.NotFound,.. } => return,
+        _ => ?,
+    }
+    let end = std.json.decode_bytes<TrainingEnd>(spatial.storage.read_file(path,1024)?)?
+    let status = saved_status(end.status)?
+    need(end.tag == job.checkpoint_tag && (status == .Done || status == .Cancelled || status == .Failed) &&
+        end.elapsed.is_finite() && end.elapsed >= 0.0 && end.saved <= job.settings.training.steps &&
+        (end.backend.is_empty() || training_backend(end.backend)) &&
+        (spatial.storage.valid_key(end.checkpoint) || (end.checkpoint.is_empty() && status != .Done)),
+        "Invalid training outcome")?
+    job.status = status
+    job.stage = if status == .Done { "Training complete" } else if status == .Cancelled { "Cancelled" }
+                else { "Training failed. Check training.log in the output folder." }
+    job.checkpoint_digest = move end.checkpoint
+    job.saved_step = end.saved
+    job.elapsed = end.elapsed
+    job.backend = move end.backend
+    if job.saved_step > 0 {
+        let saved = job.saved_step
+        let total = job.settings.training.steps
+        count(mut job,"Steps",saved,total)
+    }
+}
+
+// Only the project parent and an explicitly supplied --training-root may
+// locate a run. The stored parent fingerprint is a comparison, never a path.
+pub fn recover_training_save(mut job: Job, parent: str)
+    needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
+    need(job.settings.kind == .Train && job.status != .Running &&
+        (job.status == .Interrupted || !job.checkpoint_digest.is_empty()),"No saved checkpoint for this job")?
+    if job.output.is_empty() {
+        need(!parent.is_empty(),"Reopen with the original --training-root folder")?
+        let root = spatial.storage.absolute(parent)?
+        need(spatial.storage.digest(root) == job.training_parent,"Select the original --training-root folder")?
+        job.output = "${std.path.join_in(std.path.host_flavor(),root,job.training_folder)}/fit"
+        if std.path.host_flavor() == .Windows { job.output = job.output.replace("\\","/") }
+    }
+    errdefer { job.training_issue = "Checkpoint missing or changed" }
+    let digest = checkpoint_marker(job,job.status == .Done)?
+    if job.status == .Interrupted && job.checkpoint_digest.is_empty() {
+        // The last save gives a lower bound, independent of time spent
+        // outside Studio. Never scan the optimizer state during project open.
+        let stamp = std.sys.Fs.lstat("${job.output}/checkpoint.bspc")?
+        job.elapsed = std.num.max(0.0,stamp.modified.ns.to_f64()/1000000000.0-job.started)
+    }
+    job.checkpoint_digest = move digest
+    job.training_issue = ""
+}
+
+priv fn check_training_result(mut job: Job, parent: str) needs { std.sys.Fs } {
+    if job.checkpoint_digest.is_empty() && job.status != .Interrupted {
+        job.training_issue = "No saved checkpoint"
+        return
+    }
+    let found: Option<()> = try recover_training_save(mut job,parent)
+    if found.is_none() && job.output.is_empty() { job.training_issue = "Use the original --training-root folder" }
+}
+
+priv fn read_training_job(s: Session, folder: str, tag: str) -> Job
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,spatial.storage.Invalid } {
+    spatial.storage.check_dir(folder)?
+    let fd = std.sys.Fs.open("$folder/$tag.json",.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd)?
+    need(stamp.kind == .File && stamp.len > 0 && stamp.len <= 4096,"Invalid training record size")?
+    // A live writer owns the launch record through outcome publication.
+    // Never add someone else's child to running(s) or cancel it on close.
+    std.sys.Fs.lock(fd,.SharedNonBlocking)?
+    let data = std.sys.Fs.read_exact_at(fd,0,stamp.len)?
+    need(spatial.storage.digest(data) == tag,"Changed training record")?
+    let job = saved_training_job(s,std.json.decode_bytes<TrainingStart>(data)?,tag)?
+    read_training_end(mut job,"$folder/$tag.end")?
+    check_training_result(mut job,spatial.storage.project_parent(s.root))
+    move job
+}
+
+priv fn read_training_history(mut s: Session) -> bool needs { std.sys.Fs } {
+    let known = Set.new<str>()
+    let changed = false
+    for job in mut s.jobs {
+        if job.settings.kind != .Train { continue }
+        let _ = known.insert(job.checkpoint_tag.clone())
+        let before = job.training_issue.clone()
+        check_training_result(mut job,spatial.storage.project_parent(s.root))
+        if before != job.training_issue { changed = true }
+    }
+    let folder = training_records(s.root)
+    let safe: Option<()> = try spatial.storage.check_dir(folder)
+    if safe.is_none() { return changed }
+    let entries = std.sys.Fs.list(folder) ?? []
+    let added: Vec<Job> = []
+    for entry in entries {
+        if entry.kind != .File || entry.name.len() != 69 || !entry.name.ends_with(".json") { continue }
+        let tag = entry.name[..64].clone()
+        if !spatial.storage.valid_key(tag) || known.contains(tag) { continue }
+        let next: Option<Job> = try read_training_job(s,folder,tag)
+        if next is .Some(job) { added.push(move job) }
+    }
+    added.sort_by { a,b =>
+        if a.started < b.started { .Less } else if a.started > b.started { .Greater }
+        else { a.checkpoint_tag.cmp(b.checkpoint_tag) }
+    }
+    for i in 0..added.len() { added[i].id = s.jobs.len()+i+1 }
+    if !added.is_empty() { s.jobs.append_move(move added); changed = true }
+    changed
+}
+
+/// Older Studio versions left models beside the project without a run record.
+/// Offer only canonical output names and matching revision headers. Opening
+/// the result still performs the full model validation, including its digest.
+pub struct EarlierModel { pub folder: str, pub path: str, pub modified: i64, priv slot: u64 }
+
+pub fn earlier_models(s: Session, record: str) -> Vec<EarlierModel> needs { std.sys.Fs } {
+    let results: Vec<EarlierModel> = []
+    if !spatial.storage.valid_key(record) { return move results }
+    let parent = spatial.storage.project_parent(s.root)
+    let safe: Option<()> = try spatial.storage.check_dir(parent)
+    if safe.is_none() { return move results }
+    let known = Set.new<str>()
+    let here = spatial.storage.digest(parent)
+    for j in s.jobs {
+        if j.settings.kind != .Train || j.training_parent != here { continue }
+        if j.status == .Running || (j.training_issue.is_empty() && !j.checkpoint_digest.is_empty()) {
+            let _ = known.insert(j.training_folder.clone())
+        }
+    }
+    let base = training_folder(s.root,1)
+    let prefix = "$base-"
+    let items = std.sys.Fs.list(parent) ?? []
+    for item in items {
+        if item.kind != .Dir || known.contains(item.name) { continue }
+        let slot = 1u64
+        if item.name != base {
+            if !item.name.starts_with(prefix) { continue }
+            slot = std.num.parse_u64(item.name[prefix.len()..]) ?? 0
+            if slot < 2 || item.name != training_folder(s.root,slot) { continue }
+        }
+        let dir = std.path.join_in(std.path.host_flavor(),parent,item.name)
+        let path = "$dir/fit/model.ply"
+        let bands: Option<spatial.splat.Bands> = try spatial.splatfile.model_bands(path,record,std.u64.MAX)
+        if bands.is_none() { continue }
+        let .Ok(stamp) = try std.sys.Fs.lstat(path) else { continue }
+        if stamp.kind == .File {
+            results.push(EarlierModel { folder:item.name.clone(), path:move path, modified:stamp.modified.ns, slot })
+        }
+    }
+    results.sort_by { a,b => b.slot.cmp(a.slot) }
+    move results
+}

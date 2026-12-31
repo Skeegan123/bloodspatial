@@ -1,0 +1,104 @@
+namespace bsfm
+
+priv struct MatchTile {
+    rgba: Vec<u8> = [], xy: Vec<f64> = []
+}
+
+priv struct MatchState {
+    features: Vec<u64>, cells: Vec<u8>, tile: MatchTile
+}
+
+// Only sample the front lens when this exact exposure was decoded. A
+// cache hit retains calibrated feature locations without extra image I/O.
+priv fn match_thumbnail(im: image.Image) -> Vec<u8> {
+    let side = spatial.inspection.MATCHES_SIDE
+    let width = im.w.to_u64()
+    let height = im.h.to_u64()
+    let pixels = Vec.with_capacity<u8>(4*side*side)
+    for y in 0..side {
+        let row = (2*y+1)*height/(2*side)*width
+        for x in 0..side {
+            let k = 4*(row+(2*x+1)*width/(2*side))
+            for j in 0..3u64 { pixels.push(im.pixels[k+j]) }
+            pixels.push(255)
+        }
+    }
+    move pixels
+}
+
+// Calibrated observations are grouped by sensor, in image coordinates
+// with pixel centers at half integers. Sample before track compaction.
+priv fn match_features(front: [Detection], width: u64, height: u64) -> Vec<f64> {
+    let n = std.num.min(front.len,spatial.inspection.MATCHES_SAMPLES)
+    let xy = Vec.with_capacity<f64>(2*n)
+    for i in 0..n {
+        let p = front[i*front.len/n].pixel
+        xy.push(p.x/width.to_f64())
+        xy.push(p.y/height.to_f64())
+    }
+    move xy
+}
+
+priv fn match_state(n: u64, report: RigReport, tile: MatchTile) -> MatchState {
+    let cells = Vec.filled(n*n,0u8)
+    for row in report.pairs {
+        let .Some(inliers) = row.verified_inliers else { continue }
+        let cell = if inliers > 0 { 2u8 } else { 1u8 }
+        cells[row.a*n+row.b] = cell
+        cells[row.b*n+row.a] = cell
+    }
+    MatchState { features:[view.features for view in report.views],cells:move cells,
+                 tile:MatchTile { rgba:tile.rgba.clone(),xy:tile.xy.clone() } }
+}
+
+priv fn matches_write(req: SolvingRequest, state: MatchState) -> bool needs { std.sys.Fs } {
+    let owner = spatial.inspection.preview_owner(req.dir)
+    if owner.is_empty() { return false }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version",1u64)
+    w.field("run_id",owner)
+    w.field("source",req.source)
+    w.field("binary_sha256",req.binary_sha256)
+    w.field("calibration_sha256",req.calibration_sha256)
+    w.field("section",req.section)
+    w.field("attempt",req.attempt)
+    w.field("frames",req.frames)
+    w.field("features",state.features)
+    w.field("cells",std.enc.base64_str(state.cells,.Standard))
+    w.field("front_xy",state.tile.xy)
+    w.field("rgba",std.enc.base64_str(state.tile.rgba,.Standard))
+    w.end_object()
+    let text = w.finish()
+    if text.len() > spatial.inspection.MATCHES_PREVIEW_BYTES { return false }
+    let .Ok(info) = try std.sys.Fs.stat(req.recording) else { return false }
+    if "$info" != req.original { return false }
+    (try std.sys.Fs.write_atomic("${req.dir}/matches-preview.json",text)).is_ok()
+}
+
+priv fn matches_writer(req: SolvingRequest, queue: std.sync.Channel<MatchState>) needs { std.sys.Fs } {
+    while true {
+        let .Ok(state) = try queue.recv() else { return }
+        if !matches_write(req,state) { queue.close(); return }
+    }
+}
+
+priv fn stream_for_studio(scene: RigScene, options: RigRequest, mut plan: RigPlan, mut motion: RigMotion,
+                          mut report: RigReport, request: Option<SolvingRequest>) -> RigMeasurements
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, NativeMatcher } fails { FrameError, RigStop } {
+    let .Some(req) = request else {
+        return stream_rig(scene,options,mut plan,mut motion,mut report,false) { _report,_tile => () }?
+    }
+    let queue = std.sync.Channel.new<MatchState>(1)
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let task = fork { matches_writer(req,queue) }
+        defer { queue.close(); std.tasks.Task.join_ok(move task) }
+        stream_rig(scene,options,mut plan,mut motion,mut report,true) { r,tile =>
+            if !queue.is_closed() {
+                let _ = queue.try_recv()
+                let _ = queue.try_send(match_state(req.frames.len(),r,tile))
+            }
+        }?
+    }
+}

@@ -1,0 +1,155 @@
+namespace studio
+
+test "only a started walk reports retained files and the next attempt uses the original name" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        std.sys.Fs.create_dir("/walks")?
+        let s=Welcome {screen:Screen {},folder:"/walks",stem:"Hall",root:"/walks/Hall 2"}
+        std.sys.Fs.create_dir("/walks/Hall")?
+        std.sys.Fs.create_dir(s.root)?
+        std.sys.Fs.create_dir("${s.root}/prepared")?
+        std.sys.write_text("${s.root}/measurements.json","{}")?
+        std.sys.write_text("${s.root}/prepared/one","data")?
+        retained_walk(mut s)
+        assert s.retained.is_empty()
+        s.started=true
+        retained_walk(mut s)
+        assert s.retained=="/walks/Hall 2" && s.verified.is_none() && s.kept=="2 files · 6 bytes"
+        assert spatial.session.named_walk(s.folder,s.stem)?=="/walks/Hall 3"
+        assert recovery_note(s).contains("cannot resume")
+        let count=KeptFiles {remaining:1}
+        count_kept(mut count,s.root,0)
+        assert count.incomplete && kept_label(count).starts_with("At least")
+    }
+}
+
+test "a published file cannot bypass verification and recovery pins the checked revision" {
+    provide {std.sys.MemFs} {
+        let root="/runs/Hall"
+        std.sys.Fs.make_dir_all("$root/project/objects")?
+        std.sys.write_text("$root/project/project.json","{}")?
+        std.sys.write_text("$root/project/objects/model","saved")?
+        let record=spatial.storage.digest("accepted")
+        let result=spatial.session.CaptureResult {ok:false,message:"Recording changed",revision:7,record_hash:record.clone()}
+        let s=Welcome {screen:Screen {},root:root.clone(),started:true,rejected:true}
+        s.verified=verified_walk(root,result)?
+        retained_walk(mut s)
+        assert s.verified.is_none() && recovery_note(s).contains("No result")
+        result.ok=true
+        let .Some(p)=verified_walk(root,result)? else {assert false;return}
+        assert p.project.root=="/runs/Hall/project" && p.project.revision==.Some(7) && p.project.expected_record==record
+        result.record_hash=""
+        assert (try verified_walk(root,result)) is .Err(_)
+    }
+}
+
+test "confirmed navigation survives recovery once but closing the window never needs another click" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.create_dir("/kept")?
+        for op in ["projects","open","drop-video","quit",""] {
+            let s=Welcome {screen:Screen {},root:"/kept",started:true,next:Destination {op:op.clone(),path:"input.insv"}}
+            retained_walk(mut s)
+            if op=="quit" {assert s.next.op=="quit" && s.retained.is_empty() && s.kept.is_empty();continue}
+            assert s.next.op.is_empty() && s.after_notice.op==op
+            dismiss_recovery(mut s)
+            assert s.next.op==op && s.next.path=="input.insv" && s.after_notice.op.is_empty()
+            assert s.retained.is_empty()
+        }
+    }
+}
+
+priv fn setup_example() -> Welcome {
+    let stream=spatial.x5.Stream {index:0,width:5760,height:2880,num:1,den:60,ticks:[0,1]}
+    let rec=spatial.storage.Recording {source:"movie",count:2,streams:[stream]}
+    Welcome {screen:Screen {},source:"Hall.insv",root:"/walks/Hall",modes:["x5","sam-tiny","sam"],
+             movie:Movie {info:[rec],rate:60.0}}
+}
+
+test "walk options preserve the chosen mask and respect the original lens resolution" {
+    let s=setup_example()
+    assert photo_edge(s)==spatial.x5.WALK_SIZE && setup_mask(s)=="x5" && s.loops && s.refine
+    setup_option(mut s,"preview")
+    assert photo_edge(s)==768
+    setup_option(mut s,"high")
+    assert photo_edge(s)==1536
+    setup_option(mut s,"maximum")
+    assert photo_edge(s)==2880
+    setup_option(mut s,"standard")
+    setup_option(mut s,"model-sam-tiny")
+    assert photo_edge(s)==spatial.x5.WALK_SIZE && setup_mask(s)=="sam-tiny"
+    setup_option(mut s,"people")
+    assert setup_mask(s)=="none" && setup_summary(s).contains("People masks off")
+    setup_option(mut s,"people")
+    assert setup_mask(s)=="sam-tiny" && setup_summary(s).contains("SAM 2.1 Tiny")
+    setup_option(mut s,"loops")
+    setup_option(mut s,"refine")
+    assert !s.loops && !s.refine && setup_summary(s).contains("Factory lenses")
+    s.modes=[]
+    assert setup_mask(s)=="none"
+}
+
+priv fn visible_setup(mut s:Welcome) -> Vec<str> needs {Desktop} fails {spatial.storage.Invalid} {
+    welcome_draw(mut s)?
+    let names:Vec<str>=[]
+    for i in 0..s.screen.zones.len() {
+        let z=s.screen.zones[i]
+        if z.caption.is_empty() {continue}
+        assert available(s.screen,i)
+        let b=z.rect
+        assert b.y>=0.0 && b.y+b.h<=s.screen.h
+        names.push(z.op.clone())
+    }
+    move names
+}
+
+// Compare the checkbox itself, independently of the rows hidden by it.
+priv fn setup_mark(s:Screen,op:str,checked:bool) -> Vec<u8> needs {Desktop} {
+    for z in s.zones {
+        if z.op!=op {continue}
+        assert z.selected==checked
+        let width=s.w.to_u64()
+        let image=Vec.filled(width*s.h.to_u64()*4,0u8)
+        Desktop.capture(mut image)
+        let mid=(z.rect.y+0.5*z.rect.h).to_u64()
+        let start=4*(mid*width+z.rect.x.to_u64())
+        return image.slice(start,start+16*4)
+    }
+    assert false
+    []
+}
+
+test "new walks put Standard in the middle and keep all active options reachable at minimum size" {
+    provide {Desktop} {
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        let s=setup_example()
+        s.screen.w=800.0
+        s.screen.h=540.0
+        let names=visible_setup(mut s)?
+        let people=setup_mark(s.screen,"people",true)
+        let loops=setup_mark(s.screen,"loops",true)
+        let lenses=setup_mark(s.screen,"refine",true)
+        let detail:Vec<str>=[]
+        for op in names {
+            if op=="preview" || op=="standard" || op=="high" {detail.push(op.clone())}
+        }
+        assert detail==["preview","standard","high"]
+        assert names.contains("people") && names.contains("loops") && names.contains("refine")
+        assert names.contains("model-x5") && names.contains("model-sam-tiny") && names.contains("model-sam")
+        setup_option(mut s,"loops")
+        setup_option(mut s,"refine")
+        setup_option(mut s,"high")
+        let _=visible_setup(mut s)?
+        assert loops!=setup_mark(s.screen,"loops",false) && lenses!=setup_mark(s.screen,"refine",false)
+        setup_option(mut s,"fixed")
+        let fixed=visible_setup(mut s)?
+        assert fixed.contains("fps4") && fixed.contains("maximum") && fixed.contains("solve")
+        assert fixed.contains("loops") && !fixed.contains("refine")
+        setup_option(mut s,"people")
+        let off=visible_setup(mut s)?
+        assert people!=setup_mark(s.screen,"people",false)
+        assert off.contains("people") && !off.contains("model-x5") && !off.contains("model-sam")
+        s.modes=[]
+        let unavailable=visible_setup(mut s)?
+        assert unavailable.contains("mask-help") && !unavailable.contains("people")
+    }
+}

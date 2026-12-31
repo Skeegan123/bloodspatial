@@ -1,10 +1,12 @@
 // One UI thread. GDI+ draws into the same top-down bitmap for paint and --smoke.
 #define UNICODE
 #define _UNICODE
+#include <algorithm>
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include <stdint.h>
@@ -53,9 +55,143 @@ static RECT frame(int w, int h, UINT dpi) {
     return r;
 }
 
+// Expose standard button and text controls to UI Automation. The parent
+// paints their contents in one bitmap. Hit testing still belongs to the
+// canvas, including wheel, drag, multi-click and pointer capture.
+struct Control {
+    HWND handle;
+    WNDPROC native;
+    Control *next;
+    RECT rect;
+    WCHAR *caption;
+    size_t length;
+    bool text, focused;
+    uint8_t key[1];
+};
+static Control *controls, **cursor, *invoked, *requestedFocus;
+static const UINT controlEvent = WM_APP+1;
+
+static bool studioTarget(HWND handle) {
+    return window && (handle == window || IsChild(window,handle));
+}
+
+// UI Automation queries the actual keyboard target. Restore it only inside
+// Studio, after the new control list is complete and outside WM_SETFOCUS.
+static void syncFocus() {
+    HWND current = GetFocus();
+    if (cursor || requestedFocus || closing || !studioTarget(current) || !IsWindowEnabled(window)) return;
+    HWND target = window;
+    for (Control *c = controls; c; c = c->next) {
+        if (c->focused) { target = c->handle; break; }
+    }
+    if (target != current) SetFocus(target);
+}
+
+static LRESULT CALLBACK controlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Control *c = (Control *)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint;
+        BeginPaint(hwnd,&paint);
+        EndPaint(hwnd,&paint);
+        return 0;
+    }
+    case BM_CLICK:
+        if (c && !c->text && !invoked && IsWindowEnabled(window)) {
+            // Do not enter a native modal dialog in an automation callback.
+            // The click supersedes earlier focus, never a subsequent request.
+            requestedFocus = nullptr;
+            invoked = c;
+            PostMessageW(window,controlEvent,0,0);
+        }
+        return 0;
+    case WM_SETFOCUS:
+        if (!c->text && (!c->focused || invoked)) {
+            requestedFocus = c;
+            PostMessageW(window,controlEvent,0,0);
+        }
+        break;
+    case WM_KILLFOCUS:
+        if (requestedFocus == c) requestedFocus = nullptr;
+        if (!studioTarget((HWND)wp)) held = pressed = 0;
+        break;
+    }
+    return CallWindowProcW(c->native,hwnd,msg,wp,lp);
+}
+
+static void removeControl(Control **link) {
+    Control *c = *link;
+    *link = c->next;
+    if (invoked == c) invoked = nullptr;
+    if (requestedFocus == c) requestedFocus = nullptr;
+    if (GetFocus() == c->handle) SetFocus(window);
+    DestroyWindow(c->handle);
+    free(c->caption);
+    free(c);
+}
+
+extern "C" void bst_control(const uint8_t *key, size_t k, const uint8_t *name, size_t n,
+                            double x, double y, double w, double h, uint32_t flags) {
+    if (!window || !cursor || !k || !n || k>SIZE_MAX-sizeof(Control) || n>INT_MAX) return;
+    bool text = (flags&4) != 0;
+    // A mode change can add controls before the current keyboard target.
+    // Reuse its HWND by key and retire only unused controls at frame end.
+    Control **link = cursor;
+    while (*link && ((*link)->text != text || (*link)->length != k || memcmp((*link)->key,key,k)))
+        link = &(*link)->next;
+    Control *c = *link;
+    if (!c) {
+        c = (Control *)calloc(1,sizeof(Control)+k);
+        if (!c) return;
+        c->handle = CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOPARENTNOTIFY,
+            text ? L"STATIC" : L"BUTTON",L"",WS_CHILD|(text ? SS_OWNERDRAW : BS_OWNERDRAW|WS_TABSTOP),
+            0,0,0,0,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if (!c->handle) {free(c);return;}
+        c->text = text;
+        c->length = k;
+        memcpy(c->key,key,k);
+        SetWindowLongPtrW(c->handle,GWLP_USERDATA,(LONG_PTR)c);
+        c->native = (WNDPROC)SetWindowLongPtrW(c->handle,GWLP_WNDPROC,(LONG_PTR)controlProc);
+    } else *link = c->next;
+    c->next = *cursor;
+    *cursor = c;
+    cursor = &c->next;
+    // Use the physical window DPI, even when the backing surface is capped.
+    const double scale = GetDpiForWindow(window)/96.0;
+    RECT bounds = {(LONG)floor(x*scale),(LONG)floor(y*scale),(LONG)ceil((x+w)*scale),(LONG)ceil((y+h)*scale)};
+    if (!EqualRect(&c->rect,&bounds)) {
+        c->rect = bounds;
+        SetWindowPos(c->handle,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+            SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOREDRAW|SWP_SHOWWINDOW);
+    }
+    WCHAR *label = (WCHAR *)calloc(n+1,sizeof(WCHAR));
+    if (label && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)name,(int)n,label,(int)n) &&
+        (!c->caption || wcscmp(c->caption,label))) {
+        if (invoked == c) invoked = nullptr;
+        if (requestedFocus == c) requestedFocus = nullptr;
+        free(c->caption);
+        c->caption = label;
+        label = nullptr;
+        SetWindowTextW(c->handle,c->caption);
+    }
+    free(label);
+    c->focused = !text && (flags&2)!=0;
+}
+
 static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_KILLFOCUS: case WM_CANCELMODE: case WM_ENTERMENULOOP: case WM_ENTERSIZEMOVE:
+    case WM_SETFOCUS:
+        if (controls) PostMessageW(hwnd,controlEvent,0,0);
+        break;
+    case controlEvent:
+        syncFocus();
+        return 0;
+    case WM_KILLFOCUS:
+        if (!studioTarget((HWND)wp)) held = pressed = 0;
+        break;
+    case WM_CANCELMODE: case WM_ENTERMENULOOP: case WM_ENTERSIZEMOVE:
         held = pressed = 0;
         break;
     case WM_CLOSE:
@@ -104,6 +240,8 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 extern "C" {
 void bst_close() {
     held = pressed = 0;
+    cursor = nullptr;
+    while (controls) removeControl(&controls);
     if (window) DestroyWindow(window);
     window = nullptr;
     delete pen; pen = nullptr;
@@ -135,7 +273,7 @@ int32_t bst_open(double w, double h, uint32_t mode) {
     MONITORINFO m = {sizeof(m)};
     GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &m);
     RECT a = m.rcWork;
-    int width = min(r.right-r.left, a.right-a.left), height = min(r.bottom-r.top, a.bottom-a.top);
+    int width = (std::min)(r.right-r.left, a.right-a.left), height = (std::min)(r.bottom-r.top, a.bottom-a.top);
     SetWindowPos(window, nullptr, a.left+(a.right-a.left-width)/2, a.top+(a.bottom-a.top-height)/2,
                  width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     if (mode == 1) ShowWindow(window, SW_SHOW);
@@ -153,6 +291,9 @@ static unsigned navigation(WPARAM key) {
     case VK_ESCAPE: return 53;
     case VK_RETURN: return 36;
     case VK_TAB: return 48;
+    case VK_END: return 119;
+    case VK_HOME: return 115;
+    case VK_DELETE: return 117;
     case VK_BACK: return 51;
     case VK_LEFT: return 123;
     case VK_RIGHT: return 124;
@@ -166,7 +307,7 @@ void bst_discard_movement() { held = pressed = 0; }
 
 uint32_t bst_movement() {
     if (!(held | pressed)) return 0;
-    if (!window || closing || GetForegroundWindow() != window || GetFocus() != window ||
+    if (!window || closing || GetForegroundWindow() != window || !studioTarget(GetFocus()) ||
         GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 ||
         GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) return held = pressed = 0;
     // Sample each fresh press once even if already released. Discard old taps
@@ -194,7 +335,7 @@ static unsigned input(const MSG &m, double *v) {
         GetKeyboardState(keys);
         v[4] = (keys[VK_SHIFT] >> 7) + 4*(keys[VK_CONTROL] >> 7) + 8*alt;
         if (alt || ((keys[VK_CONTROL] | keys[VK_LWIN] | keys[VK_RWIN]) & 128)) held = pressed = 0;
-        else if (!(m.lParam & (1L<<30)) && GetFocus() == window) {
+        else if (!(m.lParam & (1L<<30)) && studioTarget(GetFocus())) {
             for (unsigned i=0; i<_countof(movementKeys); ++i) {
                 if (flags != movementKeys[i]) continue;
                 held |= (1u<<i) | ((keys[VK_SHIFT] & 128) ? 64 : 0);
@@ -270,13 +411,17 @@ void bst_dimensions(double *out, size_t n) {
 uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     if (!window || !out || n < 12) return 9;
     memset(out, 0, 12*sizeof(double));
-    if (wait && !closing && !lost)
+    if (wait && !closing && !lost && !invoked && !requestedFocus)
         MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     unsigned kind = 0;
     MSG m;
-    for (int i=0; i<32 && !closing && !lost && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
+    for (int i=0; i<32 && !closing && !lost && !invoked && !requestedFocus && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); ++i) {
         if (m.message == WM_QUIT) { closing = true; break; }
-        if (m.hwnd == window && (kind = input(m, out))) break;
+        // Keyboard and wheel messages follow focus. Client mouse coordinates
+        // belong to the canvas alone, so never reinterpret a child click.
+        bool routed = (m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST) ||
+                      m.message == WM_MOUSEWHEEL || m.message == WM_MOUSEHWHEEL;
+        if ((m.hwnd == window || (routed && IsChild(window,m.hwnd))) && (kind = input(m, out))) break;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
@@ -286,6 +431,16 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
         lost = false;
         out[0] = last.x/out[11]; out[1] = last.y/out[11];
         return 2;
+    }
+    if (!kind && (invoked || requestedFocus)) {
+        bool click = invoked != nullptr;
+        RECT r = (click ? invoked : requestedFocus)->rect;
+        if (click) invoked = nullptr;
+        else requestedFocus = nullptr;
+        out[0] = (r.left+r.right)/(2*out[11]);
+        out[1] = (r.top+r.bottom)/(2*out[11]);
+        out[6] = click ? 1 : 0;
+        return click ? 1 : 11;
     }
     return kind;
 }
@@ -318,13 +473,17 @@ int32_t bst_begin(uint32_t w, uint32_t h, double scale) {
     if (textScale != scale || textDpi != dpi || !(dpi>0)) clear_fonts();
     textDpi = dpi;
     textScale = scale;
+    cursor = &controls;
     depth = 0;
     return 1;
 }
 
 void bst_end() {
+    while (cursor && *cursor) removeControl(cursor);
+    cursor = nullptr;
     delete pen; pen = nullptr;
     if (window) {
+        syncFocus();
         InvalidateRect(window, nullptr, FALSE);
         UpdateWindow(window);
     }
@@ -367,7 +526,7 @@ void bst_shape(uint32_t op, double x, double y, double w, double h, double r, ui
     if (op == 1) pen->FillEllipse(&brush, rect);
     else if (r<=0) pen->FillRectangle(&brush, rect);
     else {
-        REAL d = (REAL)min(2*r, min(w,h));
+        REAL d = (REAL)(std::min)(2*r, (std::min)(w,h));
         GraphicsPath path;
         path.AddArc(rect.X, rect.Y, d, d, 180, 90);
         path.AddArc(rect.GetRight()-d, rect.Y, d, d, 270, 90);
@@ -472,9 +631,9 @@ struct PreviewSample {
 // Map destination pixel centers to source pixel centers. TileFlipXY repeats
 // the outer texel at each edge of the bilinear footprint.
 static PreviewSample preview_sample(uint32_t i, uint32_t src, uint32_t dst) {
-    double u = min(src-1.0, max(0.0, (i+0.5)*src/dst-0.5));
+    double u = (std::min)(src-1.0, (std::max)(0.0, (i+0.5)*src/dst-0.5));
     uint32_t lo = (uint32_t)u;
-    return {lo, min(lo+1, src-1), (uint32_t)((u-lo)*4096+0.5)};
+    return {lo, (std::min)(lo+1, src-1), (uint32_t)((u-lo)*4096+0.5)};
 }
 
 static uint32_t mix_preview(uint32_t a, uint32_t b, uint32_t f) {
@@ -566,6 +725,35 @@ static uint64_t copy_path(const WCHAR *path, uint8_t *out, size_t n) {
 
 uint32_t bst_system_icons() { return 0; }
 
+uint32_t bst_share(const uint8_t *bytes, size_t n, uint32_t reveal) {
+    if (!window || !n || n>INT_MAX) return 0;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,(n+1)*sizeof(WCHAR));
+    if (!data) return 0;
+    WCHAR *text = (WCHAR *)GlobalLock(data);
+    bool valid = text && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)bytes,(int)n,text,(int)n);
+    bool ok = false;
+    if (valid && reveal) {
+        for (WCHAR *p = text; *p; ++p) if (*p == L'/') *p = L'\\';
+        HRESULT init = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (SUCCEEDED(SHParseDisplayName(text,nullptr,&item,0,nullptr))) {
+            ok = SUCCEEDED(SHOpenFolderAndSelectItems(item,0,nullptr,0));
+            CoTaskMemFree(item);
+        }
+        if (SUCCEEDED(init)) CoUninitialize();
+    }
+    if (text) GlobalUnlock(data);
+    if (valid && !reveal && OpenClipboard(window)) {
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,data)) {
+            data = nullptr;
+            ok = true;
+        }
+        CloseClipboard();
+    }
+    if (data) GlobalFree(data);
+    return ok;
+}
+
 void bst_title(const uint8_t *text, size_t n) {
     if (!window) return;
     WCHAR title[1024] = {};
@@ -614,11 +802,11 @@ uint64_t bst_rename(const uint8_t *name, size_t len, uint8_t *out, size_t n) {
     return *text ? copy_path(text,out,n) : UINT64_MAX;
 }
 
-static uint64_t choose(uint8_t *out, size_t n, bool save) {
+static uint64_t choose(uint8_t *out, size_t n, bool save, bool gaussians = false) {
     if (!window) return 0;
     held = pressed = 0;
     WCHAR path[32768] = {};
-    if (save) wcscpy_s(path, L"landmarks.ply");
+    if (save) wcscpy_s(path, gaussians ? L"gaussians.ply" : L"landmarks.ply");
     OPENFILENAMEW dialog = {sizeof(dialog)};
     dialog.hwndOwner = window;
     dialog.lpstrFile = path;
@@ -627,7 +815,7 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
         ? L"PLY files (*.ply)\0*.ply\0All files\0*.*\0"
         : L"BloodSplat models (*.ply, *.bspc)\0*.ply;*.bspc\0All files\0*.*\0";
     dialog.lpstrDefExt = L"ply";
-    dialog.lpstrTitle = save ? L"Save landmarks to a new .ply file" : L"Open splats";
+    dialog.lpstrTitle = save ? (gaussians ? L"Export Gaussian splats to a new PLY" : L"Export landmarks to a new PLY") : L"Open splats";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST | OFN_EXPLORER |
                    OFN_HIDEREADONLY;
     if (!save) dialog.Flags |= OFN_FILEMUSTEXIST;
@@ -635,10 +823,19 @@ static uint64_t choose(uint8_t *out, size_t n, bool save) {
     return copy_path(path,out,n);
 }
 
-uint64_t bst_save(uint8_t *out, size_t n) { return choose(out, n, true); }
+uint64_t bst_save(uint8_t *out, size_t n, uint32_t gaussians) { return choose(out, n, true, gaussians != 0); }
 uint64_t bst_choose_splats(uint8_t *out, size_t n) { return choose(out, n, false); }
 
 static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint32_t purpose) {
+    // The shell otherwise shares a last folder by executable. Assign a
+    // stable identity before configuring project, recording and destination
+    // dialogs. A shell without this optional preference can still open files.
+    static const GUID locations[] = {
+        {0x7e4a02b1,0x16f2,0x4020,{0xa0,0x16,0x6c,0x01,0x3e,0xbb,0x82,0xa7}},
+        {0xd32968f5,0x1869,0x4f32,{0xa3,0x84,0xde,0xd8,0xb8,0x6e,0x9b,0x0a}},
+        {0x06e85386,0xa5f4,0x41a8,{0xbb,0x98,0x6e,0x04,0x9e,0x11,0xd1,0x57}},
+    };
+    dialog->SetClientGuid(locations[purpose]);
     const COMDLG_FILTERSPEC video = {L"Insta360 X5 recording", L"*.insv"};
     if (purpose == 1 && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
     const WCHAR *title = purpose == 1 ? L"Choose X5 recording" :

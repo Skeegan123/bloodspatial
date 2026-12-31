@@ -47,16 +47,22 @@ priv fn finish_entry(mut a:App) fails {spatial.storage.Invalid} {
     set_value(mut a,key,std.num.parse_u64(a.screen.hover) ?? std.u64.MAX)?
 }
 
-priv fn save_ply(a:App,aligned:bool) -> str needs {Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
-    need(complete(a),"Load the full solution before export")?
-    let buf=Vec.filled(4096,0u8)
-    let n=Desktop.save(mut buf)
-    if n==0 {return ""}
+priv fn save_ply(mut a:App,aligned:bool,gaussians:bool) -> (str,bool) needs {std.tasks.Tasks,Desktop,std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    if !gaussians {need(complete(a),"Load the full solution before export")?}
+    let buf=Vec.filled(32768*3,0u8)
+    let n=Desktop.save(mut buf,if gaussians {1} else {0})
+    if n==0 {return ("",false)}
     need(n<=buf.len(),"Path too long")?
     let path=std.text.from_utf8_slice(buf[0..n]) ?? ""
     need(std.text.ascii_lower_str(path).ends_with(".ply"),"Choose a new .ply file")?
-    let count=spatial.inspection.export_ply(a.scene[0],path,a.filter,aligned)?
-    "Exported ${number(count)} points"
+    let (result,quit)=if gaussians {export_activity(mut a,path)?}
+        else {("Exported ${number(spatial.inspection.export_ply(a.scene[0],path,a.filter,aligned)?)} points",false)}
+    if result.is_empty() {return ("",quit)}
+    a.exported=path.clone()
+    if a.diagnostics.coverage is .Some(t) && t.frames<t.source_frames {
+        return ("$result · ${walk_scope(t)} · $path",quit)
+    }
+    ("$result · $path",quit)
 }
 
 priv fn activate(mut a:App,mut c:spatial.session.Control,z:Area,shift:bool) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, Desktop } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
@@ -75,7 +81,9 @@ priv fn activate(mut a:App,mut c:spatial.session.Control,z:Area,shift:bool) -> b
         "quit-now" => return true,
         "projects" | "open" | "recording" | "rename" => return project_action(mut a,z.op)?,
         "pop" => {a.screen.pop=key.clone();a.screen.anchor=z.rect},
-        "entry" => {a.screen.entry=key.clone();a.screen.hover="${field_value(a,key)}";a.screen.typing=false},
+        "entry" => {let n=field_value(a,key);start_number(mut a.screen,key,n)},
+        "fit-size" => {set_value(mut a,"pixels",z.id)?},
+        "sh-degree" => {set_value(mut a,"degree",z.id)?},
         "training-advanced" => {
             a.screen.training_advanced = !a.screen.training_advanced
             // Reveal the first two fields even at the minimum window height.
@@ -103,21 +111,36 @@ priv fn activate(mut a:App,mut c:spatial.session.Control,z:Area,shift:bool) -> b
         },
         "open-splats" => {
             clean(a)?
-            let bytes=Vec.filled(4096,0u8)
+            let bytes=Vec.filled(32768*3,0u8)
             let n=Desktop.choose_splats(mut bytes)
             need(n<=bytes.len(),"Path too long")?
             if n>0 {
                 open_splats(mut a,std.text.from_utf8_slice(bytes[0..n]) ?? "")?
-                a.follow_job=.None
-                if a.settings.kind==.Train {
-                    let action=fit_action(a.checkpoint)
-                    configure(mut a,Command {op:"settings",value:move action})?
-                }
             }
         },
-        "save-as" => {let note=save_ply(a,z.id==1)?;banner(mut a,note)},
+        "save-as" | "save-gaussians" => {
+            let (note,quit)=save_ply(mut a,z.id==1,z.op=="save-gaussians")?
+            if quit {return request_close(mut a)}
+            if !note.is_empty() {banner(mut a,note)}
+        },
+        "copy-export" | "reveal-export" | "copy-project" | "reveal-project" | "reveal-fit" | "copy-fit" => {
+            let path=if z.op.ends_with("export") {a.exported.clone()} else if z.op.ends_with("fit") {
+                need(z.id<a.session.jobs.len(),"Choose a training job.")?
+                a.session.jobs[z.id].output.clone()
+            } else {a.session.root.clone()}
+            let reveal=z.op.starts_with("reveal")
+            path_action(path,reveal)?
+            if !reveal {banner(mut a,"Copied path · $path")}
+        },
+        "copy-summary" => {
+            let text=diagnostic_summary(a)
+            let build=build_identity()
+            if !build.is_empty() {text.push("Build $build\n")}
+            copy_text(text)?
+            banner(mut a,"Copied a diagnostic summary without file paths or console logs.")
+        },
         "job-log" => {a.selected_job=if a.selected_job==.Some(z.id) {.None} else {.Some(z.id)}},
-        "refresh" => {let _=spatial.session.refresh(mut a.session)?},
+        "refresh" => {let _=spatial.session.refresh(mut a.session)?;diagnostic_panel(mut a)},
         "path" | "timeline" => {
             let n=if z.op=="path" {a.session.frames.len()} else {a.session.frames.len()-1}
             let i=clamp((a.screen.cursor_x-z.rect.x)/z.rect.w*n.to_f64(),0.0,(n-1).to_f64()).floor().to_u64()
@@ -230,15 +253,12 @@ priv fn key_event(mut a:App,mut c:spatial.session.Control,code:u64,ch:u64,mods:u
     if !a.screen.pop.is_empty() {return false}
     if !a.screen.entry.is_empty() {
         a.dirty=true
-        if code==36 || code==76 || code==48 {finish_entry(mut a)?}
-        else if code==51 {
-            let n=a.screen.hover.len()
-            if n>0 {a.screen.hover=a.screen.hover[0..n-1].clone()}
-            a.screen.typing=true
-        } else if ch>=48 && ch<=57 {
-            if !a.screen.typing {a.screen.hover="";a.screen.typing=true}
-            if a.screen.hover.len()<9 {a.screen.hover.push("${ch-48}")}
+        if code==36 || code==76 || code==48 {
+            let entry=a.screen.entry.clone()
+            finish_entry(mut a)?
+            if code==48 {advance_entry(mut a.screen,entry,mods==1)}
         }
+        else {edit_number(mut a.screen,code,ch,mods)}
         return false
     }
     if cmd && ch==122 {undo(mut a)?;return false}

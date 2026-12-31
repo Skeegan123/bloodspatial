@@ -221,7 +221,7 @@ priv fn capture_plan(path: str, rec: spatial.storage.Recording, length: u64, pag
     read_capture_plan(path,rec,length,page,stop)?
 }
 
-priv fn capture_checked(c: CaptureRecord) -> CaptureResult needs { std.sys.Fs } {
+priv fn capture_checked(c: CaptureRecord) -> CaptureResult needs { std.sys.Fs, spatial.volume.Host } {
     check_capture(CaptureCheck { record:.Some(c.clone()) })
 }
 
@@ -238,7 +238,7 @@ priv fn fixed_capture_report(c: CaptureRecord, grid: spatial.storage.IntervalGri
 }
 
 test "fixed interval verifies the requested grid and every saved input without a tracking report" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c=capture_test_record()?
         c.step=1
         c.slam=false
@@ -269,7 +269,7 @@ test "fixed interval verifies the requested grid and every saved input without a
 }
 
 test "fixed interval keeps the original clocks across an explicit insertion and omission" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c=capture_test_record(false,true)?
         c.step=2
         c.slam=false
@@ -294,7 +294,7 @@ test "fixed interval keeps the original clocks across an explicit insertion and 
 }
 
 test "capture verifies the accepted head, clocks and report and rejects changed publications" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record()?
         let success = capture_checked(c)
         let saved = spatial.storage.open_project("/walk/project")?
@@ -333,8 +333,50 @@ test "capture verifies the accepted head, clocks and report and rejects changed 
     }
 }
 
+test "a successful position retry can resect a selected frame without publishing another input" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c = capture_test_record(true)?
+        let path = "/walk/measurements.json"
+        let route = "/walk/keyframes.json"
+        let plan = std.sys.Fs.read_text(route)?
+        let original = std.sys.Fs.read_text(path)?
+        let probe = r#"{"section":0,"reason":"unverified joint scale","add":[],"resect":[1],"status":"accepted"}"#
+        let retry = """
+            {"positions":2,"revision":0,"error":"","added":[],"omitted":[],"start_probes":[$probe]},
+            """
+        let report = original.replace("\"attempts\":[","\"attempts\":[$retry")
+        std.sys.write_text(path,report)?
+        assert !capture_checked(c).ok
+        let routes = plan.replace("\"attempts\":[",r#""attempts":[{"frames":[0,1],"status":"retry"},"#)
+        std.sys.write_text(route,routes)?
+        let result = capture_checked(c)
+        assert result.ok && result.revision == 1
+        for bad in ["",probe.replace("accepted","rejected"),probe.replace("[1]","[2]"),probe.replace("[1]","[]")] {
+            std.sys.write_text(path,report.replace(probe,bad))?
+            assert !capture_checked(c).ok
+        }
+        std.sys.write_text(path,report)?
+        std.sys.write_text(route,routes.replace("\"retry\"","\"accepted\""))?
+        assert !capture_checked(c).ok
+    }
+}
+
+test "a promoted position retry must match the actual inserted exposures" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c = capture_test_record(true,true)?
+        let path = "/walk/measurements.json"
+        let original = std.sys.Fs.read_text(path)?
+        let report = original.replace(r#""error":"add""#,
+            r#""error":"","start_probes":[{"section":0,"status":"accepted","add":[1],"resect":[]}]"#)
+        std.sys.write_text(path,report)?
+        assert capture_checked(c).ok
+        std.sys.write_text(path,report.replace("\"add\":[1]","\"add\":[0]"))?
+        assert !capture_checked(c).ok
+    }
+}
+
 test "capture requires the final selected photos and masks after a retry" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record(true,true)?
         let dir = "/walk/attempt-0/prepared/frames"
         std.sys.Fs.rename("$dir/frame-00000001-0.png","/omitted")?
@@ -353,7 +395,7 @@ test "capture requires the final selected photos and masks after a retry" {
 }
 
 test "capture verifies both geometry and measurements before returning a revision" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record()?
         let photos = spatial.storage.photographs("/walk/project",.None)?
         let dir = "/walk/project/objects"
@@ -384,23 +426,34 @@ test "capture verifies both geometry and measurements before returning a revisio
     }
 }
 
-test "capture searches for ffmpeg outside the video and walk folders" {
-    provide { std.sys.MemFs } {
-        if std.path.host_flavor() == .Windows { return }
-        std.sys.Fs.make_dir_all("/movie/bin")?
-        std.sys.Fs.make_dir_all("/other")?
-        std.sys.Fs.make_dir_all("/tools")?
-        std.sys.write_text("/movie/ffmpeg","untrusted")?
-        std.sys.Fs.symlink("/movie/ffmpeg","/other/ffmpeg")?
-        std.sys.Fs.make_dir_all("/app")?
-        std.sys.Fs.make_dir_all("/empty")?
-        std.sys.write_text("/tools/ffmpeg","system")?
-        std.sys.write_text("/app/ffmpeg","bundled")?
-        let path = capture_path(":/movie/bin:/other:.:bin:/new:/empty:/tools:/tools:","/movie/a.insv","/new","/app")
-        let dirs = std.path.split_paths(path)
-        assert dirs == ["/tools","/app"]
-        assert capture_path("/empty","/movie/a.insv","/new","/app") == "/app"
-        assert capture_path("/other","/movie/a.insv","/new","/movie").is_empty()
+priv fn test_decoder(path:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o755)?)
+}
+
+test "capture skips untrusted paths and non-executables before choosing the preview decoder" {
+    if std.path.host_flavor()==.Windows {return}
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.with_prefix("decoder")?
+        let issue = try {
+            let base=std.sys.Fs.resolve(temp.path())?
+            for name in ["movie","other","tools","app","empty","new"] {std.sys.Fs.create_dir("$base/$name")?}
+            test_decoder("$base/movie/ffmpeg")?
+            std.sys.Fs.symlink("$base/movie/ffmpeg","$base/other/ffmpeg")?
+            test_decoder("$base/new/ffmpeg")?
+            test_decoder("$base/tools/ffmpeg")?
+            test_decoder("$base/app/ffmpeg")?
+            std.sys.write_text("$base/empty/ffmpeg","not executable")?
+            let paths=std.path.split_paths(":$base/movie:$base/other:.:bin:$base/new:$base/empty:$base/tools:$base/tools:$base/app:")
+            let search=decoder_search(paths,"$base/movie/a.insv","$base/new")
+            assert search.program=="$base/tools/ffmpeg"
+            assert std.path.split_paths(search.path)==["$base/tools","$base/app"]
+            assert decoder_search(["$base/other","$base/empty"],"$base/movie/a.insv","$base/new").program.is_empty()
+            ""
+        } catch {
+            std.sys.IoError { path,kind } => "File error at $path ($kind)",
+        }
+        temp.close()?
+        assert issue == ""
     }
 }
 
@@ -428,7 +481,14 @@ priv fn walk(args: Vec<str>) -> u8
     let dest = args[2]
     let root = std.path.parent_in(std.path.host_flavor(),dest) ?? ""
     let expected: Vec<str> = ["walk","$root/media/room & 1.INSV",dest.clone(),"--slam","--keyframes","--live","--loops","--backend","auto"]
-    if dest.ends_with("accepted") { expected.append_move(["--limit","2","--size","256"]) }
+    if dest.ends_with("manual") {
+        expected=["walk","$root/media/room & 1.INSV",dest.clone(),"--slam","--keyframes","--factory-lenses","--live","--no-loops","--backend","auto","--mask","none","--size","768"]
+    } else if dest.ends_with("accepted") { expected.append_move(["--limit","2","--mask","none","--size","256"]) }
+    else {
+        let modes: Vec<str> = ["x5","sam","sam-tiny","none"]
+        if args.len()!=11 || !modes.contains(args[10]) { return 1 }
+        expected.append_move(["--mask",args[10].clone()])
+    }
     if args != expected || std.sys.Env.var("BSFM_STUDIO_WALK_GROUP") != .Some("1") ||
        std.sys.Env.var("BLOOD_THREADS").is_none() || std.sys.Env.var("OMP_NUM_THREADS") != .Some("1") ||
        std.sys.Fs.resolve(".")? == std.sys.Fs.resolve("$root/media")? {
@@ -465,7 +525,7 @@ pub fn main() -> u8 {
 "#
 
 priv fn await_capture(mut c: Capture, marker: str = "") -> CaptureResult
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, spatial.storage.Invalid } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, spatial.volume.Host } fails { std.sys.IoError, spatial.storage.Invalid } {
     for _ in 0..1000u64 {
         if poll_capture(mut c) is .Some(done) { return check_capture(done) }
         if !marker.is_empty() && std.sys.Fs.exists(marker)? { return CaptureResult { ok:false,message:"waiting" } }
@@ -475,7 +535,7 @@ priv fn await_capture(mut c: Capture, marker: str = "") -> CaptureResult
 }
 
 priv fn capture_case(base: str)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, spatial.volume.Host }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let exe = solver(base)
     std.sys.Fs.make_dir_all("$base/src")?
@@ -491,13 +551,13 @@ priv fn capture_case(base: str)
     let tools = "$base/bin"
     std.sys.Fs.create_dir(tools)?
     let decoder = if std.path.host_flavor() == .Windows { "ffmpeg.exe" } else { "ffmpeg" }
-    std.sys.write_text("$tools/$decoder","unused")?
+    test_decoder("$tools/$decoder")?
     let env = std.sys.Env.snapshot().set("PATH",tools) catch { std.Malformed { .. } => fail spatial.storage.Invalid { message:"Bad test decoder path" } }
     provide { std.sys.Env.Fixed(move env) } { capture_command_case(base,exe)? }
 }
 
 priv fn capture_command_case(base: str, exe: str)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, spatial.volume.Host }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     std.sys.Fs.create_dir("$base/media")?
     let video = "$base/media/room & 1.INSV"
@@ -524,6 +584,12 @@ priv fn capture_command_case(base: str, exe: str)
              (suffix != "failure" || result.message == "Insufficient parallax"),result.message)?
         need(poll_capture(mut c).is_none(),"Duplicate completion")?
     }
+    {
+        let c=begin_capture(video,"$base/manual",exe,.None,768,19,.Some(false),true,"none","",.None,WalkRefinement {loops:false,refine_lenses:false})?
+        defer close_capture(move c)
+        let result=await_capture(mut c)?
+        need(!result.ok && std.sys.Fs.exists("$base/manual")?,"Manual options did not reach the solver")?
+    }
     let pending = "$base/pending"
     let pid = {
         let c = begin_capture(video,pending,exe,.None)?
@@ -536,7 +602,7 @@ priv fn capture_command_case(base: str, exe: str)
     }
     need(pid > 0 && gone(pid) && std.sys.Fs.exists("$pending/helper")?,"Cancellation left a child or removed partial work")?
     let dest = "$base/walk accepted"
-    let c = begin_capture(video,dest,exe,.Some(2),256)?
+    let c = begin_capture(video,dest,exe,.Some(2),256,spatial.x5.WALK_STEP,.Some(false))?
     defer close_capture(move c)
     need(await_capture(mut c,dest)?.message == "waiting","Walk did not start")?
     capture_fixture(dest,video,exe)?
@@ -560,7 +626,7 @@ priv fn capture_command_case(base: str, exe: str)
 }
 
 test "capture owns one solver group, rejects collisions, and requires a fresh verified project" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, spatial.volume.Host } {
         let temp = std.r#test.TempDir.with_prefix("capture")?
         let issue = try { capture_case(spatial.storage.absolute(temp.path())?)?; "" } catch {
             spatial.storage.Invalid { message } => "Capture error $message",
@@ -573,7 +639,7 @@ test "capture owns one solver group, rejects collisions, and requires a fresh ve
 }
 
 test "capture streams split keyframe rows and rejects truncation, duplicate views and missing exposures" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record()?
         let path = "/walk/keyframes.json"
         let rec = spatial.storage.open_recording(c.source)?
@@ -610,7 +676,7 @@ test "capture checks exposure clocks past the live display limit" {
 }
 
 test "capture rejects an X5 receipt for an unmasked project and changed selections" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record()?
         std.sys.write_text("/walk/selected.json","[0,0]")?
         assert !capture_checked(c).ok
@@ -630,7 +696,7 @@ test "capture rejects an X5 receipt for an unmasked project and changed selectio
 }
 
 test "capture binds X5 masks to imported lenses even after a manifest is rehashed" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record(true)?
         assert capture_checked(c).ok
         let dir = "/walk/prepared"
@@ -653,7 +719,7 @@ test "capture binds X5 masks to imported lenses even after a manifest is rehashe
 }
 
 test "capture verifies the initial and retry preparations across insertion and omission" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
         let c = capture_test_record(true,true)?
         let result = capture_checked(c)
         let saved = spatial.storage.open_project("/walk/project")?
@@ -706,4 +772,85 @@ test "walk counters handle fragmented writes without overriding the final report
     assert out.counters[1].name == "match" && out.counters[1].done == 3
     capture_bytes(mut out,"Progress masks 4/8\n")
     assert out.counters.len() == 2 && out.counters[0].name == "match" && out.counters[1].name == "masks"
+}
+
+test "a picker metadata update must revalidate the original recording and every lens clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path="/recording.insv"
+        std.sys.Fs.write(path,capture_movie().into_vec())?
+        let rec=spatial.storage.open_recording(path)?
+        let current=std.sys.Fs.lstat(path)?
+        let before=current
+        before.changed.ns+=1
+        assert spatial.storage.recheck_recording(path,before,rec)?==current
+        let edited=before
+        edited.modified.ns+=1
+        let newer:Option<std.sys.Stat>=try spatial.storage.recheck_recording(path,edited,rec)
+        assert newer.is_none()
+        edited=before
+        edited.inode+=1
+        let replaced:Option<std.sys.Stat>=try spatial.storage.recheck_recording(path,edited,rec)
+        assert replaced.is_none()
+        let different=rec.clone()
+        different.streams[0].ticks[1]+=1
+        let clocks:Option<std.sys.Stat>=try spatial.storage.recheck_recording(path,before,different)
+        assert clocks.is_none()
+        different=rec.clone()
+        different.source="another capture"
+        let other:Option<std.sys.Stat>=try spatial.storage.recheck_recording(path,before,different)
+        assert other.is_none()
+    }
+}
+
+test "an automatic walk pins the discovered mask including installed SAM" {
+    for installed in ["sam","sam-tiny","x5","none"] {
+        assert capture_mask(.None,"",installed)?==installed
+        assert capture_mask(.Some(false),"",installed)?=="none"
+        assert capture_mask(.Some(true),"sam",installed)?=="sam"
+    }
+    let invalid:Option<str>=try capture_mask(.Some(false),"sam","sam")
+    assert invalid.is_none()
+}
+
+priv layer FixtureWrites(count:u64):spatial.storage.WriteCounter {
+    fn read(_path:str) -> u64 {count}
+}
+
+test "walk publication tolerates a grant only with the original data generation and presentation clocks" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        let path="/movie.insv"
+        std.sys.Fs.write(path,capture_movie().into_vec())?
+        let original=std.sys.Fs.lstat(path)?
+        let before=original
+        before.changed.ns-=1
+        let info=spatial.storage.open_recording(path)?
+        let pin=spatial.storage.RecordingProof {generation:8,recording:move info}
+        provide {FixtureWrites(8)} {
+            assert spatial.storage.verified_stamp(path,before,.Some(pin.clone()))?==original
+            let without:Option<std.sys.Stat>=try spatial.storage.verified_stamp(path,before,.None)
+            assert without.is_none()
+            let stale=pin.clone()
+            stale.recording.streams[0].ticks[1]+=1
+            let wrong:Option<std.sys.Stat>=try spatial.storage.verified_stamp(path,before,.Some(move stale))
+            assert wrong.is_none()
+        }
+        provide {FixtureWrites(9)} {
+            let edit:Option<std.sys.Stat>=try spatial.storage.verified_stamp(path,original,.Some(move pin))
+            assert edit.is_none()
+        }
+    }
+}
+
+test "capture launch is bound to the original preview even after a metadata grant" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        std.sys.write_text("/one","frame")?
+        let s=std.sys.Fs.lstat("/one")?
+        let t=s
+        t.changed.ns+=1
+        assert preview_identity(s,10)==preview_identity(t,10)
+        assert preview_identity(s,0)!=preview_identity(t,0)
+        assert preview_identity(s,10)!=preview_identity(t,11)
+        t.inode_hi+=1
+        assert preview_identity(s,10)!=preview_identity(t,10)
+    }
 }

@@ -1,0 +1,163 @@
+namespace bsplat
+
+test "a bare fit and a named Preview agree, without changing explicit low-level runs" {
+    let split=spatial.splatfile.fit_split(229) {i => i<229}
+    let bare:Vec<str>=["train","project","new"]
+    let o=cli.parse<Options>(bare)?
+    let .Some(defaults)=resolve_preset(o,bare)? else {assert false;return}
+    apply_preset(mut o,defaults,bare,split,2,1024,1024,90354)?
+    validate(o)?
+    assert o.steps==15000 && o.size==1024 && o.max_splats==.Some(1000000) && o.memory_mib==4096
+    assert o.detail && o.geometry && o.surface && o.clearance && o.limit_stretch && o.checkpoint
+    assert o.backend=="prefer-gpu" && o.checkpoint_every==1000 && o.holdout==8 && o.offset==4
+    assert split.training==200 && split.held==29
+    let args:Vec<str>=["train","project","new","--preset","preview","--backend","cpu","--steps","63"]
+    let manual=cli.parse<Options>(args)?
+    let .Some(p)=resolve_preset(manual,args)? else {assert false;return}
+    apply_preset(mut manual,p,args,split,2,1024,1024,90354)?
+    validate(manual)?
+    assert manual.steps==63 && manual.backend=="cpu" && manual.size==o.size && manual.max_splats==o.max_splats
+    let flags:Vec<str>=["train","project","new","--steps","17"]
+    let low=cli.parse<Options>(flags)?
+    assert resolve_preset(low,flags)?.is_none() && low.steps==17 && !low.geometry && !low.checkpoint
+}
+
+test "a Studio preset honors the native edge and a short solved subset" {
+    let split=spatial.splatfile.fit_split(11) {i => i==4 || i==6}
+    let args:Vec<str>=["train","p","out","--preset","detail"]
+    let o=cli.parse<Options>(args)?
+    let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+    apply_preset(mut o,p,args,split,2,128,128,90354)?
+    validate(o)?
+    assert o.size==128 && o.steps==60000 && o.sh_degree==.Some(3) && o.memory_mib==32768
+    assert o.offset==6 && o.holdout==11 && !o.geometry && !o.surface && !o.clearance
+    assert split.training==1 && split.held==1
+    let invalid:Vec<str>=["render","p","out","--preset","balanced"]
+    assert (try resolve_preset(cli.parse<Options>(invalid)?,invalid)) is .Err(_)
+}
+
+test "a smaller explicit image cache increases the temporary budget on a long walk" {
+    let split=spatial.splatfile.fit_split(600) {i => i<600}
+    let args:Vec<str>=["train","p","out","--preset","balanced","--cache-mib","64"]
+    let o=cli.parse<Options>(args)?
+    let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+    apply_preset(mut o,p,args,split,2,1024,1024,90354)?
+    let bytes=spatial.splat.target_grid(1024,1024,1024,1024).bytes
+    let needed=spatial.splat.scratch_bytes(1200*bytes,o.cache_mib*1048576,bytes)
+    assert o.cache_mib==64 && o.scratch_mib==.Some((needed+1048575)/1048576)
+}
+
+test "repeating the preset evaluation split still budgets every full size held out lens" {
+    let args:Vec<str>=["train","p","out","--preset","detail","--holdout","8","--offset","4"]
+    let o=cli.parse<Options>(args)?
+    let split=preset_split(o,args,229) {i => i<229}?
+    let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+    apply_preset(mut o,p,args,split,2,1024,1024,90354)?
+    let defaults:Vec<str>=["train","p","out","--preset","detail"]
+    let normal=cli.parse<Options>(defaults)?
+    let base=preset_split(normal,defaults,229) {i => i<229}?
+    apply_preset(mut normal,p,defaults,base,2,1024,1024,90354)?
+    assert o.output_mib>=split.held*2*12
+    assert o.output_mib==normal.output_mib && o.scratch_mib==normal.scratch_mib
+}
+
+test "a custom split counts registered lenses, allows overrides and rejects an empty training set" {
+    let args:Vec<str>=["train","p","out","--preset","detail","--holdout","5","--offset","1","--holdout-width","3","--output-mib","768"]
+    let o=cli.parse<Options>(args)?
+    let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+    let split=preset_split(o,args,10) {i => i!=0 && i!=4 && i!=5 && i!=6}?
+    assert split.training==1 && split.held==5
+    apply_preset(mut o,p,args,split,2,1024,1024,90354)?
+    assert o.holdout==5 && o.holdout_width==3 && o.offset==1 && o.output_mib==768 && !o.geometry
+    let empty=try preset_split(o,args,7) {i => i==1 || i==2 || i==6}
+    assert empty is .Err(_)
+}
+
+test "a seed limit above capacity still budgets the smaller actual landmark set" {
+    let args:Vec<str>=["train","p","out","--preset","detail","--limit","150000","--max-splats","100000"]
+    let o=cli.parse<Options>(args)?
+    let .Some(recipe)=resolve_preset(o,args)? else {assert false;return}
+    let split=preset_split(o,args,229) {i => i<229}?
+    apply_preset(mut o,recipe,args,split,2,1024,1024,90354)?
+    assert o.limit==150000 && o.max_splats==.Some(100000)
+    assert o.output_mib>=split.held*2*12
+}
+
+// Exercise the actual preflight without allocating the models or decoding
+// images. A long dual-lens walk fills the cache for every preset.
+test "named fits budget the full requested capacity on CPU and wide GPU buffers" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let count=2958u64
+        let lens=std.json.encode(spatial.splatfile.Calibration {model:"equidistant",cx:512.0,cy:512.0,f:325.0,max_angle_deg:90.0})
+        let views=Vec.new<str>()
+        let samples=Vec.new<spatial.storage.Photograph>()
+        let poses=Vec.new<Option<spatial.geometry.Pose>>()
+        for i in 0..count {
+            views.push("""
+                {"name":"frame-$i","images":["$i-0.png","$i-1.png"],"registered":true,
+                 "r":[1,0,0,0,1,0,0,0,1],"t":[$i,0,0]}
+                """)
+            poses.push(.Some(spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(i.to_f64(),0.0,0.0)}))
+            for j in 0..2u64 {
+                samples.push(spatial.storage.Photograph {slot:i,lens:j,id:"$i/$j",name:"$i-$j.png",hash:"",mask:.None})
+            }
+        }
+        let rows=std.text.join(views,",")
+        std.sys.write_text("/run.json","""
+            {"schema":2,"model":"rig","layout":"separate","width":2048,"height":1024,
+             "sensors":[$lens,$lens],"views":[$rows],"points":[]}
+            """)?
+        let input=spatial.storage.Photographs {source:spatial.storage.inspection_run("/run.json")?,images:"",original:"",
+            revision:0,record_hash:"",solution:"",capture:"",constraints:"",samples:move samples}
+        let split=spatial.splatfile.fit_split(count) {i => i<count}
+        let stamp=std.sys.Fs.lstat("/run.json")?
+        for side in [1024u64,3840] {
+            // One file stamp per prepared sample, plus the external lenses at full resolution.
+            let pinned=FitInputs {}
+            for sample in input.samples {
+                pinned.files.push((sample.name.clone(),stamp))
+                if side!=1024 {pinned.files.push(("/native/${sample.name}",stamp))}
+            }
+            let pins=pinned_bytes(pinned)
+            for name in ["preview","balanced","detail"] {
+                let args:Vec<str>=["train","p","out","--preset",name.clone()]
+                let o=cli.parse<Options>(args)?
+                let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+                apply_preset(mut o,p,args,split,2,side,side,150000)?
+                validate(o)?
+                let bands=spatial.splat.bands(o.sh_degree ?? 0)?
+                let capacity=reachable(o.limit,o.max_splats ?? 0,o.steps)
+                assert capacity==p.capacity && o.checkpoint_every==p.interval && bands.degree()==p.degree
+                for backend in ["cpu","metal","vulkan"] {
+                    o.backend=backend.clone()
+                    let limit=if backend=="cpu" {0u64} else {4294967295u64}
+                    let data=load(input,poses,o,o.limit,o.limit,capacity,limit,backend=="metal",bands,if side==1024 {0u64} else {side},pins)?
+                    assert data.width==side && data.height==side
+                    assert data.estimate<=o.memory_mib*1048576 && data.export_bytes<=o.output_mib*1048576
+                    assert data.may_spill && data.references>=4*capacity
+                }
+            }
+        }
+    }
+}
+
+test "training scale follows the longest native lens edge and preserves exact pixel overrides" {
+    let split=spatial.splatfile.fit_split(8) {_ => true}
+    for d in [1u64,2,4,8] {
+        let args:Vec<str>=["train","p","out","--preset","balanced","--downscale","$d"]
+        let o=cli.parse<Options>(args)?
+        let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+        apply_preset(mut o,p,args,split,2,768,1536,1000)?
+        assert o.size==1536/d
+    }
+    let args:Vec<str>=["train","p","out","--preset","preview","--size","323"]
+    let o=cli.parse<Options>(args)?
+    let .Some(p)=resolve_preset(o,args)? else {assert false;return}
+    apply_preset(mut o,p,args,split,2,768,1536,1000)?
+    assert o.size==323
+    args.append_move(["--downscale","2"])
+    assert (try resolve_preset(cli.parse<Options>(args)?,args)) is .Err(_)
+    assert scaled_edge(1025,2)?==513
+    assert (try scaled_edge(64,8)) is .Err(_)
+    assert (try scaled_edge(1024,3)) is .Err(_)
+}

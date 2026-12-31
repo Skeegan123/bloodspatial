@@ -1,14 +1,15 @@
 namespace studio
 
-test "Detail starts at 30k with spherical harmonics, accepts custom limits and respects the source size" (_seed:u64,mut t:std.Tape) {
+test "Detail starts at 60k with spherical harmonics, accepts custom limits and respects the source size" (_seed:u64,mut t:std.Tape) {
     let saved=SavedFit {}
     let detail=Command {op:"settings",value:"train",preset:"detail"}
     let f=fit_options(spatial.session.Training {},saved,detail,768)?
-    assert f.steps==30000 && f.degree==3 && f.capacity==2000000 && f.size==768
-    let steps=t.uint_span(30001u64,60000u64)
+    assert f.steps==60000 && f.degree==3 && f.capacity==10000000 && f.size==768
+    let steps=t.uint_span(60001u64,100000u64)
     let custom=Command {op:"settings",steps:.Some(steps),capacity:.Some(4000000),sh:.Some(2)}
     let g=fit_options(f,saved,custom,768)?
     assert g.steps==steps && g.capacity==4000000 && g.degree==2 && g.size==768
+    assert g.preset=="detail" && training_label(g).contains(number(steps))
 }
 
 test "Studio keeps disk limits across presets and both resource limits on resume" (seed:u64,mut t:std.Tape) {
@@ -16,9 +17,9 @@ test "Studio keeps disk limits across presets and both resource limits on resume
     let saved=SavedFit {path:"partial.bspc",backend:"cpu",size:128,capacity:1000,completed:50,horizon:100}
     let train=std.json.decode<Command>("{\"op\":\"settings\",\"value\":\"train\",\"scratch\":$disk}")?
     let f=fit_options(spatial.session.Training {},saved,train,1024)?
-    assert f.scratch==disk && f.memory==2048
+    assert f.scratch==disk && f.memory==4096 && f.steps==15000 && f.capacity==1000000 && f.degree==0
     f=fit_options(f,saved,Command {op:"settings",preset:"balanced"},1024)?
-    assert f.scratch==disk && f.memory==4096
+    assert f.scratch==disk && f.memory==10240 && f.steps==30000 && f.capacity==3000000 && f.degree==3
     f=fit_options(f,saved,Command {op:"settings",memory:.Some(768)},1024)?
     f=fit_options(f,saved,Command {op:"settings",value:"resume"},1024)?
     assert f.scratch==disk && f.memory==768 && f.resume==saved.path && f.size==saved.size
@@ -30,6 +31,15 @@ test "Studio keeps disk limits across presets and both resource limits on resume
     let limit=seed%100000+1
     f=fit_options(f,saved,Command {op:"settings",value:"resume",scratch:.Some(limit),memory:.Some(8192)},1024)?
     assert f.scratch==limit && f.resume==saved.path && f.memory==8192
+}
+
+test "reopening History after restart keeps job budgets and the checkpoint image size" {
+    let saved=SavedFit {path:"fit.bspc",backend:"cpu",size:960,capacity:3000000,completed:1500,horizon:30000}
+    let job=training_preset("balanced",3840)?
+    job.scratch=9000
+    let f=fit_options(spatial.session.Training {},saved,history_fit(saved,job),3840)?
+    assert f.memory==job.memory && f.interval==job.interval && f.scratch==9000 && f.size==960
+    assert f.resume==saved.path && f.steps==30000
 }
 
 test "Studio detaches a pending resume when opening a fit that requires external lenses" (seed:u64,mut t:std.Tape) {
@@ -46,20 +56,27 @@ test "Studio detaches a pending resume when opening a fit that requires external
 test "Studio presets size temporary storage for a long dual-lens solve without manual limits" (seed:u64,mut t:std.Tape) {
     let pose=spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)}
     let cameras=Vec.filled(2958,spatial.inspection.Camera {pose,registered:true})
-    for preset in ["balanced","detail"] {
-        let f=training_preset(preset)?
+    for preset in ["preview","balanced","detail"] {
+        let f=training_preset(preset,1024)?
         training_views(mut f,cameras,2,.None)
         assert f.train_views==5176 && f.held_views==740 && f.scratch==0
         let .Some(plan)=spatial.session.temp_disk(f,1024,1024) else {assert false;return}
-        assert plan.fits && plan.mib==(if preset=="balanced" {4718u64} else {17180u64})
-        assert plan.output_mib>=(if preset=="balanced" {2220u64} else {8880u64})
+        let mib=1048576u64
+        let bytes=spatial.splat.target_grid(1024,1024,f.size,f.size).bytes
+        let resident=(f.memory/4)*mib/bytes
+        let spill=(f.train_views+f.held_views-resident)*bytes
+        assert plan.fits && plan.mib==(spill+mib-1)/mib
+        let sh=spatial.splat.bands(f.degree)?
+        let checkpoint=f.capacity*spatial.splatfile.state_stride(false,true,true,true,sh)
+        let model=f.capacity*spatial.splatfile.vertex_bytes(sh)
+        assert plan.output_mib*mib>=2*checkpoint+model+f.held_views*12*f.size*f.size
         assert (try allow_temp(mut f,1024,1024,plan.mib)) is .Err(_)
         assert f.scratch==0
     }
     // An imported checkpoint with a wider holdout counts the saved split,
     // skipping unregistered cameras without renumbering the remaining slots.
     cameras[8*t.uint_span(0u64,369u64)+4+seed%2].registered=false
-    let f=training_preset("balanced")?
+    let f=training_preset("balanced",1024)?
     f.resume="saved.bspc"
     training_views(mut f,cameras,2,.Some(Foreground {holdout:8,offset:4,holdout_width:2}))
     assert f.train_views==4436 && f.held_views==1478
@@ -76,4 +93,15 @@ test "Studio rechecks the displayed disk allowance after committing a memory edi
     let .Some(current)=spatial.session.temp_disk(f,3840,3840) else {assert false;return}
     allow_temp(mut f,3840,3840,current.mib)?
     assert f.scratch==current.mib && f.scratch>old.mib
+}
+
+test "new fits use the native lens and changing the schedule keeps a chosen image scale" {
+    let old=SavedFit {}
+    for name in ["preview","balanced","detail"] {
+        let f=fit_options(spatial.session.Training {},old,Command {op:"settings",value:"train",preset:name.clone()},3840)?
+        assert f.size==3840
+        let smaller=fit_options(f,old,Command {op:"settings",pixels:.Some(960)},3840)?
+        let other=fit_options(smaller,old,Command {op:"settings",preset:"balanced"},3840)?
+        assert other.size==960 && other.steps==30000
+    }
 }
