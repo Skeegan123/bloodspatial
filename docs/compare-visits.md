@@ -65,19 +65,26 @@ fit has controls. For a marginal group of four or fewer conflicts, the
 matcher tests whether the other supporting pairs can predict each match
 when it is left out.
 
-On a competing-placement refusal, read the counts on stderr. Both fits
-count all sampled pairs within tolerance, including extra pairs and checks
-too close to another point to count independently. Shared pairs support
-both fits. Conflicts support the rival where the two predictions differ by
-more than twice the tolerance. The maximum gap compares predictions at the
-leading fit's separated checks in reference scene units. The rival can use
-these checks during fitting.
+For competing placements, stderr reports the **first stable veto**. Its
+supporters stayed the same after refitting, but they can come from several
+areas. The search stops there, so a stronger rival may exist. If none
+stabilizes, the first unresolved veto reports a refit limit or degenerate
+geometry. Four clear conflicts suffice even if leaving out one point puts
+the others on a line.
 
-A stable rival kept the same supporters after refitting. The command reports
-the first such veto, or an unresolved rival if refitting hit its limit or
-the geometry was degenerate. Neither establishes a repeated room. Use
-`--template` to fit distinctive landmarks across the overlap and reserve
-checks near both ends to test for drift.
+Support counts include all sampled pairs within tolerance, even extra pairs
+and nearby checks. Each rival pair falls into one group.
+
+- **Shared** pairs also fit the leading placement.
+- **Conflicts** have predictions more than twice the tolerance apart.
+- **Unshared near-boundary** pairs fit only the rival, but its prediction
+  is within twice the tolerance of the leading prediction.
+
+The two maximum gaps compare predictions at conflicting pairs and at the
+leading fit's separated checks, respectively, in reference scene units.
+The rival can use those checks during fitting. Noise alone can trigger a
+veto, so it cannot confirm another room. Use `--template` to fit distinctive
+landmarks across the overlap and reserve checks near both ends for drift.
 
 When `rival_limit` is true, the matcher sampled combinations of two rejected
 pairs and one supporting pair to look for a second rotation about a shared
