@@ -752,13 +752,17 @@ class NativeWalk(unittest.TestCase):
         self.assertAlmostEqual(near["blood"]["median_deg"], near["spirula"]["median_deg"], places=2)
 
     def test_match_report_counts_the_same_landmarks_in_both_formats(self):
-        page = self.root/"matches.html"
         frames, tracks, fps, *_ = match_compare.blood(self.project)
         other, cloud = match_compare.spirula(self.model)
         self.assertEqual((frames.tolist(), (tracks != cloud).nnz), (other.tolist(), 0))
         self.assertAlmostEqual(float(fps), 60000/1001)
         summary, html = match_compare.report((frames, tracks, None), (other, cloud, None), fps)
-        page.write_text(html)
+        data, _ = json.JSONDecoder().raw_decode(html.partition("const D=")[2])
+        self.assertEqual(data["common"], frames.tolist())
+        left, right = data["models"]
+        self.assertEqual((left["frames"], right["frames"]), (frames.tolist(), other.tolist()))
+        self.assertTrue(left["cloud"])
+        self.assertEqual(left["cloud"], right["cloud"])
         self.assertEqual(summary["blood"]["cloud"], summary["spirula"]["cloud"])
 
     def test_support_density_and_ownership_on_an_unchanged_project(self):
