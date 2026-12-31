@@ -1,0 +1,112 @@
+namespace spatial.walk
+
+@derive(Copy)
+priv struct DepthSample {
+    p:spatial.geometry.Pixel, depth:f64, prev:bool, next:bool, id:u64, link:u64 = 0
+}
+
+priv struct DetailGrid {
+    cols:u64, rows:u64, heads:Vec<u64>, samples:Vec<DepthSample> = []
+    prev:u64 = 0, next:u64 = 0
+}
+
+priv fn detail_grid(w:u64,h:u64) -> DetailGrid {
+    let cols = (w+47)/48
+    let rows = (h+47)/48
+    DetailGrid { cols,rows,heads:Vec.filled(cols*rows,0u64) }
+}
+
+priv fn grid_add(mut g:DetailGrid, s:DepthSample) {
+    let cell = s.p.y.to_u64()/48*g.cols+s.p.x.to_u64()/48
+    g.samples.push(DepthSample { link:g.heads[cell],..s })
+    g.heads[cell] = g.samples.len()
+    if s.prev { g.prev += 1 }
+    if s.next { g.next += 1 }
+}
+
+priv fn grid_near(g:DetailGrid,p:spatial.geometry.Pixel,r:u64) -> bool {
+    let x = p.x.to_u64()+48
+    let y = p.y.to_u64()+48
+    for j in (y-r)/48-1..std.num.min((y+r)/48,g.rows) {
+        for i in (x-r)/48-1..std.num.min((x+r)/48,g.cols) {
+            let k = g.heads[j*g.cols+i]
+            while k > 0 {
+                let s = g.samples[k-1]
+                if detail_distance(p,s.p) <= (r*r).to_f64() { return true }
+                k = s.link
+            }
+        }
+    }
+    false
+}
+
+// Prefer depths observed on both sides of this step. Stop searching once
+// no unvisited cell could contain one of the three closest measurements.
+priv fn grid_depth(g:DetailGrid,p:spatial.geometry.Pixel,forward:bool) -> Option<f64> {
+    if g.samples.is_empty() { return .None }
+    let shared = if forward { g.next >= 12 } else { g.prev >= 12 }
+    let x = p.x.to_u64()/48
+    let y = p.y.to_u64()/48
+    let d: [f64;3] = [1e100,1e100,1e100]
+    let z: [f64;3] = [0.0,0.0,0.0]
+    for radius in 0..std.num.max(g.cols,g.rows) {
+        let left = std.num.max(x,radius)-radius
+        let top = std.num.max(y,radius)-radius
+        for j in top..std.num.min(y+radius+1,g.rows) {
+            for i in left..std.num.min(x+radius+1,g.cols) {
+                if i+radius != x && i != x+radius && j+radius != y && j != y+radius { continue }
+                let k = g.heads[j*g.cols+i]
+                while k > 0 {
+                    let s = g.samples[k-1]
+                    k = s.link
+                    if shared && !(if forward { s.next } else { s.prev }) { continue }
+                    let dist = detail_distance(s.p,p)
+                    if dist >= d[2] { continue }
+                    let t = 2u64
+                    while t > 0 && dist < d[t-1] {
+                        d[t] = d[t-1]
+                        z[t] = z[t-1]
+                        t -= 1
+                    }
+                    d[t] = dist
+                    z[t] = s.depth
+                }
+            }
+        }
+        if d[2] <= (radius*radius*48*48).to_f64() { break }
+    }
+    if g.samples.len() == 1 { return .Some(z[0]) }
+    if g.samples.len() == 2 { return .Some((z[0]+z[1])*0.5) }
+    .Some(std.num.max(std.num.min(z[0],z[1]),std.num.min(std.num.max(z[0],z[1]),z[2])))
+}
+
+/// Immutable depth hints from the accepted reconstruction, in native lens
+/// pixels and reconstruction units. New points never seed other matches.
+pub struct DetailMap {
+    poses:Vec<spatial.geometry.Pose>, grids:Vec<DetailGrid>, points:Vec<spatial.geometry.V3> = []
+    lenses:u64, width:u64, height:u64
+}
+
+pub fn detail_map(scene:Scene,poses:[spatial.geometry.Pose]) -> DetailMap {
+    let lenses = scene.sensors.len()
+    DetailMap { poses:[p for p in poses],grids:[detail_grid(scene.width,scene.height) for _ in 0..poses.len*lenses],
+                lenses,width:scene.width,height:scene.height }
+}
+
+pub fn DetailMap.include(mut m:DetailMap,scene:Scene,p:Landmark) fails { Invalid } {
+    require(p.xyz.len() == 3,"Invalid landmark dimensions")?
+    let point = spatial.geometry.v(p.xyz[0],p.xyz[1],p.xyz[2])
+    let id = m.points.len()
+    m.points.push(point)
+    for k in 0..p.obs.len() {
+        let o = p.obs[k]
+        let pixel = spatial.geometry.Pixel { x:o.x-(m.width*o.sensor).to_f64(),y:o.y }
+        require(o.i < m.poses.len() && o.sensor < m.lenses,"Invalid depth hint index")?
+        if !(pixel.x >= 0.0 && pixel.x < m.width.to_f64() && pixel.y >= 0.0 && pixel.y < m.height.to_f64()) { continue }
+        let center = scene.sensors[o.sensor].sensor_from_rig.center()
+        let depth = m.poses[o.i].apply(point).sub(center).norm()
+        let prev = k > 0 && p.obs[k-1].sensor == o.sensor && p.obs[k-1].i+1 == o.i
+        let next = k+1 < p.obs.len() && p.obs[k+1].sensor == o.sensor && p.obs[k+1].i == o.i+1
+        grid_add(mut m.grids[o.i*m.lenses+o.sensor],DepthSample { p:pixel,depth,prev,next,id })
+    }
+}

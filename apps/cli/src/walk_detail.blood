@@ -1,0 +1,77 @@
+namespace bsfm
+
+priv fn depth_map(scene:spatial.walk.Scene,poses:[FusionPose]) -> spatial.walk.DetailMap
+    fails { spatial.storage.Invalid } {
+    let views:Vec<spatial.geometry.Pose> = []
+    for pose in poses {
+        let .Some(v) = fusion_pose(pose.r,pose.t) else {
+            fail spatial.storage.Invalid { message:"Invalid walk pose for density" }
+        }
+        views.push(v)
+    }
+    spatial.walk.detail_map(scene,views)
+}
+
+priv fn detail_frame(rig:RigInput,media:RigMedia,scene:spatial.walk.Scene,m:spatial.walk.DetailMap,i:u64)
+    -> Result<Vec<spatial.walk.DetailLens>, FrameError> needs { std.sys.Fs } {
+    let lenses:Vec<spatial.walk.DetailLens> = []
+    match load_frame(rig,media,"",i,0) {
+        .Err(e) => return .Err(move e),
+        .Ok(images) => {
+            for j in 0..images.len() {
+                let slot = i*images.len()+j
+                let .Some(lens) = spatial.walk.detail_lens(m,scene,slot,images[j].image.pixels,images[j].allowed) else {
+                    return .Err(FrameError { code:2,message:"Invalid image dimensions for density" })
+                }
+                lenses.push(move lens)
+            }
+        }
+    }
+    .Ok(move lenses)
+}
+
+// Carry three frames so every adjacent pair gets both available witnesses,
+// including those straddling a decode batch. Emit in slot order.
+priv fn walk_detail(r:Walk,m:spatial.walk.DetailMap) -> Vec<spatial.walk.Landmark>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { spatial.storage.Invalid } {
+    let media = RigMedia { images:r.scene.images.clone(),masks:r.scene.masks.clone() }
+    let n = r.indices.len()
+    let lenses = r.scene.sensors.len()
+    let batch = std.num.max(1u64,std.num.min(std.num.min(r.options.threads,8u64),70000000/(r.scene.width*r.scene.height)))
+    let window:Vec<spatial.walk.DetailLens> = []
+    let tracks:Vec<spatial.walk.DetailTrack> = []
+    let start = 0u64
+    let first = 0u64
+    let next = 0u64
+    while start < n {
+        let end = std.num.min(start+batch,n)
+        let frames = [i for i in start..end]
+        let loaded = std.tasks.par_map_dynamic(frames,1) { i => detail_frame(r.rig,media,r.scene,m,i) }
+        for result in move loaded {
+            match move result {
+                .Err(e) => fail spatial.storage.Invalid { message:move e.message },
+                .Ok(row) => { for lens in move row { window.push(move lens) } }
+            }
+        }
+        let stop = if end == n { n-1 } else { std.num.max(2u64,end)-2 }
+        let ids = [i-first*lenses for i in next*lenses..stop*lenses]
+        let grain = if std.tasks.Tasks.width() > r.options.threads {
+            std.num.max(1u64,(ids.len()+r.options.threads-1)/r.options.threads)
+        } else { 1u64 }
+        let rows = std.tasks.par_map_dynamic(ids,grain) { i => spatial.walk.detail_pair(m,r.scene,window,i) }
+        for row in move rows { for track in move row { tracks.push(move track) } }
+        next = stop
+        while first+1 < next {
+            for _ in 0..lenses { let _ = window.try_remove(0) }
+            first += 1
+        }
+        start = end
+    }
+    spatial.walk.detail_select(m,move tracks)
+}
+
+priv fn store_detail(move p:spatial.walk.Landmark) -> spatial.storage.Landmark {
+    let obs = [spatial.storage.Observation { i:o.i,sensor:o.sensor,x:o.x,y:o.y,u:o.u,v:o.v,error_deg:o.error_deg }
+               for o in p.obs]
+    spatial.storage.Landmark { xyz:move p.xyz,rgb:move p.rgb,obs:move obs }
+}
