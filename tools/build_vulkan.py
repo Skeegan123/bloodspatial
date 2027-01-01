@@ -31,7 +31,7 @@ def main():
         app, binary, cpp = "splat", "bsplat", "trainer.cpp"
         kernels = ("project", "scan", "scatter", "order", "tiles", "optimize", "edit", "reduce")
     else:
-        app, binary, cpp, kernels = "cli", "bsfm", "matcher.cpp", ("search", "finish")
+        app, binary, cpp, kernels = "cli", "bsfm", "matcher.cpp", ("search", "finish", "rank", "resolve")
     source = ROOT / "apps" / app / "native" / "vulkan"
     windows = sys.platform == "win32"
     if args.sdk:

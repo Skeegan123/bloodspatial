@@ -1,5 +1,6 @@
-// Vulkan resources for one synchronous CLI session. Only the transfer
-// buffer is host visible. Training never maps device-local optimizer state.
+// Vulkan resources for one synchronous CLI session. The transfer buffer is
+// host visible. Per-view inputs are too if the GPU exposes mappable local
+// memory. Training never maps device-local optimizer state.
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -44,7 +45,10 @@ class Compute {
     VkDevice device{};
     VkQueue queue{};
     uint32_t family{}, timestampBits{};
-    VkCommandPool pool{};
+    // A view can submit its first half while the host stages the second.
+    // One fence covers both, so neither pool resets with work in flight.
+    VkCommandPool pools[2]{};
+    VkCommandBuffer commands[2]{};
     VkCommandBuffer cmd{};
     VkFence fence{};
     VkDescriptorPool descriptors{};
@@ -196,7 +200,7 @@ public:
             }
             vkDestroyQueryPool(device,queries,nullptr);
             vkDestroyFence(device,fence,nullptr);
-            vkDestroyCommandPool(device,pool,nullptr);
+            for (auto pool:pools) vkDestroyCommandPool(device,pool,nullptr);
             vkDestroyDescriptorPool(device,descriptors,nullptr);
             for (auto &b:buffers) release(b);
             for (auto p:pipelines) vkDestroyPipeline(device,p,nullptr);
@@ -211,11 +215,13 @@ public:
         select();
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex=family;
-        VK_CHECK(vkCreateCommandPool(device,&pi,nullptr,&pool));
-        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool=pool;
-        ai.commandBufferCount=1;
-        VK_CHECK(vkAllocateCommandBuffers(device,&ai,&cmd));
+        for (uint32_t i=0;i<2;i++) {
+            VK_CHECK(vkCreateCommandPool(device,&pi,nullptr,&pools[i]));
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool=pools[i];
+            ai.commandBufferCount=1;
+            VK_CHECK(vkAllocateCommandBuffers(device,&ai,&commands[i]));
+        }
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(device,&fi,nullptr,&fence));
         VkDescriptorSetLayoutBinding slots[BindingCount]{};
@@ -279,23 +285,40 @@ public:
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device,b.handle,&req);
         if (req.size>maxAllocation) throw std::runtime_error("aligned allocation exceeds GPU limit");
-        const auto wanted=index==Transfers ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT :
-                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        constexpr VkMemoryPropertyFlags visible=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr VkMemoryPropertyFlags local=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         alloc.allocationSize=req.size;
-        alloc.memoryTypeIndex=UINT32_MAX;
-        for (uint32_t i=0;i<memory.memoryTypeCount;i++) {
-            auto flags=memory.memoryTypes[i].propertyFlags;
-            if ((req.memoryTypeBits&(1u<<i)) && (flags&wanted)==wanted &&
-                memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size>=req.size) {
-                alloc.memoryTypeIndex=i;
-                if (index!=Transfers || (flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) break;
+        auto choose=[&](VkMemoryPropertyFlags wanted) {
+            alloc.memoryTypeIndex=UINT32_MAX;
+            for (uint32_t i=0;i<memory.memoryTypeCount;i++) {
+                auto flags=memory.memoryTypes[i].propertyFlags;
+                if ((req.memoryTypeBits&(1u<<i)) && (flags&wanted)==wanted &&
+                    memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size>=req.size) {
+                    alloc.memoryTypeIndex=i;
+                    if (index!=Transfers || (flags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) break;
+                }
             }
+            return alloc.memoryTypeIndex!=UINT32_MAX;
+        };
+        // The mappable heap can be small and shared. Its exhaustion only
+        // means this input needs the ordinary staged copy.
+        const bool input=index==Targets || index==Bounds;
+        bool mapped=input && choose(visible|local) &&
+                    vkAllocateMemory(device,&alloc,nullptr,&b.memory)==VK_SUCCESS;
+        if (!mapped) {
+            b.memory=VK_NULL_HANDLE;
+            mapped=index==Transfers;
+            if (!choose(mapped ? visible : local)) throw std::runtime_error("no compatible GPU memory type");
+            VK_CHECK(vkAllocateMemory(device,&alloc,nullptr,&b.memory));
         }
-        if (alloc.memoryTypeIndex==UINT32_MAX) throw std::runtime_error("no compatible GPU memory type");
-        VK_CHECK(vkAllocateMemory(device,&alloc,nullptr,&b.memory));
         VK_CHECK(vkBindBufferMemory(device,b.handle,b.memory,0));
-        if (index==Transfers) VK_CHECK(vkMapMemory(device,b.memory,0,VK_WHOLE_SIZE,0,&b.mapping));
+        if (mapped) {
+            void *ptr=nullptr;
+            const VkResult result=vkMapMemory(device,b.memory,0,VK_WHOLE_SIZE,0,&ptr);
+            if (result==VK_SUCCESS) b.mapping=ptr;
+            else if (!input || result!=VK_ERROR_MEMORY_MAP_FAILED) VK_CHECK(result);
+        }
         VkDescriptorBufferInfo info{b.handle,0,bytes};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstBinding=index==BandMoments ? Bounds : index;
@@ -330,6 +353,9 @@ public:
     }
 
     uint8_t *host() { return static_cast<uint8_t *>(buffers[Transfers].mapping); }
+    // Null if this input still needs a copy from the transfer buffer.
+    // The mapping may be write combined. Only write to it, in order.
+    uint8_t *direct(Binding i) { return static_cast<uint8_t *>(buffers[i].mapping); }
 
     void barrier(bool indirect=false) {
         VkMemoryBarrier memoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -342,14 +368,33 @@ public:
         vkCmdPipelineBarrier(cmd,stages,dst,0,1,&memoryBarrier,0,nullptr,0,nullptr);
     }
 
-    void begin() {
-        VK_CHECK(vkResetCommandPool(device,pool,0));
+    void record(uint32_t half) {
+        VK_CHECK(vkResetCommandPool(device,pools[half],0));
+        cmd=commands[half];
         VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         info.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cmd,&info));
+        bound=VK_NULL_HANDLE;
+    }
+
+    void begin() {
+        record(0);
         dispatchCount=0;
         if (queries) vkCmdResetQueryPool(cmd,queries,0,2*KernelCount);
-        bound=VK_NULL_HANDLE;
+        barrier();
+    }
+
+    // Start the commands recorded since begin() and continue in the second
+    // buffer. Call at most once before submit(), which waits for both. Until
+    // then, neither reallocate a buffer nor write one the first half uses.
+    void flush() {
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount=1;
+        info.pCommandBuffers=&cmd;
+        VK_CHECK(vkQueueSubmit(queue,1,&info,VK_NULL_HANDLE));
+        record(1);
+        // Submission order extends this barrier to the first half.
         barrier();
     }
 

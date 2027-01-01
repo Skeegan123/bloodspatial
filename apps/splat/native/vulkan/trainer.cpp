@@ -174,10 +174,13 @@ int surfaces(const float *rows, size_t n) {
 
 // Reject malformed sparse offsets *before* allowing the shader to use them
 // as indices, including stray mask bits in the last partial 32-pixel word.
-bool validTarget(const uint32_t *p, size_t n, uint32_t bits, uint32_t denom, uint32_t pixels) {
+bool targetShape(const uint32_t *p, size_t n, uint32_t bits, uint32_t denom, uint32_t pixels) {
+    return p && (bits==8 || bits==10 || bits==12 || bits==16) &&
+           denom && denom<(1u<<bits) && n<=4*pixels && n>=2*((pixels+31)/32)+1;
+}
+
+bool validTarget(const uint32_t *p, size_t n, uint32_t bits, uint32_t pixels) {
     const uint32_t words=(pixels+31)/32;
-    if (!p || !(bits==8 || bits==10 || bits==12 || bits==16) ||
-        !denom || denom>=(1u<<bits) || n>4*pixels || n<2*words+1) return false;
     uint32_t count=0;
     for (uint32_t i=0;i<words;i++) {
         if (p[2*i]!=count) return false;
@@ -223,7 +226,8 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         // geometry active even if the current view has no accepted rays.
         if (s.geometry) s.geometry=paged ? 2 : 1;
         const bool hasTable=(denom&ExposureFlag)!=0;
-        require(bits ? validTarget(packed,np,bits,denom&~ExposureFlag,a.pixels)
+        // Bound the allocation here. The mask check can overlap projection.
+        require(bits ? targetShape(packed,np,bits,denom&~ExposureFlag,a.pixels)
                      : (!hasTable && target && nt==4*a.pixels),"invalid target");
         if (hasTable) {
             require(target && nt==(1u<<bits) && np+nt<=4*a.pixels &&
@@ -245,14 +249,16 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         const size_t floatBytes=(!bits || hasTable) ? 4*nt : 0;
         const size_t bytes=packedBytes+floatBytes;
         const size_t rangeBytes=4*countRanges, renderBytes=4*nr;
+        gpu.ensure(Targets,bytes);
+        gpu.ensure(Bounds,rangeBytes);
+        const bool directTarget=gpu.direct(Targets)!=nullptr, directRanges=gpu.direct(Bounds)!=nullptr;
+        const size_t rangeOffset=directTarget ? 0 : bytes;
+        const size_t staging=std::max(rangeOffset+(directRanges ? 0 : rangeBytes),16+renderBytes);
         // The readback reuses the upload mapping. Drop full RGB scratch
         // on entry to training, then grow only as larger views arrive.
-        const size_t staging=std::max(bytes+rangeBytes,16+renderBytes);
         gpu.reserve(Render,renderBytes);
         if (rate>0 && s.rate==0) gpu.reserve(Transfers,staging);
         else gpu.ensure(Transfers,staging);
-        gpu.ensure(Targets,bytes);
-        gpu.ensure(Bounds,rangeBytes);
         // A restore or a split can change the active prefix between views.
         gpu.ensure(Projections,64ull*s.n);
         if (rate>0) gpu.ensure(Derivatives,32ull*s.n);
@@ -264,22 +270,27 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
                                           s.fit.localColor>0,s.fit.filterStrength>0);
         for (;;) {
             if (rate>0) gpu.ensure(Gradients,40ull*s.capacity);
-            // Each readback overwrites the previous input staging bytes.
-            if (packedBytes) std::memcpy(gpu.host(),packed,packedBytes);
-            if (floatBytes) std::memcpy(gpu.host()+packedBytes,target,floatBytes);
-            if (rangeBytes) std::memcpy(gpu.host()+bytes,ranges,rangeBytes);
             gpu.begin();
             gpu.update(&s,sizeof(s));
             gpu.clear(Counts);
             gpu.clear(Bins);
-            gpu.copy(Transfers,Targets,bytes);
-            if (rangeBytes) gpu.copy(Transfers,Bounds,rangeBytes,bytes);
             gpu.dispatch(Project,grid.x,grid.y);
             gpu.dispatch(Scan,1);
             gpu.dispatch(Scatter,grid.x,grid.y);
             // A flat 2048-square image already needs 65536 tile groups,
             // one more than the portable single-axis dispatch limit.
             gpu.dispatch(Order,(s.w+7)/8,(s.h+7)/8);
+            // Nothing above reads the photo or its ranges, or changes the
+            // model. Check and stage them while the GPU projects and sorts.
+            gpu.flush();
+            require(!bits || validTarget(packed,np,bits,a.pixels),"invalid target");
+            // Each readback overwrites the previous input staging bytes.
+            uint8_t *photo=directTarget ? gpu.direct(Targets) : gpu.host();
+            if (packedBytes) std::memcpy(photo,packed,packedBytes);
+            if (floatBytes) std::memcpy(photo+packedBytes,target,floatBytes);
+            if (rangeBytes) std::memcpy(directRanges ? gpu.direct(Bounds) : gpu.host()+rangeOffset,ranges,rangeBytes);
+            if (!directTarget) gpu.copy(Transfers,Targets,bytes);
+            if (rangeBytes && !directRanges) gpu.copy(Transfers,Bounds,rangeBytes,rangeOffset);
             gpu.dispatch(tiles,(s.w+7)/8,(s.h+7)/8);
             if (rate>0) {
                 // The scan chose the dispatches for this view, even if the

@@ -96,20 +96,16 @@ priv struct SamScratch {
     turned: u64 = 0, encoded: u64 = 0, boxes: u64 = 0
 }
 
-priv fn sam_plane(im: image.Image, side: u64, fisheye: bool, mut scratch: SamScratch) -> Option<MaskPlane>
+priv struct SamLens { image: image.Image, detector: Vec<f32>, hash: str }
+
+priv fn sam_plane(mut lens: SamLens, side: u64, fisheye: bool, mut scratch: SamScratch) -> Option<MaskPlane>
     needs { SamVision } fails { spatial.storage.Invalid } {
-    x5_require(im.w.to_u64() == side && im.h.to_u64() == side && side >= 256 && side <= 3840,"Invalid SAM lens")?
-    let count = 3*DETECTOR_SIDE*DETECTOR_SIDE
-    if scratch.head.is_empty() {
-        scratch.input = Vec.filled(count,0.0f32)
-        scratch.head = Vec.filled(DETECTOR_VALUES,0.0f32)
-    }
-    semantic_resize(im.pixels,side,DETECTOR_SIDE,mut scratch.input.items.slice_mut(0,count),true)?
-    x5_require(SamVision.detect(scratch.input[0..count],mut scratch.head) == 1,"Person detection failed")?
+    if scratch.head.is_empty() { scratch.head = Vec.filled(DETECTOR_VALUES,0.0f32) }
+    x5_require(SamVision.detect(lens.detector,mut scratch.head) == 1,"Person detection failed")?
     let boxes = person_boxes(scratch.head)?
     if fisheye && boxes.is_empty() && retry_fisheye(scratch.head) {
-        turn_detector(DETECTOR_SIDE,mut scratch.input.items.slice_mut(0,count),mut scratch.head)
-        x5_require(SamVision.detect(scratch.input[0..count],mut scratch.head) == 1,"Rotated person detection failed")?
+        turn_detector(DETECTOR_SIDE,mut lens.detector,mut scratch.head)
+        x5_require(SamVision.detect(lens.detector,mut scratch.head) == 1,"Rotated person detection failed")?
         boxes = person_boxes(scratch.head)?
         for box in mut boxes { box.xyxy = restore_box(box.xyxy) }
         scratch.turned += 1
@@ -120,7 +116,7 @@ priv fn sam_plane(im: image.Image, side: u64, fisheye: bool, mut scratch: SamScr
         scratch.masks = Vec.filled(3*SAM_AREA,0.0f32)
     }
     if scratch.axis.len() != side { scratch.axis = [semantic_tap(i,256,side) for i in 0..side] }
-    semantic_resize(im.pixels,side,SAM_SIDE,mut scratch.input)?
+    semantic_resize(lens.image.pixels,side,SAM_SIDE,mut scratch.input)?
     x5_require(SamVision.encode(scratch.input) == 1,"SAM image encoding failed")?
     scratch.encoded += 1
     let plane = MaskPlane { w:side,h:side,pixels:Vec.filled(side*side,255u8) }
@@ -136,19 +132,35 @@ priv fn sam_plane(im: image.Image, side: u64, fisheye: bool, mut scratch: SamScr
     .Some(move plane)
 }
 
-priv fn sam_image(job: MaskJob, name: str, mut pins: MaskFiles) -> image.Image
+priv fn sam_lens(job: MaskJob, name: str) -> SamLens
     needs { std.sys.Fs } fails { std.sys.IoError,spatial.storage.Invalid } {
     let data = mask_source(job,name)?
-    let key = if job.prior.is_empty() { name.clone() } else { "${job.dir}/$name" }
-    mask_pin(mut pins,key,spatial.storage.digest(data))?
-    image.decode(data,spatial.storage.photo_caps(data,job.side*job.side)) catch {
+    let im = image.decode(data,spatial.storage.photo_caps(data,job.side*job.side)) catch {
         _ => fail spatial.storage.Invalid { message:"Cannot decode lens $name" }
+    }
+    x5_require(im.w.to_u64() == job.side && im.h.to_u64() == job.side && job.side >= 256 && job.side <= 3840,
+               "Invalid SAM lens")?
+    let detector = Vec.filled(3*DETECTOR_SIDE*DETECTOR_SIDE,0.0f32)
+    semantic_resize(im.pixels,job.side,DETECTOR_SIDE,mut detector,true)?
+    SamLens { image:move im,detector:move detector,hash:spatial.storage.digest(data) }
+}
+
+priv fn sam_next_lens(job: MaskJob, name: str) -> Result<SamLens,X5Failure> needs { std.sys.Fs } {
+    try {
+        .Ok(sam_lens(job,name)?)
+    } catch {
+        std.sys.IoError { path,kind } => .Err(.Io { error:std.sys.IoError { path:move path,kind } }),
+        spatial.storage.Invalid { message } => .Err(.Invalid { message:move message }),
     }
 }
 
 priv fn sam_masks(job: MaskJob, frames: [Capture], sensors: [SensorSpec], mut scratch: SamScratch, mut pins: MaskFiles,
                   stream: Option<PreparationStream>)
-    needs { std.sys.Fs,SamVision } fails { std.sys.IoError,spatial.storage.Invalid } {
+    needs { std.sys.Fs,SamVision,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid } {
+    // Only decode and resize one following image. Inference, pinning and
+    // publication stay in lens order on the single owning thread.
+    let ahead = job.side <= SAM_SIDE && job.workers > 1 && std.tasks.Tasks.width() > 1
+    let pending: Option<Result<SamLens,X5Failure>> = .None
     let last_preview = std.perf.now_ns()
     for i in 0..frames.len {
         let show = stream.is_some() && (i == 0 || i+1 == frames.len || std.perf.now_ns()-last_preview >= 125000000)
@@ -161,9 +173,28 @@ priv fn sam_masks(job: MaskJob, frames: [Capture], sensors: [SensorSpec], mut sc
                 mask_pin(mut pins,path,spatial.storage.digest(old))?
                 spatial.storage.mask_pixels(old,job.side,job.side)?
             }
-            let im = sam_image(job,name,mut pins)?
+            let lens = match pending.take() {
+                .Some(.Ok(value)) => move value,
+                .Some(.Err(.Io { error })) => fail move error,
+                .Some(.Err(.Invalid { message })) => fail spatial.storage.Invalid { message:move message },
+                .None => sam_lens(job,name)?,
+            }
+            let source = if job.prior.is_empty() { name.clone() } else { "${job.dir}/$name" }
+            mask_pin(mut pins,source,lens.hash)?
             let fisheye = sensors.len == 2 && sensors[j].model == "mei" && sensors[j].max_angle_deg >= 90.0
-            let grid = sam_plane(im,job.side,fisheye,mut scratch) catch {
+            let next = 2*i+j+1
+            let grid = try {
+                if ahead && next < frames.len*2 {
+                    let leaf = frames[next/2].images[next%2]
+                    scope {
+                        let task = fork { sam_next_lens(job,leaf) }
+                        errdefer { let _ = std.tasks.Task.join_ok(move task) }
+                        let plane = sam_plane(mut lens,job.side,fisheye,mut scratch)?
+                        pending = .Some(std.tasks.Task.join_ok(move task))
+                        move plane
+                    }
+                } else { sam_plane(mut lens,job.side,fisheye,mut scratch)? }
+            } catch {
                 spatial.storage.Invalid {message} => fail spatial.storage.Invalid {message:"Masking $name failed. $message"}
             }
             let path = "${job.dir}/masks/$name"
@@ -173,7 +204,7 @@ priv fn sam_masks(job: MaskJob, frames: [Capture], sensors: [SensorSpec], mut sc
                 preserve_exclusions(mut result,prior)?
                 move result
             } else { move prior }
-            if show { mask_tile(im.pixels,pixels,job.side,mut sample) }
+            if show { mask_tile(lens.image.pixels,pixels,job.side,mut sample) }
             if pixels.is_empty() {
                 if scratch.white_side != job.side {
                     scratch.white = spatial.storage.mask_png(job.side,job.side,Vec.filled(job.side*job.side,255u8))

@@ -387,6 +387,29 @@ With a separate reference export, `compare_walks.py --reference-pixels` also
 [predicts a third sighting](../docs/match-comparison.md#predict-a-return-from-a-local-pair).
 Report the number of eligible landmarks, failed fits and test positions alongside the angles.
 
+### Time Windows masking and training
+
+Use the same release CLI, model weights, native libraries and source video in
+fresh study directories. First unset `BSFM_SAM_PIPELINE`. Then repeat with
+`BSFM_SAM_PIPELINE=1` to test concurrent NVDEC, DirectML SAM and descriptor
+matching. This trades higher peak host and GPU memory for less waiting. The
+ordinary schedule remains the default. A sparse gyro-assisted grid of 32 to
+256 candidates, 1024-pixel lenses, padding 14, step at least 8, at least four
+threads and sufficient scratch space are required for this experiment.
+Check `keyframes.json` for the actual `prefetch.sam` receipt.
+
+In the concurrent run, `masking.json` reports retained images separately from
+`candidate_images`. Detector retries, encoded images, box counts and masking
+time include speculative work. Selection, masking and matching overlap.
+Use elapsed process time for totals. Compare exposure IDs, mask hashes,
+geometry and measurement chunks, then compare vertex payloads and held-out
+renders at the same seed and training budget.
+
+To break down training, set `BSPLAT_VULKAN_PROFILE=1` on a separate run
+against the same saved project. Capture stderr for timestamp samples and
+peak logical buffer bytes. Measure dedicated GPU memory and the process
+tree's working set separately. Keep profiling off in wall-time comparisons.
+
 ### Check the dual-lens calibration
 
 Run this manual check with a release build and a new directory under a
