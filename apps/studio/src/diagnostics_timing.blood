@@ -28,7 +28,7 @@ priv fn walk_scope(t:WalkCoverage) -> str {
 @derive(std.Json)
 priv struct TimingSolve {
     solve_s:f64, masking_s:f64=0.0, extraction_s:f64=0.0, insertion_s:f64=0.0, error:str=""
-    positions:u64=0, revision:u64=std.u64.MAX, solves:Vec<GuidanceSolve>=[]
+    positions:u64=0, revision:u64=std.u64.MAX
 }
 
 @derive(std.Json,Copy)
@@ -57,7 +57,6 @@ priv struct TimingReport {
     status:str, revision:u64, registered:u64, points:u64
     slam:bool=false, keyframes:bool=false, binary_sha256:str, source_frames:u64, selected:Vec<u64>
     tracking:str="", preview_only:bool=false, track_only:bool=false, error:str=""
-    guidance:str="", seeded_pairs:Option<u64>=.None, route_exposures:Option<GuidanceCounts>=.None
     interval:Option<spatial.storage.IntervalGrid>=.None, initial:u64=0
     options:TimingOptions, attempts:Vec<TimingSolve>, preparation:TimingPreparation, motion:Option<TimingMotion>=.None
     seconds:f64, selection_s:f64, import_s:f64
@@ -69,15 +68,12 @@ priv struct TimingRecord {
 }
 
 @derive(std.Json)
-priv struct TimingRoute {
-    frames:Vec<u64>, status:str, unguided_sections:u64=std.u64.MAX
-    sections:Vec<GuidanceSection>=[], exposures:Option<GuidanceIds>=.None
-}
+priv struct TimingRoute { frames:Vec<u64>, status:str }
 
 @derive(std.Json)
 priv struct TimingPrefix {
     version:u64, status:str, source:str, binary_sha256:str, tracking_s:f64
-    start:u64=0, tracking:str="", guidance:str="", selected:Vec<u64>=[]
+    start:u64=0, tracking:str="", selected:Vec<u64>=[]
     attempts:Vec<TimingRoute>, decoder_wait_s:f64=0.0
 }
 
@@ -96,8 +92,8 @@ priv fn timing_suffix(data:[u8]) -> Option<u64> {
 
 // Tracking overlaps decoding. Read its own timer instead of subtracting or
 // summing worker durations. The frame stream can run to hundreds of MB.
-priv fn timing_prefix(path:str) -> TimingPrefix
-    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+priv fn timing_prefix(path:str) -> std.bytes.Bytes
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
     let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer std.sys.close_quiet(move fd)
     let before=std.sys.Fs.stat_fd(fd)?
@@ -113,7 +109,7 @@ priv fn timing_prefix(path:str) -> TimingPrefix
              "Changed keyframe report")?
         if timing_suffix(end) is .Some(i) {
             header.push_bytes(end.view_range(i,n))
-            return std.json.decode_bytes<TimingPrefix>(header)?
+            return move header
         }
         if n==limit {break}
         n=std.num.min(n*2,limit)
@@ -179,35 +175,48 @@ priv fn measured_time(m:TimingReport,record:TimingRecord,source:str,count:u64,po
 
 // A detached project may have no adjacent walk folder. Only display sidecar
 // times when the saved solution record, source, solver and frame order agree.
-priv fn walk_times(s:spatial.session.Session,r:spatial.inspection.Reader) -> (WalkCoverage,Option<WalkTiming>)
+priv fn walk_times(mut d:Diagnostics,s:spatial.session.Session,r:spatial.inspection.Reader,details:bool)
     needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
     need(s.solution==r.revision && s.frames.len()==r.cameras.len(),"Other solution")?
-    let ids=Vec.with_capacity<u64>(s.frames.len())
-    for frame in s.frames {
-        let .Some(id)=source_index(frame.clocks) else {fail spatial.storage.Invalid {message:"Missing source clocks"}}
-        ids.push(id)
+    // Keep only the verified source indices between open and the first Timing
+    // visit. Revalidate the sidecars together before attaching any receipts.
+    let ids=std.mem.replace(mut d.pending_frames,[])
+    if ids.is_empty() {
+        ids=Vec.with_capacity<u64>(s.frames.len())
+        for frame in s.frames {
+            let .Some(id)=source_index(frame.clocks) else {fail spatial.storage.Invalid {message:"Missing source clocks"}}
+            ids.push(id)
+        }
     }
-    let (coverage,timing)=walk_evidence(s.root,r,ids)?
-    if coverage.frames<coverage.source_frames {
+    let (coverage,timing)=walk_evidence(s.root,r,ids,details)?
+    if d.coverage is .Some(previous) {
+        need(timing.is_some() && coverage.frames==previous.frames && coverage.source_frames==previous.source_frames,
+             "Walk report changed")?
+        coverage.seconds_per_frame=previous.seconds_per_frame
+    } else if coverage.frames<coverage.source_frames {
         coverage.seconds_per_frame=source_cadence(ids) { i => s.frames[i].clocks[0] }
-        let .Some(t)=move timing else {return (coverage,.None)}
-        t.coverage=coverage
-        return (coverage,.Some(move t))
     }
-    (coverage,move timing)
+    d.coverage=.Some(coverage)
+    let .Some(t)=move timing else {return}
+    t.coverage=coverage
+    if !details {d.pending_frames=move ids}
+    else if r.revision is .Some(id) {
+        d.preparation=try spatial.session.saved_preparation(s.root,id,r.record_hash,t.report_hash)
+    }
+    d.timing=.Some(move t)
 }
 
 // Re-solving the identical capture does not extend the recording. A new
 // solution can inherit that source range, never another solve's timings.
-priv fn walk_evidence(project:str,r:spatial.inspection.Reader,ids:[u64]) -> (WalkCoverage,Option<WalkTiming>)
+priv fn walk_evidence(project:str,r:spatial.inspection.Reader,ids:[u64],details:bool=false) -> (WalkCoverage,Option<WalkTiming>)
     needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
     let .Some(current)=r.revision else {fail spatial.storage.Invalid {message:"No saved revision"}}
     let root=spatial.storage.project_parent(project)
     let data=spatial.storage.read_file("$root/measurements.json",8388608)?
     let original=std.json.Cursor.new(data).field("revision")?.as_u64()?
     if current==original {
-        let t=read_walk_times(project,r,ids,data)?
-        t.report_hash=spatial.storage.digest(data)
+        let t=read_walk_times(project,r,ids,data,details)?
+        if details {t.report_hash=spatial.storage.digest(data)}
         return (t.coverage,.Some(move t))
     }
     let index=spatial.storage.open_project(project)?
@@ -218,11 +227,11 @@ priv fn walk_evidence(project:str,r:spatial.inspection.Reader,ids:[u64]) -> (Wal
     need(before.capture==after.capture,"Recording selection changed")?
     let reader=spatial.inspection.open_project(project,.Some(original))?
     need(reader.record_hash==index.history()[original],"The saved revision changed")?
-    let initial=read_walk_times(project,reader,ids,data)?
+    let initial=read_walk_times(project,reader,ids,data,false)?
     (initial.coverage,.None)
 }
 
-priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[u8]) -> WalkTiming
+priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[u8],details:bool) -> WalkTiming
     needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
     let root=spatial.storage.project_parent(project)
     let m=std.json.decode_bytes<TimingReport>(data)?
@@ -255,18 +264,26 @@ priv fn read_walk_times(project:str,r:spatial.inspection.Reader,ids:[u64],data:[
         let tracked=if m.slam {photo_tracking(root,record,source,ids)?} else {0.0}
         return measured_time(m,record,source,ids.len,r.total,tracked)?
     }
-    let p=timing_prefix("$root/keyframes.json")?
+    let plan=timing_prefix("$root/keyframes.json")?
+    let p=std.json.decode_bytes<TimingPrefix>(plan)?
     need(!m.options.fixed_interval && !p.tracking.is_empty() && m.initial>=2 && p.selected.len()==m.initial && !p.attempts.is_empty() &&
          p.attempts[0].frames==p.selected && p.selected[m.initial-1]<(m.options.limit ?? m.source_frames),
          "Unrelated initial selection")?
     let t=walk_clocks(m,p,record,source,ids.len,r.total)?
-    for i in 1..p.selected.len() {need(p.selected[i-1]<p.selected[i],"Invalid initial selection")?}
+    // Without a retry, measured_time already checked this exact selection.
+    if p.attempts.len()>1 {
+        for i in 1..p.selected.len() {need(p.selected[i-1]<p.selected[i],"Invalid initial selection")?}
+    }
     for i in 0..p.attempts.len()-1 {
         need(p.attempts[i].status=="retry" && p.attempts[i].frames.len()==m.attempts[i].positions,
              "Other walk retry")?
     }
     t.initial=m.initial
-    t.guidance=solve_guidance(m,p,record,r.header)
+    if details {
+        t.guidance=read_guidance(data,plan,record,r.header) catch {
+            std.json.Bad {..}=>SolveGuidance {state:.Inconsistent},
+        }
+    }
     move t
 }
 
