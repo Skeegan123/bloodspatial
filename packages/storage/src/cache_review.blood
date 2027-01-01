@@ -1,0 +1,109 @@
+namespace spatial.storage
+
+/// Unique logical lengths inside one selected tree. The review owns the
+/// precise, sorted set of names and stamps authorized for removal.
+pub struct StorageReview {
+    pub folder:str, pub plan:CachePlan=CachePlan {}
+    pub total:u64=0, pub media:u64=0, pub checkpoints:u64=0, pub temporary:u64=0
+    pub caches:u64=0, pub outside_bytes:u64=0, pub unidentified:u64=0
+    priv root:str, priv index:str="", priv targets:Vec<PlanEntry>=[]
+    priv cache_stamp:Option<std.sys.Stat>=.None
+}
+
+@derive(Copy)
+priv enum DiskKind { Cache, Temporary, Other, Media, Checkpoint }
+
+@derive(Copy)
+priv struct LinkedLength {kind:DiskKind, size:u64, links:u64, names:u64=0}
+
+priv fn add_length(mut r:StorageReview,kind:DiskKind,size:u64) fails {Invalid} {
+    require(size<=std.u64.MAX-r.total,"Storage size overflow")?
+    r.total+=size
+    match kind {
+        .Cache => {r.caches+=size},
+        .Temporary => {r.temporary+=size},
+        .Checkpoint => {r.checkpoints+=size},
+        .Media => {r.media+=size},
+        .Other => {},
+    }
+}
+
+priv fn disk_kind(path:str,name:str,eligible:bool) -> DiskKind {
+    if eligible {return .Cache}
+    let leaf=std.text.ascii_lower_str(name)
+    if leaf.ends_with(".bspc") || leaf.ends_with(".bspc.job") || path.contains("/checkpoints/") {return .Checkpoint}
+    if leaf.ends_with(".tmp") || leaf.ends_with(".part") || path.contains("/scratch/") ||
+       path.contains("/.spatial-") || path.contains("/.blood-tmp-") {return .Temporary}
+    if leaf.ends_with(".png") || leaf.ends_with(".jpg") || leaf.ends_with(".jpeg") ||
+       leaf.ends_with(".insv") || leaf.ends_with(".insp") || path.contains("/media/") ||
+       path.contains("/prepared/") {return .Media}
+    .Other
+}
+
+// Prefer a retained name over an eligible cache alias, regardless of order.
+priv fn classify(mut r:StorageReview,mut groups:Map<str,LinkedLength>,path:str,name:str,stamp:std.sys.Stat,eligible:bool)
+    fails {Invalid} {
+    let kind=disk_kind(path,name,eligible)
+    if stamp.nlink==1 {add_length(mut r,kind,stamp.len)?;return}
+    if stamp.nlink==0 || stamp.file_id().is_none() {
+        r.unidentified+=1
+        add_length(mut r,kind,stamp.len)?
+        return
+    }
+    let key="${stamp.dev}:${stamp.inode_hi}:${stamp.inode}"
+    let g=groups.get(key) ?? LinkedLength {kind,size:stamp.len,links:stamp.nlink}
+    require(g.size==stamp.len && g.links==stamp.nlink && g.names<g.links,"Hard links changed during scan")?
+    g.names+=1
+    if kind is .Checkpoint || g.kind is .Cache || (kind is .Media && !(g.kind is .Checkpoint)) ||
+       (kind is .Other && g.kind is .Temporary) {g.kind=kind}
+    groups.insert(move key,g)
+}
+
+/// Never infer ownership of an arbitrary parent just from a folder called project.
+pub fn review_storage(path:str,proceed:() -> bool) -> StorageReview
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let root=absolute(path)?
+    check_dir(root)?
+    let parent=project_parent(root)
+    let walk=(std.path.file_name(root) ?? "")=="project" &&
+        (std.sys.Fs.exists("$parent/measurements.json")? || std.sys.Fs.exists("$parent/reconstruction.json")? ||
+         std.sys.Fs.exists("$parent/prepared")? || std.sys.Fs.exists("$root/.studio-verification.json")?)
+    scan_storage(if walk {parent} else {root},root,proceed)?
+}
+
+/// No writable project is inferred from a partial walk or legacy folder.
+pub fn review_retained(path:str,proceed:() -> bool) -> StorageReview
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let root=absolute(path)?
+    check_dir(root)?
+    scan_storage(root,"",proceed)?
+}
+
+pub fn clear_reviewed(review:StorageReview,proceed:() -> bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let root=review.root
+    let changed="Cache changed. Review the files again."
+    require(!root.is_empty() && !review.targets.is_empty(),"No reviewed cache files")?
+    let lock=walk_lock(root)?
+    defer std.sys.close_quiet(move lock)
+    let now=scan_storage(root,root,proceed)?
+    require(now.index==review.index && now.cache_stamp==review.cache_stamp && now.targets.len()==review.targets.len(),changed)?
+    for i in 0..now.targets.len() {
+        let target=now.targets[i]
+        require(target.path==review.targets[i].path && target.stamp==review.targets[i].stamp,changed)?
+    }
+    // Deleting an alias changes ctime and nlink for the remaining aliases.
+    // Recheck identity and data stamps, and never enumerate new targets.
+    for entry in now.targets {
+        require(proceed(),"Cleanup stopped. Refresh to see remaining files.")?
+        check_dir(project_parent(entry.path))?
+        let current=std.sys.Fs.lstat(entry.path)?
+        let expected=entry.stamp
+        if expected.nlink>1 && expected.file_id().is_some() {
+            expected.nlink=current.nlink
+            expected.changed=current.changed
+        }
+        require(current==expected,changed)?
+        std.sys.Fs.remove(entry.path)?
+    }
+}

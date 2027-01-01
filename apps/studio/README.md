@@ -164,6 +164,41 @@ folder. **Copy log** includes local paths. Keep the log private.
 project, make corrections in the individual walks and use **Multiple
 videos…** again with the updated walks. Each recording has its own clock.
 
+### Check storage before a run
+
+Open **Projects → Storage…** to set the Studio cache budget and free-space
+reserve on this computer. The defaults are 32 GiB and 5 GiB. Choose **Save
+limits** to persist changes. A zero budget disables new solver cache use.
+Lowering the budget leaves existing files in place.
+
+Choose a folder in Storage, or use **Quality → Overview → Storage and
+cleanup…** in an open project. The detail view counts known hard links
+once across the walk, including prepared images, temporary work, checkpoints
+and the project. Referenced files outside that folder are excluded. Partial
+preparations with no project index are read-only. An unfinished walk could
+still be running in another window.
+
+**Review cleanup…** previews the [eligible cache files](../../docs/cache-plan.md).
+**Clear reviewed cache** removes only those names after checking the project
+lock and current file metadata. Later solves can take longer. If cleanup
+stops partway through, reopen Storage to see what remains. There is no
+automatic removal of other projects, captures or interrupted work.
+
+Before starting a job, compare estimated additional files kept with peak
+additional space, which includes temporary work. **Start run** is available
+when the destination has space for the peak and the reserve. Studio checks
+again at confirmation. For video it estimates RGB frames, optional masks,
+solver work and a new archive from the sampling grid. SLAM, retries,
+compression and shared images can change the result. Training uses the
+trainer's output and scratch estimates.
+
+The cache budget charges keyed solver files by name across the local Projects
+library, including dated captures and their video walks, reachable recents and the active
+versioned project. Multi-video jobs share the remaining allowance. This is
+a launch-time retention limit. Concurrent jobs can use the same headroom,
+and temporary files can exceed it. Offline folders, unrelated CLI projects
+and custom legacy cache paths are outside the total.
+
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5

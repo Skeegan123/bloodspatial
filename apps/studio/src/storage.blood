@@ -1,0 +1,225 @@
+namespace studio
+
+priv const DISK_GIB:u64=1073741824
+priv const DISK_MIB:u64=1048576
+
+@derive(std.Json,Copy,Eq)
+@std.Json(deny_unknown_fields)
+priv struct DiskLimits {version:u64=1, cache:u64=32, reserve:u64=5}
+
+priv fn read_limits(library:str) -> DiskLimits needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let path="$library/.studio-storage.json"
+    if library.is_empty() || !std.sys.Fs.exists(path)? {return DiskLimits {}}
+    let data=spatial.storage.read_file(path,1024)?
+    let issue="Check the Studio storage preferences file in Projects."
+    let .Ok(limits)=try std.json.decode_bytes<DiskLimits>(data) else {fail spatial.storage.Invalid {message:issue}}
+    need(limits.version==1 && limits.cache<=65536 && limits.reserve<=65536,issue)?
+    limits
+}
+
+priv fn save_limits(old:DiskLimits,limits:DiskLimits) needs {std.sys.Fs,std.sys.Env}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let library=spatial.session.project_folder(true)?
+    need(read_limits(library)?==old,"Storage preferences changed. Open Storage again.")?
+    std.sys.Fs.write_atomic("$library/.studio-storage.json",std.json.encode(limits))?
+}
+
+priv fn storage_size(n:u64) -> str {
+    if n<1024 {return "$n B"}
+    if n<DISK_MIB {return "${dec(n.to_f64()/1024.0,1)} KiB"}
+    if n<DISK_GIB {return "${dec(n.to_f64()/1048576.0,1)} MiB"}
+    "${dec(n.to_f64()/1073741824.0,1)} GiB"
+}
+
+priv struct DiskRow {path:str, status:str="", indexed:bool=true, charge:u64=0}
+priv struct DiskPool {details:bool=true, rows:Vec<DiskRow>=[], used:u64=0, incomplete:bool=false}
+
+priv fn walk_state(folder:str,indexed:bool) -> str needs {std.sys.Fs} {
+    let report:Option<str>=try {
+        let data=spatial.storage.read_file("$folder/measurements.json",spatial.storage.META_LIMIT)?
+        std.json.Cursor.new(data).field("status")?.as_str()?
+    }
+    if report==.Some("rejected") {return "Rejected"}
+    if report==.Some("incomplete") {return "Unfinished"}
+    if !indexed {return "Partial preparation"}
+    if spatial.session.walk_access("$folder/project")!=.Open {return "Unverified"}
+    ""
+}
+
+priv fn add_disk_row(mut pool:DiskPool,mut seen:Set<str>,path:str,indexed:bool,proceed:() -> bool)
+    needs {std.sys.Fs} {
+    if !seen.insert(path.clone()) {return}
+    let row=DiskRow {path:path.clone(),indexed}
+    if indexed {
+        let charge:Option<u64>=try spatial.storage.cache_charge(path,proceed)
+        if charge.is_none() {pool.incomplete=true}
+        row.charge=charge ?? 0
+        pool.used=pool.used.saturating_add(row.charge)
+    }
+    if pool.details && (!indexed || (std.path.file_name(path) ?? "")=="project") {
+        row.status=walk_state(if indexed {spatial.storage.project_parent(path)} else {path},indexed)
+    }
+    pool.rows.push(move row)
+}
+
+priv fn add_disk_walk(mut pool:DiskPool,mut seen:Set<str>,folder:str,proceed:() -> bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let project=spatial.session.project_in(folder)
+    if !project.is_empty() {add_disk_row(mut pool,mut seen,project,true,proceed)}
+    else if std.sys.Fs.exists("$folder/measurements.json")? || std.sys.Fs.exists("$folder/prepared")? ||
+            std.sys.Fs.exists("$folder/keyframes.json")? || std.sys.Fs.exists("$folder/selected.json")? {
+        add_disk_row(mut pool,mut seen,folder,false,proceed)
+    }
+    if project==folder {return}
+    for child in std.sys.Fs.list(folder)? {
+        if child.kind!=.Dir || !child.name.starts_with("walk-") {continue}
+        let sub="$folder/${child.name}"
+        if std.sys.Fs.exists("$sub/project/project.json")? {add_disk_row(mut pool,mut seen,"$sub/project",true,proceed)}
+        else if std.sys.Fs.exists("$sub/prepared")? {add_disk_row(mut pool,mut seen,sub,false,proceed)}
+    }
+}
+
+// Limit automatic discovery to the Projects library, its multi-video
+// children, recent projects and the active project. Never walk a drive.
+priv fn disk_pool(library:str,active:str,proceed:() -> bool,details:bool=true) -> DiskPool needs {std.sys.Fs}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let pool=DiskPool {details}
+    let seen=Set.new<str>()
+    if !active.is_empty() {add_disk_row(mut pool,mut seen,active,true,proceed)}
+    if library.is_empty() || !std.sys.Fs.exists(library)? {return move pool}
+    spatial.storage.check_dir(library)?
+    for item in std.sys.Fs.list(library)? {
+        need(proceed(),"Scan cancelled")?
+        if item.kind!=.Dir || item.name.starts_with(".") {continue}
+        let folder="$library/${item.name}"
+        if spatial.session.is_building(folder) {
+            for run in std.sys.Fs.list(folder)? {
+                need(proceed(),"Scan cancelled")?
+                if run.kind==.Dir && spatial.session.capture_date(run.name).is_some() {
+                    add_disk_walk(mut pool,mut seen,"$folder/${run.name}",proceed)?
+                }
+            }
+        } else {add_disk_walk(mut pool,mut seen,folder,proceed)?}
+    }
+    for path in spatial.session.recent_paths(library) {
+        need(proceed(),"Scan cancelled")?
+        if seen.contains(path) || !(std.sys.Fs.exists("$path/project.json") ?? false) {continue}
+        add_disk_row(mut pool,mut seen,path,true,proceed)
+    }
+    pool.rows.sort_by {a,b =>
+        if a.status.is_empty()!=b.status.is_empty() {if a.status.is_empty() {return .Greater} else {return .Less}}
+        if a.charge!=b.charge {b.charge.cmp(a.charge)} else {a.path.cmp(b.path)}
+    }
+    move pool
+}
+
+@derive(Copy)
+priv struct DiskEstimate {kept:u64=0, scratch:u64=0, cache:u64=0}
+priv fn disk_product(n:u64,bytes:u64) -> u64 {
+    if n>0 && bytes>std.u64.MAX/n {std.u64.MAX} else {n*bytes}
+}
+
+// Budget PNG rows as RGB plus optional grayscale masks. Allow a MiB per
+// position for a new archive and two MiB per lens for descriptor buffers.
+// Motion selection and mapping retries can change the final position count.
+priv fn reconstruction_disk(positions:u64,lenses:u64,pixels:u64,prepare:bool,masks:bool) -> DiskEstimate {
+    let images=disk_product(positions,lenses)
+    let media=if prepare {disk_product(images,disk_product(pixels,if masks {4u64} else {3u64}))} else {0u64}
+    let work=disk_product(images,2*DISK_MIB)
+    DiskEstimate {kept:media.saturating_add(disk_product(positions,DISK_MIB)),
+        cache:std.num.min(4*DISK_GIB,work),scratch:work.saturating_add(64*DISK_MIB)}
+}
+
+priv fn recording_disk(frames:u64,stride:u64,side:u64,masks:bool) -> DiskEstimate {
+    reconstruction_disk(1+frames.saturating_sub(1)/stride,2,disk_product(side,side),true,masks)
+}
+
+priv fn project_disk(a:App) -> DiskEstimate fails {spatial.storage.Invalid} {
+    let s=a.session
+    if a.settings.kind==.Train {
+        let .Some(disk)=spatial.session.temp_disk(a.settings.training,s.width,s.height) else {
+            fail spatial.storage.Invalid {message:"Check the training view counts and disk limits."}
+        }
+        return DiskEstimate {kept:disk_product(disk.output_mib,DISK_MIB),scratch:disk_product(disk.mib,DISK_MIB)}
+    }
+    let pixels=disk_product(s.width,s.height)
+    if a.settings.kind==.Automask {
+        return DiskEstimate {kept:disk_product(disk_product(s.frames.len(),s.lenses),pixels),scratch:64*DISK_MIB}
+    }
+    reconstruction_disk(s.frames.len(),s.lenses,pixels,false,false)
+}
+
+priv fn site_disk(inputs:[spatial.session.SiteRecording],proceed:() -> bool) -> DiskEstimate
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let total=DiskEstimate {scratch:64*DISK_MIB}
+    for row in inputs {
+        need(proceed(),"Estimate cancelled")?
+        if row.saved {
+            // Only the selected photographs and masks enter the joint project.
+            // Assume copies even if a same-volume link may be possible.
+            let saved=spatial.storage.photographs(row.path,.None)?
+            total.kept=total.kept.saturating_add(disk_product(saved.samples.len()/2,DISK_MIB))
+            for sample in saved.samples {
+                need(proceed(),"Estimate cancelled")?
+                let photo=std.sys.Fs.lstat("${saved.images}/${sample.name}")?
+                need(photo.kind==.File,"Check the prepared images before combining walks.")?
+                total.kept=total.kept.saturating_add(photo.len)
+                if sample.mask is .Some(key) {
+                    total.kept=total.kept.saturating_add(std.sys.Fs.lstat("${row.path}/masks/$key.png")?.len)
+                }
+            }
+        } else {
+            let rec=spatial.storage.open_recording(row.path)?
+            let estimate=recording_disk(rec.count,spatial.x5.WALK_STEP,spatial.x5.WALK_SIZE,true)
+            total.kept=total.kept.saturating_add(disk_product(2,estimate.kept))
+            total.cache=total.cache.saturating_add(estimate.cache)
+            total.scratch=std.num.max(total.scratch,estimate.scratch)
+        }
+    }
+    total
+}
+
+priv struct DiskRequest {
+    destination:str="", project:str="", retained:bool=false, launch:bool=false
+    estimate:DiskEstimate=DiskEstimate {}, inputs:Vec<spatial.session.SiteRecording>=[]
+}
+
+priv struct DiskSurvey {
+    limits:DiskLimits=DiskLimits {}, pool:DiskPool=DiskPool {}, free:u64=0
+    review:Option<spatial.storage.StorageReview>=.None, issue:str=""
+    estimate:DiskEstimate=DiskEstimate {}, allowance:u64=0, growth:u64=0, peak:u64=0
+}
+
+priv fn price_run(mut survey:DiskSurvey,req:DiskRequest) {
+    let active=0u64
+    for row in survey.pool.rows {if row.path==req.project {active=row.charge}}
+    let budget=survey.limits.cache*DISK_GIB
+    let available=if survey.pool.incomplete {0u64} else {budget.saturating_sub(survey.pool.used)}
+    let writers=0u64
+    for input in req.inputs {if !input.saved {writers+=1}}
+    // Leave caches alone when the user lowers the limit. Zero selects an
+    // uncached run. Multi-video children share the remaining allowance.
+    survey.allowance=if available==0 {0u64} else {(available+active)/std.num.max(1u64,writers)}
+    let growth=std.num.min(available,survey.estimate.cache)
+    if req.retained && available<survey.estimate.cache {
+        // A legacy rig accepts a cache path but no per-run byte ceiling.
+        survey.allowance=0
+        growth=0
+    }
+    survey.growth=survey.estimate.kept.saturating_add(growth)
+    survey.peak=survey.growth.saturating_add(survey.estimate.scratch)
+}
+
+priv fn disk_issue(free:u64,peak:u64,limits:DiskLimits) -> str {
+    if free==0 {return "Free space unknown or zero. Check the destination drive."}
+    if free<peak || free-peak<limits.reserve*DISK_GIB {
+        return "Need ${storage_size(peak)} plus ${limits.reserve} GiB reserve. Free space or change destination."
+    }
+    ""
+}
+
+priv fn job_destination(a:App) -> str {
+    if a.settings.kind!=.Train {return a.session.root.clone()}
+    let path=a.settings.training.parent
+    if path.is_empty() {spatial.storage.project_parent(a.session.root)} else {path.clone()}
+}

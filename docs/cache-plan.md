@@ -1,5 +1,12 @@
 # Preview cache cleanup
 
+In Studio, open [Projects → Storage…](../apps/studio/README.md#check-storage-before-a-run)
+to inspect a walk, set storage limits or review cleanup. The walk view
+includes prepared images beside the project. Both Studio and the CLI
+restrict removal to eligible cache names inside the selected project.
+
+## Preview with the CLI
+
 Close Studio and finish writes to the project. For each walk, pass the
 directory containing `project.json` to the native CLI.
 
