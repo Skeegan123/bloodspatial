@@ -129,6 +129,26 @@ access, use **Cancel** and select the file through **New walk**.
    the nearest whole source-frame spacing. The displayed count is the initial
    selection. A solve retry can add or omit positions. Neither mode truncates
    the walk at a preset frame count.
+   With SLAM, **Check for coverage gaps** starts off. It checks whether
+   tracked features persist across five candidate frames. Weak stretches
+   may get extra frames, which can take more time, memory and disk space.
+   This experimental [coverage check](../../docs/slam.md#inspect-coverage-before-mapping)
+   uses `--track-overlap 0.8`. The target concerns tracked features in
+   active image regions. It makes no guarantee about image overlap.
+   It implies a strict solve. A retry can add frames, but if the solver
+   cannot keep every selected frame the walk can fail.
+
+   Studio checks the motion-adjusted grid on request. It needs at least
+   five candidates covering at most half the source frames. With Vision,
+   it also needs 1,024 px lenses, FFmpeg VideoToolbox on macOS, four CPU
+   threads, usable gyro data, 257–8,192 candidates averaging over 0.2 s
+   apart, and cache space. SAM is unsupported. Unmasked walks can use
+   either decoder. Studio leaves people masks and all other options alone.
+   Changing to incompatible settings or choosing a new recording clears
+   the check. Returning to compatible settings requires a new opt-in.
+   Multi-view points can stay enabled. The coverage rule replaces the
+   usual automatic turn pass. Studio adds neither `--track-turns` nor
+   `--adaptive-track`.
 3. Choose **Preview** (768 px per lens), **Standard** (1,024 px, the default)
    or **High** (1,536 px). Under High, **Use maximum detail** goes up to
    3,840 px. Every setting stops at the original resolution.
