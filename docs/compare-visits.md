@@ -88,7 +88,8 @@ bin/bsfm spatial visit-checks "$current" "$earlier" "$out/report.json" "$out/che
 ~~~
 
 Open the file offline. **Keep it private.** It embeds parts of the saved
-photographs. The first pair has the largest accepted check error. Each
+photographs. The heading counts the pairs shown and how many of **all**
+held-out pairs agreed. The first pair has the largest accepted check error. Each
 subsequent pair is as far as possible from the nearest displayed point
 in reference 3D coordinates, up to six pairs in total. Errors are distances
 in reference scene units, which may have no physical scale.
@@ -134,9 +135,11 @@ bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out
 
 **UNVERIFIED · NO ALIGNMENT.** The private offline gallery displays every
 pair in file order. Names are labels supplied by the author. They do not
-establish a ranking or a match. The command ignores extra top-level metadata,
-fits no transform and assigns no roles. Without `--candidates`, the command
-requires an automatic report and refuses templates.
+establish a ranking or a match. A top-level `warning` or `review_tolerance`
+marks a [disputed draft](#check-a-disputed-placement). The command ignores
+other extra top-level fields, fits no transform and assigns no roles.
+Without `--candidates`, the command requires an automatic report and
+refuses templates.
 
 Use two distinct projects, a file up to 1 MiB, unique nonblank names and
 distinct IDs within each visit. Manual picks can come from outside the
@@ -152,12 +155,14 @@ Open the gallery offline. **Manually verify each pair you plan to use.**
 Check that both rings mark the same permanent detail and that the surroundings
 agree. Skip ambiguous pairs, even if their names suggest a match. Choose at
 least three widely separated controls away from a single line. Reserve at
-least one other recognizable detail as an independent check. If you cannot
+least one other recognizable detail as a check. If you cannot
 verify enough pairs, stop and [choose landmarks manually](#choose-landmarks-manually).
 
 Use the **Pair** numbers starting at 1. Each number can appear only once
 across both lists. Replace these example numbers and the positive, finite
-tolerance in the earlier visit's scene units with your own choices.
+tolerance in the earlier visit's scene units with your own choices. For
+a plain manual template, use the following command. For a disputed draft,
+also supply [an independent landmark](#check-a-disputed-placement).
 
 ~~~sh
 bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out/points.json" \
@@ -167,15 +172,48 @@ bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out
 Keep the original gallery file. The command recreates it, including a digest
 of the entire candidate file, and requires an exact match. If either file
 changes or you switch builds and the gallery differs, generate a fresh gallery
-and review the pairs again. The command writes only the selected pairs,
-their roles, the tolerance and the original revision pins to a new private
-points file outside both projects. It computes no alignment.
+and review the pairs again. For a plain template the command writes only
+the selected pairs, their roles, the tolerance and the original revision
+pins to a new private points file outside both projects. It computes no
+alignment.
 
 Run the manual comparison separately. A failed check can still reject the fit.
 
 ~~~sh
 bin/bsfm spatial compare-visits "$current" "$earlier" --points "$out/points.json"
 ~~~
+
+### Check a disputed placement
+
+**Leader** and **Rival** describe competing ways to place the current walk
+in the reference. The automatic matcher chose each example because it
+agreed with its own placement. Using other pairs from that group as checks
+can confirm the wrong room even with tiny errors.
+
+Keep the original draft and gallery. In addition to the controls and checks,
+[find a distinctive fixed landmark manually](#choose-landmarks-manually),
+ideally far from the controls. Confirm the same physical detail in several
+views of each pinned revision. Neither zero-based Strict point ID may appear
+anywhere in its visit's column of the gallery. Pass the **current ID first**,
+then the **reference ID**. These are point IDs, unlike the 1-based Pair numbers.
+
+~~~sh
+bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out/points.json" \
+  --candidates --reviewed "$out/review.html" --controls 1,3,4,5 --checks 2,8 \
+  --independent "$current_id,$reference_id" --max-error "$tolerance"
+bin/bsfm spatial compare-visits "$current" "$earlier" --points "$out/points.json"
+~~~
+
+Choose a positive finite tolerance in reference units. It cannot exceed the
+gallery's original `review_tolerance` when present. Older drafts with only a
+`warning` carry no numerical limit. If you cannot justify a tolerance or
+identify an independent landmark, stop. Never loosen the tolerance to make
+both groups fit.
+
+The added point is a `check` and can veto the comparison. Unselected pairs
+remain as `UNVERIFIED` rows with role `measure`. Inspect their distances in
+the report even when the comparison passes. They neither influence the
+fit nor veto it. Distinct IDs alone cannot prove you identified the right room.
 
 ## Choose landmarks manually
 
