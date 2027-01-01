@@ -276,23 +276,29 @@ frames or whether they will match. Untimed or out-of-order walks omit
 To try one candidate on X5 footage, close the project and set `trial` to
 a fresh private directory outside it. [Copy the whole project](project-storage.md)
 to `$trial/project`. Set `video` to the original INSV and `prepared` to the
-original preparation. Match the original size, decoder and masking settings.
-This example uses the defaults and requires `jq`. It stops before preparation
-if the plan has no candidate.
+preparation used for import or a later insertion on this branch. Match its
+`--size`, `--decoder`, `--mask-mode` and `--mask-padding` settings. This example
+uses the defaults.
 
 ~~~sh
-(
-  set -eu
-  bin/bsfm spatial solve "$trial/project" --threads 8 --plan --cut 54 > "$trial/plan.json"
-  jq -e '.source_frames' "$trial/plan.json" > "$trial/current.json"
-  jq -e '.connection.source_gap.candidate_frame | select(. != null) | [.]' \
-    "$trial/plan.json" > "$trial/extra.json"
-  denser="$trial/denser"
-  bin/bsfm x5 prepare "$video" "$denser" --reuse "$prepared" \
-    --indices "$trial/current.json" --extra "$trial/extra.json"
-  bin/bsfm spatial insert "$trial/project" "$denser/rig.json" "$denser/frames" --video "$video"
+denser="$trial/denser"
+bin/bsfm x5 prepare "$video" "$denser" --fill-cut "$trial/project" 54 --reuse "$prepared"
+~~~
+
+`--fill-cut PROJECT N` reads the current revision and uses the same one-based
+accepted cut as `--plan --cut N`. It keeps every current display index,
+including earlier insertions, and adds the suggested frame. It requires one
+matching native v2 preparation and stops if there is no candidate. Leave out
+other selection flags. Use the latest matching preparation to reuse earlier
+insertions.
+
+Preparation leaves the project unchanged. Check the reported revision, frame
+and images. Only if you approve the insertion and the project is still at that
+revision, run these commands on the copy.
+
+~~~sh
+bin/bsfm spatial insert "$trial/project" "$denser/rig.json" "$denser/frames" --video "$video" &&
   bin/bsfm spatial solve "$trial/project" --threads 8 --plan --cut 54
-)
 ~~~
 
 Review the new plan before running
