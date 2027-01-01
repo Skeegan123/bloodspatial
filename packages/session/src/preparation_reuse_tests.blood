@@ -1,0 +1,141 @@
+namespace spatial.session
+
+priv fn missing_preparation(project:str,id:u64,record:str,report:str) -> bool needs {std.sys.Fs} {
+    let value:Option<PreparationReuse>=try saved_preparation(project,id,record,report)
+    value.is_none()
+}
+
+// Supply counters to an older fixture without changing its legacy behavior.
+priv fn counted_walk(masked:bool,retry:bool) -> (str,str,CaptureRecord)
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.sys.Env}
+    fails {std.sys.IoError,std.Malformed,std.json.Bad,spatial.storage.Invalid} {
+    let capture=capture_test_record(masked,retry)?
+    for path in ["/walk/prepared/preparation.json","/walk/measurements.json"] {
+        let data=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,data.replace(r#""reused_frames":0"#,r#""reused_frames":0,"new_png_bytes":800,"shared_png_bytes":0"#))?
+    }
+    if retry {
+        let path="/walk/attempt-0/prepared/preparation.json"
+        let data=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,data.replace(r#""reused_frames":2"#,r#""reused_frames":2,"new_png_bytes":400,"shared_png_bytes":800"#))?
+    }
+    let index=spatial.storage.open_project("/walk/project")?
+    (index.history()[if retry {3u64} else {1u64}].clone(),spatial.storage.file_hash("/walk/measurements.json")?,move capture)
+}
+
+test "saved X5 preparation counts inserted pairs once and skips the omission-only solve" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic,std.sys.Process.Test,std.sys.Env.Empty} {
+        let (record,report,_)=counted_walk(true,true)?
+        let project="/walk/project"
+        std.sys.Fs.remove("/source.insv")?
+        std.sys.Fs.remove("/walk/keyframes.json")?
+        std.sys.Fs.remove("/walk/prepared/frames/frame-00000000-0.png")?
+        let got=saved_preparation(project,3,record,report)?
+        assert got.passes==2 && got.mask_mode.is_some() && got.last.pairs==3 && got.total.pairs==5
+        assert got.last.reused==2 && got.total.reused==2 && got.last.masks==2 && got.total.masks==2
+        assert got.last.new_bytes==400 && got.total.new_bytes==1200 && got.total.shared_bytes==800
+        assert missing_preparation(project,1,record,report)
+        assert missing_preparation(project,3,record,spatial.storage.digest("stale"))
+        let dir="/walk/attempt-0/prepared"
+        let path="$dir/preparation.json"
+        let proof=std.sys.Fs.read_text(path)?
+        for other in [proof.replace("new_png_bytes","unknown"),proof.replace(":400",":0"),
+            proof.replace(r#""reused_frames":2"#,r#""reused_frames":1"#),
+            proof.replace(r#""reused_mask_pairs":2"#,r#""reused_mask_pairs":18446744073709551615"#)] {
+            std.sys.write_text(path,other)?
+            assert missing_preparation(project,3,record,report)
+        }
+        std.sys.write_text(path,proof)?
+        let manifest=std.sys.Fs.read_text("$dir/png-manifest.json")?
+        let changed=manifest.replace(spatial.storage.digest("frame-00000001-0.png"),spatial.storage.digest("other"))
+        assert changed!=manifest
+        std.sys.write_text("$dir/png-manifest.json",changed)?
+        std.sys.write_text(path,proof.replace(spatial.storage.digest(manifest),spatial.storage.digest(changed)))?
+        assert missing_preparation(project,3,record,report)
+        std.sys.write_text("$dir/png-manifest.json",manifest)?
+        std.sys.Fs.remove(path)?
+        assert missing_preparation(project,3,record,report)
+    }
+}
+
+test "unmasked X5 receipts distinguish copied reuse from shared PNGs" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic,std.sys.Process.Test,std.sys.Env.Empty} {
+        let (record,_,capture)=counted_walk(false,true)?
+        let rec=spatial.storage.open_recording(capture.source)?
+        let grid=spatial.storage.IntervalGrid {source:move rec.source,calibration_sha256:capture_calibration(capture.source,256)?,
+            length:3,step:2,clocks_sha256:spatial.storage.file_hash("/walk/prepared/source-frames.json")?}
+        let report=spatial.storage.digest(fixed_capture_report(capture,grid)?)
+        let path="/walk/attempt-0/prepared/preparation.json"
+        let proof=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,proof.replace(":400",":1200").replace(":800",":0"))?
+        let got=saved_preparation("/walk/project",3,record,report)?
+        assert got.mask_mode.is_none() && got.last.reused==2 && got.last.masks==0 && got.total.shared_bytes==0
+        assert got.total.new_bytes==2000
+        std.sys.write_text("/walk/attempt-0/selected.json","[0,2]")?
+        assert missing_preparation("/walk/project",3,record,report)
+    }
+}
+
+test "recorded zero reuse survives only on its own original preparation" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic,std.sys.Process.Test,std.sys.Env.Empty} {
+        let (record,report,_)=counted_walk(false,false)?
+        let got=saved_preparation("/walk/project",1,record,report)?
+        assert got.passes==1 && got.last.reused==0 && got.total.shared_bytes==0 && got.total.new_bytes==800
+        for path in ["/walk/prepared/preparation.json","/walk/measurements.json"] {
+            let data=std.sys.Fs.read_text(path)?
+            std.sys.write_text(path,data.replace(r#""shared_png_bytes":0"#,r#""shared_png_bytes":150"#))?
+        }
+        let changed=spatial.storage.file_hash("/walk/measurements.json")?
+        assert missing_preparation("/walk/project",1,record,changed)
+    }
+}
+
+/// A saved X5 walk for the native Studio timing panel test.
+pub fn preparation_fixture() -> Session
+    needs {spatial.volume.Host,std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.sys.Env}
+    fails {std.sys.IoError,std.Malformed,std.json.Bad,spatial.storage.Invalid} {
+    let (_,_,capture)=counted_walk(true,true)?
+    let file="/walk/measurements.json"
+    let data=std.sys.Fs.read_text(file)?
+    std.sys.write_text(file,data.replace(r#""initial":2"#,r#""seconds":9,"selection_s":2,"import_s":1,"initial":2"#)
+        .replace(r#""positions":"#,r#""solve_s":1,"positions":"#))?
+    for path in [file,"/walk/prepared/preparation.json"] {
+        let text=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,text.replace(r#""preparation_version":2"#,r#""preparation_version":2,"masking_s":0.5"#))?
+    }
+    let plan=std.sys.Fs.read_text("/walk/keyframes.json")?
+    std.sys.write_text("/walk/keyframes.json",plan.replace(r#""version":2"#,r#""version":2,"tracking_s":1"#))?
+    let project="/walk/project"
+    std.sys.write_text(verification_path(project),r#"{"state":"pending"}"#)?
+    let (_,key)=stage_verification(CaptureCheck {record:.Some(capture.clone())})?
+    let checked=capture_checked(capture)
+    accept_verification(project,key,checked)?
+    let s=history_session()
+    s.root=project.clone()
+    let c=open_versioned(mut s,Options {root:move project})?
+    close(mut s,move c)
+    move s
+}
+
+test "only standalone walks can report initial reuse of all lens pairs" {
+    provide {spatial.volume.Host,std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic,std.sys.Process.Test,std.sys.Env.Empty} {
+        let c=capture_test_record(true)?
+        let project="/walk/project"
+        let record=spatial.storage.open_project(project)?.history()[1].clone()
+        let proof="/walk/prepared/preparation.json"
+        let report="/walk/measurements.json"
+        for path in [proof,report.clone()] {
+            let data=std.sys.Fs.read_text(path)?
+            std.sys.write_text(path,data.replace(r#""reused_frames":0"#,r#""reused_frames":2,"new_png_bytes":0,"shared_png_bytes":800"#)
+                .replace(r#""reused_mask_pairs":0"#,r#""reused_mask_pairs":2"#))?
+        }
+        let hash=spatial.storage.file_hash(report)?
+        assert missing_preparation(project,1,record,hash)
+        std.sys.write_text("/walk/prepared/masking.json",r#"{"mode":"x5","padding_px":4,"frames":0,"images":0}"#)?
+        let got=saved_preparation(project,1,record,hash)?
+        assert got.last.reused==2 && got.last.masks==2 && got.last.shared_bytes==800 && got.last.new_bytes==0
+        assert !capture_checked(c).ok
+        std.sys.write_text(verification_path(project),std.json.encode(Verification {state:"accepted",revision:1,record_hash:record.clone()}))?
+        assert missing_preparation(project,1,record,hash)
+    }
+}

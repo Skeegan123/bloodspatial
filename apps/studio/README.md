@@ -147,7 +147,15 @@ access, use **Cancel** and select the file through **New walk**.
    intervals. Playback still needs FFmpeg. Packed video uses the default
    decoder and has no toggle. If [native decoding](../../docs/workflows.md#native-x5-video)
    fails, turn it off and start a new walk to retry with FFmpeg.
-6. Start reconstruction. The header and sidebar show the current phase and
+6. **Add multi-view points** starts off for each recording. Turn it on
+   to run [`--density`](../../docs/workflows.md#longer-x5-walks) after
+   alignment. It looks for extra sparse points confirmed from three or
+   four positions and keeps the accepted cameras unchanged. It takes
+   additional time and memory and may find no new points. Both SLAM and
+   fixed interval support it with either decoder. A fixed grid needs at
+   least three pairs. SLAM determines its final selection during the walk.
+   If fewer than three positions remain, retry with the option off.
+7. Start reconstruction. The header and sidebar show the current phase and
    measured counts when available. The Log tab retains the individual batch
    and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
@@ -182,6 +190,20 @@ the saved selection, preparation, retries and total when matching evidence
 is available. Some stages overlap. A recording prefix remains identified
 after reopening the saved version or solving the same photos again. A new
 solve does not inherit the earlier solve's timing.
+
+For a saved X5 walk, **Image preparation** shows how many front and back
+lens pairs were reused, plus mask pairs when masking was enabled. If a
+retry added frames, compare the last preparation with all saved passes.
+For example, preparing two pairs and then reusing both while adding a third
+gives **2 of 3** on the last pass and **2 of 5** overall. An omission or a
+solve without new preparation adds no pairs.
+
+The **New PNG bytes** count includes copied files, even when their images
+were reused. **Shared PNG bytes** counts linked files. Both include images
+and masks. Neither measures free disk space. Studio checks the
+receipts against the selected revision when you first open Timing. Missing,
+older, inconsistent or oversized receipts leave the counts unavailable.
+Reopen the project to check again after restoring files.
 
 Click an earlier stage to review it without stopping the solve. **Go live**
 returns to the active operation. During tracking, examine both color lenses,
@@ -369,6 +391,22 @@ Use this to inspect blur, gaps and streaks around windows and other edges.
 Use **Quality → Links** to jump to weak connections and see the crossing
 tracks in the point cloud.
 
+For a saved walk, open **Quality → Overview → Actual section work**.
+Each row groups consecutive final sections with the same outcome. Section
+numbers and walk positions start at one and include both ends. Neighboring
+sections share positions, so their ranges can overlap. Positions follow the
+saved camera order and can differ from source video frame numbers.
+
+**Reused** means the solver found a matching section result, possibly from
+an earlier attempt in the same run. **Rebuilt** means it computed that section
+on a repeat run. Its boundaries may have changed. The solver can still reuse
+features or pairs. Studio says **Built** for the first saved solve or when
+earlier history is unknown. It reports a disabled project cache only when recorded.
+The saved fits do not identify a specific edit or eviction as the cause.
+Missing or inconsistent section evidence makes the inventory unavailable.
+The CLI’s `--plan` estimates eligibility before solving. This panel reads
+the selected result and excludes rejected alternatives and forecasts.
+
 With a model visible, choose **Export → Gaussian splats PLY…**. Studio
 writes the complete loaded foreground model in its reconstruction frame,
 including spherical harmonics. A separate sky layer stays out of the file.
@@ -411,12 +449,38 @@ assumption is needed.
 ]
 ~~~
 
+### Check a landmark against a photo
+
+In **3D**, press **P**, pick a sparse point and choose **Check photo fit**
+above the thumbnail. The green cross marks the recorded feature. The gold
+dot shows where the solved 3D point projects onto that lens. Use the arrows
+beside the crop to compare other supporting photos. Hide observations to
+clear the overlay.
+
+The pixel gap is measured in the working photo, independent of zoom.
+The angle is the saved error between the observed ray and the direction
+to the point in **this photo**. Smaller values mean closer agreement.
+Compare neighboring photos when one has a much larger error. The point
+card's RMS summarizes the whole track. Neither value establishes surveyed
+accuracy, physical scale or the accuracy of an alignment between visits.
+
+Studio checks the saved prediction against the selected pose and sensor.
+If calibration is unavailable, the projection falls outside the image or
+the compact point cannot confirm the saved center within 0.005 px, only the
+measurement and angle remain. Excluded pixels stay blank in the crop.
+A masked measurement hides the comparison and a masked prediction hides
+the gold dot and pixel gap. A large gap may place the dot outside the crop.
+For panoramas, the gap uses the shorter distance across the horizontal seam.
+
 ### Inspect and edit
 
 - **Move.** Left or middle drag orbits. Right drag or Shift plus drag pans. Scroll or pinch zooms around the pointer. Double-click a point to center it. Use **F** to include outliers, **0** to reset, **Top** for the overhead view and **Z** for focus. Arrows orbit when the cloud has focus and step through frames outside it. Select **Fly** and use WASD to move, Q/E to rise or descend and drag to look around. Press **Esc** to back out.
 - **Inspect.** Select a camera or thumbnail, enter a frame number or drag the support plot. Hover over a thumbnail for its source name and saved clock when available. Click the photo to enlarge it. Use the lens button to switch sensors. The top menu also opens **Source frames**.
 - **Follow a track.** Press **P** or use **Display → Inspect a point**, then pick a visible landmark or marked observation. Step through supporting photos on the point card. The filter options include **3+ views**, the low-error filter and tracks crossing a selected cut. Strict rig points need three views, 2–178° first-to-last parallax and angular errors no greater than 0.15° throughout. The chart retains the original counts.
+- **Check a span.** Pick a fixed landmark, choose **Measure from here**, then pick another. The card shows both IDs and the straight-line 3D distance in **raw scene units**. Verify each point in its photos. Pick again to move the second endpoint, choose **Start here** to move the first, or **Clear** to keep inspecting. Leaving point inspection or changing revisions clears the measurement. Nothing is saved or rescaled. For example, if a known 4 m span reads 8 scene units, a 2 cm alignment tolerance corresponds to 0.04 scene units. Check several stable spans on each visit before using that estimate.
 - **Review.** **Quality** lists missing registrations and known omitted source positions. **Links** ranks three interior cuts by 3+ support, separate from the minimum including endpoints. Select a cut to isolate tracks or prepare a repair. Compare saved results on the same frame set with the reference path and center-difference chart. A similarity fit removes translation, rotation and uniform scale. Differences measure agreement between runs. **Timing** separates SLAM time from selection and shows when SLAM was off. Section sums can include reused work. Open **Match map** to zoom into the matrix, select a pair and compare its paired photos or locate both cameras in 3D.
+- **Find a clear view between photos.** On a versioned X5 walk, open **Quality → Links** and compare the two **Photo** buttons. If the saved source indices increase throughout the walk and there is a gap, choose **Preview source index…** and select the original `.insv`. Between indices 4 and 9, Studio opens at 6, the earlier of the two middle exposures. Use **Previous** and **Next** or the left and right arrow keys to inspect indices 5 through 8. If only one exposure fits, Studio shows it without step controls.
+  Read the **Source index** above the front and rear views. It starts at zero. Photo numbers start at one. The time is measured from the first exposure on the recording’s presentation clock. Studio checks the recording fingerprint and both lens clocks at each boundary, then verifies each requested pair. If verification fails, use the retained photos. **Cancel** stops a pending read. **Back to link** returns to the same selection and filter. Previewing never inserts a frame or changes the saved solution.
 - **Change masks.** Choose the brush beside the photo, then **Exclude** or **Restore**. Use the radius controls and drag to paint. Right or Shift drag moves an enlarged image. Undo restores up to 16 recent strokes. Discard drops the pending edits. **Save mask** publishes one revision for the selected frame, including all changed lenses. **Run settings → Choose input** switches inputs independently of the visible solution. Reconstruct to see the effect. For compatible separate dual PNG legacy rigs, **Mask all frames** creates a new input using an installed [masking model](../../tools/masking/README.md#native-sam-21). Vision replaces earlier corrections in the new input. SAM and PP-MobileSeg preserve existing exclusions.
 - **Solve or repair.** In **Run settings**, choose the operation, threads, detector, backend and match window. **Repair gap** requires a legacy rig with refined tracks. Use one-based inclusive endpoints or Shift-click the last thumbnail. Leave 3–31 positions on each side. The range plus both overlaps must fit in 64 positions. **Reuse matching sections** checks prior inputs. A changed section is rebuilt. Disable reuse to compute both sides. **Progress** shows live counters where the solver supplies them. You can inspect the earlier result during a job. Use **Log → Output** for the latest console messages and **History** to review settings, failures or completed results. A failed join cannot replace your last solution. Closing the window during a job asks before cancelling it.
 - **Export.** Choose **Export** and a new filename ending in `.ply`. The binary PLY contains the current filtered points and their saved colors. World coordinates are the default. A saved or estimated floor enables a separate aligned export. Neither operation changes the project or establishes metric scale.

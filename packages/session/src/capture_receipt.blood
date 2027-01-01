@@ -162,16 +162,20 @@ priv fn capture_media(original: std.sys.Stat) -> str {
 
 // A retry prepares the entire new selection but masks only uncached pairs.
 // The aggregate measurement counts all imported pairs, including later omissions.
-priv fn capture_manifest(dir: str, c: CaptureRecord, options: CaptureOptions, p: CapturePreparation, mut state: CaptureInputs)
+priv fn capture_manifest(dir: str, source: ReceiptSource, options: CaptureOptions, p: CapturePreparation, mut state: CaptureInputs)
     -> Map<str,str> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let data = spatial.storage.read_file("$dir/png-manifest.json",spatial.storage.META_LIMIT)?
     need(spatial.storage.digest(data) == p.png_manifest_sha256,"The walk PNG manifest changed")?
     let table = std.json.decode_bytes<CaptureManifest>(data)?
     let recipe = table.recipe
     let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
-    let media=recipe.media==capture_media(c.original) ||
+    let media=if source is .Live { c,.. } {
+        recipe.media==capture_media(c.original) ||
         (c.generation!=0 && c.finished.is_some() && (recipe.media==capture_media(c.finished ?? c.original) ||
          (!state.solver_media.is_empty() && recipe.media==state.solver_media)))
+    } else {
+        spatial.storage.valid_key(recipe.media) && (if state.recipe is .Some(prev) {prev.media==recipe.media} else {true})
+    }
     need(table.version == 2 && table.legacy_frames.is_empty() && media &&
          recipe.decode.side == p.lens_size && recipe.decode.decoder == p.decoder &&
          table.sha256.len() == p.frames*(if masked { 4 } else { 2 }),"Inconsistent walk PNG recipe")?
@@ -179,12 +183,16 @@ priv fn capture_manifest(dir: str, c: CaptureRecord, options: CaptureOptions, p:
     if state.recipe is .Some(previous) {
         need(previous.decode == recipe.decode,"The walk decoder changed between preparations")?
         if masked && previous.masks == recipe.masks { cached = p.reused_frames }
+    } else if masked && source is .Saved { cli:true } {
+        // A walk accepts one --reuse folder. Its mask recipe matches
+        // for all inherited pairs or the preparation masks them afresh.
+        if p.reused_mask_pairs>0 {cached=p.reused_frames}
     }
     need(p.reused_mask_pairs == cached,"Inconsistent walk mask reuse")?
     if masked {
         let .Some(mask) = recipe.masks else { fail spatial.storage.Invalid { message:"Missing X5 mask recipe" } }
         let report = std.json.decode_bytes<CaptureMasking>(spatial.storage.read_file("$dir/masking.json",65536)?)?
-        let padding = spatial.x5.walk_mask_padding(c.lens_size)
+        let padding = spatial.x5.walk_mask_padding(p.lens_size)
         if spatial.masking.sam(options.mask) {
             need(mask.revision == spatial.masking.SAM_REVISION && report.recipe == mask.revision &&
                  report.sources == mask.sources && mask.sources.lookup("ort") == .Some(spatial.masking.ORT_VERSION.clone()) &&
@@ -213,7 +221,16 @@ priv struct CaptureRecording {
     spec: CaptureDimensions, video: str, images: str, hashes: Map<str,str>, lenses: Vec<Vec<spatial.storage.LensSample>>
 }
 
+// A saved diagnostic can compare archived inputs, but can never authorize
+// a capture. Only the live verifier holds the original recording and clocks.
+@derive(Copy)
+priv enum ReceiptSource {
+    Live { c:view CaptureRecord, rec:view spatial.storage.Recording }
+    Saved { cli:bool }
+}
+
 priv struct CaptureInputs {
+    saved_source:str="", budget:u64=std.u64.MAX, reuse:PreparationReuse=PreparationReuse {}
     solver_media:str=""
     receipts: Vec<(str,std.sys.Stat)> = []
     project: spatial.storage.Project, next: u64 = 0, images: str = "", capture: str = "", constraints: str = ""
@@ -221,17 +238,19 @@ priv struct CaptureInputs {
     previous: Map<str,str> = Map.new<str,str>(), recipe: Option<CaptureRecipe> = .None
 }
 
-priv fn pin_receipt(mut state: CaptureInputs, move path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn pin_receipt(mut state: CaptureInputs, move path: str) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
     let stamp = std.sys.Fs.lstat(path)?
+    need(stamp.len<=state.budget,"Walk metadata exceeds the receipt budget")?
+    state.budget-=stamp.len
     state.receipts.push((move path,stamp))
 }
 
 // Match every manifest with the revision that actually imported it. Omissions
 // and retries that only change the solve need no new preparation.
-priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: CaptureOptions,
-                      rec: spatial.storage.Recording, frames: Vec<u64>, folder: str, evidence: [u8], clocks: str = "")
+priv fn capture_input(mut state: CaptureInputs, source: ReceiptSource, options: CaptureOptions,
+                      root:str, frames: Vec<u64>, folder: str, evidence: [u8], clocks: str = "")
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
-    let records = "${c.root}/project/records"
+    let records = "$root/project/records"
     let id = state.next
     need(id+1 < state.project.history().len() && frames.len() >= 2,"Missing walk input revision")?
     pin_receipt(mut state,"$records/${state.project.history()[id]}.json")?
@@ -246,13 +265,17 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
     let data = spatial.storage.get_object(records,rev.capture,".json",spatial.storage.META_LIMIT)?
     let cap = std.json.decode_bytes<CaptureRecording>(data)?
     // An omission also publishes a new input, without a new prepared rig.
-    need(cap.spec.width == c.lens_size && cap.spec.height == c.lens_size,
+    let side=if source is .Live { c,.. } {c.lens_size} else {cap.spec.width}
+    need(cap.spec.width == side && cap.spec.height == side && spatial.x5.valid_prepared_size(side),
          "The saved lens dimensions differ from the requested walk size")?
     let masks = std.json.decode_bytes<Map<str,str>>(
         spatial.storage.get_object(records,rev.constraints,".json",spatial.storage.META_LIMIT)?)?
     let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
-    need(cap.video == c.source && cap.lenses == spatial.storage.exposure_rows(rec,frames)? &&
-         cap.hashes.len() == 2*frames.len() && masks.len() == (if masked { 2*frames.len() } else { 0 }),
+    if source is .Live { c,rec } {
+        need(cap.video==c.source && cap.lenses==spatial.storage.exposure_rows(rec,frames)?,
+             "The project lenses or masks differ from the selection")?
+    }
+    need(cap.hashes.len() == 2*frames.len() && masks.len() == (if masked { 2*frames.len() } else { 0 }),
          "The project lenses or masks differ from the selection")?
     let pins = Map.new<str,str>()
     let reused = false
@@ -267,9 +290,13 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
         let selected = std.json.decode_bytes<Vec<u64>>(spatial.storage.read_file("$folder/selected.json",spatial.storage.META_LIMIT)?)?
         let proof = spatial.storage.read_file("$dir/preparation.json",65536)?
         let p = std.json.decode_bytes<CapturePreparation>(proof)?
+        // Studio starts fresh. Only a standalone CLI walk can reuse PNGs
+        // before the first import. Its entire report is embedded verbatim.
+        let external = id == 0 && source is .Saved { cli:true }
         need(selected == frames && (id != 0 || evidence.eq(proof)) && p.preparation_version == 2 &&
-             p.frames == frames.len() && p.start == frames[0] && p.lens_size == c.lens_size &&
-             p.decoder == options.decoder && p.reused_frames == state.hashes.len()/2 && p.reused_frames < p.frames,
+             p.frames == frames.len() && p.start == frames[0] && p.lens_size == side &&
+             p.decoder == options.decoder && p.reused_mask_pairs <= p.reused_frames &&
+             (if external {p.reused_frames <= p.frames} else {p.reused_frames == state.hashes.len()/2 && p.reused_frames < p.frames}),
              "Inconsistent walk preparation or selection")?
         if id != 0 {
             need(std.json.Cursor.new(record).field("added")?.as_u64()? == p.frames-p.reused_frames,
@@ -282,17 +309,29 @@ priv fn capture_input(mut state: CaptureInputs, c: CaptureRecord, options: Captu
         if id == 0 && options.fixed_interval {
             need(spatial.storage.digest(sidecar) == clocks,"The fixed-interval lens clocks changed")?
         }
-        let sensors = std.json.Cursor.new(data).field("spec")?.field("sensors")?.raw()?
-        need(spatial.storage.digest(rig) == std.json.Cursor.new(record).field("origin")?.field("rig_sha256")?.as_str()? &&
-             spatial.storage.check_exposures(rec,text_of(rig)?,sidecar,text_of(sensors)?,p.lens_size,masked)? == frames,
+        need(spatial.storage.digest(rig) == std.json.Cursor.new(record).field("origin")?.field("rig_sha256")?.as_str()?,
              "The prepared rig or lens clocks changed")?
-        pins = capture_manifest(dir,c,options,p,mut state)?
+        match source {
+            .Live { rec,.. } => {
+                let sensors = std.json.Cursor.new(data).field("spec")?.field("sensors")?.raw()?
+                need(spatial.storage.check_exposures(rec,text_of(rig)?,sidecar,text_of(sensors)?,side,masked)? == frames,
+                     "The prepared rig or lens clocks changed")?
+            },
+            .Saved { .. } => {
+                let (video,ids)=spatial.storage.prepared_clock_ids(text_of(rig)?,sidecar)?
+                if id==0 {state.saved_source=video.clone()}
+                need(video==state.saved_source && ids==frames,"Other prepared exposures")?
+            },
+        }
+        pins = capture_manifest(dir,source,options,p,mut state)?
+        if source is .Saved { .. } {record_preparation(mut state.reuse,p,proof)?}
         reused = p.reused_mask_pairs > 0
         state.images = "$dir/frames"
     } else {
         let omitted = std.json.Cursor.new(record).field("omitted")?.decode<Vec<spatial.storage.Omission>>()?
         need(evidence.eq(std.json.encode(omitted)),"The project omitted different walk exposures")?
     }
+    if source is .Saved { .. } {saved_lenses(cap,state.saved_source,frames)?}
     need(cap.images == state.images,"The project uses a different walk folder")?
     let rows = std.json.Cursor.new(data).field("lenses")?
     while rows.next_elem()? is .Some(row) {
@@ -351,20 +390,29 @@ priv fn capture_inputs(c: CaptureRecord, m: CaptureMeasurements, plan: CaptureSe
         stamp.changed.ns=ns
         state.solver_media=capture_media(stamp)
     }
+    let source:ReceiptSource=.Live {c,rec}
+    replay_inputs(mut state,source,m,plan,c.root,initial)?
+    need(state.next == photos.revision && state.capture == photos.capture && state.constraints == photos.constraints,
+         "The saved solution used different walk inputs")?
+    move state.receipts
+}
+
+priv fn replay_inputs(mut state:CaptureInputs,source:ReceiptSource,m:CaptureMeasurements,plan:CaptureSelection,
+                      root:str,initial:[u8]) needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
     let frames = plan.selected.clone()
     let seen = Set.new<u64>()
     for frame in frames { let _ = seen.insert(frame) }
     let skipped = 0u64
     let clocks = if m.interval is .Some(grid) { grid.clocks_sha256 } else { "" }
-    capture_input(mut state,c,m.options,rec,frames,c.root,initial,clocks)?
+    capture_input(mut state,source,m.options,root,frames,root,initial,clocks)?
     for i in 0..m.attempts.len() {
         let row = m.attempts[i]
         let last = i+1 == m.attempts.len()
-        if c.slam {
+        if m.keyframes && source is .Live { .. } {
             let route=plan.attempts[i]
             need(route.frames==frames && route.status==(if last {"accepted"} else {"retry"}),"Inconsistent tracking attempt")?
         }
-        let promoted = c.slam && i == 0 && !last && promoted_start(row,frames)
+        let promoted = m.keyframes && i == 0 && !last && promoted_start(row,frames)
         need(row.positions == frames.len() && row.revision == state.next-1 && row.error.is_empty() == (last || promoted),
              "Inconsistent walk attempt or selection")?
         if last {
@@ -381,19 +429,16 @@ priv fn capture_inputs(c: CaptureRecord, m: CaptureMeasurements, plan: CaptureSe
                 skipped += 1
             }
             frames.retain { frame => !removed.contains(frame) }
-            capture_input(mut state,c,m.options,rec,frames,"",std.json.encode(row.omitted))?
+            capture_input(mut state,source,m.options,root,frames,"",std.json.encode(row.omitted))?
         }
         if !row.added.is_empty() {
             for frame in row.added {
-                need(frame < (c.limit ?? rec.count) && seen.insert(frame),"Unexpected added walk exposure")?
+                need(frame < (m.options.limit ?? m.source_frames) && seen.insert(frame),"Unexpected added walk exposure")?
                 frames.push(frame)
             }
             frames.sort()
-            capture_input(mut state,c,m.options,rec,frames,"${c.root}/attempt-$i","")?
+            capture_input(mut state,source,m.options,root,frames,"$root/attempt-$i","")?
         }
     }
-    need(skipped == m.omitted.len() && seen.len() == m.measured && state.next == photos.revision &&
-         state.capture == photos.capture && state.constraints == photos.constraints,
-         "The saved solution used different walk inputs")?
-    move state.receipts
+    need(skipped == m.omitted.len() && seen.len() == m.measured,"Inconsistent measured walk exposures")?
 }

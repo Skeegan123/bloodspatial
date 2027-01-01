@@ -406,9 +406,12 @@ uint32_t bst_next(double *out, size_t n, uint32_t wait) {
     // Pointer events can wake each timed wait. Poll once before blocking
     // so a stream of those events does not age the next tap artificially.
     gint64 poll_start=g_get_monotonic_time();
-    if (g_queue_is_empty(&events) && !g_main_context_iteration(NULL,FALSE))
+    // An idle still waits for any GTK dispatch. Resizing the canvas
+    // changes bst_dimensions without queuing a pointer or keyboard event.
+    gboolean idle=wait==UINT32_MAX && !invoked;
+    if (g_queue_is_empty(&events) && !g_main_context_iteration(NULL,idle))
         last_drain=poll_start;
-    if (wait && !invoked && g_queue_is_empty(&events)) {
+    if (wait && !idle && !invoked && g_queue_is_empty(&events)) {
         gboolean active=TRUE;
         guint timer=g_timeout_add(wait,expire,&active);
         while (active && !invoked && g_queue_is_empty(&events)) g_main_context_iteration(NULL,TRUE);
