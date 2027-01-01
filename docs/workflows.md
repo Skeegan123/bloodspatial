@@ -218,7 +218,40 @@ check this build. See [matching and repeat runs](phase-6b12.md) for the measured
 
 Use `bin/bsfm mask-all --models` to inspect local [masking models and setup](../tools/masking/README.md#native-sam-21). Use `--mask auto`, `--mask sam-tiny`, `--mask sam` or `--mask none` for a walk. `x5 prepare` takes `--mask-mode` and `mask-all` takes `--mode`. Both resolve `auto` before saving the recipe. Changing the model allows matching photos to be reused and regenerates the masks.
 
-To try another solve on the same recording, reuse the first walk’s prepared images and masks. The command verifies the original recording and checks the preparation recipe, lens clocks and image hashes. Keep prepared PNGs immutable. Use the project or Studio for edits. New selections and retry insertions may still require decoding.
+### Reuse prepared X5 frames
+
+Studio and `bsfm walk` look for earlier walks directly inside the destination’s parent
+when it contains a regular `.studio-building.json` with format `studio/building/1`.
+For a dedicated CLI folder without that marker, pass `--reuse-project` on each run.
+Use `--no-reuse` to skip discovery, or `--reuse PREPARED` to require a specific
+preparation. These options are mutually exclusive. Preview-only and speculative
+overlap jobs skip discovery.
+
+~~~sh
+bin/bsfm walk video.insv building/first --fixed-interval --live --step 30 --reuse-project
+bin/bsfm walk video.insv building/second --fixed-interval --live --step 15 --reuse-project
+~~~
+
+On a 60 fps recording the second grid includes every position from the first.
+Both lenses must match the original recording, calibration, presentation clocks,
+decode recipe, size and digests. An incomplete preparation is ignored. A damaged
+pair can come from another pass or be decoded again. Changing mask settings
+keeps matching photos and regenerates the affected masks. The PNG manifest
+lists the exact sibling exposure IDs under `project_frames` and `project_masks`
+when present. Reopening a saved version needs no sibling. **Keep prepared PNGs
+immutable.** In-place edits to a hard link change every version sharing it.
+Use the project or Studio for edits.
+
+A numeric `--size` pins that exact lens edge. Use `--size full` for the recording's
+lens edge up to 3840 px or `--size saver` to cap it at 768 px. Studio offers
+maximum detail and Preview for these choices. Only requested sizes are prepared.
+A different size comes directly from the original video on demand, without
+resampling a previous solve or creating a separate size pyramid. Every saved
+version keeps its own required pixels, including smaller sizes.
+
+`bsfm reconstruct` stages combined photos as independent copy-on-write clones
+on supported macOS and Linux volumes. It verifies each clone against the saved
+photo hash and falls back to verified copies when cloning is unavailable.
 
 When the source and destination report the same device, reuse requires hard links between them. Some mount boundaries can prevent this even on one device. For a different device, preparation writes verified copies and needs room for them on the destination. Check `reused_frames`, `shared_png_bytes` and `new_png_bytes` in `preparation.json`. A reused image copied across volumes counts toward new bytes.
 
