@@ -34,6 +34,35 @@ does not locate the floor. Open the saved project for the accepted poses.
 
 For a paired experiment, [replay a walk and compare the evidence](walk-replay.md).
 
+## Resume an interrupted fixed walk
+
+In Studio, choose **Resume** on the interrupted walk in Projects or open
+its walk folder, then select the original recording. Studio still verifies
+the completed project before opening it. **Verify** retries only that final
+check. For a CLI walk, use the original recording and existing walk directory.
+
+~~~sh
+bin/bsfm walk VIDEO.insv REGULAR --resume
+~~~
+
+Resume uses the saved settings. Keep the recording and walk folder in place
+and use the same solver build, decoder and mask models. A replacement
+recording, changed selection, incompatible recipe or edited project can
+prevent recovery. Keep the old folder and choose a new destination to
+change settings. Only one process can resume a walk at a time.
+
+Recovery starts with the fixed grid. It checks finished lens and person-mask
+batches, skips a committed import, and reuses verified section reports and
+available keyed matches. It repeats incomplete batches, provisional work,
+section joins, alignment and return checks. A completed global track decision
+can be reused with identical inputs. Interrupted optimization restarts that
+pass. Fusion and archive writing replay until the solution is published.
+Keep the entire folder, including `recovery` and `sections`, until completion.
+
+This applies to new `--fixed-interval` walks without `--mask-sky`.
+SLAM keyframe selection, older partial folders and interrupted changes to
+the project between retry checkpoints can require a new walk.
+
 ## Check the global route before mapping
 
 Studio's tracked walk and `bsfm walk --slam --keyframes` check for drift after preparing the selected X5 lens images. This step needs measured scale, gravity and gyro timing. The preview-only and fixed-interval workflows skip it. The solver reads both lenses with the original calibration, shutter identities and masks. Its CPU detector uses half-integer pixel centers and up to 650 descriptors per lens. For longer inputs, the sample stride spreads the search over the walk within a budget of 1,024 exposure pairs of lenses.

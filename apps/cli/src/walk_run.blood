@@ -5,6 +5,7 @@ priv layer WalkWrites: spatial.storage.WriteCounter needs {spatial.volume.Host} 
 }
 
 priv struct WalkRun {
+    resume:str="", index_pin:str=""
     mask_sky: bool = false, sky_pins: Map<str,WalkSkyPin> = Map.new()
     generation:u64=0, video_proof:Option<spatial.storage.RecordingProof>=.None
     preview: TrackingPreview = TrackingPreview {}
@@ -256,9 +257,12 @@ priv fn select_walk(mut run: WalkRun, stage: str) -> Option<ReturnWork>
     run.report.initial = count
     run.report.measured = if run.report.preview_only { 0 } else { count }
     run.report.selection_s = seconds(run.report.start)
-    let _ = walk_measurements(run.dest,run.report)?
+    if run.resume.is_empty() {let _ = walk_measurements(run.dest,run.report)?}
     std.sys.Stdio.eprintln("Selected $count positions from $length source frames")
-    std.sys.Fs.write_atomic(run.opts.indices,std.json.encode(run.report.selected))?
+    let selected=std.json.encode(run.report.selected)
+    if !run.resume.is_empty() && std.sys.Fs.exists(run.opts.indices)? {
+        x5_require(x5_read(run.opts.indices)?==selected,"Saved selection changed")?
+    } else {std.sys.Fs.write_atomic(run.opts.indices,selected)?}
     move pending
 }
 
@@ -294,6 +298,10 @@ priv fn prepare_walk(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, st
     defer { let _ = try std.sys.Fs.remove_tree(early) }
     let pending = select_walk(mut run,early)?
     if run.report.preview_only { return }
+    if restore_round(mut run)? {
+        spatial.storage.check_dir(run.history.folder)?
+        return
+    }
     // The checked selection authorizes mask samples during extraction.
     // A later publication adds global alignment before import.
     if run.live && run.report.keyframes {
@@ -307,9 +315,14 @@ priv fn prepare_walk(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, st
             original:run.original,source:run.selection.source.clone(),binary:run.report.binary_sha256.clone(),fixed:!run.report.slam,
             calibration:run.selection.calibration_sha256.clone(),total:opts.expected_indices.len()})
     }
-    std.sys.Fs.create_dir_mode(opts.output,0o700)?
-    std.sys.Fs.create_dir_mode(run.history.folder,0o700)?
-    if !run.mask_sky && opts.reuse.is_empty() && run.report.initial > 256 && opts.decoder == "videotoolbox" && opts.mode == "x5" &&
+    if run.resume.is_empty() {
+        std.sys.Fs.create_dir_mode(opts.output,0o700)?
+        std.sys.Fs.create_dir_mode(run.history.folder,0o700)?
+    } else {
+        spatial.storage.ensure_dir(opts.output)?
+        spatial.storage.ensure_dir(run.history.folder)?
+    }
+    if run.resume.is_empty() && !run.mask_sky && opts.reuse.is_empty() && run.report.initial > 256 && opts.decoder == "videotoolbox" && opts.mode == "x5" &&
        run.selection.supplement.is_empty() && pending.is_none() &&
        (!run.selection.gyro_prediction || has_correction(run.selection)) {
         let route = if run.report.keyframes { early_guidance(run.selection,run.report.selected)? } else { "" }
@@ -409,7 +422,20 @@ priv fn prepare_walk(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, st
     let start = std.perf.now_ns()
     if run.live { std.sys.Stdio.eprintln("Progress import 0/1") }
     let prepared = walk_source(run,move proof)?
-    let _ = provide {WalkWrites} {spatial.storage.initialize_checked(run.project,prepared,"",4096,run.studio)?}
+    if !run.resume.is_empty() && std.sys.Fs.exists(run.project)? {
+        // A stop after the atomic import rename can precede the round receipt.
+        let lock=spatial.storage.walk_lock(run.project)?
+        defer std.sys.close_quiet(move lock)
+        let .Some(pin)=prepared.expected_receipt else {fail spatial.storage.Invalid {message:"Missing import receipt"}}
+        spatial.storage.confirm_provisional(run.project,pin.lenses,run.report.initial,pin.hashes)?
+        let (text,rev)=spatial.storage.revision(spatial.storage.open_project(run.project)?,0)?
+        x5_require(rev.kind=="import" && rev.solution.is_none() &&
+            std.json.Cursor.new(text).field("origin")?.field("rig_sha256")?.as_str()?==prepared.expected_rig_sha256,
+            "Unexpected project during import recovery")?
+    } else {
+        let _ = provide {WalkWrites} {spatial.storage.initialize_checked(run.project,prepared,"",4096,run.studio)?}
+    }
+    checkpoint_round(mut run)?
     if !staged.receipt.is_empty() && prepared.expected_receipt is .Some(pin) {
         let lock = spatial.storage.walk_lock(run.project)?
         defer std.sys.close_quiet(move lock)
@@ -438,6 +464,10 @@ priv fn walk_attempt(mut run: WalkRun, folder: str, i: u64) -> bool needs { hevc
     }
     let lock = spatial.storage.walk_lock(run.project)?
     defer std.sys.close_quiet(move lock)
+    if !run.index_pin.is_empty() {
+        x5_require(spatial.storage.file_hash("${run.project}/project.json")?==run.index_pin,"Walk project changed before solving")?
+        run.index_pin=""
+    }
     let job = spatial.storage.walk_job(run.project,.None,spec,run.report.binary_sha256)?
     let work = spatial.storage.scratch_dir("${run.project}/scratch")?
     defer { let _ = try std.sys.Fs.remove_tree(work) }
@@ -590,6 +620,10 @@ priv fn walk_insert(mut run: WalkRun, folder: str, i: u64) needs { hevc.apple.Na
             x5_require(frames == run.opts.expected_indices,"Changed start repair exposures")?
             move staged
         } else {
+            if !run.resume.is_empty() && std.sys.Fs.exists("$folder/prepared")? {
+                let prior=spatial.storage.scratch_dir(folder)?
+                std.sys.Fs.rename("$folder/prepared","$prior/prepared")?
+            }
             prepare_insertion(mut run.opts,run.original,folder,frames,mut row)?
         }
         walk_unchanged(run)?
@@ -608,13 +642,14 @@ priv fn walk_video(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, std.
     if run.mask_sky { check_walk_sky(mut run)? }
     errdefer { if run.live { clear_solving(run.dest) } }
     defer {
-        if !run.history.measurements.is_empty() { let _ = try std.sys.Fs.remove_tree(run.history.measurements) }
+        if run.history.recovery.is_empty() && !run.history.measurements.is_empty() { let _ = try std.sys.Fs.remove_tree(run.history.measurements) }
     }
     if run.images.is_empty() {
         x5_require(spatial.volume.current(run.source,run.original,run.generation)?.is_some(),
                    "Recording changed before selection")?
     }
     prepare_walk(mut run)?
+    if !run.report.result.is_empty() {walk_unchanged(run)?;return}
     if run.report.preview_only {
         run.report.status = "preview only"
         let w = std.json.Writer.new()
@@ -644,10 +679,13 @@ priv fn walk_video(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, std.
         run.report.result = w.finish()
         return
     }
+    protect_matching(mut run)?
     let retries = run.report.options.retries
-    for i in 0..=retries {
+    let first=run.report.attempts.len()
+    for i in first..=retries {
         let folder = "${run.dest}/attempt-$i"
-        std.sys.Fs.create_dir_mode(folder,0o700)?
+        if run.resume.is_empty() {std.sys.Fs.create_dir_mode(folder,0o700)?}
+        else {spatial.storage.ensure_dir(folder)?}
         let positions = run.report.selected.len()
         run.report.attempts.push(Attempt { positions, revision:0 })
         if run.report.keyframes {
@@ -674,6 +712,7 @@ priv fn walk_video(mut run: WalkRun) needs { hevc.apple.Native, std.sys.Fs, std.
         }
         let _ = walk_measurements(run.dest,run.report)?
         walk_insert(mut run,folder,i)?
+        checkpoint_round(mut run)?
     }
     fail spatial.storage.Invalid { message:"Exhausted retries" }
 }

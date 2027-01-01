@@ -1,0 +1,59 @@
+namespace spatial.session
+
+@derive(std.Json)
+priv struct FixedRequest {
+    studio:bool, live:bool, size:u64, options:CaptureOptions, changed:i64
+}
+
+pub struct InterruptedWalk {
+    pub key:str, pub mask:str, pub step:u64, pub size:u64
+    priv options:CaptureOptions, priv changed:i64
+}
+
+/// Loading a project card never opens the original video. A new picker
+/// grant and the same trusted solver are required to continue the walk.
+pub fn interrupted_walk(root:str) -> Option<InterruptedWalk> needs {std.sys.Fs} {
+    let data:Option<str>=try spatial.storage.read_walk_receipt("$root/recovery/request.json","fixed/1",16384)
+    let .Some(text)=move data else {return .None}
+    let .Ok(request)=try std.json.decode<FixedRequest>(text) else {return .None}
+    let o=request.options
+    if !request.studio || !request.live || !o.fixed_interval || o.imu!="auto" || o.backend!=spatial.x5.WALK_BACKEND ||
+       o.step==0 || o.step>255 || !spatial.x5.valid_prepared_size(request.size) ||
+       !(o.mask=="none" || o.mask=="x5" || spatial.masking.sam(o.mask)) {return .None}
+    let project="$root/project"
+    if std.sys.Fs.exists(project) ?? true {
+        let marker:Option<Option<Verification>>=try read_verification(project)
+        let .Some(.Some(v))=move marker else {return .None}
+        if v.state!="pending" {return .None}
+    }
+    .Some(InterruptedWalk {key:spatial.storage.digest(text),mask:o.mask.clone(),step:o.step,size:request.size,
+        options:o.clone(),changed:request.changed})
+}
+
+pub fn resume_capture(root:str,source:str,binary:str,observed:RecordingStamp,saved:InterruptedWalk) -> Capture
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    let dest=spatial.storage.absolute(root)?
+    let parent=capture_folder(spatial.storage.project_parent(dest))?
+    let folder=capture_folder(dest)?
+    let .Some(current)=interrupted_walk(dest) else {fail spatial.storage.Invalid {message:"This walk cannot resume."}}
+    need(current.key==saved.key && std.path.OsPath.from_str(source).is_absolute(),"The saved walk changed. Open the folder again.")?
+    let exe=solver_path(binary)?
+    let solver=std.sys.Fs.lstat(exe)?
+    let original=recording_stat(observed)
+    need(original.file_id()!=solver.file_id(),"Select the original recording.")?
+    if observed.generation!=0 {original.changed.ns=saved.changed}
+    let o=saved.options
+    let smear=o.decoder=="smear" || o.decoder=="smear-videotoolbox"
+    let cmd=std.sys.command(exe)
+    cmd.cwd=spatial.storage.project_parent(std.sys.Process.self_path()?)
+    let (_,env)=capture_env(source,dest,cmd.cwd,smear)?
+    cmd.args=["walk",source.clone(),dest.clone(),"--resume",saved.key.clone()]
+    cmd.env=.Some(move env)
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.MergeStdout,
+        own_group:true,reset_sigpipe:true})?
+    Capture {child:.Some(move child),output:CaptureOutput {line:std.bytes.Bytes.new()},
+        record:CaptureRecord {source:source.clone(),original,generation:observed.generation,decoder:capture_decoder(smear,std.os.macos()),
+            binary:move exe,solver,root:move dest,parent,folder:.Some(folder),limit:o.limit,lens_size:saved.size,step:o.step,
+            people:.Some(o.mask!="none"),slam:false,loops:o.loops,density:o.density,mask_model:o.mask.clone()}}
+}

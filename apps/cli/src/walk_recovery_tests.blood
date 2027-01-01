@@ -1,0 +1,110 @@
+namespace bsfm
+
+test "section recovery binds the original request, report bytes and checked exit" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.create_dir("/sections")?
+        let h=History {recovery:"walk-A",folder:"/sections"}
+        let key=spatial.storage.digest("ordered section input")
+        let path="/sections/$key.json"
+        std.sys.write_text(path,"partial")?
+        assert recover_section(h,key,path)?.is_none() && !std.sys.Fs.exists(path)?
+        std.sys.write_text(path,"rejected section")?
+        h.requests.insert(key.clone(),RequestRecord {exit:3,hash:spatial.storage.file_hash(path)?})
+        checkpoint_section(h,key)?
+        let .Some(hit)=recover_section(h,key,path)? else {assert false;return}
+        assert hit.exit==3
+        h.recovery="walk-B"
+        let changed:Option<Option<RequestRecord>>=try recover_section(h,key,path)
+        assert changed.is_none()
+        h.recovery="walk-A"
+        std.sys.write_text(path,"edited section")?
+        let edited:Option<Option<RequestRecord>>=try recover_section(h,key,path)
+        assert edited.is_none()
+    }
+}
+
+test "an interrupted batch restores only complete lens and mask pairs on their original clocks" {
+    provide {std.sys.MemFs,std.sys.Stdio.Capture} {
+        std.sys.Fs.make_dir_all("/walk/frames/masks")?
+        std.sys.Fs.create_dir("/walk/recovery")?
+        let opts=X5Options {source:"/movie",checkpoint:"/walk/recovery",mode:"x5"}
+        let job=MaskJob {dir:"/walk/frames",mode:"x5",side:256,padding:.Some(4)}
+        let p=X5Pipeline {job,graph_flag:"",sensors:[],cache:X5Cache {}}
+        let plan=X5Plan {rec:spatial.storage.Recording {source:"id",count:12,streams:[]},indices:[0,4,8],
+            sensors:"sensors",imu_status:"off",summary:"",motion:"null",
+            samples:spatial.storage.ExposureData {sidecar:"clocks",lenses:"lenses"}}
+        let recipe=X5Recipe {decode:DecodeRecipe {decoder:"cpu",side:256,scale:"",pixels:"",orientation:"",build_sha256:""},masks:.None}
+        recover_batches(mut p,opts,plan,recipe)?
+        let name=spatial.storage.video_name(0)
+        for leaf in ["$name-0.png","$name-1.png","masks/$name-0.png"] {
+            p.hashes.insert(leaf.clone(),spatial.storage.digest(leaf))
+        }
+        let missing:Option<()>=try save_batch(p,[0],1)
+        assert missing.is_none()
+        p.hashes.insert("masks/$name-1.png",spatial.storage.digest("fourth"))
+        save_batch(p,[0],1)?
+        let tail="/walk/frames/masks/${spatial.storage.video_name(4)}-0.png"
+        std.sys.write_text(tail,"half written")?
+        opts.restoring=true
+        let restored=X5Pipeline {job:p.job.clone(),graph_flag:"",sensors:[],cache:X5Cache {}}
+        recover_batches(mut restored,opts,plan,recipe)?
+        assert restored.recovered==1 && restored.masked==1 && restored.cache.images.len()==1 && restored.cache.masks.contains(0)
+        assert restored.cache.files.len()==4 && !std.sys.Fs.exists(tail)?
+        plan.samples.sidecar="replaced"
+        let replaced:Option<()>=try recover_batches(mut p,opts,plan,recipe)
+        assert replaced.is_none()
+    }
+}
+
+test "global track receipts bind section inputs and restore only checked detector bytes" {
+    provide {std.sys.MemFs,std.sys.Stdio.Capture} {
+        let r=rotation_fixture()?
+        r.history.recovery="walk"
+        let input=FusionInput {rig:"/work/pilot",sections:[],poses:[]}
+        let key=graph_identity(r,input,VisitClock {})
+        input.rig="/new/pilot"
+        assert graph_identity(r,input,VisitClock {})==key
+        assert graph_identity(r,input,VisitClock {times:[0.0,0.5]})!=key
+        let graph=spatial.walk.Alignment {poses:[],transforms:[],evidence:"",controls:[]}
+        r.evidence.tracks=r#"{"accepted":false,"reason":"inconsistent"}"#
+        save_graph(r,input,key)?
+        r.evidence.tracks=""
+        assert recover_graph(mut r,mut graph,mut input,key)?
+        assert r.evidence.tracks.contains("inconsistent")
+        std.sys.write_text("/work/links","links")?
+        let hash=save_graph_object("/sections","/work/links")?
+        let path=graph_object("/sections",hash)?
+        std.sys.write_text(path,"changed")?
+        let damaged:Option<str>=try graph_object("/sections",hash)
+        assert damaged.is_none()
+    }
+}
+
+test "an accepted track adjustment restores common-world poses and links in a new scratch directory" {
+    provide {std.sys.MemFs,std.sys.Stdio.Capture} {
+        let r=rotation_fixture()?
+        r.history.recovery="walk"
+        r.indices=walk_slots(0,14,1)
+        r.local=[bridge_scene(0,14,1.0)]
+        r.evidence.sections=[section_test_log(Span {start:0,end:14})]
+        let poses=bridge_scene(0,14,2.0).views
+        let prior=graph_request(r,[],poses,3)?
+        std.sys.write_text(prior.links,"links")?
+        std.sys.write_text(prior.extensions,"extensions")?
+        let input=FusionInput {rig:"/work/pilot",sections:[],poses:[]}
+        let key=graph_identity(r,input,VisitClock {})
+        r.evidence.sensor_scale=.Some(2.0)
+        assert graph_identity(r,input,VisitClock {})!=key
+        r.evidence.sensor_scale=.None
+        r.evidence.tracks=r#"{"accepted":true}"#
+        save_graph(r,prior,key)?
+        std.sys.Fs.remove_tree("/work")?
+        r.work="/next"
+        let graph=spatial.walk.Alignment {poses:[],transforms:[],evidence:"",controls:[]}
+        assert recover_graph(mut r,mut graph,mut input,key)?
+        assert input.rig.starts_with("/next/") && input.spatial_links==3
+        assert x5_read(input.links)?=="links" && x5_read(input.extensions)?=="extensions"
+        assert graph.transforms.len()==1 && graph.poses.len()==14
+        for i in 0..14u64 {assert graph.poses[i].center().sub(poses[i].center()).norm()<1e-10}
+    }
+}
