@@ -76,7 +76,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         // filtered standard deviations is at least one square pixel.
         float det=q.centerAB.z<0 ? -q.centerAB.z*q.colorC.w :
                   q.centerAB.z*q.colorC.w-q.centerAB.w*q.centerAB.w;
-        bool resolved=n<=128 && det<=1.0f;
+        bool resolved=(s.iteration || n<=128) && det<=1.0f;
         float score=0, hits=prev.z;
         if (BSPLAT_SURFACE && s.geometry && residual<0) {
             // Even a wide or unresolved footprint can violate clearance.
@@ -127,12 +127,32 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
                         atomic_fetch_or_explicit(&stats.error,16u,memory_order_relaxed);
                         return;
                     }
-                    coefficients[slot]=clamp(value-0.003f*delta,-2.0f,2.0f);
+                    coefficients[slot]=clamp(value-(s.iteration ? 0.0005f : 0.003f)*delta,-2.0f,2.0f);
                     history[offset+term]=m;
                 }
             }
         }
         center+=(force-d*dot(d,force))/r;
+    }
+    float radius=0, energy=0;
+    if (s.iteration) {
+        // axes() includes the radii. Use unit columns for the change
+        // of basis in spatial.splat.condition.
+        float3 width=exp(g.scaleBase.xyz);
+        radius=max(width.x,max(width.y,width.z));
+        float angle=radius/max(radius,sqrt(q.depth));
+        energy=angle*angle*dot(center,center)/3.0f;
+        float3 r=width/radius;
+        for (uint j=0;j<3;j++) basis[j]/=width[j];
+        center=basis*((center*basis)*(0.1f+0.9f*r));
+        float total=dot(r,r), peakRatio=1.0f/total;
+        if (peakRatio>0.75f) {
+            float3 excess=select(-r*r/max(total-1.0f,1e-6f),float3(1),width==radius);
+            scale+=0.014f*smoothstep(0.75f,0.94f,peakRatio)*excess;
+        }
+        b.z+=s.pressure*(q.opacity>0.5f ? 0.25f : q.opacity*(1-q.opacity));
+        float3 edge=g.color.xyz-0.5f;
+        color+=0.055f*edge*smoothstep(float3(0.30f),float3(0.52f),abs(edge));
     }
     float4 grad[4]={float4(center,b.z),float4(scale,0),float4(turn,0),float4(color,0)};
     Moments state=moments[id];
@@ -140,7 +160,9 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
     float4 step[4];
     for (uint i=0;i<4;i++) {
         state.m[i]=0.9f*state.m[i]+0.1f*grad[i];
-        state.v[i]=0.999f*state.v[i]+0.001f*grad[i]*grad[i];
+        float4 square=0.001f*grad[i]*grad[i];
+        if (s.iteration && i==0) square.xyz=float3(0.001f*energy);
+        state.v[i]=0.999f*state.v[i]+square;
         step[i]=(s.rate/b1)*state.m[i]/(sqrt(state.v[i]/b2)+1e-8f);
         if (!all(isfinite(step[i])) || !all(isfinite(state.v[i]))) {
             atomic_fetch_or_explicit(&stats.error,16u,memory_order_relaxed);
@@ -153,10 +175,11 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
     float base=g.scaleBase.w;
     uint seed=s.geometry ? uint(g.color.w<0.0 ? 16777216-int(g.color.w) : int(g.color.w)) : 0u;
     bool planar=s.geometry && patches[2*seed+1].w>0;
-    g.centerLogit.xyz-=(planar ? 0.012f : 0.04f)*exp(base)*step[0].xyz;
-    g.centerLogit.w=clamp(g.centerLogit.w-0.045f*step[0].w,-7.0f,4.0f);
-    g.scaleBase.xyz=clamp(g.scaleBase.xyz-0.026f*step[1].xyz,base-2,base+1.5f);
-    float3 d=-0.0075f*step[2].xyz;
+    float distance=s.iteration ? s.movement*radius*(planar ? 0.3f : 1.0f) : (planar ? 0.012f : 0.04f)*exp(base);
+    g.centerLogit.xyz-=distance*step[0].xyz;
+    g.centerLogit.w=clamp(g.centerLogit.w-s.opacityRate*step[0].w,-7.0f,4.0f);
+    g.scaleBase.xyz=clamp(g.scaleBase.xyz-s.widthRate*step[1].xyz,base-2,base+(s.iteration ? 1.35f : 1.5f));
+    float3 d=-0.5f*s.turnRate*step[2].xyz;
     if (planar) {
         float4 a=patches[2*seed], qn=patches[2*seed+1];
         float3 n=qn.xyz, offset=g.centerLogit.xyz-a.xyz;
@@ -166,6 +189,9 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         g.centerLogit.xyz=a.xyz+side*(limit/max(limit,length(side)))+n*clamp(h,-qn.w,qn.w);
         g.scaleBase.z=min(g.scaleBase.z,base+log(0.5f));
         d=n*dot(n,d);
+    } else if (s.iteration) {
+        float3 v=g.scaleBase.xyz;
+        g.scaleBase.xyz=max(v,float3(max(v.x,max(v.y,v.z))-log(6.0f)));
     }
     if (s.limitStretch) {
         float3 v=g.scaleBase.xyz;
@@ -173,7 +199,7 @@ kernel void optimize(device Gaussian *model [[buffer(0)]], device const Ellipse 
         g.scaleBase.xyz=min(v,float3(middle+1.3862943611198906f));
     }
     g.spin=normalize(float4(g.spin.xyz+d*g.spin.w+cross(d,g.spin.xyz),g.spin.w-dot(d,g.spin.xyz)));
-    g.color.xyz=clamp(g.color.xyz-0.012f*step[3].xyz,0.0f,1.0f);
+    g.color.xyz=clamp(g.color.xyz-s.colorRate*step[3].xyz,0.0f,1.0f);
     model[id]=g;
     uint changed=simd_sum(1u);
     if (!simd_prefix_exclusive_sum(1u))

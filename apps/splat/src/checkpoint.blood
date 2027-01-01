@@ -6,11 +6,15 @@ priv fn checkpointing(o: Options) -> bool {
     o.checkpoint_every > 0 || o.pause_after > 0 || o.checkpoint
 }
 
-priv fn recipe(o: Options,p: spatial.storage.Photographs,hash: str,backend: str,
-               sky_masks_sha256: Option<str>,training_images_sha256: Option<str>) -> spatial.splatfile.Recipe {
+priv fn recipe(o: Options,p: spatial.storage.Photographs,hash: str,backend: str,seeds: u64,
+               sky_masks_sha256: Option<str>,training_images_sha256: Option<str>,rule: spatial.splat.DetailRule) -> spatial.splatfile.Recipe {
+    let refined = regularized(o,seeds)
     spatial.splatfile.Recipe { revision:p.revision,project_hash:p.record_hash.clone(),initial_hash:hash.clone(),backend:backend.clone(),
         size:o.size,seed:o.seed,limit:o.limit,degree:o.sh_degree ?? 0,holdout:o.holdout,offset:o.offset,holdout_width:o.holdout_width,
-        detail:o.detail,geometry:o.geometry,surface:o.surface,clearance:o.clearance,limit_stretch:o.limit_stretch,
+        detail:o.detail,regularized:if refined { .Some(true) } else { .None },
+        local_color:if refined && !(rule is .Registered) { .Some(true) } else { .None },
+        filtered_detail:if refined && rule is .Filtered { .Some(true) } else { .None },
+        geometry:o.geometry,surface:o.surface,clearance:o.clearance,limit_stretch:o.limit_stretch,
         min_child_px:o.min_child_px,balance_exposure:o.balance_exposure,sky_masks_sha256:sky_masks_sha256.clone(),
         training_images_sha256:training_images_sha256.clone() }
 }
@@ -26,13 +30,15 @@ priv fn loss_name(detail: bool,growing: bool) -> str {
 priv struct StateHeader {
     version: u64, recipe: spatial.splatfile.Recipe, horizon: u64, active: u64, capacity: u64, seeds: u64,
     history: bool, evidence: bool, covered: u64, density: Density, stages: Vec<TrainingStage>, training: Vec<Step>
+    registrations: u64 = 0
 }
 
-priv fn checkpoint_allowance(o: Options,seeds: u64,capacity: u64,bands: spatial.splat.Bands) -> u64 {
+priv fn checkpoint_allowance(o: Options,seeds: u64,capacity: u64,bands: spatial.splat.Bands,views: u64) -> u64 {
     if !checkpointing(o) { return 0 }
     let horizon = if o.pause_after == 0 { o.steps } else { o.pause_after }
     let grows = adaptive(o,seeds)
     let bytes = 4096+384*horizon+capacity*spatial.splatfile.state_stride(o.backend == "metal" || o.backend == "vulkan",o.geometry,grows,grows,bands)
+    if regularized(o,seeds) { bytes += spatial.splat.registration_bytes(horizon,views) }
     if o.checkpoint_every > 0 && o.checkpoint_every < horizon { 2*bytes } else { bytes }
 }
 
@@ -73,7 +79,7 @@ priv fn save_state(mut out: Publisher,profile: spatial.splatfile.Recipe,steps: u
                    scene: [spatial.splat.Gaussian],states: [spatial.splat.Adam],
                    sh: spatial.splat.Harmonics,moments: spatial.splat.HarmonicAdam,history: [spatial.splat.History],
                    patches: [spatial.splat.Surface],evidence: [f32],log: [Step],density: Density,covered: u64,
-                   stages: [TrainingStage])
+                   stages: [TrainingStage],offsets: [f32])
     needs { std.sys.Fs,Device } fails { std.sys.IoError,spatial.storage.Invalid } {
     check_publisher(out)?
     let path = "${out.dir}/checkpoint.bspc"
@@ -94,6 +100,7 @@ priv fn save_state(mut out: Publisher,profile: spatial.splatfile.Recipe,steps: u
     w.field("history",history.len > 0)
     w.field("evidence",collect)
     w.field("covered",covered)
+    if profile.uses_refinement() { w.field("registrations",offsets.len/spatial.splat.REGISTRATION_LANES) }
     w.field("density",density)
     w.field("stages",stages.to_vec())
     w.field("training",log.to_vec())
@@ -139,6 +146,17 @@ priv fn save_state(mut out: Publisher,profile: spatial.splatfile.Recipe,steps: u
                 }
             }
             spatial.storage.require(block.len() == row*(end-first),"Incomplete checkpoint rows")?
+            file.write_all(block)?
+            hash.update(block)
+            first = end
+        }
+        // Independent of the current shuffled epoch. Persist each training
+        // photograph once, in its original first-epoch order.
+        first = 0
+        while first < offsets.len {
+            let end = std.num.min(first+16384,offsets.len)
+            block.clear()
+            for i in first..end { block.push_u32_le(offsets[i].to_bits()) }
             file.write_all(block)?
             hash.update(block)
             first = end
@@ -210,6 +228,9 @@ priv fn validate_saved(h: StateHeader,context: spatial.splatfile.Recipe,o: Optio
     spatial.storage.require(h.version == spatial.splatfile.recipe_version(context) && std.json.encode(h.recipe) == std.json.encode(context) &&
         h.seeds == seeds,"Checkpoint uses another project, input, backend or training configuration")?
     validate_budgets(done,h.horizon,h.capacity,o.steps,o.max_splats ?? seeds,o.pause_after)?
+    let views = data.train.len()
+    let aligned = context.uses_refinement() && done >= spatial.splat.registration_start(views)
+    spatial.storage.require(h.registrations == (if aligned { views } else { 0u64 }),"Invalid checkpoint image count")?
     spatial.storage.require(h.capacity >= seeds && h.active >= seeds && h.active <= h.capacity && h.active <= data.capacity &&
         !h.stages.is_empty() && h.stages.len() <= done,"Invalid checkpoint capacity or stages")?
     let completed = 0u64
@@ -271,7 +292,9 @@ priv fn load_state(saved: ResumeState,profile: spatial.splatfile.Recipe,o: Optio
     let gpu = profile.backend != "cpu"
     let scheduled = validate_saved(h,profile,o,data,seeds)?
     let stride = spatial.splatfile.state_stride(gpu,profile.geometry,h.history,h.evidence,sh.bands)
-    spatial.storage.require(stamp.len == 16+len+stride*h.active+32,"Truncated or extended training state")?
+    let offset = 16+len+stride*h.active
+    let lanes = spatial.splat.REGISTRATION_LANES
+    spatial.storage.require(stamp.len == offset+4*lanes*h.registrations+32,"Truncated or extended training state")?
     let hash = std.crypto.Sha256.new()
     hash.update(pre)
     hash.update(raw)
@@ -332,6 +355,18 @@ priv fn load_state(saved: ResumeState,profile: spatial.splatfile.Recipe,o: Optio
             transfer_state(mut b,first,h.active,true)?
         }
         first += rows
+    }
+    data.offsets = Vec.with_capacity<f32>(lanes*h.registrations)
+    while data.offsets.len() < lanes*h.registrations {
+        let next = data.offsets.len()
+        let count = std.num.min(16384u64,lanes*h.registrations-next)
+        let field = std.sys.Fs.read_exact_at(fd,offset+4*next,4*count)?
+        hash.update(field)
+        for j in 0..count { data.offsets.push(std.f32.from_bits(std.bytes.load_u32_le(field,4*j))) }
+    }
+    for j in 0..h.registrations {
+        let field = data.offsets.view_of()[j*lanes..(j+1)*lanes]
+        spatial.storage.require(spatial.splat.valid_registration(field,data.width,data.height),"Invalid checkpoint displacement")?
     }
     let end = std.sys.Fs.read_exact_at(fd,stamp.len-32,32)?
     spatial.storage.require(std.bytes.cmp(end,hash.finish()) == .Equal && std.sys.Fs.stat_fd(fd)? == stamp,

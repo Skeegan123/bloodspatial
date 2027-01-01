@@ -36,7 +36,22 @@ layout(std430, binding=3) buffer References { Reference refs[]; };
 #ifdef DENSITY_EDIT
 layout(std430, binding=4) buffer EditRows { uint io[]; };
 #else
-layout(std430, binding=4) buffer Gradients { Gradient gradients[]; };
+// Ten scalar lanes with an 8-byte alignment and a 40-byte std430 stride.
+// Keep the arithmetic in vec4 registers, including the tile reduction.
+struct StoredGradient { vec2 xy, aScore, bc, opacityR, gb; };
+layout(std430, binding=4) buffer Gradients { StoredGradient gradients[]; };
+
+// Ordering clears every key. The nonnegative peak can share that slot
+// with the valid bit, including a zero peak when collection has ended.
+void storeGradient(uint i, Gradient g) {
+    refs[i].key=floatBitsToUint(g.bcOpacity.w)|0x80000000u;
+    gradients[i]=StoredGradient(g.xyA.xy,g.xyA.zw,g.bcOpacity.xy,vec2(g.bcOpacity.z,g.color.x),g.color.yz);
+}
+Gradient loadGradient(uint i) {
+    StoredGradient g=gradients[i];
+    float peak=uintBitsToFloat(refs[i].key&0x7fffffffu);
+    return Gradient(vec4(g.xy,g.aScore),vec4(g.bc,g.opacityR.x,peak),vec4(g.opacityR.y,g.gb,0));
+}
 #endif
 layout(std430, binding=5) buffer History { Moments moments[]; };
 layout(std430, binding=7) readonly buffer Targets { uint target[]; };
@@ -55,6 +70,11 @@ layout(std430, binding=10) readonly buffer Frame {
     float camera[31];
     uint count, limitStretch, bands;
     float lens[3];
+    uint iteration, skip;
+    float movement, pressure, variance, colorRate, opacityRate, widthRate, turnRate;
+    vec2 offsets[81];
+    uint registration;
+    float localColor, filterStrength;
 } s;
 layout(std430, binding=11) buffer Derivatives { Jacobian jacobians[]; };
 layout(std430, binding=12) buffer Scores { vec4 evidence[]; };

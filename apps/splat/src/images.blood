@@ -192,6 +192,7 @@ priv struct Photo {
     nearest: Vec<Measurement> = []
     rays: Vec<Ray> = [], range_counts: RangeCounts = RangeCounts {}
     slot: u64, lens: u64, pose: spatial.geometry.Pose
+    field: u64 = 0
     target: Target = Target {}, valid: u64 = 0, stored: Option<Backing> = .None
 }
 
@@ -200,8 +201,10 @@ priv struct Dataset {
     sky_masks_sha256: Option<str> = .None, empty_held: u64 = 0
     cameras: Vec<spatial.camera.Sensor>, width: u64, height: u64
     photos: Vec<Photo>, train: Vec<u64>, eval: Vec<u64>, schedule: Vec<u64>
+    offsets: Vec<f32> = []
     bands: spatial.splat.Bands = spatial.splat.dc()
     stages: Vec<TrainingStage> = [], resumed_at: u64 = 0
+    rule: spatial.splat.DetailRule = .Registered
     compressed_targets: u64 = 0
     peak_sampling: Vec<f32> = []
     buffer_limit: u64 = 0, scratch_limit: u64 = 0
@@ -422,6 +425,7 @@ priv fn prepare(mut data: Dataset, cache: std.sync.Mutex<CacheFiles>,
     }
     data.train = order.clone()
     if o.action != "train" { return }
+    for i in 0..order.len() { data.photos[order[i]].field = i*spatial.splat.REGISTRATION_LANES }
     // A partial epoch may need a replacement beyond the original prefix.
     // Re-read just those targets, checking their hashes again. Each replaces
     // one missing cache entry, so the preflight bound still holds.
@@ -455,9 +459,9 @@ priv const BYTES_PER_REFERENCE: u64 = 64
 @derive(Copy)
 priv struct ReferenceBytes { peak: u64 = 0, preview: u64 = 0 }
 
-// CPU scoring only keeps u32 tile indices. Vulkan training retains
-// 48-byte gradients alongside 8-byte references during the initial
-// score. Metal allocates gradients only at a positive rate and drops
+// CPU scoring only keeps u32 tile indices. Allow 48 bytes of gradient
+// per 8-byte reference for older Vulkan plugins (40 on current builds).
+// Metal allocates gradients only at a positive rate and drops
 // them at finish. Both replay paths need at most 48 placeholder bytes.
 priv fn reference_bytes(references: u64, training: bool, buffer: u64, metal: bool) -> ReferenceBytes {
     let preview = if buffer == 0 || references == 0 { 4*references }
@@ -594,6 +598,12 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
         estimate += 16*w*h
     }
     if checkpointing(o) { estimate += 8*1048576+o.steps*768 }
+    if training && regularized(o,count) && o.steps >= spatial.splat.registration_start(0) {
+        // One field per included training photo. Account for the host,
+        // device and staging copies of the five additional tile moments.
+        estimate += spatial.splat.registration_bytes(o.steps,used)+65536+
+            12*spatial.splat.REGISTRATION_TERMS*((w+7)/8)*((h+7)/8)
+    }
     if o.geometry {
         let (_,links) = p.source.size()
         // Only one ray vector is populated per photograph. Allow for its
@@ -614,7 +624,7 @@ priv fn load(p: spatial.storage.Photographs, poses: [Option<spatial.geometry.Pos
     estimate += extra
     let snapshots = if training { (count+capacity)*spatial.splatfile.vertex_bytes(bands)+o.steps*192 } else { 0u64 }
     let export_bytes = snapshots+held*(12*w*h+4096)+registered*1024+65536
-    export_bytes += checkpoint_allowance(o,count,capacity,bands)
+    export_bytes += checkpoint_allowance(o,count,capacity,bands,used)
     spatial.storage.require(export_bytes <= budget_bytes(o.output_mib)?,
         "Estimated output ${(export_bytes+1048575)/1048576} MiB exceeds --output-mib")?
     let cameras = [spatial.splatfile.camera(c,cw,ch)? for c in spec]

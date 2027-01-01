@@ -145,6 +145,10 @@ priv fn adaptive(o: Options, count: u64) -> bool {
     (o.max_splats ?? count) > count && last_window(o.steps) >= 500
 }
 
+priv fn regularized(o: Options, seeds: u64) -> bool {
+    o.detail && !o.classic_detail && adaptive(o,seeds)
+}
+
 // Project the largest possible model at each scheduled split. The density
 // bound is monotone in the active count and independent of view order.
 priv fn reachable(count: u64, cap: u64, steps: u64, completed: u64 = 0) -> u64 {
@@ -158,6 +162,23 @@ priv fn reachable(count: u64, cap: u64, steps: u64, completed: u64 = 0) -> u64 {
     n
 }
 
+// A longer budget on a finished, full model is a continuation. Extending
+// an interrupted fit or making room for new splats still permits growth.
+priv fn polish_anchor(stages: [TrainingStage], log: [Step]) -> u64 {
+    if stages.len < 2 { return 0 }
+    let anchor = 0u64
+    for i in 1..stages.len {
+        let stage = stages[i]
+        let previous = stages[i-1]
+        if stage.capacity != previous.capacity { anchor = 0; continue }
+        if anchor == 0 && stage.completed == previous.horizon && stage.completed >= spatial.splat.FULL_SCHEDULE &&
+           log[stage.completed-1].active == stage.capacity {
+            anchor = stage.completed
+        }
+    }
+    anchor
+}
+
 priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harmonics, mut data: Dataset, cache: std.sync.Mutex<CacheFiles>, o: Options, gpu: bool, mut density: Density, mut patches: Vec<spatial.splat.Surface>,
               profile: spatial.splatfile.Recipe,mut publisher: Publisher,state: Option<ResumeState>,paged: bool)
     -> (Vec<Step>,u64) needs { Device,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks } fails { std.sys.IoError,spatial.storage.Invalid,spatial.splat.Invalid } {
@@ -165,8 +186,8 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     let moments = spatial.splat.harmonic_optimizer(sh.bands,slots)?
     let states = Vec.new<spatial.splat.Adam>()
     let loss = Vec.new<f32>()
-    if gpu { loss = Vec.filled(((data.width+7)/8)*((data.height+7)/8),0.0f32) }
-    else { states = [spatial.splat.optimizer(g) for g in scene] }
+    let tiles = ((data.width+7)/8)*((data.height+7)/8)
+    if !gpu { states = [spatial.splat.optimizer(g) for g in scene] }
     let active = scene.len()
     // GPU owns the live model until the last step. The seed copy and
     // the host constraints used for splitting are not evaluation inputs.
@@ -176,13 +197,14 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     let requested = o.max_splats ?? seeds
     let stop = last_window(o.steps)
     let growing = adaptive(o,active)
+    let refined = profile.uses_refinement()
     let objective: spatial.splat.Loss = if !o.detail { .Squared } else if growing { .Structural } else { .Charbonnier }
     let history = spatial.splat.histories(if growing { active } else { 0 })
     if o.min_child_px > 0.0 {
         // The initial spacing survives even for seeds without a fitted plane.
         for j in 0..active {
             let pixels = data.peak_sampling[j].to_f64()*patches[j].radius
-            spatial.splat.limit_splits(mut history[j],pixels,o.min_child_px)?
+            spatial.splat.limit_splits(mut history[j],pixels,o.min_child_px,refined)?
             if !history[j].has_budget() { density.blocked_seeds += 1 }
         }
         data.peak_sampling = []
@@ -213,9 +235,14 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     // Increasing a horizon must never deactivate directional bands that
     // were already trained. Keep the original activation interval.
     let color_steps = if data.stages.is_empty() { o.steps } else { data.stages[0].horizon }
+    let anchor = if refined { polish_anchor(data.stages,log) } else { 0u64 }
     let start = log.len()
     for i in start..o.steps {
         let j = data.schedule[i]
+        if refined && i+1 == spatial.splat.registration_start(data.train.len()) {
+            data.offsets = Vec.filled(spatial.splat.REGISTRATION_LANES*data.train.len(),0.0f32)
+        }
+        let register = !data.offsets.is_empty()
         let coverage: Option<u64> = .None
         let depth = if !pending.is_empty() {
             let ready = pending.pop() catch {
@@ -236,17 +263,23 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             data.supported_pixels += coverage ?? range_coverage(data.photos[j].target,depth,w,h)
         }
         let p = data.photos[j]
-        let rate = if o.detail { 1.0-0.90*(3.0*i.to_f64()/o.steps.to_f64()-2.0).max(0.0) }
-                   else { 1.0-0.75*i.to_f64()/o.steps.to_f64() }
+        let (rate,fit) = if anchor != 0 { spatial.splat.polish(i+1,anchor,data.rule)? } else {
+            let rate = if o.detail { 1.0-0.90*(3.0*i.to_f64()/o.steps.to_f64()-2.0).max(0.0) }
+                       else { 1.0-0.75*i.to_f64()/o.steps.to_f64() }
+            let fit = if refined { spatial.splat.refinement(i+1,o.steps,rate,data.rule)? } else { spatial.splat.unrefined() }
+            (rate,fit)
+        }
         let bands = sh.bands.active(i,color_steps)
         let (references,updated,error) = if gpu {
+            let output = tiles*(if register { 1+spatial.splat.REGISTRATION_TERMS } else { 1u64 })
+            if loss.len() != output { loss = Vec.filled(output,0.0f32) }
             let next = if i+1 < o.steps { data.schedule[i+1] } else { j }
             let (refs,changes) = if next != j && (geometry || data.photos[next].stored.is_some()) {
                 let future = data.photos[next]
                 let measure = i+1 < data.train.len()
                 scope {
                     let job = fork { ahead(cache,future,w,h,geometry,measure,paged) }
-                    let result = try device_view(p,data,rate,depth,mut loss,bands)
+                    let result = try device_view(p,data,rate,depth,mut loss,bands,fit)
                     let queued = std.tasks.Task.join_ok(move job)
                     let counts = match move result {
                         .Err(spatial.storage.Invalid { message }) => fail spatial.storage.Invalid { message:move message },
@@ -258,18 +291,34 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
                     }
                     counts
                 }
-            } else { device_view(p,data,rate,depth,mut loss,bands)? }
+            } else { device_view(p,data,rate,depth,mut loss,bands,fit)? }
             let total = 0.0f64
-            for e in loss { total += e.to_f64() }
+            for k in 0..tiles { total += loss[k].to_f64() }
             spatial.storage.require(total.is_finite(),"Nonfinite GPU training error")?
+            if register {
+                spatial.splat.register_photo(loss.view_of()[tiles..],w,h,
+                    mut data.offsets[p.field..p.field+spatial.splat.REGISTRATION_LANES])?
+            }
             (refs,changes,total)
         } else {
-            let expanded = expanded_training(p,data.width*data.height)
-            let target = if p.target.bits == 0 { p.target.fractional.view_of() } else { expanded.view_of() }
-            let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,bands,data.references)?
+            let expanded = if p.target.bits == 0 && fit.filter_strength > 0.0 {
+                p.target.fractional.clone()
+            } else { expanded_training(p,w*h) }
+            if fit.filter_strength > 0.0 {
+                spatial.splat.filter_target(mut expanded.view_of_mut(),w,h,fit.filter_strength)?
+            }
+            let target = if expanded.is_empty() { p.target.fractional.view_of() } else { expanded.view_of() }
+            let field = if register { p.field } else { 0u64 }
+            let end = if register { field+spatial.splat.REGISTRATION_LANES } else { 0u64 }
+            let t = spatial.splat.project_harmonics(scene,p.pose,data.cameras[p.lens],w,h,data.capacity,sh,bands,
+                data.references,fit,data.offsets.view_of()[field..end])?
             // After projection, unused tile slots are available for row scratch.
             let spare = BYTES_PER_REFERENCE*(data.references-t.indices.len())
             let raster = spatial.splat.composite_parallel(t,target,true,objective,depth,mut evidence,visibility(o,rate),spare)?
+            if register {
+                let terms = spatial.splat.registration_terms(raster.rgb,target,w,h)?
+                spatial.splat.register_photo(terms,w,h,mut data.offsets[field..end])?
+            }
             let count = spatial.splat.optimize_harmonics(mut scene,mut states,t,raster.gradient,rate,patches,
                 o.limit_stretch,mut sh,mut moments)?
             (t.indices.len(),count,squared(raster.rgb,target)?)
@@ -292,11 +341,11 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
             } else { logits = [g.logit.to_f32() for g in scene] }
             // Only surface training emits signed visibility evidence.
             let changes = spatial.splat.plan_reusing(mut history,mut ranks,evidence,logits,step,
-                data.train.len(),data.capacity,o.surface)?
+                data.train.len(),data.capacity,o.surface,fit)?
             if last { ranks = [] }
-            if gpu { replace_splits(changes,patches)? }
+            if gpu { replace_splits(changes,patches,refined)? }
             else {
-                spatial.splat.refine_bounded(mut scene,mut states,changes,patches)?
+                spatial.splat.refine_bounded(mut scene,mut states,changes,patches,refined)?
                 spatial.splat.refine_harmonics(mut sh,mut moments,changes)?
             }
             if o.geometry && !gpu { spatial.splat.inherit(mut patches,changes) }
@@ -321,7 +370,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
         }
         if step < o.steps && (step == o.pause_after || (o.checkpoint_every > 0 && step%o.checkpoint_every == 0)) {
             save_state(mut publisher,profile,o.steps,requested,seeds,active,scene,states,sh,moments,history,
-                       patches,evidence,log,density,data.supported_pixels,data.stages)?
+                       patches,evidence,log,density,data.supported_pixels,data.stages,data.offsets)?
             std.sys.Stdio.eprintln("Saved step $step to ${publisher.dir}/checkpoint.bspc")
             if step == o.pause_after { break }
         }
@@ -333,7 +382,7 @@ priv fn train(mut scene: Vec<spatial.splat.Gaussian>, mut sh: spatial.splat.Harm
     // evaluation or export without another optimizer step.
     if checkpointing(o) && log.len() == o.steps {
         save_state(mut publisher,profile,o.steps,requested,seeds,active,scene,states,sh,moments,history,
-                   patches,evidence,log,density,data.supported_pixels,data.stages)?
+                   patches,evidence,log,density,data.supported_pixels,data.stages,data.offsets)?
         std.sys.Stdio.eprintln("Saved step ${o.steps} to ${publisher.dir}/checkpoint.bspc")
     }
     patches = []

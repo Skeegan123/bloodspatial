@@ -1,0 +1,206 @@
+namespace spatial.splat
+
+/// Training-only image displacements, in output pixels, interleaved x and y
+/// on a regular 9 by 9 grid. The outer nodes lie on the image boundaries.
+pub const REGISTRATION_LANES: u64 = 162
+pub const REGISTRATION_TERMS: u64 = 5
+
+/// Let geometry settle and visit every photograph twice before estimating
+/// residual image motion. This depends only on the completed prefix.
+pub fn registration_start(views: u64) -> u64 { std.num.max(880u64,2*views+1) }
+
+/// The preflight view count may include fully masked photographs.
+pub fn registration_bytes(steps: u64, views: u64) -> u64 {
+    if steps < registration_start(0) { 0 } else { 4*REGISTRATION_LANES*std.num.min(steps/2,views) }
+}
+
+/// A checkpoint must contain a bounded, finite vector at every node.
+pub fn valid_registration(offsets: [f32], w: u64, h: u64) -> bool {
+    if !valid_dimensions(w,h) || offsets.len != REGISTRATION_LANES { return false }
+    let limit = 5.00001*(w+h).to_f64()/2048.0
+    for i in 0..81u64 {
+        let x = offsets[2*i].to_f64()
+        let y = offsets[2*i+1].to_f64()
+        if !(x*x+y*y <= limit*limit) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Cell { node: u64, x: f64, y: f64 }
+
+priv fn cell(u: f64, v: f64, width: u64, height: u64) -> Cell {
+    let x = u*8.0/width.to_f64()
+    let y = v*8.0/height.to_f64()
+    let i = std.num.min(x.to_u64(),7u64)
+    let j = std.num.min(y.to_u64(),7u64)
+    Cell { node:j*9+i,x:x-i.to_f64(),y:y-j.to_f64() }
+}
+
+priv fn interpolate(offsets: [f32], i: u64, p: Cell) -> f64 {
+    let top = offsets[i].to_f64()*(1.0-p.x)+offsets[i+2].to_f64()*p.x
+    let bottom = offsets[i+18].to_f64()*(1.0-p.x)+offsets[i+20].to_f64()*p.x
+    top*(1.0-p.y)+bottom*p.y
+}
+
+priv fn luma(v: [f32], i: u64) -> f64 {
+    0.2126*v[i].to_f64()+0.7152*v[i+1].to_f64()+0.0722*v[i+2].to_f64()
+}
+
+// Estimate the gradient of the midpoint image from horizontal and vertical
+// pairs. Never take a difference across a mask edge or a partial tile.
+priv fn registration_tile(rgb: [f32], target: [f32], w: u64, h: u64, col: u64, row: u64, mut terms: [f32]) {
+    let mid: [f64;64] = [0.0;64]
+    let valid: [bool;64] = [false;64]
+    let error: [f64;64] = [0.0;64]
+    let count = 0u64
+    let sum = 0.0f64
+    for y in 0..std.num.min(8u64,h-row) {
+        for x in 0..std.num.min(8u64,w-col) {
+            let i = (row+y)*w+col+x
+            if target[4*i+3] == 0.0 { continue }
+            let j = 8*y+x
+            let a = luma(rgb,3*i)
+            let b = luma(target,4*i)
+            valid[j] = true
+            mid[j] = 0.52*a+0.48*b
+            error[j] = a-b
+            count += 1
+            sum += error[j]
+        }
+    }
+    // Discount exposure differences before interpreting a residual as motion.
+    let bias = 0.63*sum/std.num.max(count,1u64).to_f64()
+    let block: [f64;5] = [0.0;5]
+    for i in 0..64u64 {
+        if !valid[i] { continue }
+        let x = 0.0f64
+        let y = 0.0f64
+        if valid[i^1] { x = mid[i|1]-mid[i & 62] }
+        if valid[i^8] { y = mid[i|8]-mid[i & 55] }
+        let d = error[i]-bias
+        let weight = 1.0/(1.0+125.0*d*d).sqrt()
+        block[0] += weight*x*x
+        block[1] += weight*x*y
+        block[2] += weight*y*y
+        block[3] += weight*d*x
+        block[4] += weight*d*y
+    }
+    for i in 0..5u64 { terms[i] = block[i].to_f32() }
+}
+
+/// Five normal-equation entries per 8 by 8 tile (xx, xy, yy, xr, yr).
+/// The sign is for moving a projected center toward the observed pixel.
+pub fn registration_terms(rgb: [f32], target: [f32], w: u64, h: u64) -> Vec<f32> fails { Invalid } {
+    if !valid_dimensions(w,h) || rgb.len != 3*w*h || target.len != 4*w*h {
+        fail Invalid { message:"Invalid image for registration" }
+    }
+    let cols = (w+7)/8
+    let rows = (h+7)/8
+    let terms = Vec.filled(5*cols*rows,0.0f32)
+    for y in 0..rows {
+        for x in 0..cols {
+            let j = 5*(y*cols+x)
+            registration_tile(rgb,target,w,h,x*8,y*8,mut terms[j..j+5])
+        }
+    }
+    move terms
+}
+
+@derive(Copy)
+priv struct Equation { xx: f64 = 0.0, xy: f64 = 0.0, yy: f64 = 0.0, xr: f64 = 0.0, yr: f64 = 0.0 }
+
+priv fn add_terms(mut e: Equation, values: [f32], weight: f64) {
+    e.xx += values[0].to_f64()*weight
+    e.xy += values[1].to_f64()*weight
+    e.yy += values[2].to_f64()*weight
+    e.xr += values[3].to_f64()*weight
+    e.yr += values[4].to_f64()*weight
+}
+
+@derive(Copy)
+priv struct Shift { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv fn update_shift(e: Equation, current: Shift, prior: Shift, penalty: f64, unit: f64, frame: bool)
+    -> Shift fails { Invalid } {
+    let u = 1.81*e.xr+prior.x-current.x*penalty
+    let v = 1.81*e.yr+prior.y-current.y*penalty
+    let a = e.xx+penalty
+    let b = e.xy
+    let d = e.yy+penalty
+    let det = a*d-b*b
+    if !(det > 0.0 && det.is_finite()) { fail Invalid { message:"Invalid registration moments" } }
+    let dx = (d*u-b*v)/det
+    let dy = (a*v-b*u)/det
+    let distance = (dx*dx+dy*dy).sqrt()
+    let step = if frame { 0.7/(1.0+distance) } else { 0.6/(1.0+distance/4.0) }
+    let nx = current.x+step*dx
+    let ny = current.y+step*dy
+    let limit = 5.0*unit
+    let length = (nx*nx+ny*ny).sqrt()
+    if !length.is_finite() { fail Invalid { message:"Nonfinite registration step" } }
+    let factor = limit/limit.max(length)
+    Shift { x:nx*factor,y:ny*factor }
+}
+
+// One Jacobi update per visit. Constrain local motion to the whole-image
+// estimate, especially with few pixels per node. The four neighboring
+// displacements help resolve motion parallel to an isolated straight edge.
+priv fn node_shift(e: Equation, offsets: [f32], i: u64, unit: f64, frame: Shift) -> Shift fails { Invalid } {
+    let x = offsets[i*2].to_f64()
+    let y = offsets[i*2+1].to_f64()
+    let scale = unit*unit*100.0/81.0
+    let smoothing = 0.3*scale
+    let low = (1.0-unit).max(0.0)
+    let anchor = scale*(0.2+4.0*low*low)/unit
+    let penalty = anchor+0.033*scale*(1.0+0.1*(x*x+y*y)/(unit*unit))
+    let prior = Shift { x:anchor*frame.x,y:anchor*frame.y }
+    for j in [if i>=9 { i-9 } else { i },if i%9>0 { i-1 } else { i },
+              if i%9<8 { i+1 } else { i },if i<72 { i+9 } else { i }] {
+        if j == i { continue }
+        prior.x += smoothing*offsets[j*2].to_f64()
+        prior.y += smoothing*offsets[j*2+1].to_f64()
+        penalty += smoothing
+    }
+    update_shift(e,Shift { x,y },prior,penalty,unit,false)?
+}
+
+/// Update the field for the next visit to this training photograph.
+/// All nodes use the same previous field. Empty images cannot drive motion.
+pub fn register_photo(terms: [f32], w: u64, h: u64, mut offsets: [f32]) fails { Invalid } {
+    if !valid_dimensions(w,h) || offsets.len != REGISTRATION_LANES || terms.len != 5*((w+7)/8)*((h+7)/8) {
+        fail Invalid { message:"Invalid registration layout" }
+    }
+    let blocks: [Equation;81] = [Equation {};81]
+    let total = Equation {}
+    for row in 0..((h+7)/8) {
+        for col in 0..((w+7)/8) {
+            let j = 5*(row*((w+7)/8)+col)
+            let t = terms[j..j+5]
+            if !(t[0] >= 0.0 && t[2] >= 0.0) { fail Invalid { message:"Invalid registration terms" } }
+            if t[0]+t[2] <= 1e-6 { continue }
+            add_terms(mut total,t,1.0)
+            let u = std.num.min(8*col+4,w)
+            let v = std.num.min(8*row+4,h)
+            let p = cell(u.to_f64(),v.to_f64(),w,h)
+            add_terms(mut blocks[p.node],t,(1.0-p.x)*(1.0-p.y))
+            add_terms(mut blocks[p.node+1],t,p.x*(1.0-p.y))
+            add_terms(mut blocks[p.node+9],t,(1.0-p.x)*p.y)
+            add_terms(mut blocks[p.node+10],t,p.x*p.y)
+        }
+    }
+    let next: [f32;162] = [0.0;162]
+    let unit = (w+h).to_f64()/2048.0
+    let mean = Shift {}
+    for i in 0..81u64 {
+        mean.x += offsets[2*i].to_f64()/81.0
+        mean.y += offsets[2*i+1].to_f64()/81.0
+    }
+    let frame = update_shift(total,mean,Shift {},1.5*unit+0.16,unit,true)?
+    for i in 0..81u64 {
+        let p = node_shift(blocks[i],offsets,i,unit,frame)?
+        next[i*2] = p.x.to_f32()
+        next[i*2+1] = p.y.to_f32()
+    }
+    for i in 0..REGISTRATION_LANES { offsets[i] = next[i] }
+}

@@ -8,6 +8,7 @@ pub struct Snapshot {
 
 priv struct Summary {
     recipe: Recipe, active: u64, capacity: u64, completed: u64, horizon: u64, stride: u64, bands: spatial.splat.Bands
+    registration_bytes: u64
 }
 
 priv fn summarize(raw: [u8], record: str, revision: u64) -> Summary
@@ -25,7 +26,7 @@ priv fn summarize(raw: [u8], record: str, revision: u64) -> Summary
     }
     let gpu = r.backend != "cpu"
     let version = root.field("version")?.as_u64()?
-    spatial.storage.require(version == recipe_version(r) &&
+    spatial.storage.require(version == recipe_version(r) && r.valid_detail() &&
         (!gpu || r.backend == "vulkan" || r.backend == "metal"),
         "Unsupported training checkpoint")?
     let active = root.field("active")?.as_u64()?
@@ -41,8 +42,12 @@ priv fn summarize(raw: [u8], record: str, revision: u64) -> Summary
         completed > 0 && completed <= horizon,"Invalid checkpoint counts")?
     let bands = spatial.splat.bands(r.degree)?
     let stride = state_stride(gpu,r.geometry,root.field("history")?.as_bool()?,root.field("evidence")?.as_bool()?,bands)
+    let count = if r.uses_refinement() { root.field("registrations")?.as_u64()? } else { 0u64 }
+    spatial.storage.require(count <= 50000 && (count == 0 || completed >= spatial.splat.registration_start(count)),
+                            "Invalid checkpoint registration count")?
     spatial.storage.require(docs.at_end(),"Trailing checkpoint metadata")?
-    Summary { recipe:move r,active,capacity,completed,horizon,stride,bands }
+    Summary { recipe:move r,active,capacity,completed,horizon,stride,bands,
+              registration_bytes:4*count*spatial.splat.REGISTRATION_LANES }
 }
 
 priv fn read_gpu(row: [u8]) -> spatial.splat.Gaussian fails { spatial.storage.Invalid } {
@@ -85,7 +90,8 @@ pub fn snapshot(path: str, record: str, revision: u64, bytes: u64) -> Snapshot
         _ => ?,
     }
     let start = 16+raw.len()
-    spatial.storage.require(stamp.len == start+info.stride*info.active+32,"Truncated or extended training state")?
+    let tail = start+info.stride*info.active
+    spatial.storage.require(stamp.len == tail+info.registration_bytes+32,"Truncated or extended training state")?
     let block = std.num.min(2048u64,info.active)
     let needed = start*2+block*info.stride+info.active*(160+4*info.bands.channels())
     spatial.storage.require(needed <= bytes,
@@ -116,6 +122,14 @@ pub fn snapshot(path: str, record: str, revision: u64, bytes: u64) -> Snapshot
             }
         }
         first += n
+    }
+    // The viewer authenticates the training-only fields but never applies
+    // them to a display camera. Reuse the row block memory allowance.
+    let pos = tail
+    while pos < stamp.len-32 {
+        let size = std.num.min(block*info.stride,stamp.len-32-pos)
+        hash.update(std.sys.Fs.read_exact_at(fd,pos,size)?)
+        pos += size
     }
     let digest = std.sys.Fs.read_exact_at(fd,stamp.len-32,32)?
     spatial.storage.require(std.bytes.cmp(digest,hash.finish()) == .Equal && same_snapshot(stamp,std.sys.Fs.stat_fd(fd)?),

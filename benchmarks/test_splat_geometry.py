@@ -4,9 +4,86 @@ import unittest
 import numpy as np
 
 from check_splat_geometry import check_reference, excess_contrast, render_view
+from compare_splat_detail import broad_dots, edge_agreement, edge_variation, excess_strokes, unsupported_dots
 
 
 class TranslatedViews(unittest.TestCase):
+    def test_unmatched_diagonals_require_a_smooth_unmasked_reference(self):
+        source = np.full((128, 128, 3), .5)
+        valid = np.ones(source.shape[:2], bool)
+        y, x = np.indices(valid.shape)
+        for d in (x-y, x+y-127):
+            render = source + (.22*np.exp(-d*d/5))[..., None]
+            area, count, diagonal = excess_strokes(source, render, valid)
+            self.assertEqual(area, 84**2)
+            self.assertGreater(diagonal, 0)
+            self.assertEqual(count, diagonal)
+            self.assertEqual(excess_strokes(render, render, valid)[1:], (0, 0))
+            self.assertEqual(excess_strokes(source, render, np.abs(d) > 12)[1:], (0, 0))
+        vertical = source + (.22*np.exp(-(x-64)**2/5))[..., None]
+        _, count, diagonal = excess_strokes(source, vertical, valid)
+        self.assertGreater(count, 0)
+        self.assertEqual(diagonal, 0)
+        self.assertEqual(excess_strokes(source, source + .25, valid)[1:], (0, 0))
+        self.assertEqual(excess_strokes(source, vertical, ~valid), (0, 0, 0))
+
+    def test_broad_peaks_survive_area_averaging_but_not_masks(self):
+        source = np.full((128, 127, 3), .4)
+        render = source.copy()
+        valid = np.ones(source.shape[:2], bool)
+        y, x = np.indices(valid.shape)
+        for row, col in [(40, 40), (40, 70), (70, 40)]:
+            render += .22*np.exp(-((x-col)**2+(y-row)**2)/32)[..., None]
+        self.assertEqual(unsupported_dots(render, source)[1:], (0, 0))
+        self.assertEqual(broad_dots(render, source, valid), (90**2, 3, 3))
+        self.assertEqual(broad_dots(render, render, valid)[1:], (0, 0))
+        valid[39, 39] = False
+        self.assertEqual(broad_dots(render, source, valid)[1:], (2, 0))
+
+    def test_edge_variation_separates_a_ragged_contour_from_a_straight_edge(self):
+        photo = np.zeros((100, 100, 3))
+        photo[:, 50:] = .8
+        valid = np.ones(photo.shape[:2], bool)
+        count, along, across = edge_variation(photo, valid)
+        self.assertGreater(count, 0)
+        self.assertAlmostEqual(along, 0.)
+        self.assertGreater(across, 0.)
+        photo[::4, 48:50] = .8
+        n, ripple, _ = edge_variation(photo, valid)
+        self.assertGreater(n, 0)
+        self.assertGreater(ripple/n, .005)
+        self.assertEqual(edge_variation(photo, ~valid), (0, 0, 0))
+
+    def test_edges_credit_a_pixel_shift_but_penalize_missing_or_reversed_detail(self):
+        photo = np.zeros((32, 40, 3))
+        photo[:, 18:] = .8
+        valid = np.ones(photo.shape[:2], bool)
+        hit, gt, match, output = edge_agreement(photo, np.roll(photo, 1, 1), valid)
+        self.assertGreater(gt, 0)
+        self.assertAlmostEqual(hit, gt)
+        self.assertAlmostEqual(match, output)
+        for erased in (1-photo, photo*0):
+            hit, gt, match, _ = edge_agreement(photo, erased, valid)
+            self.assertGreater(gt, 0)
+            self.assertEqual(hit + match, 0)
+
+    def test_clustered_islands_require_unmatched_same_sign_extrema(self):
+        photo = np.full((96, 96, 3), .5)
+        image = photo.copy()
+        image[24, 22:24] = .8
+        image[29, 28] = .15
+        image[36, 20] = .8
+        image[80, 60] = .2
+        self.assertEqual(unsupported_dots(image, photo), (84**2, 4, 3))
+        self.assertEqual(unsupported_dots(image, image), (84**2, 0, 0))
+        photo[28, 29] = .85  # opposite polarity
+        self.assertEqual(unsupported_dots(image, photo)[1:], (4, 3))
+        photo[28, 29] = .4
+        self.assertEqual(unsupported_dots(image, photo)[1:], (3, 0))
+        mask = np.ones((96, 96), bool)
+        mask[:40, :] = False
+        self.assertEqual(unsupported_dots(image, photo, mask)[1:], (1, 0))
+
     def test_single_splat_and_empty_view(self):
         check_reference()
 
@@ -41,9 +118,11 @@ class TranslatedViews(unittest.TestCase):
             self.assertEqual(view.metrics[3], 0.)
             self.assertLess(view.metrics[4], .0001)  # Above 40 dB.
             self.assertLess((excess_contrast(view.color, view.photo) > .1).mean(), .01)
+            self.assertEqual(unsupported_dots(view.color, view.photo)[1:], (0, 0))
         self.assertEqual(dots.metrics[3], 1.)
         self.assertGreater(dots.metrics[2], .8)
         self.assertGreater((excess_contrast(dots.color, dots.photo) > .1).mean(), .7)
+        self.assertGreater(unsupported_dots(dots.color, dots.photo)[2], 100)
 
     def test_only_extra_contrast_counts_at_edges_and_thin_lines(self):
         photo = np.zeros((8, 12))

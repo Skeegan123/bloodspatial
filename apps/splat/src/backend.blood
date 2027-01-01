@@ -36,13 +36,14 @@ priv fn devices() -> Devices needs { Device } {
 
 // Negotiate the optional shape constraint during probing. Older plugins
 // reject the new policy instead of silently fitting unconstrained splats.
-priv fn device_policy(o: Options,bands: spatial.splat.Bands = spatial.splat.dc()) -> u32 {
+priv fn device_policy(o: Options,bands: spatial.splat.Bands = spatial.splat.dc(),refined: bool = false) -> u32 {
     let policy = match visibility(o) {
         .Nearest => 0u32,
         .Surface => 1u32,
         .Clearance { .. } => 2u32,
     }
-    policy | (if o.limit_stretch { 4u32 } else { 0u32 }) | (bands.degree().to_u32() << 3)
+    policy | (if o.limit_stretch { 4u32 } else { 0u32 }) | (bands.degree().to_u32() << 3) |
+        (if refined { 32u32 } else { 0u32 })
 }
 
 // Keep the CLI's portable default for SH and checkpointed fits. Studio
@@ -63,11 +64,11 @@ priv fn resolved_backend(o: Options, found: i32, bytes: u32, can_save: bool)
     (move backend,if found == 0 { 0u64 } else { bytes.to_u64() })
 }
 
-priv fn choose_backend(o: Options, bands: spatial.splat.Bands) -> (str,u64) needs { Device } fails { spatial.storage.Invalid } {
+priv fn choose_backend(o: Options, bands: spatial.splat.Bands, refined: bool) -> (str,u64) needs { Device } fails { spatial.storage.Invalid } {
     if portable_fit(o,bands) { return ("cpu",0) }
     let requested = if o.backend == "metal" { 1u32 } else if o.backend == "vulkan" { 2u32 } else { 0u32 }
     let bytes: [u32;1] = [0]
-    let found = Device.probe(requested,device_policy(o,bands),mut bytes)
+    let found = Device.probe(requested,device_policy(o,bands,refined),mut bytes)
     let can_save = found != 0 && checkpointing(o) && Device.state_available() == 1
     resolved_backend(o,found,bytes[0],can_save)?
 }
@@ -141,7 +142,7 @@ priv fn surface_index(lane: f32, count: u64) -> u64 fails { spatial.storage.Inva
     index.to_u64()
 }
 
-priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surface]) needs { Device } fails { spatial.storage.Invalid } {
+priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surface],refined: bool) needs { Device } fails { spatial.storage.Invalid } {
     let n = changes.parents.len()
     if n == 0 { return }
     let input = Vec.filled(n*16,0.0f32)
@@ -149,10 +150,10 @@ priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surf
     let ids = Vec.with_capacity<u32>(2*n)
     let rows = Vec.with_capacity<f32>(32*n)
     for i in 0..n {
-        let (a,b) = spatial.splat.split(spatial.splatfile.device_gaussian(input,16*i))
+        let (a,b) = spatial.splat.split(spatial.splatfile.device_gaussian(input,16*i),refined)
         ids.push(changes.parents[i])
         ids.push(changes.destinations[i])
-        let base = spatial.splat.child_base(input[16*i+7].to_f64())
+        let base = spatial.splat.child_base(input[16*i+7].to_f64(),refined)
         if patches.len != 0 {
             let key = surface_index(input[16*i+15],patches.len)?
             let patch = patches[key]
@@ -169,13 +170,16 @@ priv fn replace_splits(changes: spatial.splat.Plan, patches: [spatial.splat.Surf
     spatial.storage.require(Device.replace(ids,rows,changes.active.to_u32()) == 1,"Cannot apply density changes")?
 }
 
-priv fn projection(p: Photo, data: Dataset,active: spatial.splat.Bands) -> Vec<f32> fails { spatial.storage.Invalid } {
+priv fn projection(p: Photo, data: Dataset, active: spatial.splat.Bands, fit: spatial.splat.Refinement)
+    -> Vec<f32> fails { spatial.storage.Invalid } {
     let camera = data.cameras[p.lens]
     let r = camera.sensor_from_rig.r.mul(p.pose.r)
     let t = camera.sensor_from_rig.apply(p.pose.t)
     let sx = data.width.to_f64()/camera.width.to_f64()
     let sy = data.height.to_f64()/camera.height.to_f64()
-    let params = Vec.with_capacity<f32>(if data.bands.degree() > 0 { 35u64 } else { 31u64 })
+    let count = if data.bands.degree() > 0 { 35u64 } else { 31u64 }
+    let field = if fit.sample > 0 && !data.offsets.is_empty() { spatial.splat.REGISTRATION_LANES } else { 0u64 }
+    let params = Vec.with_capacity<f32>(if fit.sample == 0 { count } else { count+11+field })
     for i in 0..3u64 {
         let v = r.row(i)
         for x in [v.x,v.y,v.z,t.at(i)] { params.push(x.to_f32()) }
@@ -196,6 +200,14 @@ priv fn projection(p: Photo, data: Dataset,active: spatial.splat.Bands) -> Vec<f
         params.push(active.degree().to_f32())
         for x in [lens.x,lens.y,lens.z] { params.push(x.to_f32()) }
     }
+    if fit.sample != 0 {
+        let rates = fit.rates()
+        params.push(fit.sample.to_f32())
+        params.push(fit.skip.to_f32())
+        for x in [fit.movement,fit.pressure,fit.pixel_variance(sx,sy),
+                  rates.color,rates.opacity,rates.width,rates.turn,fit.local_color,fit.filter_strength] { params.push(x.to_f32()) }
+        for i in 0..field { params.push(data.offsets[p.field+i]) }
+    }
     for x in params { spatial.storage.require(x.is_finite(),"Invalid GPU calibration or pose")? }
     move params
 }
@@ -208,11 +220,12 @@ priv fn shader_division(sw: u64, sh: u64, w: u64, h: u64) -> bool
     sw%w == 0 && sh%h == 0 && sw/w*(sh/h) <= 256
 }
 
-priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: [f32],active: spatial.splat.Bands)
+priv fn device_view(p: Photo, data: Dataset, rate: f64, ranges: [f32], mut rgb: [f32],active: spatial.splat.Bands,
+                    fit: spatial.splat.Refinement = spatial.splat.unrefined())
     -> (u64,u64) needs { Device } fails { spatial.storage.Invalid } {
     let stats: [u32;2] = [0;2]
     let t = p.target
-    let camera = projection(p,data,active)?
+    let camera = projection(p,data,active,fit)?
     let sensor = data.cameras[p.lens]
     let direct = p.gain == 1.0 && (if data.lens_side > 0 { shader_division(data.lens_side,data.lens_side,data.width,data.height) }
                                    else { shader_division(sensor.width,sensor.height,data.width,data.height) })
