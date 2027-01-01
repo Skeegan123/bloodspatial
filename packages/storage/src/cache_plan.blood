@@ -1,11 +1,11 @@
 namespace spatial.storage
 
 @derive(std.Json, Copy)
-priv struct CachePlan {
-    eligible_files: u64 = 0, eligible_logical_bytes: u64 = 0
-    retained_files: u64 = 0, retained_logical_bytes: u64 = 0
-    cache_only_logical_bytes: u64 = 0, shared_files: u64 = 0, unknown_link_files: u64 = 0
-    free_space_gain_known: bool = false
+pub struct CachePlan {
+    pub eligible_files: u64 = 0, pub eligible_logical_bytes: u64 = 0
+    pub retained_files: u64 = 0, pub retained_logical_bytes: u64 = 0
+    pub cache_only_logical_bytes: u64 = 0, pub shared_files: u64 = 0, pub unknown_link_files: u64 = 0
+    pub free_space_gain_known: bool = false
 }
 
 @derive(Copy)
@@ -47,8 +47,19 @@ priv fn account_file(mut plan: CachePlan, mut links: Map<str,CacheLinks>, stamp:
 
 priv fn cache_inventory(p: Project) -> CachePlan
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
-    let cache = "${p.root}/cache"
-    let has_cache = std.sys.Fs.exists(cache)?
+    let report=scan_storage(p.root,p.root,{ => true })?
+    require(report.index==digest(p.original),"Project changed during cache planning")?
+    report.plan
+}
+
+// The CLI stays project-only. Studio can also include the containing walk,
+// or inspect a partial preparation that never reached project creation.
+priv fn scan_storage(scope_path:str,root:str,proceed:() -> bool) -> StorageReview
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    let p:Option<Project>=if root.is_empty() {.None} else {.Some(open_project(root)?)}
+    let report=StorageReview {folder:scope_path.clone(),root:root.clone()}
+    let cache = "$root/cache"
+    let has_cache = !root.is_empty() && std.sys.Fs.exists(cache)?
     let cache_id: Option<std.sys.FileId> = if has_cache {
         check_dir(cache)?
         std.sys.Fs.lstat(cache)?.file_id()
@@ -57,7 +68,8 @@ priv fn cache_inventory(p: Project) -> CachePlan
     let plan = CachePlan {}
     let links = Map.new<str,CacheLinks>()
     let entries = Vec.new<PlanEntry>()
-    entries.push(PlanEntry { path:p.root.clone(),stamp:std.sys.Fs.lstat(p.root)? })
+    let groups=Map.new<str,LinkedLength>()
+    entries.push(PlanEntry { path:scope_path.clone(),stamp:std.sys.Fs.lstat(scope_path)? })
     let i = 0u64
     while i < entries.len() {
         let index = i
@@ -67,18 +79,23 @@ priv fn cache_inventory(p: Project) -> CachePlan
         check_dir(dir)?
         // On a case-insensitive volume a listing may spell "cache" differently.
         let in_cache = dir == cache || (cache_id.is_some() && entries[index].stamp.file_id() == cache_id &&
-                                        project_parent(dir) == p.root)
+                                        project_parent(dir) == root)
         if in_cache {
             require(!found,"Ambiguous project cache")?
             found = true
+            report.cache_stamp=.Some(entries[index].stamp)
         }
         for file in std.sys.Fs.list(dir)? {
+            require(proceed(),"Storage scan cancelled")?
             let path = "$dir/${file.name}"
             let stamp = std.sys.Fs.lstat(path)?
             require(stamp.kind == file.kind && (stamp.kind == .File || stamp.kind == .Dir),
                     "Expected an unlinked project file or directory: $path")?
             if stamp.kind == .File {
-                account_file(mut plan,mut links,stamp,in_cache && disposable_cache_file(file))?
+                let eligible=in_cache && disposable_cache_file(file)
+                account_file(mut plan,mut links,stamp,eligible)?
+                if eligible {report.targets.push(PlanEntry {path:path.clone(),stamp})}
+                classify(mut report,mut groups,path[scope_path.len()..],file.name,stamp,eligible)?
             }
             entries.push(PlanEntry { path:move path,stamp })
         }
@@ -91,10 +108,20 @@ priv fn cache_inventory(p: Project) -> CachePlan
     // A read-only preview cannot create the stable Windows lock. Recheck
     // parents before children and reject changes instead of mixing snapshots.
     for entry in entries {
+        require(proceed(),"Storage scan cancelled")?
         require(std.sys.Fs.lstat(entry.path)? == entry.stamp,"Project changed during cache planning: ${entry.path}")?
     }
-    require(open_project(p.root)?.original == p.original,"Project changed during cache planning")?
-    plan
+    if p is .Some(project) {
+        require(open_project(root)?.original == project.original,"Project changed during cache planning")?
+        report.index=digest(project.original)
+    }
+    for group in groups.values_view() {
+        add_length(mut report,group.kind,group.size)?
+        if group.names<group.links {report.outside_bytes+=group.size}
+    }
+    report.targets.sort_by {a,b => a.path.cmp(b.path)}
+    report.plan=plan
+    move report
 }
 
 /// Inspect regular files inside the project only. Never create a writer lock,
