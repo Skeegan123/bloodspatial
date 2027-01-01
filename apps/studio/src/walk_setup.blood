@@ -31,25 +31,57 @@ priv fn kept_label(kept:KeptFiles) -> str {
     "${prefix}$count · $amount"
 }
 
-// A solver may publish files before the final checks reject the recording.
-// Only a verified receipt may authorize opening a result from recovery.
-priv fn verified_walk(root:str,result:spatial.session.CaptureResult) -> Option<Launch> fails {spatial.storage.Invalid} {
+// Only the capture that staged a check or a saved verification request
+// can offer Verify. A published file alone never authorizes Open.
+priv enum Recovery {
+    Partial,
+    Verify {key:str},
+    Open {request:Launch},
+    Unavailable,
+}
+
+priv fn verified_walk(mut s:Welcome,project:str,result:spatial.session.CaptureResult) -> Option<Launch> fails {spatial.storage.Invalid} {
     if !result.ok {return .None}
     need(spatial.storage.valid_key(result.record_hash),"Missing saved walk identity")?
-    let path="$root/project"
-    let .Some(request)=picked_project(path,path.len())? else {return .None}
+    let .Some(request)=picked_project(project,project.len())? else {return .None}
     request.project.revision=.Some(result.revision)
     request.project.expected_record=result.record_hash.clone()
+    s.recovery=.Open {request:request.clone()}
     .Some(move request)
+}
+
+// A project selected in Open or Projects can be outside the current setup.
+// Reveal that exact folder without scanning its parent or renaming the setup.
+priv fn retain_saved(mut s:Welcome,project:str,move recovery:Recovery) {
+    if s.retained.is_empty() {
+        s.retained=project.clone()
+        s.kept="Saved project · ${spatial.session.walk_title(project)}"
+        s.from_saved=true
+        if s.source.is_empty() {s.after_notice=Destination {op:"projects"}}
+    }
+    s.recovery=move recovery
+}
+
+priv fn recovery_project(s:Welcome) -> str {
+    if s.from_saved {s.retained.clone()} else {"${s.retained}/project"}
+}
+
+priv fn refresh_recovery(mut s:Welcome) needs {std.sys.Fs} {
+    let project=recovery_project(s)
+    let current=match s.recovery {
+        .Verify {key} => (spatial.session.verification_key(project) ?? "")==key,
+        .Open {request} => spatial.session.verified_walk_matches(project,request.project.revision ?? 0,request.project.expected_record),
+        _ => true,
+    }
+    if !current {s.recovery=.Unavailable}
 }
 
 priv fn dismiss_recovery(mut s:Welcome) {
     s.next=std.mem.replace(mut s.after_notice,Destination {})
     s.retained=""
     s.kept=""
-    s.verified=.None
-    s.rejected=false
-    s.retry_key=""
+    s.from_saved=false
+    s.recovery=.Partial
 }
 
 priv fn retained_walk(mut s:Welcome) needs {std.sys.Fs} {
@@ -132,11 +164,23 @@ priv fn setup_summary(s:Welcome) -> str {
     "${spatial.session.walk_title(s.root)} · Whole X5 recording · ${number(n)} frames · ${display_clock(n.to_f64()/s.movie.rate)} · $mode · ${photo_edge(s)} px per lens · $people · $loops · $lens · ${s.movie.tools} · ${s.movie.available} free"
 }
 
+priv fn recovery_title(s:Welcome) -> str {
+    match s.recovery {
+        .Open {request} => "Verified walk saved · Version ${request.project.revision ?? 0}",
+        .Verify {..} => "Reconstruction complete · Final check needed",
+        .Partial => "Partial walk kept",
+        .Unavailable => "No confirmed result to open",
+    }
+}
+
 priv fn recovery_note(s:Welcome) -> str {
-    if s.verified.is_some() {"Studio checked this version. Reopen it or start a separate walk."}
-    else if !s.retry_key.is_empty() {"Choose Verify and select the original .insv to check this version again."}
-    else if s.rejected {"No result passed the final check. Review the files or start a new walk."}
-    else {"This partial walk cannot resume. Start again to use a new folder."}
+    match s.recovery {
+        .Open {..} => "Choose Open project to reopen this version without rebuilding it.",
+        .Verify {..} => "Choose Verify and select the original .insv to retry only the final check.",
+        .Partial => if s.after_notice.op.is_empty() {"Partial work cannot resume. Back to setup suggests a new folder."}
+                    else {"Partial work cannot resume. Start a new walk in a separate folder."},
+        .Unavailable => "Use Open project to recheck the folder or New walk to start separately.",
+    }
 }
 
 priv fn recovery_panel(s:Welcome,mut u:UI) needs {Desktop} {
@@ -152,7 +196,7 @@ priv fn recovery_panel(s:Welcome,mut u:UI) needs {Desktop} {
     rect(0.0,0.0,s.screen.w,s.screen.h,0xaa09090au32)
     zone(mut u,box(0.0,0.0,s.screen.w,s.screen.h),"block")
     rect(left,y,width,height,RAISED,11.0)
-    label("Walk files kept",x,y+28.0,room,17.0,INK,2)
+    label(recovery_title(s),x,y+28.0,room,17.0,INK,2)
     y+=58.0
     for i in 0..rows {
         label(s.message[lines[i]..lines[i+1]],x,y,room,13.0,GOLD)
@@ -164,11 +208,14 @@ priv fn recovery_panel(s:Welcome,mut u:UI) needs {Desktop} {
     y+=98.0
     button(mut u,box(x,y,114.0,35.0),"Show folder","reveal-kept")
     button(mut u,box(x+122.0,y,105.0,35.0),"Copy path","copy-kept")
-    if s.verified.is_some() {button(mut u,box(x+235.0,y,115.0,35.0),"Open project","open-kept")}
-    else if !s.retry_key.is_empty() {button(mut u,box(x+235.0,y,115.0,35.0),"Verify…","verify-kept")}
     let back=match s.after_notice.op {
         "projects"=>"Projects", "recording"=>"New walk…", "open"=>"Open project…",
         "drop-video" | "drop-folder"=>"Continue", _=>"Back to setup",
     }
-    button(mut u,box(x+room-141.0,y,141.0,35.0),back,"dismiss","",false,0,true)
+    let check=s.recovery is .Verify {..}
+    let open=s.recovery is .Open {..}
+    let right=x+room-141.0
+    button(mut u,box(if check || open {right-149.0} else {right},y,141.0,35.0),back,"dismiss","",false,0,!check && !open)
+    if check {button(mut u,box(right,y,141.0,35.0),"Verify…","verify-kept","",false,0,true)}
+    if open {button(mut u,box(right,y,141.0,35.0),"Open project","open-kept","",false,0,true)}
 }
