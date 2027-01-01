@@ -1,0 +1,103 @@
+namespace bmap
+
+priv fn lens_track(samples: [(u64,u64)]) -> spatial.storage.Landmark {
+    let obs = [spatial.storage.Observation { i,sensor,x:0.0,y:0.0,u:0.0,v:0.0,error_deg:0.0 } for (i,sensor) in samples]
+    spatial.storage.Landmark { xyz:[], rgb:[], obs:move obs }
+}
+
+test "one-based pair selection orders endpoints and counts final observations across blocks" {
+    let opts = cli.parse<Options>(["project","--pair","4","2"])?
+    let pair = select_pair(opts.pair,5,2)?.get()?
+    let s = support(5,1)?
+    let scratch: Vec<u64> = []
+    // The outer endpoints of longer tracks need not be the requested ones.
+    // Tracks spanning the interval without both observations contribute nothing.
+    let first = [lens_track([(1,0),(3,0)]),lens_track([(0,1),(1,0),(3,1)]),landmark([0,2,3])]
+    let second = [lens_track([(1,1),(3,0)]),landmark([1,3,4]),landmark([1,2,4])]
+    add_block(mut s,first,mut scratch)
+    add_pair_block(mut pair,first)
+    add_block(mut s,second,mut scratch)
+    add_pair_block(mut pair,second)
+    let time = timeline(r#"{"lenses":[[{}],[{"frame":0}],[{}],[{"frame":9007199254740993}],[{}]]}"#)?
+    let header = r#"{"pairs":[{"a":1,"b":3,"verified_inliers":72},{"a":1,"b":3,"verified_inliers":0}]}"#
+    let result = report(header,s,time,1,.Some(move pair))?
+    let text = result.data.to_str()?
+    let map = std.json.Cursor.new(text)
+    let p = map.field("selected_pair")?.decode<PairEvidence>()?
+    assert p.a == 1 && p.b == 3 && p.studio_a == 2 && p.studio_b == 4
+    assert p.frame_a == .Some(0) && p.frame_b == .Some(9007199254740993)
+    assert p.shared_tracks == 4 && p.shared3 == 2 && p.lens_count == 2
+    assert [(r.lens_a,r.lens_b,r.shared_tracks,r.shared3) for r in p.by_lens] ==
+           [(0,0,2,1),(0,1,1,1),(1,0,1,0),(1,1,0,0)]
+    assert column(map.field("pairs")?,"verified_inliers")? == "72 0"
+    let plain = report(header,s,time,1,.None)?
+    let ordinary = std.json.Cursor.new(plain.data.to_str()?)
+    for field in ["pairs","other_shared"] {
+        assert json_text(map.field(field)?)? == json_text(ordinary.field(field)?)?
+    }
+    let page = pair_page(result.pair)
+    assert page.contains("Studio 2 → 4") && page.contains("Source frames 0 → 9007199254740993")
+    assert page.contains("1 → 0 · opposite lenses</td><td>1</td><td>0")
+}
+
+test "a pair without common observations has explicit zeros and unavailable source IDs" {
+    let s = support(3,1)?
+    add_track(mut s,[0,1])
+    let time = timeline(r#"{"lenses":[[{}],[{}],[{}]]}"#)?
+    let pair = select_pair(.Some(("1","3")),3,2)?
+    let result = report("{}",s,time,1,pair)?
+    let text = result.data.to_str()?
+    let map = std.json.Cursor.new(text)
+    let p = map.field("selected_pair")?
+    assert p.field("shared_tracks")?.as_u64()? == 0 && p.field("shared3")?.as_u64()? == 0
+    assert json_text(p.field("frame_a")?)? == "null" && json_text(p.field("frame_b")?)? == "null"
+    assert column(p.field("by_lens")?,"shared_tracks")? == "0 0 0 0"
+    assert pair_page(result.pair).contains("No shared landmarks")
+    let plain = report("{}",s,time,1,.None)?
+    assert plain.summary == result.summary && pair_page(plain.pair) == PAGE
+    assert !plain.data.to_str()?.contains("selected_pair")
+}
+
+test "sparse lens rows keep large sensor IDs without a direct pair attempt" {
+    let pair = select_pair(.Some(("1","3")),3,65535)?.get()?
+    let block = [lens_track([(0,65534),(1,0),(2,23)])]
+    add_pair_block(mut pair,block)
+    let s = support(3,1)?
+    add_track(mut s,[0,1,2])
+    let time = timeline(r#"{"lenses":[[{}],[{}],[{}]]}"#)?
+    let result = report("{}",s,time,1,.Some(move pair))?
+    let p = result.pair.get()?
+    assert p.by_lens.len() == 1 && p.shared3 == 1
+    assert p.by_lens[0].lens_a == 65534 && p.by_lens[0].lens_b == 23
+}
+
+test "pair needs two distinct positions inside the solved revision" {
+    assert cli.parse<Options>(["project"])?.pair.is_none()
+    let missing: Option<Options> = try cli.parse<Options>(["project","--pair","1"])
+    assert missing.is_none()
+    for bad in ["0","2","4","-1","abc","18446744073709551616"] {
+        assert (try select_pair(.Some(("2",bad.clone())),3,2)) is .Err(_)
+    }
+}
+
+test "pair exports reject unsafe destinations before opening the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bmap")?
+        defer temp.close_quiet()
+        let dir = spatial.storage.absolute(std.sys.Fs.resolve(temp.path())?)?
+        let root = "$dir/project"
+        std.sys.Fs.make_dir_all(root)?
+        let output = "$dir/report.json"
+        for (html,expected) in [("$root/report.html","Export outside the project"),
+                                ("$dir/./report.json","Expected separate JSON and HTML files")] {
+            let opts = cli.parse<Options>([root.clone(),"--pair","1","2","-o",output.clone(),"--html",html.clone()])?
+            let refused = try { run(opts)?; false } catch {
+                spatial.storage.Invalid { message } => message == expected,
+                std.sys.IoError { .. } => false,
+                std.json.Bad { .. } => false,
+            }
+            assert refused
+            assert !std.sys.Fs.exists(output)?
+        }
+    }
+}
