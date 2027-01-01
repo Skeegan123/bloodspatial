@@ -87,6 +87,29 @@ bin/studio runs/scene --smoke runs/inspect
 
 Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. Saved masks exclude feature locations in new reconstructions and pixels in new fits. The original image stays visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
+### Dated projects
+
+Choose **Projects → Dated projects… → New project…** and name the site.
+Choose **New capture**, set the day of recording and select **Use this date**.
+The date starts at today on this computer. Adding a capture on an existing
+date opens that date again. Choose **New walk…** for one recording or
+**Multiple videos…** to combine overlapping X5 walks. A saved single walk
+can participate in a combined version without moving the original.
+
+Studio keeps runs in separate folders under the site, for example
+`North Wing/2026-12-18 - Courtyard/project`. The date groups versions
+of a capture. Each version retains its own solver revision history.
+Studio creates the run folder only when reconstruction starts. If you
+leave setup without starting, an empty date is discarded. An interrupted
+folder without a project index counts as unfinished. Use **Show folder**
+to locate it. Renaming a saved version changes its display name only.
+
+Keep the site's `.studio-building.json` marker and dated folder names
+intact. **Open project…** can open the building folder or an individual
+version. Standalone walks and the CLI keep their existing layouts.
+The building groups projects without copying the referenced source video.
+See [project storage](../../docs/project-storage.md) before relocating one.
+
 ### Multiple videos (experimental)
 
 Choose **Projects → Multiple videos…** to opt in for one visit. Add at
