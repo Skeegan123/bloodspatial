@@ -287,10 +287,18 @@ bin/bsfm x5 prepare "$video" "$denser" --fill-cut "$trial/project" 54 --reuse "$
 
 `--fill-cut PROJECT N` reads the current revision and uses the same one-based
 accepted cut as `--plan --cut N`. It keeps every current display index,
-including earlier insertions, and adds the suggested frame. It requires one
+including earlier insertions, and adds the suggested frame by default. It requires one
 matching native v2 preparation and stops if there is no candidate. Leave out
 other selection flags. Use the latest matching preparation to reuse earlier
 insertions.
+
+If the suggested frame is blurry, choose a sharper exposure from the current
+plan's `connection.source_gap.unselected_ranges`. For example, if frame 901
+is in one of those ranges, append `--source-index 901` to the prepare command
+above. Use the zero-based display index in the original INSV. A slot in the
+prepared walk can refer to a different exposure. This option works only with
+`--fill-cut` and one `--reuse`. The command rejects either endpoint, any
+already selected frame and any index outside that cut.
 
 Preparation leaves the project unchanged. Check the reported revision, frame
 and images. Only if you approve the insertion and the project is still at that
