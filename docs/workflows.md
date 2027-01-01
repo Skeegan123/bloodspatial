@@ -222,6 +222,10 @@ Use `bin/bsfm mask-all --models` to inspect local [masking models and setup](../
 
 Studio and `bsfm walk` look for earlier walks directly inside the destination’s parent
 when it contains a regular `.studio-building.json` with format `studio/building/1`.
+A combined reconstruction in that building can also reuse standalone walks
+and earlier numbered video components. Later single walks can reuse those same
+components. Discovery skips the current reconstruction and separately marked
+projects. It never follows directory links.
 For a dedicated CLI folder without that marker, pass `--reuse-project` on each run.
 Use `--no-reuse` to skip discovery, or `--reuse PREPARED` to require a specific
 preparation. These options are mutually exclusive. Preview-only and speculative
