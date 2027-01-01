@@ -1,0 +1,98 @@
+namespace bsfm
+
+priv fn sibling_directory(path:str) -> bool needs {std.sys.Fs} {
+    let checked:Option<()>=try spatial.storage.check_dir(path)
+    checked.is_some()
+}
+
+priv fn component_walk(name:str) -> bool {
+    if !name.starts_with("walk-") {return false}
+    let n=std.num.parse_u64(name[5..]) ?? 0
+    n>0 && name=="walk-$n"
+}
+
+priv fn preparation_passes(mut roots:Vec<str>,walk:str) needs {std.sys.Fs} {
+    let base="$walk/prepared"
+    if !sibling_directory(base) {return}
+    roots.push(move base)
+    // The walk command permits at most ten additional passes.
+    for i in 0..10u64 {
+        let dir="$walk/attempt-$i/prepared"
+        if sibling_directory(dir) {roots.push(move dir)}
+    }
+}
+
+// Visit only direct walks and reconstruct's numbered components. A nested
+// project has its own sharing boundary. Never follow links or scan a drive.
+priv fn sibling_preparations(parent:str,dest:str) -> Vec<str>
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    spatial.storage.check_dir(parent)?
+    let roots=Vec.new<str>()
+    let current=spatial.storage.project_parent(dest)
+    for entry in std.sys.Fs.list(parent)? {
+        if entry.kind!=.Dir {continue}
+        let walk=std.path.join(parent,entry.name)
+        if walk==dest || walk==current || !sibling_directory(walk) || spatial.storage.walk_building(walk) {continue}
+        preparation_passes(mut roots,walk)
+        let children=std.sys.Fs.list(walk) ?? []
+        for child in children {
+            if child.kind!=.Dir || !component_walk(child.name) {continue}
+            let folder=std.path.join(walk,child.name)
+            if sibling_directory(folder) && !spatial.storage.walk_building(folder) {
+                preparation_passes(mut roots,folder)
+            }
+        }
+    }
+    roots.sort()
+    move roots
+}
+
+priv fn project_candidate(root:str,recipe:X5Recipe) -> bool needs {std.sys.Fs} {
+    let read:Option<std.bytes.Bytes>=try spatial.storage.read_file("$root/preparation.json",65536)
+    let .Some(raw)=move read else {return false}
+    let .Ok(info)=try std.json.decode_bytes<PreviousPrep>(raw) else {return false}
+    if info.preparation_version!=2 || info.decoder!=recipe.decode.decoder || info.lens_size!=recipe.decode.side {return false}
+    let read:Option<std.bytes.Bytes>=try x5_bytes("$root/png-manifest.json")
+    let .Some(data)=move read else {return false}
+    let .Ok(table)=try std.json.decode_bytes<PngTable>(data) else {return false}
+    table.version==2 && table.legacy_frames.is_empty() && (try compatible_masks(table,recipe)).is_ok() &&
+        spatial.storage.digest(data)==info.png_manifest_sha256
+}
+
+// A corrupt or missing sibling pair is a miss. Check both lenses before
+// adding either to the index. The pipeline checks the destination again
+// after linking so a concurrent replacement cannot change the import.
+priv fn project_pair_valid(table:PngTable,root:str,name:str,mask:bool) -> bool needs {std.sys.Fs} {
+    let job=MaskJob {dir:"$root/frames",mode:"",side:table.recipe.decode.side,padding:.None}
+    for lens in 0..2u64 {
+        let leaf=if mask {"masks/$name-$lens.png"} else {"$name-$lens.png"}
+        let .Some(hash)=table.sha256.lookup(leaf) else {return false}
+        let read:Option<PngDigest>=try x5_hash_leaf(job,PngInput {leaf,mask})
+        let .Some(value)=move read else {return false}
+        if value.hash!=hash {return false}
+    }
+    true
+}
+
+priv fn project_pair(mut cache:X5Cache,table:PngTable,root:str,id:u64,masks:bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let name=spatial.storage.video_name(id)
+    if !cache.images.contains(id) {
+        if !project_pair_valid(table,root,name,false) {return}
+        for lens in 0..2u64 {x5_share(mut cache,table,root,"$name-$lens.png")?}
+        let _=cache.images.insert(id)
+        let _=cache.project_frames.insert(id)
+    }
+    // A later pass can supply masks for an earlier, unmasked pair only
+    // when their two input hashes agree. Never replace a retry's parent.
+    if !masks || !cache.project_frames.contains(id) || cache.masks.contains(id) {return}
+    for lens in 0..2u64 {
+        let leaf="$name-$lens.png"
+        let .Some(file)=cache.files.get_view(leaf) else {return}
+        if table.sha256.get_view(leaf)!=.Some(file.hash) {return}
+    }
+    if !project_pair_valid(table,root,name,true) {return}
+    for lens in 0..2u64 {x5_share(mut cache,table,root,"masks/$name-$lens.png")?}
+    let _=cache.masks.insert(id)
+    let _=cache.project_masks.insert(id)
+}

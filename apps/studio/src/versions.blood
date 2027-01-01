@@ -1,0 +1,183 @@
+namespace studio
+
+priv struct VersionPreview {
+    index:u64, points:u64, placed:u64, total:u64, error:str, pixels:Vec<u32>
+    ids:Vec<str>, width:u64
+}
+
+priv struct Versions {
+    items:Vec<spatial.session.SavedVersion>=[], choices:spatial.session.VersionChoices=spatial.session.VersionChoices {}
+    views:Vec<VersionPreview>=[], show_hidden:bool=false, skipped:u64=0, shared:u64=0, failed:Set<u64>=Set.new<u64>()
+}
+
+// Decode only the bounded archive preview. The two solutions may use
+// different world frames, so fit each independently and never overlay them.
+priv fn version_preview(v:spatial.session.SavedVersion,index:u64) -> VersionPreview
+    needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,spatial.storage.Invalid,std.json.Bad} {
+    spatial.session.check_version(v)?
+    let scene=spatial.inspection.open_project(v.root,.Some(v.key.revision))?
+    need(scene.record_hash==v.key.record && scene.revision==.Some(v.key.revision),"The selected version changed.")?
+    let stats=scene_stats(scene)?
+    let data=spatial.storage.get_object("${v.root}/records",v.capture,".json",spatial.storage.META_LIMIT)?
+    let text=data.to_str() catch {std.Malformed {..}=>fail spatial.storage.Invalid {message:"Invalid capture record."}}
+    let exposures=spatial.storage.capture_ids(text)?
+    let ids=Vec.new<str>()
+    for frame in exposures {ids.push(std.json.encode(frame))}
+    let width=std.json.Cursor.new(text).field("spec")?.field("width")?.as_u64()?
+    spatial.inspection.preview(mut scene)?
+    let orbit=spatial.viewport.frame(scene.points,scene.cameras,scene.ground,false)
+    let raster=spatial.viewport.Raster.new()
+    let options=spatial.viewport.Options {width:800,height:360,ratio:2.0,grid:false,axes:false,
+        filter:spatial.inspection.Filter {minimum:0}}
+    raster.draw(orbit,scene.points,scene.cameras,[],[],options)
+    let error=if stats.p95_deg is .Some(degrees) {"${dec(degrees,3)}°"} else {"Unavailable"}
+    VersionPreview {index,points:scene.total,placed:stats.registered,total:scene.cameras.len(),error,
+        pixels:move raster.pixels,ids:move ids,width}
+}
+
+priv fn count_shared(mut v:Versions) {
+    v.shared=0
+    if v.views.len()!=2 {return}
+    let keys=Set.new<str>()
+    for id in v.views[0].ids {let _=keys.insert(id.clone())}
+    for id in v.views[1].ids {if keys.contains(id) {v.shared+=1}}
+}
+
+priv fn next_choice(v:Versions,start:u64,other:u64,forward:bool) -> Option<u64> {
+    let n=v.items.len()
+    let i=start
+    for _ in 0..n {
+        i=if forward {(i+1)%n} else {(i+n-1)%n}
+        if i!=other && !v.failed.contains(i) && (v.show_hidden || !v.choices.hidden.contains(v.items[i].key)) {return .Some(i)}
+    }
+    .None
+}
+
+// A missing archive must not prevent inspection of another saved solve.
+// Keep failed slots out of the arrow cycle until the user refreshes.
+priv fn load_choice(mut v:Versions,start:u64,other:u64,forward:bool) -> Option<VersionPreview>
+    needs {std.sys.Fs,std.tasks.Tasks} {
+    let i=start
+    for _ in 0..v.items.len() {
+        let view:Option<VersionPreview>=try version_preview(v.items[i],i)
+        if view.is_some() {return move view}
+        let _=v.failed.insert(i)
+        v.skipped+=1
+        let .Some(next)=next_choice(v,i,other,forward) else {break}
+        i=next
+    }
+    .None
+}
+
+priv fn reset_choices(mut v:Versions) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let n=v.items.len()
+    need(n>0,"No verified versions yet. Finish verification or open a completed walk.")?
+    let first=next_choice(v,n-1,n,true)
+    if v.choices.current is .Some(selected) {
+        for i in 0..n {if v.items[i].key==selected {first=.Some(i);break}}
+    }
+    if first.is_none() {v.show_hidden=true;first=.Some(0)}
+    let .Some(left)=load_choice(mut v,first ?? 0,n,true) else {
+        fail spatial.storage.Invalid {message:"No readable previews. Check the saved archives."}
+    }
+    let at=left.index
+    let views:Vec<VersionPreview>=[move left]
+    if next_choice(v,at,at,true) is .Some(right) {
+        if load_choice(mut v,right,at,true) is .Some(preview) {views.push(move preview)}
+    }
+    v.views=move views
+    count_shared(mut v)
+}
+
+priv fn compare_day(s:Welcome,show_hidden:bool) -> Versions
+    needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let v=Versions {choices:spatial.session.version_choices(s.browser.root,s.browser.day)?,show_hidden}
+    for card in s.cards {
+        let saved:Option<Vec<spatial.session.SavedVersion>>=try spatial.session.saved_versions(card.project)
+        if move saved is .Some(items) {v.items.append_move(move items)} else {v.skipped+=1}
+    }
+    reset_choices(mut v)?
+    move v
+}
+
+priv fn version_launch(v:spatial.session.SavedVersion,experiment:bool) -> Launch
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    spatial.session.check_version(v)?
+    need(!experiment || !v.combined,"Edit the individual walks before combining them again.")?
+    let .Some(request)=picked_project(v.root,v.root.len())? else {fail spatial.storage.Invalid {message:"Select a saved project."}}
+    request.project.revision=.Some(v.key.revision)
+    request.project.expected_record=v.key.record.clone()
+    request.experiment=experiment
+    move request
+}
+
+priv fn load_current(mut s:Welcome) needs {std.sys.Fs} {
+    if !in_building(s) {return}
+    let saved:Option<spatial.session.VersionChoices>=try spatial.session.version_choices(s.browser.root,s.browser.day)
+    if saved is .Some(c) {s.browser.current=c.current.clone()}
+}
+
+priv fn version_action(mut s:Welcome,op:str) -> Option<Launch>
+    needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    if op=="versions-close" {s.versions=Versions {};return .None}
+    need(in_building(s),"Choose a capture first.")?
+    if op=="versions-current" {
+        let choices=spatial.session.version_choices(s.browser.root,s.browser.day)?
+        need(choices.current==s.browser.current,"The current version changed. Select the date again.")?
+        if choices.current is .Some(key) {
+            for row in s.cards {
+                if spatial.session.walk_title(row.project.root)!=key.run {continue}
+                for v in spatial.session.saved_versions(row.project)? {
+                    if v.key==key {return .Some(version_launch(v,false)?)}
+                }
+            }
+        }
+        fail spatial.storage.Invalid {message:"The current version is unavailable. Choose another in Compare versions."}
+    }
+    if op=="versions-compare" || op=="versions-hidden" {
+        let show=op=="versions-hidden" && !s.versions.show_hidden
+        let versions=compare_day(s,show)?
+        s.versions=move versions
+        return .None
+    }
+    let slot=if op.ends_with("-a") {0u64} else {1u64}
+    need(slot<s.versions.views.len(),"Choose a saved version first.")?
+    let index=s.versions.views[slot].index
+    let item=s.versions.items[index].clone()
+    if op.starts_with("versions-open-") || op.starts_with("versions-try-") {
+        return .Some(version_launch(item,op.starts_with("versions-try-"))?)
+    }
+    if op.starts_with("versions-use-") || op.starts_with("versions-hide-") {
+        let hide=op.starts_with("versions-hide-")
+        let next=spatial.session.choose_version(s.browser.root,s.browser.day,item,s.versions.choices,hide)?
+        s.browser.current=next.current.clone()
+        s.versions.choices=move next
+        if hide && !s.versions.show_hidden {reset_choices(mut s.versions)?}
+        return .None
+    }
+    let other=if s.versions.views.len()==2 {s.versions.views[1-slot].index} else {s.versions.items.len()}
+    if next_choice(s.versions,index,other,op.starts_with("versions-next-")) is .Some(i) && i!=index {
+        if load_choice(mut s.versions,i,other,op.starts_with("versions-next-")) is .Some(preview) {
+            s.versions.views[slot]=move preview
+            count_shared(mut s.versions)
+        }
+    }
+    .None
+}
+
+priv fn experiment_summary(s:spatial.session.Session,f:spatial.session.Settings) -> str {
+    let base="Selected input"
+    if s.solution is .Some(id) && spatial.session.find_solution(s,id) is .Some(i) && s.solutions[i].input==f.input {
+        base="From version $id"
+    }
+    let note="$base · ${number(s.frames.len())} positions and their saved masks. No new frame extraction."
+    let prior=spatial.session.suggested(s,.Reconstruct)
+    if prior.detector!=f.detector {
+        note.push(" Detector changed. Features and matches may need rebuilding.")
+    } else if prior.window!=f.window {
+        note.push(" Window changed. New pairs may need matching.")
+    } else {note.push(" Reuse verified matches where available.")}
+    note.push(" Earlier versions stay in History.")
+    move note
+}

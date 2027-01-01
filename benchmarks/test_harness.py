@@ -401,6 +401,67 @@ class NativeWalk(unittest.TestCase):
         if b"libx264 " not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
             self.skipTest("Synthetic tagged video needs libx264")
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "Frame reuse needs FFmpeg")
+    def test_project_walk_reuses_exact_exposures_across_live_rates(self):
+        self.require_x264()
+        video = self.root/"rates.insv"
+        room_video.make(video, self.frames, [i//15 for i in range(360)], fps=60)
+        project = self.root/"building"
+        project.mkdir()
+        (project/".studio-building.json").write_text(json.dumps({"format": "studio/building/1"}))
+        originals = {}
+        for name, rate, reused in [("a", 2, 0), ("b", 4, 12), ("c", 3, 6), ("d", 2, 12)]:
+            dest = project/name
+            cmd = [self.binary, "walk", video, dest, "--fixed-interval", "--live", "--step", str(60//rate),
+                   "--size", "full" if name == "a" else "500", "--mask", "none", "--decoder", "cpu", "--backend", "cpu",
+                   "--threads", THREADS, "--retries", "0"]
+            call = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(call.returncode, 0, call.stderr.decode(errors="replace"))
+            self.native("verify", dest/"project")
+            ids = list(range(0, 360, 60//rate))
+            self.assertEqual(json.loads((dest/"selected.json").read_bytes()), ids)
+            prep = dest/"prepared"
+            report = json.loads((prep/"preparation.json").read_bytes())
+            manifest = json.loads((prep/"png-manifest.json").read_bytes())
+            hits = [i for i in ids if i in originals]
+            self.assertEqual(manifest.get("project_frames", []), hits)
+            self.assertEqual(report["reused_frames"], reused)
+            shared = fresh = 0
+            for i in ids:
+                for lens in (0, 1):
+                    leaf = f"frame-{i:08d}-{lens}.png"
+                    image = prep/"frames"/leaf
+                    if i in originals:
+                        self.assertTrue(image.samefile(originals[i]/leaf))
+                        shared += image.stat().st_size
+                    else:
+                        fresh += image.stat().st_size
+                originals.setdefault(i, prep/"frames")
+            self.assertEqual((report["new_png_bytes"], report["shared_png_bytes"]), (fresh, shared))
+        self.native("verify", project/"a/project")
+
+        # Replace a single pathname in a private copy. The remaining sibling
+        # must miss the whole pair and preserve the damaged evidence.
+        isolated = self.root/"separate"
+        isolated.mkdir()
+        # An interrupted initial preparation supplies no authority. Only
+        # the completed retry has a valid receipt for these exposures.
+        (isolated/"old/prepared").mkdir(parents=True)
+        retry = isolated/"old/attempt-0"
+        shutil.copytree(project/"a/prepared", retry/"prepared")
+        shutil.copyfile(project/"a/selected.json", retry/"selected.json")
+        damaged = retry/"prepared/frames/frame-00000000-0.png"
+        damaged.write_bytes(b"broken")
+        cmd[3] = isolated/"repair"
+        call = subprocess.run(cmd+["--reuse-project"], capture_output=True)
+        self.assertEqual(call.returncode, 0, call.stderr.decode(errors="replace"))
+        self.native("verify", cmd[3]/"project")
+        result = json.loads((cmd[3]/"prepared/preparation.json").read_bytes())
+        self.assertEqual(result["reused_frames"], 11)
+        self.assertEqual(damaged.read_bytes(), b"broken")
+        self.assertFalse((cmd[3]/"prepared/frames/frame-00000000-1.png").samefile(
+            damaged.with_name("frame-00000000-1.png")))
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "Video selection needs FFmpeg")
     def test_slam_selects_video_before_preparation_and_verifies_the_route(self):
         self.require_x264()

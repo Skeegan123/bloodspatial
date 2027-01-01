@@ -1,0 +1,96 @@
+namespace spatial.session
+
+// Never follow a file path from a preference. A choice resolves against
+// solutions discovered directly in this building and this capture date.
+@derive(std.Json,std.Eq)
+pub struct VersionKey {
+    pub run:str, pub revision:u64, pub record:str
+}
+
+pub struct SavedVersion {
+    pub key:VersionKey, pub root:str, pub title:str, pub capture:str, pub constraints:str
+    pub combined:bool, pub parent:Option<u64>, pub window:Option<u64>=.None, pub detector:str=""
+}
+
+@derive(std.Json,std.Eq)
+pub struct VersionChoices {
+    pub format:str="studio/choices/1", pub current:Option<VersionKey>=.None, pub hidden:Vec<VersionKey>=[]
+}
+
+pub fn saved_versions(p:LibraryProject) -> Vec<SavedVersion>
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let project=spatial.storage.open_project(p.root)?
+    let history=project.history()
+    need(p.entries>0 && history.len==p.entries && history[p.entries-1]==p.record,
+         "The version list has changed. Open the capture again.")?
+    require_verified(p.root,history)?
+    let run=walk_title(p.root)
+    let out=Vec.new<SavedVersion>()
+    for j in 0..history.len {
+        let id=history.len-1-j
+        let (text,row)=spatial.storage.revision(project,id)?
+        if row.solution.is_none() {continue}
+        let details=std.json.decode<JobDetails>(text)?
+        let version=SavedVersion {key:VersionKey {run:run.clone(),revision:id,record:history[id].clone()},
+            title:p.title.clone(),root:p.root.clone(),capture:row.capture.clone(),constraints:row.constraints.clone(),
+            combined:std.json.Cursor.new(text).get_field("recordings")?.is_some(),parent:row.parent}
+        if details.settings is .Some(settings) {
+            version.window=.Some(settings.window)
+            version.detector=settings.detector.clone()
+        }
+        out.push(move version)
+    }
+    move out
+}
+
+pub fn check_version(v:SavedVersion) needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let project=spatial.storage.open_project(v.root)?
+    require_verified(v.root,project.history())?
+    let (_,row)=spatial.storage.revision(project,v.key.revision)?
+    need(project.history()[row.id]==v.key.record && row.solution.is_some() &&
+         row.capture==v.capture && row.constraints==v.constraints && walk_title(v.root)==v.key.run,
+         "The saved version changed. Open the capture again.")?
+}
+
+priv fn choices_path(folder:str,day:str) -> str needs {std.sys.Fs} fails {spatial.storage.Invalid} {
+    let _=dated_title(folder,day,"Version")?
+    "$folder/.studio-versions-$day.json"
+}
+
+pub fn version_choices(folder:str,day:str) -> VersionChoices
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let path=choices_path(folder,day)?
+    if !std.sys.Fs.exists(path)? {return VersionChoices {}}
+    let c=std.json.decode_bytes<VersionChoices>(spatial.storage.read_file(path,1048576)?)?
+    need(c.format=="studio/choices/1","Unknown version preferences. The original was kept.")?
+    if c.current is .Some(key) {need(!c.hidden.contains(key),"A current version cannot be hidden.")?}
+    move c
+}
+
+pub fn choose_version(folder:str,day:str,v:SavedVersion,previous:VersionChoices,hide:bool) -> VersionChoices
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let path=choices_path(folder,day)?
+    need(capture_date(v.key.run)==.Some(day.clone()) && spatial.storage.project_parent(spatial.storage.project_parent(v.root))==folder,
+         "Choose a version in this capture.")?
+    let lock=std.sys.Fs.open("$folder/.studio-versions.lock",.ReadWriteCreateNoFollow)?
+    defer std.sys.close_quiet(move lock)
+    need(std.sys.Fs.stat_fd(lock)?.kind==.File,"Cannot lock version preferences.")?
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    let choices=version_choices(folder,day)?
+    need(choices==previous,"Version preferences changed. Open the capture again.")?
+    check_version(v)?
+    if hide {
+        need(choices.current!=.Some(v.key.clone()),"Choose a different current version first.")?
+        if choices.hidden.contains(v.key) {
+            choices.hidden=[k.clone() for k in choices.hidden if k!=v.key]
+        } else {choices.hidden.push(v.key.clone())}
+    } else {
+        need(!choices.hidden.contains(v.key),"Restore this version first.")?
+        choices.current=.Some(v.key.clone())
+    }
+    let data=std.json.encode(choices)
+    need(data.len()<=1048576,"Too many hidden versions. Restore a version first.")?
+    std.sys.Fs.write_atomic(path,data)?
+    move choices
+}

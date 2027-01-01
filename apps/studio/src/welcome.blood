@@ -1,6 +1,8 @@
 namespace studio
 
 priv struct Welcome {
+    versions:Versions=Versions {}
+    browser:CaptureBrowser=CaptureBrowser {}
     site:SiteSetup=SiteSetup {}
     badge:Vec<u8>=[], build_id:str=""
     stem:str="Walk", issue:str="", retained:str="", kept:str="", started:bool=false
@@ -41,6 +43,7 @@ priv fn load_recording(mut s:Welcome,mut player:Player,path:str) needs {std.sys.
     let file=std.path.file_name(path) ?? ""
     let stem=if file.len()>5 {file[..file.len()-5].trim()} else {""}
     let name=if spatial.session.valid_title(stem) {stem.clone()} else {"Walk"}
+    name=version_stem(s,name)?
     let dir=if s.folder.is_empty() {spatial.session.project_folder(true) ?? ""} else {s.folder.clone()}
     let root=if dir.is_empty() {""} else {spatial.session.named_walk(dir,name)?}
     let .Some(movie)=read_recording(mut s,mut player,path)? else {return}
@@ -78,7 +81,12 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str,resume:Optio
     let root=s.root.clone()
     need(!s.source.is_empty() && !root.is_empty(),"Choose a recording and a project name.")?
     need(!s.smear || paired_video(s),"Turn off Use Smear for packed video.")?
-    if !confirm_source(mut s,mut preview)? {return .None}
+    let estimate=if resume is .Some(saved) {
+        recording_disk(s.movie.info[0].count,saved.step,saved.size,saved.mask!="none")
+    } else {recording_disk(s.movie.info[0].count,sample_step(s.movie.rate,s.rate),photo_edge(s),setup_mask(s)!="none")}
+    let choice=storage_window(mut s.screen,DiskRequest {destination:s.folder.clone(),launch:true,estimate})?
+    if choice.quit {s.next=Destination {op:"quit"}}
+    if choice.budget.is_none() || !confirm_source(mut s,mut preview)? {return .None}
     let w=Follow {screen:Screen {w:s.screen.w,h:s.screen.h,ratio:s.screen.ratio},owned:true,
         raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
     w.name=spatial.session.walk_title(root)
@@ -97,9 +105,10 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str,resume:Optio
     let stride=if resume is .Some(saved) {saved.step} else {sample_step(s.movie.rate,s.rate)}
     need(w.total>stride,"This recording is too short. Choose more pairs per second or a longer video.")?
     let refinement=setup_refinement(s)
+    refinement.cache_bytes=choice.budget
     let job=if resume is .Some(saved) {
         let .Some(stamp)=s.movie.stamp else {fail spatial.storage.Invalid {message:"Choose the original recording."}}
-        spatial.session.resume_capture(root,s.source,binary,stamp,saved)?
+        spatial.session.resume_capture(root,s.source,binary,stamp,saved,choice.budget)?
     } else {spatial.session.begin_capture(s.source,root,binary,.None,photo_edge(s),stride,.Some(w.auto_mask),
         !w.fixed,mode,s.movie.identity,s.movie.stamp,refinement,s.smear)?}
     s.retained=""
@@ -151,7 +160,7 @@ priv fn prepare_next_walk(mut s:Welcome,binary:str)
 }
 
 priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary:str) -> Option<Launch>
-    needs {std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop,spatial.volume.Host}
+    needs {std.tasks.Tasks,std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop,spatial.volume.Host}
     fails {std.sys.IoError,spatial.storage.Invalid} {
     if action.op=="block" {return .None}
     if !s.retained.is_empty() && action.op!="dismiss" && !action.op.ends_with("-kept") {return .None}
@@ -180,7 +189,20 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
     s.screen.keyboard=""
     s.page=0
     let op=action.op
-    if op.starts_with("site-") {
+    if op.starts_with("versions-") {
+        return version_action(mut s,op) catch {
+            std.json.Bad {..}=>fail spatial.storage.Invalid {message:"Could not read saved version data."},
+            _=>?,
+        }
+    } else if op=="capture-reveal" {
+        path_action(s.browser.root,true)?
+    } else if op.starts_with("capture-") {
+        browser_action(mut s,op)?
+    } else if op=="storage" {
+        let choice=storage_window(mut s.screen,DiskRequest {})?
+        if choice.quit {s.next=Destination {op:"quit"}}
+        s.dirty=true
+    } else if op.starts_with("site-") {
         return site_action(mut s,op,binary)?
     } else if op=="show-build" {
         path_action(std.sys.Process.self_path()?,true)?
@@ -189,6 +211,12 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
                  else {.Some(action.path.clone())}
         if pick is .Some(path) {
             if op=="open" || op=="drop-folder" {
+                if spatial.session.is_building(path) {
+                    stop_inspection(mut player)
+                    show_projects(mut s)
+                    browse_building(mut s,path)?
+                    return .None
+                }
                 if offer_resume(mut s,path) {return .None}
                 let root=spatial.session.project_in(path)
                 if !root.is_empty() && (std.path.file_name(root) ?? "")=="project" &&
@@ -196,11 +224,15 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
                 need(!root.is_empty(),"Choose a saved project or a walk containing one.")?
                 return open_saved(mut s,root,binary)?
             }
+            if s.browser.active && !in_building(s) {
+                show_projects(mut s)
+            }
+            s.versions=Versions {}
             load_recording(mut s,mut player,path)?
             if !s.source.is_empty() {s.site=SiteSetup {}}
             setup_checks(mut s,binary)
         }
-    } else if op=="destination" {
+    } else if op=="destination" && !in_building(s) {
         if choose_input(2)? is .Some(folder) {
             s.root=spatial.session.named_walk(folder,s.stem)?
             s.folder=move folder
@@ -208,8 +240,12 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
             Desktop.title(spatial.session.walk_title(s.root))
         }
     } else if op=="back" || op=="projects" {
+        let previous:Option<(str,str)>=if op=="back" && in_building(s) && (!s.source.is_empty() || s.site.active) {
+            .Some((s.browser.root.clone(),s.browser.day.clone()))
+        } else {.None}
         stop_inspection(mut player)
         show_projects(mut s)
+        if previous is .Some((root,day)) {browse_building(mut s,root,day)?}
     } else if op.starts_with("recent-") || op.starts_with("title-") {
         let i=std.num.parse_u64(op[if op.starts_with("title-") {6u64} else {7u64}..]) ?? std.u64.MAX
         need(i<s.cards.len(),"Refresh the project list.")?
@@ -236,7 +272,10 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
             s.cards[i].project.title=move name
         }
     } else if op=="rename" && !s.root.is_empty() {
-        if choose_title(spatial.session.walk_title(s.root))? is .Some(name) {
+        let title=spatial.session.walk_title(s.root)
+        let value=if in_building(s) && spatial.session.capture_date(title).is_some() {title[13..].clone()} else {title.clone()}
+        if choose_title(value)? is .Some(name) {
+            name=version_stem(s,name)?
             s.root=spatial.session.named_walk(s.folder,name)?
             s.stem=move name
             setup_checks(mut s,binary)
@@ -268,6 +307,10 @@ priv fn path_turn(mut s:Welcome,next:bool) {
 
 priv fn welcome_key(mut s:Welcome,code:u64,key:u64,mods:u64) -> str {
     if code==53 && !s.message.is_empty() {return "dismiss"}
+    if code==53 && !s.versions.views.is_empty() {return "versions-close"}
+    if code==53 && s.browser.active && s.source.is_empty() && !s.site.active {
+        return if s.browser.root.is_empty() {"projects"} else if s.browser.day.is_empty() {"capture-list"} else {"capture-dates"}
+    }
     if s.site.active && code==53 {return "back"}
     if code==53 {return if s.expanded {"paths"} else if s.source.is_empty() {"quit"} else {"back"}}
     if mods%8>=2 && key==110 {return "recording"}

@@ -151,10 +151,21 @@ priv struct CaptureMaskRecipe {
 }
 
 @derive(std.Json)
-priv struct CaptureRecipe { decode: CaptureDecodeRecipe, masks: Option<CaptureMaskRecipe>, media: str }
+priv struct CaptureRecipe { decode: CaptureDecodeRecipe, masks: Option<CaptureMaskRecipe>, media: str, write_identity:str="" }
 
 @derive(std.Json)
-priv struct CaptureManifest { version: u64, legacy_frames: Vec<u64>, sha256: Map<str,str>, recipe: CaptureRecipe }
+priv struct CaptureManifest {
+    version: u64, legacy_frames: Vec<u64>, sha256: Map<str,str>, recipe: CaptureRecipe
+    project_frames:Vec<u64>=[], project_masks:Vec<u64>=[]
+}
+
+// The digest of the PNG manifest binds the exact pair lists to the
+// preparation. Reopening a saved version never needs its siblings.
+priv fn project_subset(ids:[u64],selection:[u64]) -> bool {
+    let i=0u64
+    for id in selection {if i<ids.len && ids[i]==id {i+=1}}
+    i==ids.len
+}
 
 priv fn capture_media(original: std.sys.Stat) -> str {
     spatial.storage.digest("${original.dev}/${original.inode}/${original.inode_hi}/${original.len}/${original.modified.ns}/${original.changed.ns}")
@@ -162,7 +173,7 @@ priv fn capture_media(original: std.sys.Stat) -> str {
 
 // A retry prepares the entire new selection but masks only uncached pairs.
 // The aggregate measurement counts all imported pairs, including later omissions.
-priv fn capture_manifest(dir: str, source: ReceiptSource, options: CaptureOptions, p: CapturePreparation, mut state: CaptureInputs)
+priv fn capture_manifest(dir: str, source: ReceiptSource, options: CaptureOptions, p: CapturePreparation, frames:[u64], mut state: CaptureInputs)
     -> Map<str,str> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let data = spatial.storage.read_file("$dir/png-manifest.json",spatial.storage.META_LIMIT)?
     need(spatial.storage.digest(data) == p.png_manifest_sha256,"The walk PNG manifest changed")?
@@ -170,6 +181,8 @@ priv fn capture_manifest(dir: str, source: ReceiptSource, options: CaptureOption
     let recipe = table.recipe
     let masked = options.mask == "x5" || spatial.masking.sam(options.mask)
     let media=if source is .Live { c,.. } {
+        need(recipe.write_identity.is_empty() || recipe.write_identity==spatial.storage.walk_write_identity(c.original,c.generation),
+             "The original recording changed")?
         recipe.media==capture_media(c.original) ||
         (c.generation!=0 && c.finished.is_some() && (recipe.media==capture_media(c.finished ?? c.original) ||
          (!state.solver_media.is_empty() && recipe.media==state.solver_media)))
@@ -179,15 +192,24 @@ priv fn capture_manifest(dir: str, source: ReceiptSource, options: CaptureOption
     need(table.version == 2 && table.legacy_frames.is_empty() && media &&
          recipe.decode.side == p.lens_size && recipe.decode.decoder == p.decoder &&
          table.sha256.len() == p.frames*(if masked { 4 } else { 2 }),"Inconsistent walk PNG recipe")?
-    let cached = 0u64
-    if state.recipe is .Some(previous) {
-        need(previous.decode == recipe.decode,"The walk decoder changed between preparations")?
-        if masked && previous.masks == recipe.masks { cached = p.reused_frames }
-    } else if masked && source is .Saved { cli:true } {
-        // A walk accepts one --reuse folder. Its mask recipe matches
-        // for all inherited pairs or the preparation masks them afresh.
-        if p.reused_mask_pairs>0 {cached=p.reused_frames}
+    let shared=table.project_frames.len()
+    let inherited=state.hashes.len()/2
+    need(project_subset(table.project_frames,frames) && project_subset(table.project_masks,table.project_frames) &&
+         (masked || table.project_masks.is_empty()),"Unexpected project reuse selection")?
+    for id in table.project_frames {
+        need(!state.hashes.contains("${spatial.storage.video_name(id)}-0.png"),"Double counted inherited walk photo")?
     }
+    if shared>0 && source is .Live {c,..} {
+        need(spatial.storage.walk_building(spatial.storage.project_parent(c.root)),"Missing walk building")?
+    }
+    let cached=table.project_masks.len()
+    if state.recipe is .Some(previous) {
+        need(previous.decode==recipe.decode && p.reused_frames==inherited+shared,"Inconsistent walk retry reuse")?
+        if masked && previous.masks==recipe.masks {cached+=inherited}
+    } else if shared==0 && source is .Saved {cli:true} {
+        // Legacy explicit --reuse accepts one preparation.
+        if masked && p.reused_mask_pairs>0 {cached=p.reused_frames}
+    } else {need(p.reused_frames==shared,"Inconsistent initial walk reuse")?}
     need(p.reused_mask_pairs == cached,"Inconsistent walk mask reuse")?
     if masked {
         let .Some(mask) = recipe.masks else { fail spatial.storage.Invalid { message:"Missing X5 mask recipe" } }
@@ -290,16 +312,13 @@ priv fn capture_input(mut state: CaptureInputs, source: ReceiptSource, options: 
         let selected = std.json.decode_bytes<Vec<u64>>(spatial.storage.read_file("$folder/selected.json",spatial.storage.META_LIMIT)?)?
         let proof = spatial.storage.read_file("$dir/preparation.json",65536)?
         let p = std.json.decode_bytes<CapturePreparation>(proof)?
-        // Studio starts fresh. Only a standalone CLI walk can reuse PNGs
-        // before the first import. Its entire report is embedded verbatim.
-        let external = id == 0 && source is .Saved { cli:true }
         need(selected == frames && (id != 0 || evidence.eq(proof)) && p.preparation_version == 2 &&
              p.frames == frames.len() && p.start == frames[0] && p.lens_size == side &&
              p.decoder == options.decoder && p.reused_mask_pairs <= p.reused_frames &&
-             (if external {p.reused_frames <= p.frames} else {p.reused_frames == state.hashes.len()/2 && p.reused_frames < p.frames}),
+             p.reused_frames<=p.frames && state.hashes.len()/2<p.frames,
              "Inconsistent walk preparation or selection")?
         if id != 0 {
-            need(std.json.Cursor.new(record).field("added")?.as_u64()? == p.frames-p.reused_frames,
+            need(std.json.Cursor.new(record).field("added")?.as_u64()? == p.frames-state.hashes.len()/2,
                  "Inconsistent walk insertion count")?
         }
         let rig = spatial.storage.read_file("$dir/rig.json",spatial.storage.META_LIMIT)?
@@ -323,8 +342,10 @@ priv fn capture_input(mut state: CaptureInputs, source: ReceiptSource, options: 
                 need(video==state.saved_source && ids==frames,"Other prepared exposures")?
             },
         }
-        pins = capture_manifest(dir,source,options,p,mut state)?
-        if source is .Saved { .. } {record_preparation(mut state.reuse,p,proof)?}
+        pins = capture_manifest(dir,source,options,p,frames,mut state)?
+        if source is .Saved { .. } || p.reused_frames>state.hashes.len()/2 {
+            record_preparation(mut state.reuse,p,proof)?
+        }
         reused = p.reused_mask_pairs > 0
         state.images = "$dir/frames"
     } else {

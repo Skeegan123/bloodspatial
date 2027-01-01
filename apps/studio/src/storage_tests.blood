@@ -1,0 +1,117 @@
+namespace studio
+
+test "machine limit spans walks, nested solves and a current project counted only once" {
+    provide {std.sys.MemFs} {
+        let root="/Projects"
+        let key=site_fixture("$root/Hall",true)?
+        let _=site_fixture("$root/Site/walk-1",true)?
+        for dir in ["$root/Hall/project","$root/Site/walk-1/project"] {
+            std.sys.Fs.create_dir("$dir/cache")?
+            std.sys.write_text("$dir/cache/$key.bin","four")?
+            std.sys.write_text("$dir/cache/notes.bin","saved")?
+        }
+        std.sys.Fs.make_dir_all("$root/Stopped/prepared")?
+        std.sys.write_text("$root/Stopped/measurements.json",r#"{"status":"incomplete"}"#)?
+        std.sys.write_text("$root/Stopped/prepared/one.png","pixels")?
+        std.sys.Fs.make_dir_all("$root/Partial/prepared")?
+        let req=DiskRequest {project:"$root/Hall/project",launch:true}
+        let pool=disk_pool(root,req.project,{ => true })?
+        assert pool.used==8 && pool.rows.len()==4
+        assert pool.rows[0].status=="Partial preparation" && pool.rows[1].status=="Unfinished"
+        assert !pool.rows[1].indexed
+        let s=DiskSurvey {pool:move pool,limits:DiskLimits {cache:1},estimate:recording_disk(1000,20,1024,true)}
+        price_run(mut s,req)
+        assert s.allowance==DISK_GIB-4 && s.growth>s.estimate.kept && s.peak>s.growth
+        s.limits.cache=0
+        price_run(mut s,req)
+        assert s.allowance==0 && s.growth==s.estimate.kept && s.peak>s.growth
+        assert std.sys.Fs.read_text("${req.project}/cache/$key.bin")?=="four"
+        assert std.sys.Fs.read_text("$root/Stopped/prepared/one.png")?=="pixels"
+        assert read_limits(root)?==DiskLimits {}
+        std.sys.write_text("$root/.studio-storage.json",std.json.encode(s.limits))?
+        assert read_limits(root)?.cache==0
+        std.sys.write_text("$root/.studio-storage.json","broken")?
+        let invalid:Option<DiskLimits>=try read_limits(root)
+        assert invalid.is_none()
+    }
+}
+
+test "space gate refuses unknown capacity, a short reserve and overflow without charging prepared images twice" {
+    let limits=DiskLimits {reserve:3}
+    let first=recording_disk(101,20,1024,true)
+    let retry=reconstruction_disk(6,2,1024*1024,false,true)
+    assert first.kept-retry.kept==6*2*1024*1024*4
+    assert first.kept>recording_disk(101,20,1024,false).kept
+    let peak=first.kept+first.scratch+first.cache
+    assert !disk_issue(0,peak,limits).is_empty()
+    assert !disk_issue(peak+3*DISK_GIB-1,peak,limits).is_empty()
+    assert disk_issue(peak+3*DISK_GIB,peak,limits).is_empty()
+    assert !disk_issue(std.u64.MAX,std.u64.MAX,limits).is_empty()
+    assert recording_disk(std.u64.MAX,1,3840,true).kept==std.u64.MAX
+}
+
+priv fn disk_controls(mut panel:WorkPanel,req:DiskRequest,s:DiskSurvey,confirm:bool=false) -> Vec<str>
+    needs {Desktop} fails {spatial.storage.Invalid} {
+    disk_draw(mut panel,req,s,s.limits,0,confirm)?
+    let names=Vec.new<str>()
+    for i in 0..panel.screen.zones.len() {
+        assert available(panel.screen,i)
+        names.push(panel.screen.zones[i].op.clone())
+    }
+    move names
+}
+
+test "Studio exposes review before clear and blocks a run on a full volume" {
+    provide {std.sys.MemFs,Desktop,spatial.volume.Host} {
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        let welcome=Welcome {screen:Screen {w:800.0,h:540.0}}
+        assert visible_setup(mut welcome)?.contains("storage")
+        let panel=work_panel(welcome.screen,"","")
+        let root="/Projects/Walk"
+        let key=site_fixture(root,true)?
+        std.sys.Fs.make_dir_all("$root/project/cache")?
+        std.sys.write_text("$root/project/cache/$key.sec","cache")?
+        std.sys.write_text("$root/measurements.json",r#"{"status":"accepted"}"#)?
+        let req=DiskRequest {project:"$root/project"}
+        let survey=survey_storage("/Projects",req,.None,{ => true })?
+        let first=disk_controls(mut panel,req,survey)?
+        assert first.contains("review") && !first.contains("clear")
+        assert disk_controls(mut panel,req,survey,true)?.contains("clear")
+        assert std.sys.Fs.exists("$root/project/cache/$key.sec")?
+        let done=survey_storage("/Projects",req,survey.review,{ => true })?
+        assert !disk_controls(mut panel,req,done)?.contains("review")
+        assert done.pool.used==0 && std.sys.Fs.exists("$root/project/project.json")?
+        let pool=survey_storage("/Projects",DiskRequest {},.None,{ => true })?
+        let controls=disk_controls(mut panel,DiskRequest {},pool)?
+        assert controls.contains("disk-0") && controls.contains("budget-up") && controls.contains("reserve-down")
+        let launch=DiskRequest {launch:true,estimate:recording_disk(100,5,1024,true)}
+        pool.estimate=launch.estimate
+        price_run(mut pool,launch)
+        pool.free=0
+        assert !disk_controls(mut panel,launch,pool)?.contains("run")
+        pool.free=pool.peak+pool.limits.reserve*DISK_GIB
+        assert disk_controls(mut panel,launch,pool)?.contains("run")
+    }
+}
+
+test "dated project budgets include independent runs, combined walks and partial captures" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/Projects")?
+        let building=spatial.session.create_building("/Projects","Hall")?
+        let first="$building/2026-01-01 - Inside"
+        let second="$building/2026-01-02 - Combined/walk-1"
+        for walk in [first.clone(),second] {
+            let key=site_fixture(walk,true)?
+            std.sys.Fs.create_dir("$walk/project/cache")?
+            std.sys.write_text("$walk/project/cache/$key.bin","four")?
+        }
+        let pending="$building/2026-01-03 - Stopped/recovery"
+        std.sys.Fs.make_dir_all("$pending/cache")?
+        std.sys.write_text("$pending/request.json","saved")?
+        let key=spatial.storage.digest("unfinished")
+        std.sys.write_text("$pending/cache/$key.bin","work")?
+        let pool=disk_pool("/Projects","$first/project",{ => true })?
+        assert pool.used==12 && pool.rows.len()==3 && pool.rows[0].status=="Partial preparation"
+    }
+}

@@ -26,7 +26,7 @@ def interrupt(args, ready):
     assert child.returncode == -signal.SIGKILL
 
 
-def check(binary, root):
+def check(binary, root, shared=False):
     video, frames = root/'walk.insv', root/'frames'
     room.generate(frames, prefix=14, clock=True)
     room_video.make(video, frames, range(14))
@@ -36,9 +36,13 @@ def check(binary, root):
     command = [binary, 'walk', video]
     resume = [*command, dest, '--resume']
     subprocess.run([*command, clean, *flags], check=True)
+    if shared:
+        (root/'.studio-building.json').write_text('{"format":"studio/building/1"}')
     cache = dest/'recovery/cache'
     interrupt([*command, dest, *flags], lambda: (dest/'recovery/batch-0.json').exists())
-    frame = next((dest/'prepared/frames').glob('*.png'))
+    frame = min((dest/'prepared/frames').glob('*.png'))
+    if shared:
+        assert frame.samefile(clean/'prepared/frames'/frame.name)
     frame_stamp = frame.stat()
     interrupt(resume, lambda: any(f.stat().st_size < 50000 for f in cache.glob('*.bin')))
     index = dest/'project/project.json'
@@ -104,6 +108,7 @@ def check(binary, root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    parser.add_argument('--shared', action='store_true', help='interrupt a run using a previous capture’s lens pairs')
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        check(args.binary.resolve(), Path(tmp).resolve())
+        check(args.binary.resolve(), Path(tmp).resolve(), args.shared)

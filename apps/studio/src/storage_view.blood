@@ -1,0 +1,217 @@
+namespace studio
+
+priv fn survey_storage(library:str,req:DiskRequest,clear:Option<spatial.storage.StorageReview>,proceed:() -> bool) -> DiskSurvey
+    needs {std.sys.Fs,spatial.volume.Host} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    if clear is .Some(review) {spatial.storage.clear_reviewed(review,proceed)?}
+    let survey=DiskSurvey {limits:read_limits(library)?,estimate:req.estimate}
+    let active=if req.retained {""} else {req.project.clone()}
+    survey.pool=disk_pool(library,active,proceed,!req.launch)?
+    if req.launch {
+        if !req.inputs.is_empty() {survey.estimate=site_disk(req.inputs,proceed)?}
+        price_run(mut survey,req)
+    } else if !req.project.is_empty() {
+        survey.review=if req.retained {.Some(spatial.storage.review_retained(req.project,proceed)?)}
+            else {.Some(spatial.storage.review_storage(req.project,proceed)?)}
+    }
+    let dir=if !req.destination.is_empty() {req.destination.clone()} else if !req.project.is_empty() {req.project.clone()} else {library.clone()}
+    survey.free=spatial.volume.Host.available(dir)
+    move survey
+}
+
+priv fn scan_disk(mut panel:WorkPanel,req:DiskRequest,clear:Option<spatial.storage.StorageReview>) -> DiskSurvey
+    needs {std.sys.Fs,std.sys.Env,std.tasks.Tasks,Desktop,spatial.volume.Host} {
+    let library=spatial.session.project_folder(false) ?? ""
+    let done=std.sync.Channel.new<DiskSurvey>(1)
+    defer std.sync.Channel.release(move done)
+    let stop=std.tasks.CancelSource.new()
+    defer stop.close()
+    panel.drawn=0
+    panel.dirty=true
+    panel.title=if clear.is_some() {"Clearing reviewed cache"} else {"Checking storage"}
+    panel.note=if clear.is_some() {"Stopping keeps any cache files still pending."} else {"Reading file sizes and checking the destination."}
+    let result=scope {
+        let task=fork {
+            let output=try {
+                survey_storage(library,req,clear,{ => !stop.is_cancelled() })?
+            } catch {
+                std.sys.IoError {kind,path} => DiskSurvey {issue:"Storage unavailable ($kind) · $path"},
+                spatial.storage.Invalid {message} => DiskSurvey {issue:move message},
+                std.json.Bad {..} => DiskSurvey {issue:"Could not read project metadata."},
+            }
+            let _=done.try_send(move output)
+        }
+        let found=DiskSurvey {}
+        while true {
+            if done.recv_timeout(if panel.drawn==0 {45000000} else {1000000}) is .Ok(output) {found=move output;break}
+            work_event(mut panel)
+            if panel.cancel {stop.cancel()}
+        }
+        std.tasks.Task.join_ok(move task)
+        move found
+    }
+    panel.dirty=true
+    move result
+}
+
+priv fn disk_line(key:str,value:str,x:f64,y:f64,w:f64,c:u32=INK) needs {Desktop} {
+    label(key,x,y,w*0.67,13.5,DIM)
+    label(value,x+w*0.65,y,w*0.35,13.5,c,9)
+}
+
+priv fn disk_step(mut u:UI,x:f64,y:f64,title:str,op:str,n:u64) needs {Desktop} {
+    label(title,x,y,145.0,13.0,DIM)
+    button(mut u,box(x+133.0,y-15.0,31.0,30.0),"−","$op-down","",false,0,false,"Decrease $title")
+    label("$n GiB",x+166.0,y,82.0,13.0,INK,6)
+    button(mut u,box(x+250.0,y-15.0,31.0,30.0),"+","$op-up","",false,0,false,"Increase $title")
+}
+
+priv fn disk_draw(mut panel:WorkPanel,req:DiskRequest,s:DiskSurvey,limits:DiskLimits,page:u64,confirm:bool)
+    needs {Desktop} fails {spatial.storage.Invalid} {
+    let screen=panel.screen
+    let w=screen.w;let h=screen.h;let dpi=screen.ratio
+    need(Desktop.begin((w*dpi).to_u32(),(h*dpi).to_u32(),dpi)!=0,"Could not draw Storage")?
+    defer Desktop.end()
+    let u=UI {mx:-1.0,my:-1.0}
+    rect(0.0,0.0,w,h,BASE)
+    let x=(w-652.0)/2.0;let y=(h-448.0)/2.0
+    rect(x-28.0,y-24.0,708.0,496.0,PANEL,12.0)
+    let title=if req.launch {"Space for this run"} else if confirm {"Review cache cleanup"} else {"Storage"}
+    label(title,x,y+17.0,450.0,24.0,INK,2)
+    button(mut u,box(x+538.0,y,114.0,34.0),if req.launch {"Cancel"} else {"Done"},"cancel")
+    let free=if s.free==0 {"Unknown or zero"} else {storage_size(s.free)}
+    let status="$title · $free free"
+    if req.launch {
+        let issue=disk_issue(s.free,s.peak,limits)
+        label(path_caption(req.destination,80),x,y+59.0,652.0,13.0,DIM)
+        disk_line("Free on destination",free,x,y+111.0,652.0)
+        disk_line("Estimated additional files kept",storage_size(s.growth),x,y+148.0,652.0)
+        disk_line("Peak additional space including temporary work",storage_size(s.peak),x,y+185.0,652.0)
+        disk_line("Minimum free space"," ${limits.reserve} GiB",x,y+222.0,652.0)
+        disk_line("Machine cache used / budget","${storage_size(s.pool.used)} / ${limits.cache} GiB",x,y+259.0,652.0)
+        let hint=if s.allowance==0 {"No new persistent solver cache. Existing files stay in place."}
+            else {"Estimates vary with image compression, selected frames and retries."}
+        label(hint,x,y+310.0,652.0,13.0,DIM)
+        label(issue,x,y+352.0,652.0,13.0,GOLD)
+        status.push(" · Additional ${storage_size(s.growth)} · Peak ${storage_size(s.peak)} · ${limits.reserve} GiB reserve · $hint $issue")
+        if issue.is_empty() {button(mut u,box(x+465.0,y+404.0,187.0,40.0),"Start run","run","",false,0,true)}
+    } else if s.review is .Some(r) {
+        let p=r.plan
+        label(path_caption(r.folder,80),x,y+55.0,652.0,13.0,DIM)
+        if confirm {
+            label("Remove ${number(p.eligible_files)} keyed .bin and .sec files from this project’s cache?",x,y+100.0,652.0,15.0,INK,2)
+            label(path_caption("${req.project}/cache",80),x,y+125.0,652.0,12.5,DIM)
+            disk_line("File lengths by name",storage_size(p.eligible_logical_bytes),x,y+152.0,652.0)
+            disk_line("Cache only, counting hard links once",storage_size(p.cache_only_logical_bytes),x,y+187.0,652.0)
+            disk_line("Shared or unknown links excluded",number(p.shared_files+p.unknown_link_files),x,y+222.0,652.0)
+            label("Later solves may need to recompute features, matches and sections.",x,y+273.0,652.0,13.5,GOLD)
+            label("Originals, prepared images, masks, versions and checkpoints stay in place.",x,y+304.0,652.0,13.5,DIM)
+            label("Actual space released depends on the filesystem and other copies.",x,y+335.0,652.0,13.5,DIM)
+            button(mut u,box(x+552.0,y+404.0,100.0,40.0),"Back","back")
+            button(mut u,box(x,y+404.0,196.0,40.0),"Clear reviewed cache","clear","",false,0,true)
+            status.push(" · ${p.eligible_files} files · Recompute features, matches and sections. Checkpoints kept.")
+        } else {
+            disk_line("Folder total · $free free",storage_size(r.total),x,y+98.0,652.0)
+            disk_line("Media and masks",storage_size(r.media),x,y+129.0,652.0)
+            disk_line("Checkpoints",storage_size(r.checkpoints),x,y+160.0,652.0)
+            disk_line("Scratch and temporary files",storage_size(r.temporary),x,y+191.0,652.0)
+            disk_line("Other files and saved versions",storage_size(r.total-r.media-r.checkpoints-r.temporary-r.caches),x,y+222.0,652.0)
+            disk_line("Project cache",storage_size(r.caches),x,y+253.0,652.0)
+            disk_line("Cache only · potential savings",storage_size(p.cache_only_logical_bytes),x,y+284.0,652.0,GOLD)
+            label("Logical sizes · Known hard links counted once · ${storage_size(r.outside_bytes)} linked outside",x,y+328.0,652.0,13.0,DIM)
+            let note=if req.retained {"Read only · This folder may contain unfinished work."}
+                else if r.unidentified>0 {"Some file identities are unavailable. Totals may include duplicates."}
+                else {"External sources are excluded. Actual space released can vary."}
+            label(note,x,y+355.0,652.0,13.0,DIM)
+            status.push(" · Total ${storage_size(r.total)} · Media ${storage_size(r.media)} · Checkpoints ${storage_size(r.checkpoints)} · Temporary ${storage_size(r.temporary)} · Cache only ${storage_size(p.cache_only_logical_bytes)}")
+            button(mut u,box(x,y+404.0,125.0,40.0),"All projects","library")
+            button(mut u,box(x+136.0,y+404.0,128.0,40.0),"Show folder","show")
+            if p.eligible_files>0 {button(mut u,box(x+465.0,y+404.0,187.0,40.0),"Review cleanup…","review")}
+        }
+    } else {
+        let pool=s.pool
+        disk_line("Project caches by name · $free free",storage_size(pool.used),x,y+67.0,652.0)
+        disk_step(mut u,x,y+111.0,"Cache budget","budget",limits.cache)
+        disk_step(mut u,x+371.0,y+111.0,"Keep free","reserve",limits.reserve)
+        label(if pool.incomplete {"Incomplete scan · New cache writes disabled."} else {"Limits apply to new Studio runs. Lowering them keeps existing files."},x,y+153.0,652.0,12.5,DIM)
+        rect(x,y+178.0,652.0,1.0,BORDER)
+        label("Projects and recent walks   ·   ${pool.rows.len()}",x,y+206.0,404.0,15.0,INK,2)
+        label("Inspect sizes",x+470.0,y+206.0,182.0,13.0,DIM,9)
+        if pool.rows.is_empty() {label("No saved walks found.",x,y+262.0,652.0,14.0,DIM)}
+        for i in page..std.num.min(page+4,pool.rows.len()) {
+            let row=pool.rows[i]
+            let top=y+230.0+(i-page).to_f64()*41.0
+            let text=if row.status.is_empty() {"${storage_size(row.charge)} cache"} else {row.status.clone()}
+            let name=path_caption(row.path,53)
+            button(mut u,box(x,top,652.0,35.0),"","disk-$i","",false,0,false,"$name · $text")
+            label(name,x+11.0,top+17.0,446.0,13.0,INK)
+            label(text,x+464.0,top+17.0,176.0,13.0,if row.status.is_empty() {DIM} else {GOLD},9)
+        }
+        if page>0 {button(mut u,box(x,y+404.0,99.0,40.0),"Previous","previous")}
+        if page+4<pool.rows.len() {button(mut u,box(x+109.0,y+404.0,94.0,40.0),"Next","next")}
+        if limits!=s.limits {button(mut u,box(x+465.0,y+404.0,187.0,40.0),"Save limits","save","",false,0,true)}
+        status.push(" · Cache ${storage_size(pool.used)} of ${limits.cache} GiB · Keep ${limits.reserve} GiB free")
+    }
+    panel.screen.zones=move u.zones
+    publish_controls(mut panel.screen,status)
+    panel.dirty=false
+}
+
+@derive(Copy)
+priv struct DiskChoice {quit:bool=false, budget:Option<u64>=.None}
+
+priv fn storage_window(mut screen:Screen,move req:DiskRequest) -> DiskChoice
+    needs {std.sys.Fs,std.sys.Env,std.tasks.Tasks,Desktop,spatial.volume.Host} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let panel=work_panel(screen,"Storage","")
+    defer {
+        screen.w=panel.screen.w
+        screen.h=panel.screen.h
+        screen.ratio=panel.screen.ratio
+        screen.panel_zones=0
+        screen.keyboard=""
+    }
+    let page=0u64
+    let confirm=false
+    let s=scan_disk(mut panel,req,.None)
+    let limits=s.limits
+    while !panel.cancel {
+        need(s.issue.is_empty(),s.issue)?
+        if panel.dirty {disk_draw(mut panel,req,s,limits,page,confirm)?}
+        let op=work_input(mut panel,80)
+        if op.is_empty() {continue}
+        panel.dirty=true
+        if op=="run" && req.launch {
+            let library=spatial.session.project_folder(false) ?? ""
+            need(read_limits(library)?==limits,"Storage limits changed. Review this run again.")?
+            let free=spatial.volume.Host.available(req.destination)
+            let issue=disk_issue(free,s.peak,limits)
+            need(issue.is_empty(),issue)?
+            return DiskChoice {budget:.Some(s.allowance)}
+        }
+        if req.launch {continue}
+        if op=="back" {confirm=false}
+        else if op=="review" {confirm=true}
+        else if op=="clear" && confirm {
+            confirm=false
+            let approved=std.mem.replace(mut s.review,.None)
+            s=scan_disk(mut panel,req,approved)
+        } else if op=="show" && s.review is .Some(r) {path_action(r.folder,true)?}
+        else if op=="library" || op.starts_with("disk-") {
+            if op=="library" {req=DiskRequest {};page=0}
+            else {
+                let i=std.num.parse_u64(op[5..]) ?? std.u64.MAX
+                if i>=s.pool.rows.len() {continue}
+                let row=s.pool.rows[i]
+                req=DiskRequest {project:row.path.clone(),retained:!row.indexed}
+            }
+            s=scan_disk(mut panel,req,.None)
+            limits=s.limits
+        } else if op=="previous" {page=page.saturating_sub(4)}
+        else if op=="next" && page+4<s.pool.rows.len() {page+=4}
+        else if op=="save" {save_limits(s.limits,limits)?;s.limits=limits}
+        else if op=="budget-up" {limits.cache=std.num.min(65536u64,limits.cache+1)}
+        else if op=="budget-down" {limits.cache=limits.cache.saturating_sub(1)}
+        else if op=="reserve-up" {limits.reserve=std.num.min(65536u64,limits.reserve+1)}
+        else if op=="reserve-down" {limits.reserve=limits.reserve.saturating_sub(1)}
+    }
+    DiskChoice {quit:panel.quit}
+}

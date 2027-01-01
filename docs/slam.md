@@ -58,6 +58,10 @@ section joins, alignment and return checks. A completed global track decision
 can be reused with identical inputs. Interrupted optimization restarts that
 pass. Fusion and archive writing replay until the solution is published.
 Keep the entire folder, including `recovery` and `sections`, until completion.
+Studio counts in-progress matching files toward its cache budget and protects
+them from cleanup. A zero budget keeps the stage checkpoints but disables
+new matching cache writes. On resume, completed batches are checked in place.
+Remaining images are prepared from the recording without relinking other walks.
 
 This applies to new `--fixed-interval` walks without `--mask-sky`.
 SLAM keyframe selection, older partial folders and interrupted changes to

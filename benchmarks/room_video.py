@@ -24,10 +24,10 @@ def _trailer():
     return record+bytes(32)+struct.pack("<II", len(record)+72, 3)+b"8db42d694ccc418790edff439fe026bf"
 
 
-def make(path, frames, route, *, tagged=True):
+def make(path, frames, route, *, tagged=True, fps=30):
     side = room.SIDE
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-n", "-f", "rawvideo", "-pixel_format", "gray",
-           "-video_size", f"{2*side}x{side}", "-framerate", "30", "-i", "-"]
+           "-video_size", f"{2*side}x{side}", "-framerate", str(fps), "-i", "-"]
     if tagged:
         cmd += ["-filter_complex", f"[0:v]split=2[a][b];[a]crop={side}:{side}:0:0[l];[b]crop={side}:{side}:{side}:0[r]",
                 "-map", "[l]", "-map", "[r]", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "13",
