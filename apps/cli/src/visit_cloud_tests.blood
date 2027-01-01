@@ -1,0 +1,107 @@
+namespace bsfm
+
+// Four Strict correspondences under a scaled quarter turn and translation,
+// then an unrelated two-view track in each visit that must also reach the PLY.
+priv fn visit_cloud_fixture() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    std.sys.Fs.make_dir_all("/images")?
+    std.sys.Fs.make_dir_all("/run")?
+    for name in ["a","b","c"] { std.sys.write_text("/images/$name",name)? }
+    std.sys.write_text("/rig.json","""
+        {"width":32,"height":32,"sensors":[{"model":"mei"}],"frames":[
+        {"name":"a","images":["a"]},{"name":"b","images":["b"]},{"name":"c","images":["c"]}]}
+        """)?
+    let prepared = spatial.storage.Prepared { rig:"/rig.json",images:"/images" }
+    for dir in ["/current","/reference"] {
+        let xyz = if dir == "/current" { ["0,0,5","1,0,5","0,1,5","1,1,5","1,2,3"] }
+                  else { ["3,4,15","3,6,15","1,4,15","1,6,15","7,8,9"] }
+        let blue = if dir == "/current" { 255u64 } else { 17u64 }
+        let points = Vec.new<str>()
+        for i in 0..xyz.len() {
+            let last = if i == 4 { "" } else { r#",{"i":2,"sensor":0,"x":10,"y":16,"u":10,"v":16,"error_deg":0}"# }
+            points.push("""
+                {"xyz":[${xyz[i]}],"rgb":[${i},100,$blue],"obs":[
+                  {"i":0,"sensor":0,"x":18,"y":16,"u":18,"v":16,"error_deg":0},
+                  {"i":1,"sensor":0,"x":14,"y":16,"u":14,"v":16,"error_deg":0}$last]}
+                """)
+        }
+        let tracks = std.text.join(points,",")
+        std.sys.write_text("/run/run.json","""
+            {"schema":2,"model":"rig","layout":"separate","width":32,"height":32,"sensors":[{"model":"mei"}],
+             "views":[{"name":"a","images":["a"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+                      {"name":"b","images":["b"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+                      {"name":"c","images":["c"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-2,0,0]}],
+             "points":[$tracks]}
+            """)?
+        let _ = spatial.storage.initialize(dir,prepared,"/run",0)?
+    }
+    let args = spatial_args(["compare-visits","/current","/reference","--template"])?
+    let input = std.json.decode<VisitComparison>(compare_visits(mut args)?)?
+    input.max_error = 0.01
+    for i in 0..4u64 {
+        input.points.push(VisitPair { name:"p$i",role:if i == 3 { "check" } else { "fit" },current:i,reference:i })
+    }
+    std.sys.write_text("/points.json",std.json.encode(input))?
+}
+
+test "visit cloud writes every reference then aligned current point in saved order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        visit_cloud_fixture()?
+        let args = spatial_args(["compare-visits","/current","/reference","--points","/points.json"])?
+        let expected = compare_visits(mut args)?
+        let export = spatial_args(["compare-visits","/current","/reference","--points","/points.json","--cloud","/both.ply"])?
+        assert compare_visits(mut export)? == expected
+        let data = std.sys.Fs.read("/both.ply")?
+        let body = data.len()-10*16
+        let header = std.text.from_utf8_slice(data[..body])?
+        assert header.starts_with("ply\nformat binary_little_endian 1.0\n") && header.contains("element vertex 10\n")
+        assert header.ends_with("property uchar blue\nproperty uchar visit\nend_header\n")
+        for i in 0..10u64 {
+            let at = body+16*i
+            assert data[at+12] == (i%5).to_u8() && data[at+13] == 100
+            assert data[at+14] == (if i < 5 { 17u8 } else { 255u8 }) && data[at+15] == (i/5).to_u8()
+        }
+        let reference = [std.f32.from_bits(std.bytes.load_u32_le(data,body+4*16+4*k)) for k in 0..3u64]
+        let current = [std.f32.from_bits(std.bytes.load_u32_le(data,body+9*16+4*k)) for k in 0..3u64]
+        assert reference == [7.0f32,8.0,9.0] && current == [-1.0f32,6.0,11.0]
+    }
+}
+
+test "visit cloud refuses unsafe paths, stale pins and partial exports" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        visit_cloud_fixture()?
+        let args = spatial_args(["compare-visits","/current","/reference","--points","/points.json"])?
+        let result = std.json.decode<VisitResult>(compare_visits(mut args)?)?
+        let paths = ["/current","/reference"]
+        std.sys.write_text("/exists.ply","keep")?
+        for dest in ["/exists.ply","/current/test.ply","/reference/test.ply"] {
+            let failed: Option<()> = try visit_cloud(paths,dest,result)
+            assert failed.is_none()
+        }
+        assert std.sys.Fs.read_text("/exists.ply")? == "keep"
+        std.sys.Fs.make_dir_all("/out")?
+        let dest = "/out/both.ply"
+        for current in [true,false] {
+            let stale = result
+            if current { stale.current.revision_sha256 = result.reference.revision_sha256.clone() }
+            else { stale.reference.revision_sha256 = result.current.revision_sha256.clone() }
+            let wrong: Option<()> = try visit_cloud(paths,dest,stale)
+            assert wrong.is_none() && std.sys.Fs.list("/out")?.is_empty()
+        }
+        for scale in [0.0f64,std.f64.NAN,1e40] {
+            let bad = result
+            bad.reference_from_current.scale = scale
+            let failed: Option<()> = try visit_cloud(paths,dest,bad)
+            assert failed.is_none() && std.sys.Fs.list("/out")?.is_empty()
+        }
+        // The same pins and destination work until the second cloud is damaged.
+        visit_cloud(paths,dest,result)?
+        std.sys.Fs.remove(dest)?
+        let (_,key) = spatial.storage.landmark_source("/current",.Some(0))?
+        let index = std.sys.Fs.read_text("/current/objects/$key")?
+        let chunks = std.json.Cursor.new(index).field("chunks")?.decode<Vec<spatial.storage.Chunk>>()?
+        std.sys.write_text("/current/objects/${chunks[0].geometry}","damaged")?
+        let partial: Option<()> = try visit_cloud(paths,dest,result)
+        assert partial.is_none() && std.sys.Fs.list("/out")?.is_empty()
+    }
+}

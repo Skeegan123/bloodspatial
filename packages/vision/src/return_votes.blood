@@ -9,6 +9,17 @@ pub struct ReturnIndex {
 
 pub fn ReturnIndex.new() -> ReturnIndex { ReturnIndex {} }
 
+/// Index measured features individually. The cut and vote endpoints are
+/// descriptor row numbers across appends, independent of camera numbering.
+pub fn ReturnIndex.append_rows(mut book: ReturnIndex, f: Features) -> bool {
+    let n = f.norm2.len()
+    let first = book.frames.len()
+    if n > std.u32.MAX.to_u64()-first || n > f.descriptors.len()/128 { return false }
+    book.bytes.push_bytes(f.descriptors[..n*128])
+    for i in 0..n { book.frames.push(first+i) }
+    true
+}
+
 /// Add one lens of a shutter. Later shutters cannot precede earlier
 /// ones, but either sensor order is valid within each exposure.
 pub fn ReturnIndex.append(mut book: ReturnIndex, slot: u64, f: Features, limit: u64) -> bool {
@@ -107,11 +118,40 @@ priv fn ranked_votes(mut hits: Vec<ReturnVote>) -> Vec<ReturnVote> {
 /// Work is bounded by eight posting lists per query, each at most cap.
 pub fn return_votes(book: ReturnIndex, cut: u64, cap: u64, mut stats: RetrievalStats,
                     eligible: |u64,u64| -> bool) -> Vec<ReturnVote> {
+    let split = 0u64
+    while split < book.frames.len() && book.frames[split] < cut { split += 1 }
+    retrieve_votes(book,split,cap,[],mut stats,eligible)
+}
+
+/// Match descriptor rows across cut. Supply one landmark ID per row, in
+/// insertion order. IDs need only be distinct within each side. Only another
+/// landmark can supply the runner-up. Equal distances within a landmark
+/// select the lowest row, and the two selected rows must choose each other.
+pub fn landmark_votes(book: ReturnIndex, cut: u64, cap: u64, owners: [u64],
+                      mut stats: RetrievalStats) -> Vec<ReturnVote> {
+    if owners.len != book.frames.len() {
+        stats = RetrievalStats { rows:book.frames.len() }
+        return []
+    }
+    retrieve_votes(book,cut,cap,owners,mut stats) { _,_ => true }
+}
+
+priv fn offer_landmark(mut best: Neighbor, index: u64, d: u32, owners: [u64]) {
+    if best.distance == std.u32.MAX || owners[index] != owners[best.index] {
+        offer(mut best,index,d)
+    } else if d < best.distance || (d == best.distance && index < best.index) {
+        // Improving the winning landmark leaves its closest rival unchanged.
+        best.index = index
+        best.distance = d
+    }
+}
+
+priv fn retrieve_votes(book: ReturnIndex, split: u64, cap: u64, owners: [u64],
+                       mut stats: RetrievalStats, eligible: |u64,u64| -> bool) -> Vec<ReturnVote> {
     let n = book.frames.len()
     stats = RetrievalStats { rows:n }
-    let split = 0u64
-    while split < n && book.frames[split] < cut { split += 1 }
-    if split == 0 || split == n { return [] }
+    if split == 0 || split >= n { return [] }
+    let landmarks = !owners.is_empty()
     let words = Vec.with_capacity<WordRow>(n)
     let counts = Vec.filled(8*65536u64,0u32)
     let first = Vec.filled(8*65536u64,0u32)
@@ -158,9 +198,14 @@ pub fn return_votes(book: ReturnIndex, cut: u64, cap: u64, mut stats: RetrievalS
             stats.comparisons += 1
             if multiple { stats.multiple += 1 }
             let d = words[i].norm+words[j].norm-2*dot(book.bytes,i,book.bytes,j)
-            if d < best[j].distance { repeated[j-split] = multiple }
-            offer(mut best[i],j,d)
-            offer(mut best[j],i,d)
+            if landmarks {
+                offer_landmark(mut best[i],j,d,owners)
+                offer_landmark(mut best[j],i,d,owners)
+            } else {
+                offer(mut best[i],j,d)
+                offer(mut best[j],i,d)
+            }
+            if best[j].index == i { repeated[j-split] = multiple }
         }
     }
     let votes = Vec.new<ReturnVote>()
@@ -175,7 +220,9 @@ pub fn return_votes(book: ReturnIndex, cut: u64, cap: u64, mut stats: RetrievalS
         let weight = ((other-y.distance).to_u64() << 20)/other.to_u64()
         if weight == 0 { continue }
         let score = (weight*weight).to_f64()/1099511627776.0
-        votes.push(ReturnVote { a:book.frames[y.index],b:book.frames[j],votes:1,score })
+        let a = if landmarks { y.index } else { book.frames[y.index] }
+        let b = if landmarks { j } else { book.frames[j] }
+        votes.push(ReturnVote { a,b,votes:1,score })
     }
     stats.votes = votes.len()
     let ranked = ranked_votes(mut votes)
