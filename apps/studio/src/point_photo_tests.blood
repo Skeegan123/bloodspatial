@@ -1,0 +1,113 @@
+namespace studio
+
+// Synthetic controls in a 32 px dual image. World (1,0,2) becomes
+// (0,0,2) then (0.25,0,2) in the second lens. Undistorted Mei with xi=0
+// gives x=14.5+16/8. The next pose rotates and translates the world point
+// to (-2,0,2), so the equidistant offset is exactly -16*pi/4.
+priv fn photo_control(mut a:App,root:str) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let text="""
+    {"model":"rig","schema":2,"width":64,"height":32,"sensors":[
+     {"model":"equidistant","f":16,"cx":16.5,"cy":16.5,"max_angle_deg":90},
+     {"model":"mei","fx":16,"fy":16,"cx":14.5,"cy":15.5,"xi":0,"max_angle_deg":80,
+      "d":[0,0,0,0,0,0,0,0,0,0,0,0,0],"t":[0.25,0,0]}],"views":[
+     {"name":"a","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+     {"name":"b","registered":true,"r":[0,-1,0,1,0,0,0,0,1],"t":[-2,-1,0]}],
+     "points":[{"xyz":[1,0,2],"rgb":[255,125,3],"obs":[
+     {"i":0,"sensor":1,"x":51.5,"y":19.5,"u":48.5,"v":15.5,"error_deg":16.817541639},
+     {"i":1,"sensor":0,"x":3.933629386,"y":16.5,"u":3.933629386,"v":16.5,"error_deg":0}]}]}
+    """
+    std.sys.write_text("$root/run.json",text)?
+    let r=spatial.inspection.open_run("$root/run.json")?
+    spatial.inspection.preview(mut r)?
+    a.scene=[move r]
+    inspect_point(mut a,0)?
+    load_photo(mut a)?
+}
+
+test "Check photo fit follows the saved pose and lens and leaves the measured photo alone" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks,Desktop} {
+        let temp=std.r#test.TempDir.with_prefix("studio-photo-fit")?
+        defer temp.close_quiet()
+        let root=std.sys.Fs.resolve(temp.path())?
+        let (a,c)=photo_editor(root)?
+        defer spatial.session.close(mut a.session,move c)
+        photo_control(mut a,root)?
+        let original=a.photos.pixels.clone()
+        let masks=a.photos.masks.clone()
+        let .Some(first)=photo_fit(a) else {assert false;return}
+        let .Some(q)=first.predicted else {assert false;return}
+        assert a.lens==1 && first.measured.x==19.5 && first.measured.y==19.5
+        assert q.x==16.5 && q.y==15.5 && (first.angle-16.817541639).abs()<0.00001
+        let d=photo_delta(first,q,32.0)
+        assert d.x*d.x+d.y*d.y==25.0 && first.angle>a.scene[0].points[0].rms.to_f64()
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        render(mut a)?
+        let target=hit(a.screen,a.screen.w-85.0,a.screen.photo.y-25.0)
+        assert target.op=="photo" && !activate(mut a,mut c,target,false)?
+        render(mut a)?
+        assert a.screen.wide && a.screen.photo.x+a.screen.photo.w<a.screen.w-188.0
+        assert a.photos.pixels==original && a.photos.masks==masks && !pending(a)
+        let forward=hit(a.screen,a.screen.w-35.0,a.screen.photo.y+58.0)
+        assert forward.op=="observation" && forward.id==1
+        select_lens(mut a,0)
+        assert photo_fit(a).is_none()
+        load_photo(mut a)?
+        assert photo_fit(a).is_none()
+        assert !activate(mut a,mut c,forward,false)?
+        assert photo_fit(a).is_none()
+        load_photo(mut a)?
+        let .Some(second)=photo_fit(a) else {assert false;return}
+        let .Some(next)=second.predicted else {assert false;return}
+        assert a.lens==0 && second.angle==0.0 && next.x==second.measured.x
+        assert (next.x-(16.5-4.0*std.f64.PI)).abs()<0.000001
+        no_pick(mut a)
+        assert photo_fit(a).is_none()
+    }
+}
+
+test "masked, inconsistent and unprojectable centers never acquire a predicted marker" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let temp=std.r#test.TempDir.with_prefix("studio-unsupported")?
+        defer temp.close_quiet()
+        let root=std.sys.Fs.resolve(temp.path())?
+        let (a,c)=photo_editor(root)?
+        defer spatial.session.close(mut a.session,move c)
+        photo_control(mut a,root)?
+        a.photos.masks[1][15*32+16]=127
+        let .Some(masked)=photo_fit(a) else {assert false;return}
+        assert masked.predicted.is_none() && masked.mask==.Prediction
+        a.photos.masks[1][19*32+19]=0
+        let .Some(excluded)=photo_fit(a) else {assert false;return}
+        assert excluded.mask==.Measurement && excluded.predicted.is_none()
+        a.photos.masks[1]=Vec.filled(1024,255u8)
+        a.editing=true
+        assert photo_fit(a).is_none()
+        a.editing=false
+        a.track[0].point=1
+        assert photo_fit(a).is_none()
+        a.track[0].point=0
+        for mode in ["mismatch","edge","behind","offscreen","unposed","no lens"] {
+            a.track[0].u=if mode=="edge" {64.0} else if mode=="mismatch" {50.0} else {48.5}
+            a.scene[0].points[0].z=if mode=="behind" {-2.0} else {2.0}
+            a.scene[0].points[0].x=if mode=="offscreen" {4.0} else {1.0}
+            a.scene[0].cameras[0].registered=mode!="unposed"
+            if mode=="no lens" {a.point_lenses=[]}
+            let .Some(fit)=photo_fit(a) else {assert false;return}
+            assert fit.predicted.is_none() && fit.measured.x==19.5 && fit.angle>16.0
+        }
+        assert point_cameras(a.scene[0].header,64,32,2)?.is_empty()
+    }
+}
+
+test "panorama detail wraps across the seam while masked and padded samples stay blank" {
+    let p=Photos {pixels:Vec.filled(4*4*4,255u8),masks:[Vec.filled(16,255u8)]}
+    p.masks[0][0]=0
+    p.pixels[3*4]=123
+    let crop=fit_crop(p,4,4,-1,-1,4,true)
+    assert crop[3]==0 && crop[16]==123 && crop[23]==0 && crop[27]==255
+    assert fit_crop(p,4,4,-1,-1,4,false)[19]==0
+    let fit=PhotoFit {measured:spatial.geometry.Pixel {x:0.5,y:1.5},angle:0.0,slot:0,wrap:true}
+    assert photo_delta(fit,spatial.geometry.Pixel {x:3.5,y:1.5},4.0).x== -1.0
+}

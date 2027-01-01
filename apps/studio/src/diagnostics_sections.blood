@@ -1,0 +1,108 @@
+namespace studio
+
+@derive(Copy,std.Eq)
+priv enum SectionHistory { Unknown, First, Repeat }
+
+priv fn section_history(s:spatial.session.Session,revision:Option<u64>) -> SectionHistory {
+    let .Some(id)=revision else {return .Unknown}
+    if !in_versioned(s) || s.solution!=revision || s.solutions.is_empty() {return .Unknown}
+    if s.solutions[0].id==id {.First} else {.Repeat}
+}
+
+@derive(std.Json)
+priv struct SectionReceipt {
+    start:u64, count:u64, stride:u64, registered:u64, accepted:bool, section_key:str, cached_section:bool
+}
+
+@derive(std.Json)
+priv struct SectionTotals {
+    count:u64, section_positions:u64, section_slots:u64, cached_section_slots:u64, peak_section_slots:u64
+    status:str=""
+}
+
+@derive(Copy)
+priv struct SectionRange {
+    reused:bool, first:u64, last:u64, from_position:u64, through:u64
+}
+
+priv struct SavedSections {
+    ranges:Vec<SectionRange>=[], reused:u64=0, built:u64=0, history:SectionHistory, cache:Option<bool>
+}
+
+// Only the chosen fits have the published indexing. Both a retry and a
+// project cache hit can supply a matching result for the same section key.
+priv fn saved_sections(header:str,n:u64,history:SectionHistory) -> SavedSections fails {std.json.Bad,spatial.storage.Invalid} {
+    let root=std.json.Cursor.new(header)
+    let walk=root.field("walk")?
+    let totals=walk.decode<SectionTotals>()?
+    need((totals.status.is_empty() || totals.status=="accepted") && n>=2 && totals.count==n && totals.section_positions==n,
+         "Other walk coverage")?
+    let cache:Option<bool>=if root.opt_field("cache_enabled")? is .Some(v) {.Some(v.as_bool()?)} else {.None}
+    let saved=SavedSections {history,cache}
+    let rows=walk.field("sections")?
+    let slots=0u64
+    let hits=0u64
+    let peak=0u64
+    let start=0u64
+    let end=0u64
+    let keys=Set.new<str>()
+    while rows.next_elem()? is .Some(row) {
+        let s=row.decode<SectionReceipt>()?
+        need(s.accepted && s.registered==s.count && s.stride==1 && s.count>=2 && s.count<=256 &&
+             s.start<=end && s.count<=n-s.start && (end==0 || (s.start>start && s.start<end && s.start+s.count>end)) &&
+             spatial.storage.valid_key(s.section_key) && keys.insert(s.section_key.clone()),"Invalid saved section")?
+        start=s.start
+        end=start+s.count
+        peak=std.num.max(peak,s.count)
+        slots+=s.count
+        if s.cached_section {hits+=s.count;saved.reused+=1} else {saved.built+=1}
+        let i=saved.reused+saved.built
+        let k=saved.ranges.len()
+        if k>0 && saved.ranges[k-1].reused==s.cached_section {
+            saved.ranges[k-1].last=i
+            saved.ranges[k-1].through=end
+        } else {
+            saved.ranges.push(SectionRange {reused:s.cached_section,first:i,last:i,from_position:start+1,through:end})
+        }
+    }
+    need(end==n && slots==totals.section_slots && hits==totals.cached_section_slots &&
+         peak==totals.peak_section_slots,"Inconsistent saved section totals")?
+    move saved
+}
+
+priv fn section_action(r:SectionRange,history:SectionHistory) -> str {
+    let action=if r.reused {"Reused"} else if history==.Repeat {"Rebuilt"} else {"Built"}
+    if r.first==r.last {"$action #${r.first}"} else {"$action #${r.first}–${r.last}"}
+}
+
+priv fn section_note(s:SavedSections) -> str {
+    let note=if s.history==.First {"First saved solve. No earlier comparison."}
+             else if s.history==.Unknown {"Prior solve unknown."} else {""}
+    if s.cache==.Some(false) {note.push(" Project cache was off.")}
+    else if s.built>0 && s.history==.Repeat {note.push(" Rebuild reason unknown.")}
+    if s.reused>0 {note.push(" Reuse can include earlier attempts.")}
+    note.trim().clone()
+}
+
+priv fn section_panel(saved:Option<SavedSections>,y:f64,w:f64,height:f64) -> f64 needs {Desktop} {
+    heading("Actual section work",y,w)
+    let top=y+35.0
+    let .Some(s)=saved else {return wrapped("Section reuse unavailable for this solve.",top,w,DIM)+21.0}
+    metric("Section","Walk positions",top,w,DIM)
+    top+=26.0
+    for r in s.ranges {
+        // Keep long labels on separate lines even at the smallest panel width.
+        let stacked=(r.first!=r.last && r.last>9999) || r.last>999999 || r.through>999999
+        if top>=-28.0 && top<height+10.0 {
+            let action=section_action(r,s.history)
+            let positions="${r.from_position}–${r.through}"
+            let color=if r.reused {GREEN} else {INK}
+            if stacked {
+                label(action,22.0,top,w-44.0,13.0,DIM)
+                label(positions,22.0,top+18.0,w-44.0,13.0,color,9)
+            } else {metric(action,positions,top,w,color)}
+        }
+        top+=if stacked {45.0} else {26.0}
+    }
+    wrapped(section_note(s),top,w,DIM)+21.0
+}

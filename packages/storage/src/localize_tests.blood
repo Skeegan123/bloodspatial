@@ -19,6 +19,71 @@ priv fn portable_fixture() -> Project
     open_project("/scene")?
 }
 
+priv fn preview_media(p: Project) -> LocalizationPlan
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Invalid } {
+    std.json.decode<LocalizationPlan>(localize(p,true)?)?
+}
+
+priv fn plan_problem(p: Project) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let _ = localize(p,true) catch {
+        Invalid { message } => return move message,
+        _ => ?,
+    }
+    ""
+}
+
+test "localization plan predicts all revisions and verifies each missing name before sharing bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let p = portable_fixture()?
+        let initial = preview_media(p)?
+        assert initial.revisions == 3 && initial.unpublished_captures == 2 && initial.published_captures == 0
+        assert initial.captures_needing_source == 2 && !initial.external_video_referenced
+        assert initial.would_localize.copied_bytes == 3 && initial.would_localize.linked == 2
+        assert !std.sys.Fs.exists("/scene/media")?
+
+        let first = "/scene/media/${snapshot(p,0)?.rev.capture}"
+        let last = "/scene/media/${snapshot(p,2)?.rev.capture}"
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.write_text("$first/a.png","a")?
+        std.sys.write_text("$first/c.png","c")?
+        // The second capture still needs a.png, even though it will be a link.
+        std.sys.write_text("/frames/a.png","x")?
+        assert plan_problem(p)? == "Source image changed: /frames/a.png"
+        std.sys.Fs.remove("/frames/a.png")?
+        assert plan_problem(p)? == "Source image missing: /frames/a.png"
+        std.sys.write_text("/frames/a.png","a")?
+        let plan = preview_media(p)?
+        assert plan.unpublished_captures == 2 && plan.captures_needing_source == 1 && plan.staged_images == 2
+        assert plan.would_localize.copied_bytes == 1 && plan.would_localize.linked == 2
+        assert !std.sys.Fs.exists("$first.ready")? && !std.sys.Fs.exists(last)?
+        assert open_project(p.root)?.original == p.original
+        assert localize(p)? == std.json.encode(plan.would_localize)
+    }
+}
+
+test "localization plan distinguishes a linked video from sidecar clocks and counts link-only captures" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        let _ = initialize("/scene",omission_source([0,2])?,"",0)?
+        let p = open_project("/scene")?
+        assert !preview_media(p)?.external_video_referenced
+        let _ = localize(p)?
+        let first = snapshot(p,0)?
+        let cap = std.json.decode<SavedCapture>(first.capture)?
+        cap.video = .Some("/offline.insv")
+        let key = store_record(p.root,std.json.encode(cap))?
+        let _ = append(p,next_revision(p,"insert",.Some(0),key,first.rev.constraints),"{}")?
+        let current = open_project(p.root)?
+        let plan = preview_media(current)?
+        assert plan.external_video_referenced && plan.published_captures == 1 && plan.unpublished_captures == 1
+        assert plan.captures_needing_source == 1 && plan.would_localize.copied_bytes == 0
+        assert plan.would_localize.existing == 4 && plan.would_localize.linked == 4
+        assert localize(current)? == std.json.encode(plan.would_localize)
+        assert preview_media(current)?.external_video_referenced
+    }
+}
+
 test "localize shares immutable images across captures and never hides damage behind the original" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let p = portable_fixture()?
@@ -34,16 +99,23 @@ test "localize shares immutable images across captures and never hides damage be
         assert std.sys.Fs.stat("$a/a.png")?.file_id() == std.sys.Fs.stat("$b/a.png")?.file_id()
         assert std.sys.Fs.stat("$a/a.png")?.file_id() != std.sys.Fs.stat("/frames/a.png")?.file_id()
         std.sys.Fs.rename("/frames","/away")?
+        let plan = preview_media(p)?
+        assert plan.published_captures == 2 && plan.unpublished_captures == 0 && plan.captures_needing_source == 0
+        assert plan.staged_images == 0 && plan.would_localize.existing == 5
+        assert plan.would_localize.copied_bytes == 0 && plan.would_localize.linked == 0
         assert std.json.decode<Localized>(localize(p)?)?.existing == 5
         assert open_project(p.root)?.original == p.original
         let _ = audit(p,.None,false)?
         std.sys.Fs.rename("/away","/frames")?
         std.sys.write_text("$b/b.png","changed")?
+        assert plan_problem(p)? == "Local image changed: $b/b.png"
         let invalid: Option<str> = try audit(p,.None,false)
         let overwrite: Option<str> = try localize(p)
         assert invalid.is_none() && overwrite.is_none() && std.sys.Fs.read_text("$b/b.png")? == "changed"
         let _ = audit(p,.None,true)?
+        std.sys.write_text("$b/b.png","b")?
         std.sys.Fs.remove("$a/a.png")?
+        assert plan_problem(p)? == "Local image missing: $a/a.png"
         let missing: Option<str> = try localize(p)
         assert missing.is_none() && !std.sys.Fs.exists("$a/a.png")?
     }
@@ -65,14 +137,19 @@ test "interrupted staging resumes only with matching bytes and a complete offlin
         let incomplete: Option<str> = try localize(p)
         assert incomplete.is_none() && !std.sys.Fs.exists("$a.ready")? && !std.sys.Fs.exists("$b/c.png")?
         std.sys.write_text("$b/c.png","bad")?
+        assert plan_problem(p)? == "Local image changed: $b/c.png"
         let changed: Option<str> = try localize(p)
         assert changed.is_none() && !std.sys.Fs.exists("$b.ready")?
         std.sys.write_text("$b/c.png","c")?
+        let plan = preview_media(p)?
+        assert plan.unpublished_captures == 2 && plan.captures_needing_source == 0 && plan.staged_images == 5
+        assert !std.sys.Fs.exists("$a.ready")? && !std.sys.Fs.exists("$b.ready")?
         let report = std.json.decode<Localized>(localize(p)?)?
         assert report.existing == 5 && report.copied == 0 && report.linked == 0
         assert std.sys.Fs.read_text("$b.ready")? == "${last.rev.capture}\n"
         let _ = audit(p,.None,false)?
         std.sys.write_text("$a.ready","wrong")?
+        assert plan_problem(p)?.contains("Invalid local media marker")
         let marker: Option<str> = try audit(p,.None,false)
         assert marker.is_none()
     }

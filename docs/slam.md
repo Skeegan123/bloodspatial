@@ -248,6 +248,19 @@ Inspect `attempts[].start_probes` in `measurements.json`. The trial stays in scr
 
 ### Check which camera positions were reused
 
+In Studio, open **Quality → Timing** on the saved walk. **SLAM selection**
+shows the initial number of positions. **Full grid kept** means the
+fallback kept every candidate. **After retries** shows the final count
+if the solver tried again. A position can stay in the selection even
+when the solver rejects its proposed pose.
+
+**SLAM-assisted** counts each position once across the accepted sections.
+It includes approved starting poses and both ends of retained rotation
+pairs. The solver refines the final poses. Older reports may show only
+how many sections verified rotations. Verification alone cannot tell you
+which rotations survived. Missing or conflicting records leave assistance
+unknown. Re-solving the same photos does not carry this count forward.
+
 For an ordinary dual-fisheye walk with three or more exposures, the same checks apply whether the mapper uses one section or several. Each section uses its own image measurements. Good preview coverage does not guarantee that a proposed start will survive. The [original handoff measurements](slam-handoff.md) show why a translation must be checked before it influences the result.
 
 A reliable pose in a fully calibrated map can offer a metric start. A separate trial can use relative shape, including when metric scale is unobservable. This trial can use a tracked pose whose rotation is suitable only for placing its own camera. It cannot turn that rotation into an independent constraint on other cameras. With calibrated motion, a local interval contributes its corrected rotation and translation together. The starting poses on opposite sides of a gap have independent origins, even if the selected frames skip the gap entirely.

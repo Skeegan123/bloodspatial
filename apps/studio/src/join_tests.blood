@@ -72,9 +72,15 @@ test "Links opens both originals without moving the cut or handing a versioned p
             assert a.source && a.selection==id && a.cut==3 && a.filter.cut.is_none()
             assert a.photos.pixels[0]==(if id==4 {10u8} else {4u8})
         }
+        render(mut a)?
+        let .Some(preview)=a.screen.zones.view_of().find_index { z => z.op=="join-preview" } else {assert false;return}
+        let button=a.screen.zones[preview].clone()
+        assert available(a.screen,preview) && button.caption.contains("index 7") && join_request(a,button)?.middle==7
         // A zero measurement offers a way back from an enlarged photo.
         change(mut a,mut c,Command {op:"review",value:"cloud"})?
         change(mut a,mut c,Command {op:"cut",id:5})?
+        let outdated:Option<bool>=try activate(mut a,mut c,button,false)
+        assert outdated.is_none() && a.cut==5
         change(mut a,mut c,Command {op:"photo"})?
         load_photo(mut a)?
         render(mut a)?
@@ -95,13 +101,17 @@ test "Links opens both originals without moving the cut or handing a versioned p
         assert !a.diagnostics.ordered_sources
         let hint=join_sources(a.session.frames[3].clocks,a.session.frames[4].clocks,a.diagnostics.ordered_sources)
         assert hint.summary.contains("4 and 10") && !hint.next.contains("insert")
+        change(mut a,mut c,Command {op:"cut",id:3})?
+        render(mut a)?
+        assert a.screen.zones.view_of().find_index { z => z.op=="join-photo" && z.caption.contains("4 and 10") }.is_some()
+        assert a.screen.zones.view_of().find_index { z => z.op=="join-preview" }.is_none()
         // With no measurement, still offer the two originals without a zero-count filter.
         a.scene[0].crossing3.clear()
         render(mut a)?
         let photos=0u64
         for z in a.screen.zones {
             if z.op=="join-photo" {photos+=1}
-            assert z.op!="review-gap" && !(z.op=="filter" && z.value=="cut")
+            assert z.op!="review-gap" && z.op!="join-preview" && !(z.op=="filter" && z.value=="cut")
         }
         assert photos==2
     }
@@ -169,5 +179,127 @@ test "A pinned join refuses stale or edited inputs and rechecks even the current
         let changed:Option<()>=try load_photo(mut a)
         assert changed.is_none() && a.photos.frame.is_none()
         assert a.session.jobs.is_empty() && spatial.storage.file_hash(path)?==before
+    }
+}
+
+test "Link midpoint follows the lower zero-based source index and requires an ordered walk" {
+    let l=spatial.session.Clock {frame:.Some(4)}
+    let r=spatial.session.Clock {frame:.Some(9)}
+    let .Some(gap)=join_gap([l,l],[r,r]) else {assert false;return}
+    assert gap.middle==6
+    assert join_gap([r,r],[l,l]).is_none() && join_gap([l,r],[r,r]).is_none()
+    let n=spatial.session.Clock {frame:.Some(5)}
+    assert join_gap([l,l],[n,n]).is_none()
+}
+
+test "The middle X5 exposure requires the displayed record and both original boundary clocks" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks} {
+        let dir=std.r#test.TempDir.with_prefix("studio-middle")?
+        defer dir.close_quiet()
+        let (a,c)=join_project(std.sys.Fs.resolve(dir.path())?,false)?
+        defer spatial.session.close(mut a.session,move c)
+        let path="${a.session.root}/project.json"
+        let before=spatial.storage.file_hash(path)?
+        change(mut a,mut c,Command {op:"review-gap",id:3})?
+        let z=Area {rect:box(0.0,0.0,1.0,1.0),op:"join-preview",id:3,value:a.scene[0].record_hash.clone()}
+        // Even a retained position beyond the cut can occupy the midpoint.
+        for clock in mut a.session.frames[6].clocks {clock.frame=.Some(7)}
+        let unordered:Option<JoinGap>=try join_request(a,z)
+        assert unordered.is_none()
+        for clock in mut a.session.frames[6].clocks {clock.frame=.Some(12)}
+        let gap=join_request(a,z)?
+        assert gap.first==4 && gap.middle==7 && gap.last==10
+        let rec=spatial.storage.Recording {source:spatial.storage.digest("clip"),count:13,streams:[
+            spatial.x5.Stream {index:0,width:512,height:256,num:1,den:30,ticks:[i.to_i64() for i in 0..13u64]}]}
+        check_join_recording(a,gap,rec)?
+        rec.source=spatial.storage.digest("other")
+        let other:Option<()>=try check_join_recording(a,gap,rec)
+        assert other.is_none()
+        rec.source=spatial.storage.digest("clip")
+        rec.streams[0].ticks[10]+=1
+        let mistimed:Option<()>=try check_join_recording(a,gap,rec)
+        assert mistimed.is_none()
+        rec.streams[0].ticks[10]-=1
+        rec.streams[0].index=1
+        let stream:Option<()>=try check_join_recording(a,gap,rec)
+        assert stream.is_none()
+        rec.streams[0].index=0
+        a.scene[0].record_hash=spatial.storage.digest("different")
+        let stale:Option<JoinGap>=try join_request(a,z)
+        let replaced:Option<()>=try check_join_recording(a,gap,rec)
+        assert stale.is_none() && replaced.is_none()
+        assert a.cut==3 && a.filter.cut==.Some(3) && a.session.jobs.is_empty() && spatial.storage.file_hash(path)?==before
+    }
+}
+
+test "A single missing X5 exposure shows the exact time and offers only a return to the link" {
+    provide {Desktop} {
+        let panel=work_panel(Screen {w:800.0,h:540.0},"","")
+        assert Desktop.open(panel.screen.w,panel.screen.h,0)!=0
+        defer Desktop.close()
+        let gap=JoinGap {first:0,middle:1,last:2}
+        // An irregular clock with nonzero origin rules out rate or endpoint interpolation.
+        let rec=spatial.storage.Recording {source:spatial.storage.digest("clip"),count:3,streams:[
+            spatial.x5.Stream {index:0,width:512,height:256,num:1,den:1000,ticks:[500,532,580]}]}
+        let movie=Movie {info:[move rec],frame:1,still:VideoStill {frame:0,side:2,rgba:Vec.filled(32,255u8)}}
+        let wrong:Option<()>=try join_caption(mut panel,movie,gap,1,5)
+        assert wrong.is_none()
+        movie.still.frame=1
+        join_caption(mut panel,movie,gap,1,5)?
+        draw_join_still(mut panel,movie,gap,1)?
+        assert panel.title.contains("index 1") && panel.title.contains("0.032 s") && panel.note.contains("Version 5")
+        assert panel.screen.zones.len()==1 && available(panel.screen,0)
+        let back=panel.screen.zones[0]
+        assert back.caption=="Back to link" && hit(panel.screen,back.rect.x+5.0,back.rect.y+5.0).op=="cancel"
+    }
+}
+
+test "Stepping through an X5 gap never reaches a retained position or wraps" {
+    let gap=JoinGap {first:0,middle:9,last:19}
+    assert join_step(gap,0,"next").is_none() && join_step(gap,19,"previous").is_none()
+    assert join_step(gap,1,"previous").is_none() && join_step(gap,18,"next").is_none()
+    assert join_step(gap,9,"cancel").is_none()
+    for i in 1..18u64 {
+        assert join_step(gap,i,"next")==.Some(i+1)
+        assert join_step(gap,i+1,"previous")==.Some(i)
+    }
+    let one=JoinGap {first:4,middle:5,last:6}
+    assert join_step(one,5,"previous").is_none() && join_step(one,5,"next").is_none()
+}
+
+test "Repeated X5 seeks show only the requested pair and disable the outward button" {
+    provide {Desktop} {
+        let panel=work_panel(Screen {w:800.0,h:540.0},"","")
+        assert Desktop.open(panel.screen.w,panel.screen.h,0)!=0
+        defer Desktop.close()
+        let gap=JoinGap {first:1,middle:3,last:5}
+        let rec=spatial.storage.Recording {source:spatial.storage.digest("clip"),count:6,streams:[
+            spatial.x5.Stream {index:0,width:512,height:256,num:1,den:1000,ticks:[500,532,580,610,659,705]}]}
+        let movie=Movie {info:[move rec],frame:3,still:VideoStill {frame:3,side:2,rgba:Vec.filled(32,255u8)}}
+        join_caption(mut panel,movie,gap,3,5)?
+        draw_join_still(mut panel,movie,gap,3)?
+        assert panel.screen.zones.len()==3 && panel.note.contains("indices 1 and 5")
+        for i in 0..3u64 {assert available(panel.screen,i)}
+        for index in [4u64,3,2] {
+            let op=if index>movie.frame {"next"} else {"previous"}
+            let .Some(k)=panel.screen.zones.view_of().find_index { z => z.op==op } else {assert false;return}
+            let b=panel.screen.zones[k].rect
+            assert join_step(gap,movie.frame,hit(panel.screen,b.x+4.0,b.y+4.0).op)==.Some(index)
+            // The decoder updates both fields. Even a consistent old pair must fail.
+            assert (try join_caption(mut panel,movie,gap,index,5)) is .Err(_)
+            movie.frame=index
+            assert (try join_caption(mut panel,movie,gap,index,5)) is .Err(_)
+            movie.still.frame=index
+            join_caption(mut panel,movie,gap,index,5)?
+            draw_join_still(mut panel,movie,gap,index)?
+            assert panel.title.contains("index $index (0-based)")
+            if index!=3 {
+                assert panel.screen.zones.len()==2 && hit(panel.screen,b.x+4.0,b.y+4.0).op.is_empty()
+            }
+        }
+        assert panel.title.contains("0.080 s")
+        movie.frame=1
+        movie.still.frame=1
+        assert (try join_caption(mut panel,movie,gap,1,5)) is .Err(_)
     }
 }

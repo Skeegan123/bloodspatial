@@ -1,0 +1,161 @@
+namespace studio
+
+// A schema 2 rig has one calibration per sensor and a world-to-rig pose
+// per exposure. Decode only on entering point inspection, never on repaint.
+priv fn point_cameras(header:str,w:u64,h:u64,count:u64) -> Vec<Option<spatial.camera.Sensor>> fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(header)
+    if doc.field("width")?.as_u64()?!=w*count || doc.field("height")?.as_u64()?!=h {return []}
+    let specs=doc.field("sensors")?
+    let cameras:Vec<Option<spatial.camera.Sensor>>=[]
+    while specs.next_elem()? is .Some(item) {
+        let decoded:Option<spatial.splatfile.Calibration>=try item.decode<spatial.splatfile.Calibration>()
+        let .Some(spec)=move decoded else {cameras.push(.None);continue}
+        if spec.model=="equirectangular" {
+            let pose:Option<spatial.geometry.Pose>=try spatial.storage.archive_pose(spec.r,spec.t)
+            if pose is .Some(p) {
+                cameras.push(.Some(spatial.camera.Sensor {width:w,height:h,lens:.Equirectangular,sensor_from_rig:p}))
+            } else {cameras.push(.None)}
+        } else {
+            let sensor:Option<spatial.camera.Sensor>=try spatial.splatfile.camera(spec,w,h)
+            cameras.push(move sensor)
+        }
+    }
+    if cameras.len()!=count {return []}
+    move cameras
+}
+
+@derive(Copy,std.Eq)
+priv enum FitMask { Clear, Measurement, Prediction }
+
+@derive(Copy)
+priv struct PhotoFit {
+    measured:spatial.geometry.Pixel, predicted:Option<spatial.geometry.Pixel> = .None
+    angle:f64, slot:u64, wrap:bool=false, mask:FitMask=.Clear
+}
+
+priv fn on_photo(p:spatial.geometry.Pixel,w:u64,h:u64) -> bool {
+    p.x>=0.0 && p.y>=0.0 && p.x<w.to_f64() && p.y<h.to_f64()
+}
+
+priv fn photo_fit(a:App) -> Option<PhotoFit> {
+    let .Some(id)=a.point else {return .None}
+    if !a.marks || a.editing || !complete(a) || a.photos.frame!=.Some(a.selection) ||
+       a.photos.lens!=a.lens || a.lens>=a.photos.masks.len() || id>=a.scene[0].points.len() ||
+       a.selection>=a.scene[0].cameras.len() {return .None}
+    let .Some(k)=track_slot(a) else {return .None}
+    let o=a.track[k]
+    let w=a.session.width;let h=a.session.height
+    let mask=a.photos.masks[a.lens].view_of()
+    // Combined preview coordinates already use pixel centers (0.5,0.5).
+    let offset=(w*a.lens).to_f64()
+    let p=spatial.geometry.Pixel {x:o.x-offset,y:o.y}
+    if o.point!=id || a.photos.pixels.len()!=4*w*h || mask.len!=w*h || !on_photo(p,w,h) {return .None}
+    let fit=PhotoFit {measured:p,angle:o.error,slot:k}
+    if mask[p.y.floor().to_u64()*w+p.x.floor().to_u64()]<128 {fit.mask=.Measurement;return .Some(fit)}
+    let camera=a.scene[0].cameras[a.selection]
+    if !camera.registered || a.lens>=a.point_lenses.len() {return .Some(fit)}
+    let .Some(sensor)=a.point_lenses[a.lens] else {return .Some(fit)}
+    if sensor.width!=w || sensor.height!=h {return .Some(fit)}
+    let xyz=camera.pose.apply(spatial.viewport.position(a.scene[0].points[id]))
+    let .Some(ray)=sensor.ray(p) else {return .Some(fit)}
+    if !(xyz.sub(ray.origin).dot(ray.direction)>0.0) {return .Some(fit)}
+    let .Some(check)=sensor.project(xyz) else {return .Some(fit)}
+    // The solver projected the original double-precision point. Keep its
+    // saved center only if the compact display point confirms it to half
+    // the displayed unit (0.01 px). Never substitute a clamped prediction.
+    let q=spatial.geometry.Pixel {x:o.u-offset,y:o.v}
+    let dx=check.x-q.x;let dy=check.y-q.y
+    if !(dx*dx+dy*dy<=0.005*0.005 && on_photo(q,w,h) && on_photo(check,w,h)) {return .Some(fit)}
+    fit.wrap=sensor.lens is .Equirectangular
+    if fit.wrap && (check.y==0.0 || q.y==0.0 || p.y==0.0) {return .Some(fit)}
+    if mask[q.y.floor().to_u64()*w+q.x.floor().to_u64()]<128 {fit.mask=.Prediction;return .Some(fit)}
+    fit.predicted=.Some(q)
+    .Some(fit)
+}
+
+priv fn photo_delta(fit:PhotoFit,q:spatial.geometry.Pixel,width:f64) -> spatial.geometry.Pixel {
+    let dx=q.x-fit.measured.x
+    if fit.wrap {dx=(dx+width*0.5).rem_euclid(width)-width*0.5}
+    spatial.geometry.Pixel {x:dx,y:q.y-fit.measured.y}
+}
+
+priv fn measured_mark(x:f64,y:f64) needs {Desktop} {
+    for c in [BASE,GREEN] {
+        let stroke=if c==BASE {4.0} else {2.0}
+        line(x-8.0,y,x+8.0,y,c,stroke)
+        line(x,y-8.0,x,y+8.0,c,stroke)
+    }
+}
+
+priv fn predicted_mark(x:f64,y:f64) needs {Desktop} {
+    circle(x,y,4.5,BASE)
+    circle(x,y,3.0,GOLD)
+}
+
+// Copy at most 64 square source pixels per side. Keep excluded pixels
+// and out-of-frame padding dark even with the mask overlay switched off.
+priv fn fit_crop(p:Photos,w:u64,h:u64,left:i64,top:i64,side:u64,wrap:bool) -> Vec<u8> {
+    let rgba=Vec.filled(side*side*4,0u8)
+    for y in 0..side {
+        let row=top+y.to_i64()
+        if row<0 || row>=h.to_i64() {continue}
+        for x in 0..side {
+            let col=left+x.to_i64()
+            if wrap {col=(col%w.to_i64()+w.to_i64())%w.to_i64()}
+            if col<0 || col>=w.to_i64() {continue}
+            let i=row.to_u64()*w+col.to_u64()
+            if p.masks[p.lens][i]<128 {continue}
+            rgba.copy_from_slice(4*(y*side+x),p.pixels,4*i,4)
+        }
+    }
+    move rgba
+}
+
+priv fn fit_panel(a:App,mut u:UI,fit:PhotoFit) needs {Desktop} {
+    let b=a.screen.view
+    let x=b.x+b.w-188.0;let y=b.y+66.0+(b.h-116.0-206.0)*0.5
+    rect(x,y,172.0,206.0,PANEL,9.0)
+    zone(mut u,box(x,y,172.0,206.0),"block")
+    let n=a.track.len()
+    button(mut u,box(x+5.0,y+38.0,28.0,40.0),"‹","observation","",false,(fit.slot+n-1)%n,false,"Previous supporting photo")
+    button(mut u,box(x+139.0,y+38.0,28.0,40.0),"›","observation","",false,(fit.slot+1)%n,false,"Next supporting photo")
+    if fit.mask==.Measurement {
+        label("Masked",x+34.0,y+58.0,104.0,13.0,GOLD,6)
+        label("This feature is excluded",x+4.0,y+114.0,164.0,12.0,INK,5)
+        label("in the current input.",x+4.0,y+132.0,164.0,12.0,INK,5)
+        label("Try another photo",x+4.0,y+167.0,164.0,12.0,DIM,4)
+        return
+    }
+    let w=a.session.width;let h=a.session.height
+    let p=fit.measured
+    let delta=photo_delta(fit,fit.predicted ?? p,w.to_f64())
+    let gap=(delta.x*delta.x+delta.y*delta.y).sqrt()
+    let side=if gap<=5.0 {16u64} else if gap<=12.0 {32u64} else {64u64}
+    let left=p.x.floor().to_i64()-(side/2).to_i64()
+    let top=p.y.floor().to_i64()-(side/2).to_i64()
+    let pixels=fit_crop(a.photos,w,h,left,top,side,fit.wrap)
+    let scale=96.0/side.to_f64()
+    let px=x+38.0+(p.x-left.to_f64())*scale
+    let py=y+10.0+(p.y-top.to_f64())*scale
+    rect(x+37.0,y+9.0,98.0,98.0,BORDER)
+    Desktop.pixels(pixels,side.to_u32(),side.to_u32(),x+38.0,y+10.0,96.0,96.0)
+    measured_mark(px,py)
+    let title=if fit.mask==.Prediction {"Prediction masked"} else {"Prediction unavailable"}
+    if fit.predicted.is_some() {
+        let near=gap*scale<=41.0
+        if near {predicted_mark(px+delta.x*scale,py+delta.y*scale)}
+        let distance=if gap>0.0 && gap<0.005 {"<0.01"} else {dec(gap,2)}
+        title=if near {"$distance px apart"} else {"$distance px · see photo"}
+    }
+    measured_mark(x+16.0,y+122.0)
+    label("Measured",x+28.0,y+122.0,60.0,11.5,GREEN,1)
+    if fit.predicted.is_some() {
+        predicted_mark(x+94.0,y+122.0)
+        label("Predicted",x+104.0,y+122.0,65.0,11.5,GOLD,1)
+    }
+    label(title,x+4.0,y+142.0,164.0,12.0,INK,6)
+    let angle=if fit.angle>0.0 && fit.angle<0.0005 {"<0.001"} else {dec(fit.angle,3)}
+    label("This photo · $angle° error",x+4.0,y+160.0,164.0,12.0,INK,5)
+    label("Closer to 0° is better",x+4.0,y+178.0,164.0,11.5,DIM,4)
+    label("Image fit only",x+4.0,y+193.0,164.0,11.5,DIM,4)
+}
