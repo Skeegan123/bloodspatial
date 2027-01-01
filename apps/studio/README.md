@@ -233,9 +233,15 @@ With a standalone executable, keep `bsplat` beside `bsfm` or supply `--trainer P
 
 | Preset | Steps | Gaussian limit | SH degree | Working buffers (MiB) | Save interval |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | 15,000 | 1,000,000 | 0 | 4,096 | 1,000 |
+| Preview | 15,000 | 1,000,000 | 2 | 4,096 | 1,000 |
 | Balanced | 30,000 | 3,000,000 | 3 | 10,240 | 1,500 |
 | Detail | 60,000 | 10,000,000 | 3 | 32,768 | 3,000 |
+
+Preview lets a surface change brightness with the viewing angle. This can
+reduce false texture when the same wall looks different across the walk.
+At one million splats a degree 2 PLY uses about 164 MB. Choose degree 0 for
+constant color and a smaller file (about 68 MB). Refining a saved fit keeps
+its original degree.
 
 For sources over 2,048 px per lens, Preview and Balanced allow an extra
 2,048 MiB each for image processing. You can override the budget in Advanced settings.

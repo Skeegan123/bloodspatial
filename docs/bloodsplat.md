@@ -22,7 +22,7 @@ bin/bsplat render "$scene" "$out-replay" --model "$out/model.ply"
 
 A bare `train PROJECT NEW_DIR` starts the same **Preview** fit as
 [Studio](../apps/studio/README.md). Preview uses 15,000 steps and up to
-1 million Gaussians with SH degree 0. **Balanced** uses 30,000 steps and
+1 million Gaussians with SH degree 2. **Balanced** uses 30,000 steps and
 up to 3 million Gaussians. **Detail** uses 60,000 steps and up to 10 million.
 Both use SH degree 3 for directional color. Use a new output directory for each fit.
 
@@ -284,8 +284,13 @@ bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
 bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
 ~~~
 
-Manual and Preview use degree zero. Balanced and Detail use degree three. When fitting or replaying directional color,
-automatic selection uses the CPU and announces this on stderr. Choose
+Preview uses degree two so broad brightness changes across views can be
+represented in color. At a million Gaussians this adds 96 MB to the PLY
+compared with constant color. Use `--preset preview --sh-degree 0` to keep
+the Preview schedule with constant color. Manual fits default to degree
+zero. Balanced and Detail use degree three. The presets prefer the GPU.
+For directional fits and replay, `--backend auto` uses the CPU and announces
+this on stderr. Choose
 `--backend metal` or `--backend vulkan` to keep the color and optimizer
 state on the GPU. Rebuild the Vulkan plugin to use directional color.
 An incompatible plugin fails before training. Render and export infer
