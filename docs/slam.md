@@ -49,7 +49,9 @@ Resume uses the saved settings. Keep the recording and walk folder in place
 and use the same solver build, decoder and mask models. A replacement
 recording, changed selection, incompatible recipe or edited project can
 prevent recovery. Keep the old folder and choose a new destination to
-change settings. Only one process can resume a walk at a time.
+change settings. Only one process can resume a walk at a time. A rejected
+walk keeps its original measurements and cannot be resumed. Source-relative
+sizes such as `--size full` are resolved before the first checkpoint.
 
 Recovery starts with the fixed grid. It checks finished lens and person-mask
 batches, skips a committed import, and reuses verified section reports and
@@ -60,7 +62,9 @@ pass. Fusion and archive writing replay until the solution is published.
 Keep the entire folder, including `recovery` and `sections`, until completion.
 Studio counts in-progress matching files toward its cache budget and protects
 them from cleanup. A zero budget keeps the stage checkpoints but disables
-new matching cache writes. On resume, completed batches are checked in place.
+new matching cache writes. After success or rejection the solver releases
+disposable matching files left in the recovery cache. On resume, completed
+batches are checked in place.
 Remaining images are prepared from the recording without relinking other walks.
 
 This applies to new `--fixed-interval` walks without `--mask-sky`.

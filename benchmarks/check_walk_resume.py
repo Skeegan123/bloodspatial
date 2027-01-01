@@ -89,6 +89,36 @@ def check(binary, root, shared=False):
         models.append(json.loads((walk/'run.json').read_bytes()))
     for name in ('views', 'points', 'tracks3', 'p95_deg'):
         assert models[0][name] == models[1][name], name
+    if not shared:
+        # Resume full resolution before decoding and again from the first
+        # completed batch. The synthetic source is smaller than the full cap.
+        full = root/'full'
+        policy = ['full' if v == '512' else v for v in flags]
+        restart = [*command, full, '--resume']
+        interrupt([*command, full, *policy], lambda: (full/'recovery/request.json').exists())
+        assert json.loads(json.loads((full/'recovery/request.json').read_bytes())['data'])['size'] == room.SIDE
+        interrupt(restart, lambda: (full/'recovery/batch-0.json').exists())
+        matching = full/'recovery/cache'
+        interrupt(restart, lambda: any(matching.glob('*.bin')))
+        result = subprocess.run(restart, env=dict(os.environ, BSFM_STUDIO_PROGRESS='1', BSFM_STUDIO_CACHE_BYTES='0'),
+                                check=True, capture_output=True)
+        assert not list(matching.glob('*.bin'))
+        assert json.loads((full/'prepared/preparation.json').read_bytes())['lens_size'] == room.SIDE
+
+        # A terminal solve failure must survive another resume unchanged.
+        still = root/'still.insv'
+        room_video.make(still, frames, [0]*14)
+        failed = root/'rejected'
+        attempt = [binary, 'walk', still, failed]
+        interrupt([*attempt, *flags, '--retries', '0'], lambda: (failed/'recovery/batch-0.json').exists())
+        assert subprocess.run([*attempt, '--resume'], capture_output=True).returncode
+        evidence = failed/'measurements.json'
+        rejected = evidence.read_bytes()
+        assert json.loads(rejected)['status'] == 'rejected' and json.loads(rejected)['error']
+        assert not list((failed/'recovery/cache').glob('*.bin'))
+        assert subprocess.run([*attempt, '--resume'], capture_output=True).returncode
+        assert evidence.read_bytes() == rejected
+
     # Keep the path, inode, size and modification time. An in-place edit
     # must still invalidate recovery via the generation or change stamp.
     changed = root/'changed'
