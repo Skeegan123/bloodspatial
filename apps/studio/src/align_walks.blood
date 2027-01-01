@@ -1,6 +1,7 @@
 namespace studio
 
 priv struct WalkPair {
+    site:bool=false, later_saved:bool=false, inputs:Vec<spatial.session.SiteRecording>=[], offset:u64=0
     active:bool=false, reference:str="", saved:bool=false, current:str="", root:str=""
     finished:bool=false, complete:bool=false, retained:bool=false
     first:str="", second:str="", detail:str="", log:Vec<str>=[]
@@ -8,9 +9,15 @@ priv struct WalkPair {
 
 priv fn pair_status(p:WalkPair) -> str {
     if p.finished {return p.detail.clone()}
+    if p.site {
+        if p.inputs.len()<2 {return "Add at least two overlapping X5 recordings."}
+        if p.root.is_empty() {return "Choose a folder to save the reconstruction."}
+        return ""
+    }
+    if p.later_saved && !p.saved {return "Choose a saved project for the earlier visit too."}
     if p.reference.is_empty() {return "Choose a reference recording or a solved walk."}
-    if p.current.is_empty() {return "Choose the new X5 recording."}
-    if p.reference==p.current {return "Choose two different recordings."}
+    if p.current.is_empty() {return "Choose the later visit."}
+    if p.reference==p.current {return "Choose two different visits."}
     if p.root.is_empty() {return "Choose where to save both walks."}
     ""
 }
@@ -19,7 +26,11 @@ priv fn pair_line(mut p:WalkPair,mut panel:WorkPanel,line:str) {
     if line.is_empty() {return}
     if p.log.len()>=100 {let _=p.log.try_remove(0)}
     p.log.push(line.clone())
-    if line.starts_with("Reference project ") {
+    if p.site && line.starts_with("Recording ") {panel.title=path_caption(line,45)}
+    else if p.site && line=="Joining recordings" {
+        panel.title="Joining recordings"
+        panel.note="Checking shared landmarks and fitting tracks."
+    } else if line.starts_with("Reference project ") {
         panel.title="Solving the new walk"
     } else if line.starts_with("Comparing the two walks") {
         panel.title="Checking the alignment"
@@ -67,7 +78,7 @@ priv fn follow_alignment(mut p:WalkPair,mut panel:WorkPanel,mut child:std.sys.Io
             return exit==.Code(0)
         }
     }
-    p.detail="Alignment canceled. Any completed walks are still available."
+    p.detail="Canceled. Any completed walks are still available."
     false
 }
 
@@ -89,9 +100,14 @@ priv fn solve_pair(mut s:Welcome,binary:str)
     need(issue.is_empty(),issue)?
     let root=s.pair.root.clone()
     if s.pair.saved {need(spatial.session.walk_access(s.pair.reference)==.Open,"Check the saved walk before aligning.")?}
-    let request=spatial.session.AlignmentRequest {reference:s.pair.reference.clone(),current:s.pair.current.clone(),root:root.clone()}
-    let child=spatial.session.begin_alignment(request,binary)?
-    let panel=work_panel(s.screen,if s.pair.saved {"Reading the saved walk"} else {"Solving the reference walk"},"Checking the recordings…")
+    if s.pair.later_saved {need(spatial.session.walk_access(s.pair.current)==.Open,"Check the later project before comparing.")?}
+    let child=if s.pair.site {spatial.session.begin_site(s.pair.inputs,root,binary)?} else {
+        let request=spatial.session.AlignmentRequest {reference:s.pair.reference.clone(),current:s.pair.current.clone(),
+            root:root.clone(),dates:s.pair.later_saved}
+        spatial.session.begin_alignment(request,binary)?
+    }
+    let title=if s.pair.site {"Preparing recordings"} else if s.pair.saved {"Reading the saved walk"} else {"Solving the reference walk"}
+    let panel=work_panel(s.screen,title,"Checking inputs…")
     panel.tip="Cancel stops the solve and keeps files already written."
     let success={
         defer std.sys.IoChild.abort(move child)
@@ -105,9 +121,17 @@ priv fn solve_pair(mut s:Welcome,binary:str)
     if panel.quit {s.next=Destination {op:"quit"};return}
     s.pair.finished=true
     s.pair.retained=std.sys.Fs.exists(root) ?? false
+    if s.pair.site {
+        if success {
+            let summary:Option<str>=try site_summary(root,s.pair.inputs.len())
+            s.pair.complete=summary.is_some()
+            s.pair.detail=summary ?? "Could not confirm the saved reconstruction."
+        } else if s.pair.detail.is_empty() {s.pair.detail="The solver stopped before joining the recordings."}
+        return
+    }
     if s.pair.retained {
         s.pair.first=if s.pair.saved {s.pair.reference.clone()} else {spatial.session.project_in("$root/reference")}
-        s.pair.second=spatial.session.project_in("$root/current")
+        s.pair.second=if s.pair.later_saved {s.pair.current.clone()} else {spatial.session.project_in("$root/current")}
     }
     if success {
         let summary:Option<str>=try alignment_report(root)
@@ -119,14 +143,16 @@ priv fn solve_pair(mut s:Welcome,binary:str)
 priv fn pair_action(mut s:Welcome,action:Destination,binary:str) -> Option<Launch>
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
     let op=action.op
-    if op=="pair-new" {
-        s.pair=WalkPair {active:true}
+    if op=="pair-new" || op=="pair-site" {
+        s.pair=WalkPair {active:true,site:op=="pair-site"}
         s.rows=0
-        Desktop.title("Align walks")
+        Desktop.title(if s.pair.site {"Multiple videos"} else {"Compare dates"})
         let location:Option<str>=try spatial.session.project_folder(true)
         if location is .Some(folder) {
-            s.pair.root=spatial.session.named_walk(folder,"Aligned walks")?
+            s.pair.root=spatial.session.named_walk(folder,site_name(s.pair))?
         }
+    } else if s.pair.active && s.pair.site && op.starts_with("pair-part-") {
+        return site_action(mut s,op,binary)?
     } else if op=="pair-open" && s.pair.active {
         if choose_input(0)? is .Some(folder) {
             let report:Option<str>=try alignment_report(folder)
@@ -145,25 +171,26 @@ priv fn pair_action(mut s:Welcome,action:Destination,binary:str) -> Option<Launc
         }
         if op=="pair-retry" {
             let folder=spatial.storage.project_parent(s.pair.root)
-            let fresh=spatial.session.named_walk(folder,"Aligned walks")?
-            s.pair=WalkPair {active:true,reference:s.pair.reference.clone(),saved:s.pair.saved,
+            let fresh=spatial.session.named_walk(folder,site_name(s.pair))?
+            s.pair=WalkPair {active:true,site:s.pair.site,inputs:s.pair.inputs.clone(),later_saved:s.pair.later_saved,
+                reference:s.pair.reference.clone(),saved:s.pair.saved,
                 current:s.pair.current.clone(),root:move fresh}
         }
     } else if s.pair.active {
         if op=="pair-start" {solve_pair(mut s,binary)?}
         else if op=="pair-destination" {
-            if choose_input(2)? is .Some(folder) {s.pair.root=spatial.session.named_walk(folder,"Aligned walks")?}
-        } else if op=="pair-saved" {
+            if choose_input(2)? is .Some(folder) {s.pair.root=spatial.session.named_walk(folder,site_name(s.pair))?}
+        } else if op=="pair-saved" || op=="pair-later" {
             if choose_input(0)? is .Some(folder) {
                 let root=spatial.session.project_in(folder)
                 need(!root.is_empty() && spatial.session.walk_access(root)==.Open,"Choose an existing solved walk.")?
-                s.pair.reference=move root
-                s.pair.saved=true
+                if op=="pair-later" {s.pair.current=move root;s.pair.later_saved=true}
+                else {s.pair.reference=move root;s.pair.saved=true}
             }
         } else if op=="pair-reference" || op=="pair-current" {
             if choose_input(1)? is .Some(path) {
                 if op=="pair-reference" {s.pair.reference=move path;s.pair.saved=false}
-                else {s.pair.current=move path}
+                else {s.pair.current=move path;s.pair.later_saved=false}
             }
         }
     }

@@ -835,18 +835,44 @@ static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint3
         {0xd32968f5,0x1869,0x4f32,{0xa3,0x84,0xde,0xd8,0xb8,0x6e,0x9b,0x0a}},
         {0x06e85386,0xa5f4,0x41a8,{0xbb,0x98,0x6e,0x04,0x9e,0x11,0xd1,0x57}},
     };
-    dialog->SetClientGuid(locations[purpose]);
+    const bool many = purpose == 4;
+    const bool video = purpose == 1 || many;
+    dialog->SetClientGuid(locations[many ? 1 : purpose]);
     const COMDLG_FILTERSPEC video = {L"Insta360 X5 recording", L"*.insv"};
-    if (purpose == 1 && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
-    const WCHAR *title = purpose == 1 ? L"Choose X5 recording" :
+    if (video && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
+    const WCHAR *title = many ? L"Choose recordings from one visit" : purpose == 1 ? L"Choose X5 recording" :
         purpose == 2 ? L"Choose a location for the new walk" : L"Open solved BloodSpatial project";
     FILEOPENDIALOGOPTIONS options;
     if (FAILED(dialog->GetOptions(&options)) ||
-        FAILED(dialog->SetOptions(options | (purpose == 1 ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) | FOS_FORCEFILESYSTEM |
+        FAILED(dialog->SetOptions(options | (many ? FOS_ALLOWMULTISELECT : 0) | (video ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) | FOS_FORCEFILESYSTEM |
                                   FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT)) ||
         FAILED(dialog->SetTitle(title))) return UINT64_MAX;
     HRESULT result = dialog->Show(window);
     if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;
+    if (many) {
+        if (FAILED(result)) return UINT64_MAX;
+        IShellItemArray *items = nullptr;
+        if (FAILED(dialog->GetResults(&items)) || !items) return UINT64_MAX;
+        DWORD count = 0;
+        uint64_t used = 0;
+        if (FAILED(items->GetCount(&count)) || !count) used = UINT64_MAX;
+        for (DWORD i = 0; i < count && used < n; ++i) {
+            IShellItem *item = nullptr;
+            PWSTR path = nullptr;
+            if (SUCCEEDED(items->GetItemAt(i,&item)) && item) {
+                if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&path))) path = nullptr;
+                item->Release();
+            }
+            uint64_t bytes = copy_path(path,out+used,n-used);
+            CoTaskMemFree(path);
+            if (!bytes || bytes >= n-used) { used = UINT64_MAX; break; }
+            used += bytes;
+            out[used++] = 0;
+            if (used == n && i+1 < count) used = UINT64_MAX;
+        }
+        items->Release();
+        return used;
+    }
     IShellItem *item = nullptr;
     if (FAILED(result) || FAILED(dialog->GetResult(&item)) || !item) return UINT64_MAX;
     PWSTR path = nullptr;
@@ -858,7 +884,7 @@ static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint3
 }
 
 uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
-    if (!out || !n || !window || purpose > 2) return UINT64_MAX;
+    if (!out || !n || !window || (purpose > 2 && purpose != 4)) return UINT64_MAX;
     bst_discard_movement();
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return UINT64_MAX;
     IFileOpenDialog *dialog = nullptr;

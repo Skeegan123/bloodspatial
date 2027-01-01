@@ -1,0 +1,172 @@
+namespace bsfm
+
+// The first walk fixes the world frame. Each edge must independently pass
+// the same ambiguity, held-out and view-spread checks as date comparison.
+@derive(std.Json)
+priv struct MultiJoin {
+    current:u64, reference:u64, fit:VisitResult
+    shared_tracks:u64=0
+}
+
+priv struct MultiGraph {
+    fits:Vec<spatial.geometry.CenterFit>, joins:Vec<MultiJoin>=[]
+}
+
+priv fn multi_gauge() -> spatial.geometry.CenterFit {
+    spatial.geometry.CenterFit {scale:1.0,r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)}
+}
+
+priv fn multi_compose(parent:spatial.geometry.CenterFit, local:VisitTransform) -> spatial.geometry.CenterFit
+    fails {spatial.storage.Invalid} {
+    let p=spatial.storage.archive_pose(local.r,coords(local.t))?
+    let scale=parent.scale*local.scale
+    spatial.storage.require(scale.is_finite() && scale>0.0,"Invalid recording scale")?
+    spatial.geometry.CenterFit {scale,r:parent.r.mul(p.r),t:parent.apply(p.t)}
+}
+
+// The stored pose maps world into the rig. Move its centre by the
+// similarity but keep its rotation orthonormal and its physical baseline fixed.
+priv fn multi_pose(fit:spatial.geometry.CenterFit, pose:spatial.geometry.Pose) -> spatial.geometry.Pose {
+    let r=pose.r.mul(fit.r.transpose())
+    spatial.geometry.Pose {r,t:r.apply(fit.apply(pose.center())).scale(-1.0)}
+}
+
+priv fn multi_graph(paths:[str],pins:[VisitRevision]) -> MultiGraph
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let g=MultiGraph {fits:Vec.filled(paths.len,multi_gauge())}
+    let active=Vec.filled(paths.len,false)
+    active[0]=true
+    let queue:Vec<u64>=[0]
+    let head=0u64
+    let reason=""
+    while head<queue.len() && queue.len()<paths.len {
+        let j=queue[head]
+        head+=1
+        for i in 1..paths.len {
+            if active[i] {continue}
+            let pair=[paths[i].clone(),paths[j].clone()]
+            let result=auto_visits(pair,pins[i],pins[j],.None) catch {
+                spatial.storage.Invalid {message} => {reason="Recording ${i+1} against ${j+1}. $message";continue},
+                _ => ?,
+            }
+            g.fits[i]=multi_compose(g.fits[j],result.reference_from_current)?
+            g.joins.push(MultiJoin {current:i,reference:j,fit:move result})
+            active[i]=true
+            queue.push(i)
+        }
+    }
+    spatial.storage.require(queue.len()==paths.len,"Could not connect all recordings. $reason")?
+    move g
+}
+
+@derive(std.Json)
+priv struct MultiView {
+    name:str, images:Vec<str>, masks:Vec<str>=[], registered:bool
+    r:Vec<f64>=[], t:Vec<f64>=[]
+}
+
+@derive(std.Json)
+priv struct MultiHeader {
+    schema:u64=2, model:str="rig", layout:str="separate"
+    width:u64, height:u64, threshold_deg:f64=0.5, registered:u64=0
+    sensors:Vec<SensorSpec>, views:Vec<MultiView>=[]
+}
+
+priv struct MultiScene {
+    sensors:Vec<spatial.camera.Sensor>=[], poses:Vec<spatial.geometry.Pose>=[]
+    offsets:Vec<u64>=[], header:MultiHeader
+}
+
+priv fn multi_scene(photos:[spatial.storage.Photographs],g:MultiGraph) -> MultiScene
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let first=std.json.Cursor.new(photos[0].source.header)
+    let width=first.field("width")?.as_u64()?
+    let height=first.field("height")?.as_u64()?
+    let sensors=std.json.decode<Vec<SensorSpec>>(spatial.storage.multi_sensors(photos[0])?)?
+    let scene=MultiScene {header:MultiHeader {width,height,sensors:move sensors}}
+    for spec in scene.header.sensors {
+        let .Some(lens)=rig_camera(spec,width/2,height) else {
+            fail spatial.storage.Invalid {message:"Invalid shared X5 calibration."}
+        }
+        scene.sensors.push(move lens)
+    }
+    for i in 0..photos.len {
+        let src=photos[i].source
+        let h=std.json.Cursor.new(src.header)
+        spatial.storage.require(src.lenses()==2 && h.field("width")?.as_u64()?==width &&
+            h.field("height")?.as_u64()?==height,"Prepare all recordings at the same lens resolution.")?
+        scene.offsets.push(scene.poses.len())
+        let poses=src.poses()?
+        let shots=h.field("views")?.decode<Vec<Capture>>()?
+        for j in 0..shots.len() {
+            let name="take-$i-${shots[j].name}"
+            let view=MultiView {name,images:["$name-0.png","$name-1.png"],registered:poses[j].is_some()}
+            if poses[j] is .Some(camera) {
+                let pose=multi_pose(g.fits[i],camera)
+                view.r=rows(pose.r)
+                view.t=coords(pose.t)
+                scene.poses.push(pose)
+                scene.header.registered+=1
+            } else {
+                scene.poses.push(spatial.geometry.Pose {r:spatial.geometry.identity(),t:spatial.geometry.v(0.0,0.0,0.0)})
+            }
+            scene.header.views.push(move view)
+        }
+    }
+    move scene
+}
+
+priv fn multi_reconstruct(paths:[str],pins:[VisitRevision],root:str) -> str
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    spatial.storage.require(paths.len>=2 && pins.len==paths.len,"Choose two or more solved recordings.")?
+    let dest=spatial.storage.absolute(root)?
+    let reserved=align_directory(dest)?
+    let projects=Vec.new<spatial.storage.Photographs>()
+    for i in 0..paths.len {
+        let p=spatial.storage.photographs(paths[i],.Some(pins[i].revision))?
+        spatial.storage.require(p.record_hash==pins[i].revision_sha256,"A selected revision changed.")?
+        let _=spatial.storage.inspection_destination(p.source.root,"$dest/project")?
+        let _=spatial.storage.inspection_destination(p.images,"$dest/frames")?
+        projects.push(move p)
+    }
+    let graph=multi_graph(paths,pins)?
+    let scene=multi_scene(projects,graph)?
+    spatial.storage.require(align_directory(dest)?==reserved,"Reconstruction folder changed.")?
+    let stage=spatial.storage.scratch_dir(dest)?
+    let staged=align_directory(stage)?
+    defer {
+        if (try std.sys.Fs.lstat(stage)) is .Ok(info) {
+            if info.file_id()==.Some(staged) {let _=try std.sys.Fs.remove_tree(stage)}
+        }
+    }
+    let build=spatial.storage.multi_begin(stage,dest,staged,reserved,projects,std.json.encode(scene.header))?
+    let result=multi_fuse(mut projects,mut graph,scene,mut build)?
+    let observations=0u64
+    for count in result.observed {observations+=count}
+    let rejected_views=scene.header.views.len()-scene.header.registered
+    let w=std.json.Writer.new()
+    w.begin_object()
+    w.field("recordings",projects.len())
+    w.field("registered",scene.header.registered)
+    w.field("points",result.points)
+    w.field("observations",observations)
+    w.field("rejected_views",rejected_views)
+    w.field("shared_tracks",result.shared)
+    w.field("rejected_tracks",result.rejected)
+    w.field("joins",graph.joins)
+    w.end_object()
+    let key=spatial.storage.multi_finish(move build,projects,w.finish())?
+    let summary=std.json.Writer.new()
+    summary.begin_object()
+    summary.field("revision",0u64)
+    summary.field("revision_sha256",key)
+    summary.field("points",result.points)
+    summary.field("observations",observations)
+    summary.field("rejected_views",rejected_views)
+    summary.field("registered",scene.header.registered)
+    summary.field("shared_tracks",result.shared)
+    summary.field("rejected_tracks",result.rejected)
+    summary.field("recordings",projects.len())
+    summary.end_object()
+    summary.finish()
+}

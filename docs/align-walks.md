@@ -1,9 +1,44 @@
-# Align two X5 walks
+# Reconstruct a visit and compare dates
 
 Record the same distinctive area from several positions in both videos.
 For an outdoor and an indoor walk, continue each walk through the entrance
 so both see the doorway, nearby walls and the same fixed details. A single
 glimpse or a row of identical doors may leave too little reliable overlap.
+
+## One reconstruction per visit
+
+Use a fresh output folder, separate from all source projects and photos.
+Add one argument per recording, in order. A saved input must be a solved
+single walk with its prepared photographs and masks available.
+
+```sh
+bsfm reconstruct first --outdoor outside.insv --video inside.insv
+bsfm reconstruct second --project outside-walk/project --video showroom.insv --video upstairs.insv
+bsfm compare-dates first/project second/project visits
+```
+
+Use `--video` for ordinary footage and `--outdoor` for
+[sky exclusion during reconstruction](workflows.md#exclude-sky-from-one-reconstruction).
+Each new video gets a separate `walk-N` folder. The recordings need compatible
+X5 calibration and lens resolution. Add recordings from a single date in
+the same command. A regular perspective drone camera requires a separate
+calibrated workflow.
+
+The first recording defines the world frame and scale. Each additional walk
+must connect to the growing set through an automatic similarity fit with
+independent checks. Studio transforms the camera poses into that frame and
+holds them fixed while fitting shared landmarks. The original exposure
+identities and clocks stay separate. The combined project stores copies of
+the prepared images, so allow extra disk space. Look for `project`, `frames`
+and `reconstruction.json` under the output folder. A failed join keeps the
+individual solves for inspection or reuse with `--project`.
+
+Compare two complete projects using `compare-dates`. This command reads each
+latest solved revision and rejects pending edits. It saves an alignment report
+and a cloud in the earlier visit's coordinates. The visits stay independent.
+The viewer supports visual comparison. It does not classify changes.
+
+## Compare two individual walks
 
 Put the reference first and choose a new private folder outside any saved
 project and its photographs. No manual landmarks are needed.

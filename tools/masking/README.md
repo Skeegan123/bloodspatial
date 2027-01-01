@@ -114,9 +114,6 @@ two `.onnx_data` files under `tiny/` or `base-plus/` respectively.
 Only the selected set is required. The application does no downloads.
 The independent Python reference still uses `BSFM_SAM_MODELS` for its
 legacy GGML and Grounding DINO files. Keep those separate from these graphs.
-Studio uses the people layer from PP-MobileSeg. To use the separate sky
-layer, pass the generated `geometry-masks` directory to the solver's
-`--geometry-masks` option.
 
 Blood processes one unrotated lens at a time, filters person detections,
 retries weak fisheye detections once at 90 degrees, encodes a lens once
@@ -165,3 +162,20 @@ frames to check the chosen settings. Blank masks can be correct on an
 empty scene. Pixel agreement with an earlier model measures change.
 The sparse labeled points give a separate diagnostic and cannot establish
 whole-image accuracy.
+
+## Sky masks
+
+Build [the segmentation adapter](../../apps/cli/native/onnx/segment.c)
+against the full ONNX Runtime C SDK 1.22 or newer as a shared library.
+Set `BSFM_SEGMENT_LIBRARY` to the absolute library path and ensure its runtime
+dependencies are available. Set `BSFM_SEMANTIC_MODEL` to the absolute path of
+[PP-MobileSeg Base ADE20K](https://huggingface.co/srom5/pp-mobileseg-base-ade20k-onnx/blob/3d2263fef56e6e9ad46292c76df5bde354ff9261/pp-mobileseg-base.onnx).
+The expected SHA-256 is
+`7ce5e6dd5ca4496bab5b995dc14b6c5218d48f75c0abbb5c90093473614c033f`.
+Start Studio from that environment. Check availability with
+`bsfm mask-all --models`.
+
+The [video workflow](../../docs/workflows.md#exclude-sky-from-one-reconstruction)
+uses the sky layer for geometry only. For prepared rigs, `mask-all --mode semantic`
+writes separate people and sky layers. Pass its `geometry-masks` directory
+to the solver with `--geometry-masks`.

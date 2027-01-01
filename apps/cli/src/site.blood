@@ -1,0 +1,124 @@
+namespace bsfm
+
+priv const SITE_USAGE:str = """
+    Usage: bsfm reconstruct NEW_DIR (--video VIDEO.insv | --outdoor VIDEO.insv | --project SOLVED_PROJECT)...
+    Choose recordings of the same visit with overlapping views. Use --outdoor for
+    geometry-only sky masking. A saved project reuses a completed recording.
+    New walks are solved separately. The joint project is written to NEW_DIR/project.
+    """
+priv const DATES_USAGE:str = """
+    Usage: bsfm compare-dates REFERENCE_PROJECT CURRENT_PROJECT NEW_DIR
+    Compare solved visits without changing either project. Outputs alignment.json
+    and aligned.ply in the reference visit's coordinates.
+    """
+
+priv struct SiteInput { input:AlignReference, sky:bool=false }
+
+priv fn site_inputs(args:[str],dir:str) -> Vec<SiteInput>
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    x5_require(args.len>=2 && args.len%2==0,SITE_USAGE)?
+    let inputs=Vec.new<SiteInput>()
+    let seen=Set.new<str>()
+    for i in 0..(args.len/2) {
+        let kind=args[2*i]
+        let path=spatial.storage.absolute(args[2*i+1])?
+        let _=spatial.storage.inspection_destination(path,dir)?
+        let (input,identity)=if kind=="--project" {
+            let (saved,_)=spatial.storage.landmark_source(path,.None)?
+            let pin=visit_pin(saved)?
+            let (images,source)=align_capture(path,pin,VISIT_REFERENCE_CHANGED)?
+            let _=spatial.storage.inspection_destination(images,dir)?
+            (AlignReference.Saved {root:path.clone(),pin:move pin},move source)
+        } else {
+            x5_require(kind=="--video" || kind=="--outdoor",SITE_USAGE)?
+            let info=std.sys.Fs.lstat(path)?
+            x5_require(info.kind==.File && std.text.ascii_lower_str(path).ends_with(".insv"),"Choose an original X5 recording.")?
+            let video=align_recording(path,info)?
+            let source=video.source.clone()
+            (AlignReference.Video(move video),move source)
+        }
+        x5_require(seen.insert(move identity),"Each recording can only appear once in a reconstruction.")?
+        inputs.push(SiteInput {input:move input,sky:kind=="--outdoor"})
+    }
+    move inputs
+}
+
+priv fn reconstruct_site(args:[str]) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    x5_require(args.len>=5 && !args[0].is_empty(),SITE_USAGE)?
+    let dir=spatial.storage.absolute(args[0])?
+    let inputs=site_inputs(args[1..args.len],dir)?
+    let binary=std.sys.Process.self_path()?
+    spatial.storage.make_parents(spatial.storage.project_parent(dir))?
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    let reserved=align_directory(dir)?
+    let paths=Vec.new<str>()
+    let pins=Vec.new<VisitRevision>()
+    for i in 0..inputs.len() {
+        x5_require(align_directory(dir)?==reserved,"Reconstruction folder changed.")?
+        std.sys.Stdio.eprintln("Recording ${i+1} of ${inputs.len()}")
+        match inputs[i].input {
+            .Saved {root,pin} => {paths.push(root.clone());pins.push(pin.clone())},
+            .Video(video) => {
+                let folder="$dir/walk-${i+1}"
+                let flags:Vec<str>=if inputs[i].sky {["--mask-sky"]} else {[]}
+                pins.push(align_solve(binary,video,folder,flags,VISIT_CURRENT_CHANGED)?)
+                paths.push("$folder/project")
+            },
+        }
+    }
+    for i in 0..paths.len() {
+        if inputs[i].input is .Video(video) {align_unchanged(video)?}
+        let _=align_index(paths[i],pins[i],VISIT_CURRENT_CHANGED)?
+    }
+    x5_require(align_directory(dir)?==reserved,"Reconstruction folder changed.")?
+    std.sys.Stdio.eprintln("Joining recordings")
+    let summary=multi_reconstruct(paths,pins,dir)?
+    let path="$dir/reconstruction.json"
+    let file=std.sys.AtomicFile.create(path,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(summary)?
+    }
+    spatial.storage.inspection_publish(move file,path)?
+    move summary
+}
+
+priv fn compare_dates(args:[str]) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    x5_require(args.len==3,DATES_USAGE)?
+    let reference=spatial.storage.absolute(args[0])?
+    let current=spatial.storage.absolute(args[1])?
+    let dir=spatial.storage.inspection_destination(reference,args[2])?
+    let _=spatial.storage.inspection_destination(current,dir)?
+    let (a,b)=visit_sources([current.clone(),reference.clone()],.None,.None)?
+    let now=visit_pin(a)?
+    let earlier=visit_pin(b)?
+    for (root,pin) in [(reference.clone(),earlier.clone()),(current.clone(),now.clone())] {
+        let (_,rev)=spatial.storage.revision(align_index(root,pin,VISIT_CURRENT_CHANGED)?,pin.revision)?
+        let data=spatial.storage.get_object("$root/records",rev.capture,".json",spatial.storage.META_LIMIT)?
+        let images=std.json.Cursor.new(data).field("images")?.as_str()?
+        let _=spatial.storage.inspection_destination(images,dir)?
+    }
+    spatial.storage.make_parents(spatial.storage.project_parent(dir))?
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    compare_solved(std.sys.Process.self_path()?,dir,align_directory(dir)?,reference,earlier,current,now)?
+}
+
+priv fn run_site(op:str,args:[str]) -> u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if args.len==1 && args[0]=="--help" {
+        std.sys.Stdio.eprintln(if op=="compare-dates" {DATES_USAGE} else {SITE_USAGE})
+        return 0
+    }
+    try {
+        let result=if op=="compare-dates" {compare_dates(args)?} else {reconstruct_site(args)?}
+        std.sys.Stdio.write_out(result)?
+        0u8
+    } catch {
+        spatial.storage.Invalid {message} => {std.sys.Stdio.eprintln(message);2},
+        std.json.Bad {at,expected,..} => {std.sys.Stdio.eprintln("Expected $expected at JSON byte $at");2},
+        std.sys.IoError {path,kind} => {std.sys.Stdio.eprintln("Could not access $path ($kind)");1},
+    }
+}

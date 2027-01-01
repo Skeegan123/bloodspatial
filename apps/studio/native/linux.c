@@ -626,7 +626,8 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
     gtk_file_chooser_set_local_only(picker,TRUE);
     if (purpose>=0) {
         gtk_file_chooser_set_create_folders(picker,purpose==2);
-        if (purpose==1) {
+        if (purpose==1 || purpose==4) {
+            gtk_file_chooser_set_select_multiple(picker,purpose==4);
             GtkFileFilter *filter=gtk_file_filter_new();
             gtk_file_filter_set_name(filter,"Insta360 X5 recording");
             gtk_file_filter_add_pattern(filter,"*.[iI][nN][sS][vV]");
@@ -641,7 +642,18 @@ static uint64_t choose(uint8_t *out, size_t n, GtkFileChooserAction action, cons
     }
     gint response=gtk_dialog_run(GTK_DIALOG(dialog));
     uint64_t size=purpose>=0 && response!=GTK_RESPONSE_CANCEL && response!=GTK_RESPONSE_DELETE_EVENT ? UINT64_MAX : 0;
-    if (response==GTK_RESPONSE_ACCEPT) {
+    if (response==GTK_RESPONSE_ACCEPT && purpose==4) {
+        GSList *files=gtk_file_chooser_get_filenames(picker);
+        if (files) size=0;
+        for (GSList *f=files;f;f=f->next) {
+            const char *name=f->data;
+            size_t length=strlen(name)+1;
+            if (length>n-size) {size=UINT64_MAX;break;}
+            memcpy(out+size,name,length);
+            size+=length;
+        }
+        g_slist_free_full(files,g_free);
+    } else if (response==GTK_RESPONSE_ACCEPT) {
         char *path=gtk_file_chooser_get_filename(picker);
         if (path && *path) {
             size=strlen(path);
@@ -663,6 +675,7 @@ uint64_t bst_choose_splats(uint8_t *out, size_t n) {
 }
 
 uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
+    if (purpose==4) return choose(out,n,GTK_FILE_CHOOSER_ACTION_OPEN,"Choose recordings from one visit",4);
     if (purpose>2) return UINT64_MAX;
     return choose(out,n,purpose==1 ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
         purpose==1 ? "Choose X5 recording" : purpose==2 ? "Choose a location for the new walk" :

@@ -82,27 +82,44 @@ bin/studio runs/scene --smoke runs/inspect
 
 Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. Saved masks exclude feature locations in new reconstructions and pixels in new fits. The original image stays visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
-### Align two X5 walks
+### Reconstruct one visit from multiple videos
 
-Choose **Projects → Align walks…**. For **Reference walk**, choose an original
-X5 video or a saved project with a solved latest revision. Choose the second
-recording under **New walk**. Keep both recordings available. For indoor and
-outdoor walks, film the same entrance and nearby fixed features from several
-positions in each recording.
+Choose **Projects → Multiple videos… → Add videos…** and select two or more
+original X5 recordings. To reuse a solved single recording, choose **Saved
+walk…** and select its folder. All recordings must have compatible X5
+calibration and lens resolution. Each needs a reliable visual connection
+to another recording. For indoor and outdoor walks, film the entrance and
+fixed surroundings from several positions on both sides.
 
-Choose **Align walks** to run [automatic alignment](../../docs/align-walks.md)
-with the standard walk settings. Each new recording gets an independent SLAM
-solve. Studio uses a fresh output folder and leaves a saved reference unchanged.
-**Cancel** stops the job and keeps any files written. If the match is ambiguous,
-use **Show folder** to inspect the separate walks and **Copy log** for details.
+Check **Mask sky** only on outdoor recordings. This optional
+[geometry layer](../../docs/workflows.md#exclude-sky-from-one-reconstruction)
+keeps the sky in the photographs and splat inputs. It requires the local
+PP-MobileSeg model and segmentation plugin. Reused walks retain their
+original solve.
 
-After a successful match, choose **Preview alignment**. The reference is green
-and the new walk is amber. Switch between **Both**, **Reference** and **Current**
-to inspect common landmarks. Drag to orbit, Shift-drag to pan and scroll to zoom.
-**Fit** resets the view. The preview shows up to 131,072 points. The full cloud
-and report remain in `aligned.ply` and `alignment.json`. To return later, choose
-**Align walks… → Open alignment…** and select the folder containing both files.
-Check a distinctive landmark away from the entrance before relying on the fit.
+Choose **Reconstruct**. Studio solves new recordings separately, aligns
+the walks to the first one and refits tracks across recordings. After
+success, **Open project** shows the combined reconstruction. If a connection
+is ambiguous, **Show folder** reveals any completed walks. Select those
+with **Saved walk…** in a new run to avoid solving them again. **Copy log**
+includes local paths. Keep the log private.
+
+### Compare dates
+
+Choose **Projects → Compare dates…**. Use **Project…** on each row to choose
+the earlier and later reconstructions. No new video processing is needed.
+To start from videos instead, select one X5 recording per date or reuse an
+earlier solved project and select a new video for the later visit.
+
+Choose **Compare dates** and then **Preview alignment**. The earlier visit
+is green and the later visit is amber. Switch between **Both**, **Reference**
+and **Current** to inspect shared landmarks. Drag to orbit, Shift-drag to pan
+and scroll to zoom. **Fit** resets the view. The preview shows up to 131,072
+points. The full cloud and report remain in `aligned.ply` and `alignment.json`.
+Use **Compare dates… → Open alignment…** to return later. Check a distinctive
+landmark away from the entrance before interpreting differences. The
+[comparison](../../docs/align-walks.md) leaves both projects unchanged.
+Movable furniture and repeated rooms can make a placement ambiguous.
 
 ### Follow a new X5 walk
 

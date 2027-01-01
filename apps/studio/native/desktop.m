@@ -682,20 +682,33 @@ uint64_t bst_choose_path(uint8_t *out, size_t n, uint32_t purpose) {
             droppedPath = nil;
             return length;
         }
-        if (!out || !n || !window || purpose > 2) return UINT64_MAX;
+        if (!out || !n || !window || purpose > 4) return UINT64_MAX;
         bst_discard_movement();
         NSOpenPanel *panel = NSOpenPanel.openPanel;
         if (!panel) return UINT64_MAX;
-        panel.message = purpose == 1 ? @"Choose X5 recording (.insv)" :
+        BOOL many = purpose == 4;
+        BOOL video = purpose == 1 || many;
+        panel.message = many ? @"Choose X5 recordings from one visit (.insv)" : purpose == 1 ? @"Choose X5 recording (.insv)" :
             purpose == 2 ? @"Choose a location for the new walk" : @"Open solved BloodSpatial project";
-        panel.identifier = purpose == 1 ? @"X5Recording" : purpose == 2 ? @"WalkDestination" : @"ProjectFolder";
-        panel.canChooseFiles = purpose == 1;
-        panel.canChooseDirectories = purpose != 1;
+        panel.identifier = video ? @"X5Recording" : purpose == 2 ? @"WalkDestination" : @"ProjectFolder";
+        panel.canChooseFiles = video;
+        panel.canChooseDirectories = !video;
         panel.canCreateDirectories = purpose == 2;
-        panel.allowsMultipleSelection = NO;
+        panel.allowsMultipleSelection = many;
         NSModalResponse result = finish_modal([panel runModal]);
         if (result == NSModalResponseCancel) return 0;
         if (result != NSModalResponseOK || !panel.URL.isFileURL) return UINT64_MAX;
+        if (many) {
+            size_t used = 0;
+            for (NSURL *url in panel.URLs) {
+                if (!url.isFileURL) return UINT64_MAX;
+                uint64_t length = copy_utf8(url.path,out+used,n-used,UINT64_MAX);
+                if (length >= n-used) return UINT64_MAX;
+                used += length;
+                out[used++] = 0;
+            }
+            return used;
+        }
         return copy_utf8(panel.URL.path,out,n,UINT64_MAX);
     }
 }
