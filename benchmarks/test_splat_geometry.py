@@ -1,13 +1,39 @@
 """Analytic controls for the independent translated-room scorer."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
+from check_splat import digest
 from check_splat_geometry import check_reference, excess_contrast, render_view
-from compare_splat_detail import broad_dots, edge_agreement, edge_variation, excess_strokes, unsupported_dots
+from compare_splat_detail import broad_dots, compare, edge_agreement, edge_variation, excess_strokes, unsupported_dots
 
 
 class TranslatedViews(unittest.TestCase):
+    def test_compare_checks_the_pixels_used_for_training(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ('frames', 'masks', 'final'):
+                (root/folder).mkdir()
+            (root/'rig.json').write_text(json.dumps({'frames': [{'images': ['lens.png']}]}))
+            path = root/'frames/lens.png'
+            Image.new('RGB', (32, 32)).save(path)
+            photo = dict(slot=0, lens=0, held_out=True, valid=64**2, image_sha256=digest(path))
+            Image.new('RGB', (64, 64)).save(path)
+            photo['training_image_sha256'] = digest(path)
+            Image.new('L', (64, 64), 255).save(root/'masks/0-0.png')
+            (root/'final/0-0.png').write_bytes(path.read_bytes())
+            report = dict(photographs=[photo], final=dict(psnr_db=40))
+            with patch('compare_splat_detail.matched', return_value=(report, report)):
+                self.assertEqual(compare(root, root, root)['regularized']['dots_per_mp'], 0)
+                del photo['training_image_sha256']
+                with self.assertRaisesRegex(ValueError, 'Wrong reference'):
+                    compare(root, root, root)
+
     def test_unmatched_diagonals_require_a_smooth_unmasked_reference(self):
         source = np.full((128, 128, 3), .5)
         valid = np.ones(source.shape[:2], bool)

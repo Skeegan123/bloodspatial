@@ -43,10 +43,39 @@ def compare(a, b):
     assert snapshot(a / 'final') == snapshot(b / 'final')
 
 
+def check_filtered_preview(args, root, project):
+    # The short smoke fits never reach a horizon with full filtering.
+    train = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80',
+             '--limit', '1536', '--max-splats', '1600', '--steps', '9000', '--detail',
+             '--geometry', '--surface', '--clearance', '--min-child-px', '0.5', '--sh-degree', '2',
+             '--checkpoint']
+    direct, paused, restored = (root / name for name in ('filtered', 'filtered-pause', 'filtered-resume'))
+    run(*train, direct)
+    run(*train, paused, '--pause-after', '8301')
+    saved = checkpoint(paused)
+    assert saved['version'] == 9 and saved['recipe']['degree'] == 2 and saved['recipe']['filtered_detail']
+    resume = [args.bsplat, 'resume', project, '--from']
+    run(*resume, paused / 'checkpoint.bspc', restored)
+    compare(direct, restored)
+    assert digest(direct / 'checkpoint.bspc') == digest(restored / 'checkpoint.bspc')
+
+    # Repeat an extension from the same completed checkpoint, interrupting the second one.
+    extend = [*resume, direct / 'checkpoint.bspc', '--steps', '9200']
+    polish, stop, end = (root / name for name in ('polished', 'polish-pause', 'polish-resume'))
+    run(*extend, polish)
+    run(*extend, stop, '--pause-after', '9101')
+    run(*resume, stop / 'checkpoint.bspc', end)
+    compare(polish, end)
+    assert report(end)['resumed_at'] == 9101 and report(end)['steps'] == 9200
+    assert digest(polish / 'checkpoint.bspc') == digest(end / 'checkpoint.bspc')
+
+
 def check(args, root, degree):
     root.mkdir()
     project, photos, spec = masked_project(args.bsfm, root)
     original = snapshot(project)
+    if degree == 3:
+        check_filtered_preview(args, root, project)
     command = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80', '--limit', '1536',
                '--max-splats', '1600', '--steps', '700', '--geometry', '--detail', '--surface',
                '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', str(degree)]

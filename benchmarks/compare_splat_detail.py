@@ -224,7 +224,8 @@ def compare(prepared, classic, current):
             continue
         i, lens = p['slot'], p['lens']
         path = (photos/rig['frames'][i]['images'][lens]).resolve()
-        if not path.is_relative_to(photos) or digest(path) != p['image_sha256']:
+        expected = p.get('training_image_sha256', p['image_sha256'])
+        if not path.is_relative_to(photos) or digest(path) != expected:
             raise ValueError(f'Wrong reference for {i}-{lens}')
         source = np.asarray(Image.open(path).convert('RGB')) / 255.
         name = f'{i}-{lens}.png'

@@ -224,7 +224,9 @@ A PLY alone cannot resume training.
 The [resume check](../benchmarks/check_splat_resume.py) terminates a
 masked room run between saves, resumes through a split and compares the
 model, held-out images, losses and density rounds to uninterrupted training.
-It also exercises a new revision, damaged input and refinement. On GPU,
+It also exercises a new revision, damaged input and refinement. A degree
+two fit checks exact resume with full filtering at 9,000 steps and again
+during a 200-step extension. On GPU,
 it repeats the check for degrees zero and three, including a transfer
 whose last block contains one Gaussian.
 

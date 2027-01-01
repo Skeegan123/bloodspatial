@@ -976,7 +976,9 @@ python benchmarks/compare_splat_detail.py PREPARED CLASSIC REGULARIZED
 
 The script checks the training schedules, initial models, photo hashes
 and held-out masks. It scores the unfiltered final PNGs against the raw
-photos in `PREPARED/frames` using `PREPARED/rig.json`. A second pass on
+photos in `PREPARED/frames` using `PREPARED/rig.json`. For fits using
+`--training-images`, pass that higher-resolution preparation as `PREPARED`.
+A second pass on
 3×3 area averages catches larger, softer islands. Every sample in each
 block must be valid. Its rates use the corresponding area in original
 pixels. Inspect the per-view counts as well as the aggregate. Keep the
