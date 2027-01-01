@@ -137,7 +137,18 @@ For repeated preview checks, `--spool DIR` accepts trusted grayscale copies of a
 
 An omission requires a run of at least five consecutive reliable candidates in one continuous map. The last four candidates remain provisional across decode boundaries. The two surviving neighbors must also have direct map correspondences, with at least 20 on each hemisphere, low parallax and a modest turn. The selector protects endpoints, uncertain intervals, recoveries, returns and fast turns. It preserves short baselines as rotation or travel accumulates and never skips consecutive candidates. Retained gaps can reach twice the nominal step. Inspect `keyframes.json` for absolute frame numbers, lens clocks, poses, common landmarks, flanking support (`bridge_front`, `bridge_rear`), parallax as the sine of the measured angle and each decision. An absent scale factor means the trajectory has arbitrary units.
 
-The temporal tracker decodes up to 384 grayscale pairs per batch. On a fresh full run with at most half the source exposures on the candidate grid, the same decode can stage candidate color PNGs. The tracker checks both lens clocks before publishing each complete batch. Only the selected pairs reach the initial project. VideoToolbox can run two batches concurrently on inputs of at least 768 frames. During parallel preparation the tracker can hold one verified batch while the next two decode. Allow up to 324 MiB for those grayscale pairs in addition to the candidate PNGs. Lens order and display order stay fixed.
+On Windows a fresh FFmpeg walk without an explicit decoder probes the
+recording with NVDEC and then D3D11VA. The first candidate that can download
+an NV12 frame from each video stream wins. If both fail, the walk uses the CPU.
+The selected decoder is fixed before tracking starts and recorded in
+`measurements.json` under `options.decoder`. To reproduce the choice, pass
+`--decoder nvdec`, `--decoder d3d11va` or `--decoder cpu`. An explicitly selected
+decoder must work. Specify the original decoder for hardware-prepared
+`--reuse` inputs. The Windows default for reuse and diagnostic spools stays
+CPU. The hardware paths keep the existing software scaling, PNG encoding
+and two-lens clock checks. A later failure cannot silently change the recipe.
+
+The temporal tracker decodes up to 384 grayscale pairs per batch. On a fresh full run with at most half the source exposures on the candidate grid, the same decode can stage candidate color PNGs. The tracker checks both lens clocks before publishing each complete batch. Only the selected pairs reach the initial project. VideoToolbox, NVDEC and D3D11VA can run two batches concurrently on inputs of at least 768 frames. During parallel preparation the tracker can hold one verified batch while the next two decode. Allow up to 324 MiB for those grayscale pairs in addition to the candidate PNGs. Lens order and display order stay fixed.
 
 For denser grids or `--reuse`, the temporal tracker leaves color preparation until after selection. If a combined decode fails with `--track-overlap`, the tracker retries that batch once with both grayscale and color. A second failure stops the run because coverage needs full-resolution matches. Without coverage selection, the tracker can continue with verified grayscale pairs and retry color extraction separately. Check `single_decode` and `decode_fallback` in `keyframes.json`. Unresolved grayscale clock errors stop the run.
 

@@ -18,6 +18,17 @@
 #endif
 
 namespace {
+constexpr size_t batchMax = 16;
+constexpr size_t lensMax = 640;
+constexpr size_t inputMax = 10 * lensMax;
+
+// Mirrors Shape in search.comp and finish.comp. Each job gets disjoint
+// scratch tiles (uvec2) and output rows (three uints) inside one slot.
+struct Shape {
+    uint32_t na, nb, a, b, scratch, row;
+};
+static_assert(sizeof(Shape) == 6 * sizeof(uint32_t), "Unexpected Vulkan shape padding");
+
 #define CHECK(expr) do { VkResult result = (expr); if (result != VK_SUCCESS) { \
     std::fprintf(stderr, "Vulkan %s failed (%d)\n", #expr, int(result)); return false; \
 } } while (0)
@@ -219,25 +230,22 @@ struct Context {
         CHECK(vkCreateDevice(physical,&dev,nullptr,&device));
         vkGetDeviceQueue(device,family,0,&queue);
 
-        VkDescriptorSetLayoutBinding bindings[3]{};
-        for (uint32_t i = 0; i < 3; ++i)
+        VkDescriptorSetLayoutBinding bindings[4]{};
+        for (uint32_t i = 0; i < 4; ++i)
             bindings[i] = {i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
         VkDescriptorSetLayoutCreateInfo desc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        desc.bindingCount = 3;
+        desc.bindingCount = 4;
         desc.pBindings = bindings;
         CHECK(vkCreateDescriptorSetLayout(device,&desc,nullptr,&layout));
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*depth};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4*depth};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool.maxSets = depth;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &size;
         CHECK(vkCreateDescriptorPool(device,&pool,nullptr,&sets));
-        VkPushConstantRange shape{VK_SHADER_STAGE_COMPUTE_BIT,0,8};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &layout;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &shape;
         CHECK(vkCreatePipelineLayout(device,&pl,nullptr,&pipelineLayout));
         if (!pipeline(searchCode,sizeof(searchCode),&search) || !pipeline(finishCode,sizeof(finishCode),&finish))
             return false;
@@ -246,25 +254,56 @@ struct Context {
         return true;
     }
 
-    bool match(const uint8_t *a, uint32_t na, const uint8_t *b, uint32_t nb, uint32_t *out) {
-        Slot& slot = slots[ticket.fetch_add(1, std::memory_order_relaxed) % depth];
+    bool submit(const uint8_t *a, size_t na, const uint8_t *b, size_t nb,
+                const uint32_t *jobs, size_t count, uint32_t *out) {
+        // The preview advances serially. Retain its larger scratch on
+        // only one slot, leaving ordinary parallel searches round-robin.
+        unsigned index = count > 1 ? 0 : ticket.fetch_add(1, std::memory_order_relaxed) % depth;
+        Slot& slot = slots[index];
         std::lock_guard<std::mutex> guard(slot.lock);
-        uint32_t nx = (na+31)/32, ny = (nb+31)/32;
-        VkDeviceSize input = (na+nb)*128, output = (na+nb)*12;
-        VkDeviceSize scratch = VkDeviceSize(nx)*ny*64*8;
-        VkDeviceSize mask = limits.minStorageBufferOffsetAlignment-1;
-        VkDeviceSize offset = (input+mask) & ~mask;
-        if (scratch > limits.maxStorageBufferRange || input > limits.maxStorageBufferRange) return false;
+        Shape shapes[batchMax];
+        uint32_t nx = 0, ny = 0, groups = 0;
+        uint64_t partial = 0, rows = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t *job = jobs + 4 * i;
+            uint32_t ja = job[0], jna = job[1], jb = job[2], jnb = job[3];
+            uint32_t x = (jna + 31) / 32, y = (jnb + 31) / 32, n = jna + jnb;
+            shapes[i] = {jna, jnb, ja, jb, uint32_t(partial), uint32_t(rows)};
+            partial += uint64_t(x) * y * 64;
+            rows += n;
+            if (x > nx) nx = x;
+            if (y > ny) ny = y;
+            uint32_t g = (n + 63) / 64;
+            if (g > groups) groups = g;
+        }
+        VkDeviceSize input = VkDeviceSize(na + nb) * 128;
+        VkDeviceSize shapeBytes = VkDeviceSize(count) * sizeof(Shape);
+        VkDeviceSize output = VkDeviceSize(rows) * 12;
+        VkDeviceSize scratch = VkDeviceSize(partial) * 8;
+        VkDeviceSize mask = limits.minStorageBufferOffsetAlignment - 1;
+        VkDeviceSize shapeOffset = (input + mask) & ~mask;
+        VkDeviceSize scratchOffset = (shapeOffset + shapeBytes + mask) & ~mask;
+        VkDeviceSize hostBytes = input + shapeBytes;
+        if (output > hostBytes) hostBytes = output;
+        if (nx > limits.maxComputeWorkGroupCount[0] || ny > limits.maxComputeWorkGroupCount[1] ||
+            count > limits.maxComputeWorkGroupCount[2] || groups > limits.maxComputeWorkGroupCount[0] ||
+            input > limits.maxStorageBufferRange || shapeBytes > limits.maxStorageBufferRange ||
+            scratch > limits.maxStorageBufferRange || output > limits.maxStorageBufferRange) return false;
+        if (!slot.host.reserve(device,memory,hostBytes,true) ||
+            !slot.data.reserve(device,memory,scratchOffset+scratch,false)) return false;
         CHECK(vkResetCommandPool(device,slot.pool,0));
         CHECK(vkResetFences(device,1,&slot.fence));
-        if (!slot.host.reserve(device,memory,input,true) ||
-            !slot.data.reserve(device,memory,offset+scratch,false)) return false;
         std::memcpy(slot.host.mapping,a,na*128);
-        std::memcpy(static_cast<uint8_t *>(slot.host.mapping)+na*128,b,nb*128);
-        VkDescriptorBufferInfo buffers[] = {{slot.data.handle,0,input},
-            {slot.data.handle,offset,scratch}, {slot.host.handle,0,output}};
-        VkWriteDescriptorSet writes[3]{};
-        for (uint32_t i = 0; i < 3; ++i) {
+        if (nb) std::memcpy(static_cast<uint8_t *>(slot.host.mapping)+na*128,b,nb*128);
+        std::memcpy(static_cast<uint8_t *>(slot.host.mapping)+input,shapes,shapeBytes);
+        VkDescriptorBufferInfo buffers[] = {
+            {slot.data.handle,0,input},
+            {slot.data.handle,scratchOffset,scratch},
+            {slot.host.handle,0,output},
+            {slot.data.handle,shapeOffset,shapeBytes},
+        };
+        VkWriteDescriptorSet writes[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = slot.descriptors;
             writes[i].dstBinding = i;
@@ -272,7 +311,7 @@ struct Context {
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &buffers[i];
         }
-        vkUpdateDescriptorSets(device,3,writes,0,nullptr);
+        vkUpdateDescriptorSets(device,4,writes,0,nullptr);
         auto cmd = slot.commands;
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -285,27 +324,28 @@ struct Context {
             vkCmdPipelineBarrier(cmd,src,dst,0,1,&m,0,nullptr,0,nullptr);
         };
         constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        // Read input once from mapped memory. The final kernel reuses
-        // that memory for the much smaller result after the transfer.
-        VkBufferCopy copy{0,0,input};
-        vkCmdCopyBuffer(cmd,slot.host.handle,slot.data.handle,1,&copy);
+        // Read input and job shapes once from mapped memory. The final kernel
+        // reuses that host buffer for the result after the transfer completes.
+        VkBufferCopy copies[2] = {
+            {0,0,input},
+            {input,shapeOffset,shapeBytes},
+        };
+        vkCmdCopyBuffer(cmd,slot.host.handle,slot.data.handle,2,copies);
         barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,compute,VK_ACCESS_SHADER_READ_BIT);
-        uint32_t shape[2] = {na,nb};
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,1,&slot.descriptors,0,nullptr);
-        vkCmdPushConstants(cmd,pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(shape),shape);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,search);
-        vkCmdDispatch(cmd,nx,ny,1);
+        vkCmdDispatch(cmd,nx,ny,uint32_t(count));
         barrier(compute,VK_ACCESS_SHADER_WRITE_BIT,compute,VK_ACCESS_SHADER_READ_BIT);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,finish);
-        vkCmdDispatch(cmd,(na+nb+63)/64,1,1);
+        vkCmdDispatch(cmd,groups,1,uint32_t(count));
         barrier(compute,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
         CHECK(vkEndCommandBuffer(cmd));
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &cmd;
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &cmd;
         {
             std::lock_guard<std::mutex> lock(submission);
-            CHECK(vkQueueSubmit(queue,1,&submit,slot.fence));
+            CHECK(vkQueueSubmit(queue,1,&info,slot.fence));
         }
         CHECK(vkWaitForFences(device,1,&slot.fence,VK_TRUE,UINT64_MAX));
         std::memcpy(out,slot.host.mapping,output);
@@ -338,5 +378,16 @@ API int bsfm_vk_init_v1() {
 
 API int bsfm_vk_nearest_v1(const uint8_t *a, size_t na, const uint8_t *b, size_t nb, uint32_t *out) {
     if (!a || !b || !out || na < 2 || nb < 2 || na > 16384 || nb > 16384) return 0;
-    try { return context().match(a,uint32_t(na),b,uint32_t(nb),out); } catch (...) { return 0; }
+    const uint32_t job[] = {0, uint32_t(na), uint32_t(na), uint32_t(nb)};
+    try { return context().submit(a,na,b,nb,job,1,out); } catch (...) { return 0; }
+}
+
+API int bsfm_vk_batch_v1(const uint8_t *input, size_t rows, const uint32_t *jobs, size_t count, uint32_t *out) {
+    if (!input || !jobs || !out || !rows || rows > inputMax || !count || count > batchMax) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t a = jobs[4*i], na = jobs[4*i+1], b = jobs[4*i+2], nb = jobs[4*i+3];
+        if (na < 2 || na > lensMax || a > rows || na > rows-a ||
+            nb < 2 || nb > lensMax || b > rows || nb > rows-b) return 0;
+    }
+    try { return context().submit(input,rows,nullptr,0,jobs,count,out); } catch (...) { return 0; }
 }

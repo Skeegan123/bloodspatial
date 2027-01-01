@@ -69,6 +69,11 @@ blood build --release --opt 3 --lto full studio.main -o bin/studio.exe
 .\bin\studio.exe runs\scene
 ~~~
 
+On Windows the X5 player tries NVIDIA NVDEC, then D3D11VA, then software
+decoding. A fresh [walk](../../docs/slam.md) probes both lens streams before
+tracking. The video decoder is independent of Vulkan descriptor matching.
+Keep FFmpeg on PATH or beside Studio.
+
 Keep the solver beside the application or pass its path with `--binary`.
 A legacy project keeps a small `.project.lock` file on Windows. Closing
 Studio releases the lock. The file can stay in the project.
