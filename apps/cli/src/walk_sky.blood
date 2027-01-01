@@ -4,17 +4,36 @@ namespace bsfm
 // this invocation, for the same prepared pixels and the same lens.
 priv struct WalkSkyPin { image: str, png: str }
 
-priv fn open_walk_sky(mut run: WalkRun)
+// SAM needs an ORT environment with global thread pools. The sky adapter
+// uses per-session threads. Release each environment before starting the
+// other, including when a start probe or repair prepares more exposures.
+priv fn open_walk_sky(mut run: WalkRun) -> std.bytes.Bytes
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, SemanticVision }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     let path = std.sys.Env.var("BSFM_SEMANTIC_MODEL") ?? ""
     let state = MaskFiles {}
     let weights = semantic_model(path,mut state)?
     let threads = std.num.min(state.threads,run.report.options.threads)
-    std.sys.Fs.create_dir_mode("${run.dest}/geometry-masks",0o700)?
-    run.report.sky_plugin = state.files.get(state.plugin) ?? ""
+    let plugin = state.files.get(state.plugin) ?? ""
+    x5_require(!plugin.is_empty() && (run.report.sky_plugin.is_empty() || run.report.sky_plugin == plugin),
+               "Sky plugin changed during reconstruction.")?
     x5_require(SemanticVision.open(weights,threads.to_u32()) == 1,
                "Could not open the sky model. Check BSFM_SEGMENT_LIBRARY and ONNX Runtime.")?
+    run.report.sky_plugin = move plugin
+    move weights
+}
+
+// Keep the borrowed model alive through the native close.
+priv fn close_walk_sky(weights: [u8]) needs { SemanticVision } fails { spatial.storage.Invalid } {
+    if !weights.is_empty() { x5_require(SemanticVision.close() == 1,"Sky runtime did not close.")? }
+}
+
+priv fn check_walk_sky(mut run: WalkRun)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, SemanticVision }
+    fails { std.sys.IoError, spatial.storage.Invalid } {
+    let weights = open_walk_sky(mut run)?
+    close_walk_sky(weights)?
+    std.sys.Fs.create_dir_mode("${run.dest}/geometry-masks",0o700)?
 }
 
 priv fn walk_sky_pixels(raw: [u8], side: u64, mut input: Vec<f32>, mut logits: Vec<f32>)
@@ -30,7 +49,7 @@ priv fn walk_sky_pixels(raw: [u8], side: u64, mut input: Vec<f32>, mut logits: V
 }
 
 priv fn walk_sky_predictions(mut run: WalkRun, job: spatial.storage.WalkJob)
-    -> spatial.storage.GeometryMasks needs { std.sys.Fs, std.sys.Stdio, SemanticVision }
+    -> spatial.storage.GeometryMasks needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, SemanticVision }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let rig = std.json.decode<RigInput>(job.spec)?
     x5_require(rig.layout == "separate" && rig.width == rig.height && rig.sensors.len() == 2,
@@ -40,6 +59,8 @@ priv fn walk_sky_predictions(mut run: WalkRun, job: spatial.storage.WalkJob)
     let src = MaskJob { dir:job.images.clone(),mode:"semantic",side:rig.width,padding:.None }
     let folder = "${run.dest}/geometry-masks"
     let area = MOBILESEG_SIDE*MOBILESEG_SIDE
+    let weights = std.bytes.Bytes.new()
+    defer close_walk_sky(weights)?
     let input = Vec.new<f32>()
     let logits = Vec.new<f32>()
     let files = Map.new<str,str>()
@@ -59,6 +80,7 @@ priv fn walk_sky_predictions(mut run: WalkRun, job: spatial.storage.WalkJob)
                 let raw = mask_source(src,name)?
                 x5_require(spatial.storage.digest(raw) == hash,"Sky input changed: $name")?
                 if input.is_empty() {
+                    weights = open_walk_sky(mut run)?
                     input = Vec.filled(3*area,0.0f32)
                     logits = Vec.filled(ADE20K_CLASSES*area,0.0f32)
                 }

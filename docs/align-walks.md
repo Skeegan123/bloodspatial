@@ -32,6 +32,12 @@ the prepared images, so allow extra disk space. Look for `project`, `frames`
 and `reconstruction.json` under the output folder. A failed join keeps the
 individual solves for inspection or reuse with `--project`.
 
+Combined projects support inspection and training. Their recording clocks
+can repeat frame indices, so a single-walk solve or plan cannot rebuild
+them. Apply corrections to the individual recordings, then run
+`reconstruct` again into a fresh folder. Do not use a combined project as
+a single saved walk or align it against one of its own recordings.
+
 ## Inspect the alignment of two individual walks
 
 Put the reference first and choose a new private folder outside any saved

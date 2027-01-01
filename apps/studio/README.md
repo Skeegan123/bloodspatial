@@ -112,6 +112,10 @@ with **Saved walk…** in place of their original clips to avoid solving
 them again. **Edit inputs** keeps your choices and picks an unused output
 folder. **Copy log** includes local paths. Keep the log private.
 
+**Reconstruct all** works on single recordings. To rebuild a combined
+project, make corrections in the individual walks and use **Multiple
+videos…** again with the updated walks. Each recording has its own clock.
+
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5
