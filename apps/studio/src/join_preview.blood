@@ -68,43 +68,25 @@ priv fn check_join_recording(a:App,gap:JoinGap,rec:spatial.storage.Recording)
     }
 }
 
-// Own a fresh watcher and a single still. No playback, thumbnail fill or
-// proximity fallback. Returning on any path also reaps both child processes.
-priv fn read_join_still(a:App,mut panel:WorkPanel,path:str,gap:JoinGap) -> Option<Movie>
-    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
-    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
-    let player=Player {child:.None,watch:.None,pixels:std.bytes.Bytes.new()}
-    defer release_movie(move player)
-    let .Some(movie)=probe_movie(mut panel,mut player,path)? else {return .None}
-    check_join_recording(a,gap,movie.info[0])?
-    movie.frame=gap.middle
-    panel.title="Reading source index ${gap.middle}"
-    panel.note="Checking both lenses against the original recording."
-    panel.dirty=true
-    while !panel.cancel {
-        let _=service_movie(mut movie,mut player,false)
-        need(movie.error.is_empty(),movie.error)?
-        if movie.still.side!=0 {
-            let pinned=join_revision(a)?
-            join_caption(mut panel,movie,gap,pinned.id)?
-            return .Some(move movie)
-        }
-        work_event(mut panel)
-    }
+priv fn join_step(gap:JoinGap,index:u64,op:str) -> Option<u64> {
+    if index<=gap.first || index>=gap.last {return .None}
+    if op=="previous" && index-gap.first>1 {return .Some(index-1)}
+    if op=="next" && gap.last-index>1 {return .Some(index+1)}
     .None
 }
 
-// Never label the nearest frame as the requested exposure, even during a seek.
-priv fn join_caption(mut panel:WorkPanel,movie:Movie,gap:JoinGap,version:u64) fails {spatial.storage.Invalid} {
-    need(movie.still.side>0 && movie.still.frame==gap.middle && movie.frame==gap.middle,
+// Keep the requested index separate from movie.frame, which is updated by
+// the decoder. A late pair must never acquire the new request's caption.
+priv fn join_caption(mut panel:WorkPanel,movie:Movie,gap:JoinGap,index:u64,version:u64) fails {spatial.storage.Invalid} {
+    need(gap.first<index && index<gap.last && movie.still.side>0 && movie.still.frame==index && movie.frame==index,
          "The decoder returned a different exposure.")?
-    let seconds=dec(video_time(movie,gap.middle),3)
-    panel.title="Source index ${gap.middle} (0-based)   ·   $seconds s from start"
+    let seconds=dec(video_time(movie,index),3)
+    panel.title="Source index $index (0-based)   ·   $seconds s from start"
     panel.note="Read only   ·   Between indices ${gap.first} and ${gap.last}   ·   Version $version"
     panel.dirty=true
 }
 
-priv fn draw_join_still(mut panel:WorkPanel,movie:Movie) needs {Desktop} fails {spatial.storage.Invalid} {
+priv fn draw_join_still(mut panel:WorkPanel,movie:Movie,gap:JoinGap,index:u64) needs {Desktop} fails {spatial.storage.Invalid} {
     let w=panel.screen.w;let h=panel.screen.h;let scale=panel.screen.ratio
     need(Desktop.begin((w*scale).to_u32(),(h*scale).to_u32(),scale)!=0,"Cannot display this exposure.")?
     defer Desktop.end()
@@ -113,11 +95,58 @@ priv fn draw_join_still(mut panel:WorkPanel,movie:Movie) needs {Desktop} fails {
     rect(0.0,0.0,w,80.0,PANEL)
     label(panel.title,24.0,27.0,w-212.0,18.0,INK,2)
     label(panel.note,24.0,56.0,w-212.0,13.0,DIM)
-    button(mut u,box(w-164.0,22.0,140.0,36.0),"Back to link","cancel")
-    video_image(movie,box(0.0,80.0,w,h-80.0),false)
+    let loading=movie.still.side==0
+    button(mut u,box(w-164.0,22.0,140.0,36.0),if loading {"Cancel"} else {"Back to link"},"cancel")
+    let multiple=gap.last-gap.first>2
+    let bottom=if multiple {h-60.0} else {h}
+    video_image(movie,box(0.0,80.0,w,bottom-80.0),false)
+    if multiple {
+        for op in ["previous","next"] {
+            let prev=op=="previous"
+            let b=box(w/2.0+if prev {-208.0} else {76.0},bottom+8.0,132.0,36.0)
+            let text=if prev {"←  Previous"} else {"Next  →"}
+            if join_step(gap,index,op).is_some() {button(mut u,b,text,op)}
+            else {label(text,b.x,b.y+b.h/2.0,b.w,12.5,DIM,5)}
+        }
+        label("${index-gap.first} of ${gap.last-gap.first-1}",w/2.0-74.0,bottom+26.0,148.0,13.0,INK,5)
+    }
     panel.screen.zones=move u.zones
     publish_controls(mut panel.screen,"${panel.title} · ${panel.note}")
     panel.dirty=false
+}
+
+// One watcher pins the chosen recording across seeks. Only run the decoder
+// while a still is missing. Cancel and all error paths reap both children.
+priv fn browse_join(a:App,mut panel:WorkPanel,path:str,gap:JoinGap)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let player=Player {child:.None,watch:.None,pixels:std.bytes.Bytes.new()}
+    defer release_movie(move player)
+    let .Some(movie)=probe_movie(mut panel,mut player,path)? else {return}
+    check_join_recording(a,gap,movie.info[0])?
+    let index=gap.middle
+    movie.frame=index
+    panel.note="Between indices ${gap.first} and ${gap.last}   ·   Checking both lenses."
+    panel.dirty=true
+    while !panel.cancel {
+        if movie.still.side==0 {
+            let _=service_movie(mut movie,mut player,false)
+            need(movie.error.is_empty(),movie.error)?
+            if movie.still.side!=0 {
+                let pinned=join_revision(a)?
+                join_caption(mut panel,movie,gap,index,pinned.id)?
+            }
+        }
+        if panel.dirty {draw_join_still(mut panel,movie,gap,index)?}
+        let op=work_input(mut panel,if movie.still.side==0 {16u32} else {std.u32.MAX})
+        if join_step(gap,index,op) is .Some(next) {
+            index=next
+            movie.still=VideoStill {}
+            movie_seek(mut movie,index)
+            panel.title="Reading source index $index (0-based)"
+            panel.dirty=true
+        }
+    }
 }
 
 priv fn preview_join(mut a:App,z:Area) -> bool
@@ -131,11 +160,6 @@ priv fn preview_join(mut a:App,z:Area) -> bool
         layout(mut a)
         invalidate(mut a)
     }
-    if read_join_still(a,mut panel,path,gap)? is .Some(movie) {
-        while !panel.cancel {
-            if panel.dirty {draw_join_still(mut panel,movie)?}
-            work_input(mut panel)
-        }
-    }
+    browse_join(a,mut panel,path,gap)?
     panel.quit && request_close(mut a)
 }
