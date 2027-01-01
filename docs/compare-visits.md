@@ -146,6 +146,37 @@ cannot be shown, the list is too long or an input changes, the command
 withholds the entire gallery. Choose a new file outside both projects.
 Keep it private because it embeds photographs and the supplied names.
 
+### Select verified pairs by number
+
+Open the gallery offline. **Manually verify each pair you plan to use.**
+Check that both rings mark the same permanent detail and that the surroundings
+agree. Skip ambiguous pairs, even if their names suggest a match. Choose at
+least three widely separated controls away from a single line. Reserve at
+least one other recognizable detail as an independent check. If you cannot
+verify enough pairs, stop and [choose landmarks manually](#choose-landmarks-manually).
+
+Use the **Pair** numbers starting at 1. Each number can appear only once
+across both lists. Replace these example numbers and the positive, finite
+tolerance in the earlier visit's scene units with your own choices.
+
+~~~sh
+bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out/points.json" \
+  --candidates --reviewed "$out/review.html" --controls 1,3,4,5 --checks 2,8 --max-error 0.05
+~~~
+
+Keep the original gallery file. The command recreates it, including a digest
+of the entire candidate file, and requires an exact match. If either file
+changes or you switch builds and the gallery differs, generate a fresh gallery
+and review the pairs again. The command writes only the selected pairs,
+their roles, the tolerance and the original revision pins to a new private
+points file outside both projects. It computes no alignment.
+
+Run the manual comparison separately. A failed check can still reject the fit.
+
+~~~sh
+bin/bsfm spatial compare-visits "$current" "$earlier" --points "$out/points.json"
+~~~
+
 ## Choose landmarks manually
 
 Use this mode to identify stable landmarks yourself or measure differences at
