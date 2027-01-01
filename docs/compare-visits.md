@@ -126,12 +126,20 @@ Either group can be shorter or absent. Each starts with its highest-ranked
 match, then favors points far from earlier selections in both visits.
 The file contains no transform, photos or project paths. Keep the IDs private.
 
-Inspect each candidate in both pinned revisions as described below. Discard
-uncertain matches. The groups represent competing explanations, so don't
-combine them on the strength of their labels. To prepare a separate
-`--points` file, copy only verified pairs into a template with the same pins,
-or remove `warning` from a copy of the review. Assign roles deliberately,
-include independent checks and change `max_error` from zero to your tolerance.
+The top-level number `review_tolerance` records the exact positive, finite
+distance threshold used to select both groups in that trial, in reference
+scene units. The draft keeps `max_error` at zero. `--points` rejects the draft.
+
+Each group was preselected for agreement with its own placement. A check
+drawn from that group can pass even on the wrong floor. Widening the
+tolerance can also make a mixture of the two groups appear to fit.
+
+Inspect each candidate in both pinned revisions as described below. Copy
+only verified pairs into a fresh `--template` with the same revision pins.
+Assign roles and set `max_error` for the accuracy you need. Before relying
+on a placement, add at least one independent `check` from **outside both
+groups**. Pick a distinctive landmark you can identify in both visits
+where the two placements would disagree.
 
 ## Choose landmarks manually
 
