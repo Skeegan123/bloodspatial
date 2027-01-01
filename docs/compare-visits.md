@@ -58,6 +58,10 @@ reference units.
 
 Up to 512 more pairs (`extra_pairs_tested`) can reveal competing placements.
 `rival` counts conflicting matches for the strongest alternative examined.
+To veto the result, even an unresolved alternative needs two conflicting
+matches more than twice the tolerance apart in both walks, using both
+candidate scales for the current walk. Shared matches cannot supply this
+separation for a cluster on one small detail.
 Four clear conflicts can veto a much larger fit. Two or three can also
 expose a second rotation. In that case, the alternative needs at least six
 supporting pairs and at least one seventh as many pairs as the winning
