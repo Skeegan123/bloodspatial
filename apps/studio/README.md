@@ -82,6 +82,28 @@ bin/studio runs/scene --smoke runs/inspect
 
 Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. Saved masks exclude feature locations in new reconstructions and pixels in new fits. The original image stays visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
+### Align two X5 walks
+
+Choose **Projects → Align walks…**. For **Reference walk**, choose an original
+X5 video or a saved project with a solved latest revision. Choose the second
+recording under **New walk**. Keep both recordings available. For indoor and
+outdoor walks, film the same entrance and nearby fixed features from several
+positions in each recording.
+
+Choose **Align walks** to run [automatic alignment](../../docs/align-walks.md)
+with the standard walk settings. Each new recording gets an independent SLAM
+solve. Studio uses a fresh output folder and leaves a saved reference unchanged.
+**Cancel** stops the job and keeps any files written. If the match is ambiguous,
+use **Show folder** to inspect the separate walks and **Copy log** for details.
+
+After a successful match, choose **Preview alignment**. The reference is green
+and the new walk is amber. Switch between **Both**, **Reference** and **Current**
+to inspect common landmarks. Drag to orbit, Shift-drag to pan and scroll to zoom.
+**Fit** resets the view. The preview shows up to 131,072 points. The full cloud
+and report remain in `aligned.ply` and `alignment.json`. To return later, choose
+**Align walks… → Open alignment…** and select the folder containing both files.
+Check a distinctive landmark away from the entrance before relying on the fit.
+
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5
