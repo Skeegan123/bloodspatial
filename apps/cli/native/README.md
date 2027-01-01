@@ -69,6 +69,11 @@ BLOOD_THREADS=8 bin/bsfm rig runs/walk/rig.json runs/walk/frames runs/vulkan \
   --window 5 --backend vulkan
 ~~~
 
+The Vulkan preview matcher combines up to 16 lens searches into one queue
+submission. Each search keeps its own result rows and tile storage. The
+startup check tests unequal tiles and ties in both directions. With an older
+plugin or a refused batch the dispatcher runs the individual Vulkan searches.
+
 The Vulkan probe skips software CPU devices. Development checks used
 MoltenVK on Apple silicon and an RTX 4080 on Windows. Native Linux GPU
 execution remains unverified.
@@ -105,8 +110,8 @@ reduce 32×32 tiles without allocating a full pairwise distance matrix.
 Three independently locked slots retain reusable buffers and bound the
 number of in-flight jobs.
 
-During Metal preview tracking, up to four reference frames can share one
-command buffer per mapping exposure. The searches use the same two kernels
+During Metal and Vulkan preview tracking, up to four reference frames can
+share one command buffer per mapping exposure. The searches use the same two kernels
 and separate result rows for each lens and each orientation. This path
 requires 2–640 descriptors per lens. Larger recovery sets and augmented
 keys outside this range retain the ordinary search. The preview advances
@@ -123,7 +128,7 @@ cached matches.
 After changing a shader or driver, compare every returned index, best and
 second distance with the independent [scalar check](../../../tools/evaluate/gpu.c).
 It exercises uneven sizes, duplicate descriptors across tiles and the extreme
-byte values. On Metal it also checks mixed-size batches and invalid requests.
+byte values. On Metal and Vulkan it also checks mixed-size batches and invalid requests.
 A device that cannot initialize returns status 77.
 
 ~~~sh

@@ -59,9 +59,59 @@ static void check(uint32_t device, size_t n, size_t m) {
     free(out);
 }
 
+// Reused descriptors where total output exceeds both the input and the
+// 64 KiB initial Vulkan host buffer, plus a single-job batch submission.
+static void check_batch_compact(uint32_t device) {
+    enum { count = 384, searches = 16, n = 353, span = 3*(2*n) };
+    uint8_t *data = malloc(128*count);
+    uint32_t jobs[4*searches];
+    for (size_t i = 0; i < searches; ++i) {
+        jobs[4*i] = (i & 1) ? 31 : 0;
+        jobs[4*i+1] = n;
+        jobs[4*i+2] = (i & 1) ? 0 : 31;
+        jobs[4*i+3] = n;
+    }
+    const size_t words = searches*span;
+    uint32_t *buffer = malloc((words+2)*sizeof(*buffer));
+    if (!data || !buffer) exit(1);
+    for (size_t i = 0; i < words+2; ++i) buffer[i] = UINT32_MAX;
+    uint32_t *out = buffer+1;
+    fill(data,128*count,7919);
+    memset(data,0,128);
+    memset(data+128,255,128);
+    memset(data+31*128,0,128);
+    memset(data+32*128,255,128);
+    memset(data+352*128,0,128);
+    memset(data+383*128,255,128);
+    if (!bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words)) {
+        fprintf(stderr,"Compact batched search failed\n");
+        exit(1);
+    }
+    check_rows(n,n,data,data+128*31,out);
+    check_rows(n,n,data+128*31,data,out+span);
+    for (size_t j = 2; j < searches; ++j) {
+        const uint32_t *expected = out + ((j & 1) ? span : 0);
+        if (memcmp(out+j*span,expected,span*sizeof(*out)) != 0) {
+            fprintf(stderr,"Compact batch job %zu mismatched\n",j);
+            exit(1);
+        }
+    }
+    if (buffer[0] != UINT32_MAX || buffer[words+1] != UINT32_MAX) exit(1);
+    for (size_t i = 0; i <= span; ++i) out[i] = UINT32_MAX;
+    if (!bsfm_gpu_batch(device,data,128*count,jobs,4,out,span)) {
+        fprintf(stderr,"Single-job batched search failed\n");
+        exit(1);
+    }
+    check_rows(n,n,data,data+128*31,out);
+    if (buffer[0] != UINT32_MAX || out[span] != UINT32_MAX) exit(1);
+    puts("16 compact overlapping preview searches exact in both directions");
+    free(buffer);
+    free(data);
+}
+
 // Unequal tiles, repeated inputs, both orders and all 16 job slots.
 // An invalid last job must not publish even the first valid row.
-static void check_batch(void) {
+static void check_batch(uint32_t device) {
     enum { count = 1314, searches = 16 };
     uint8_t *data = malloc(128*count);
     uint32_t jobs[4*searches] = {
@@ -90,13 +140,21 @@ static void check_batch(void) {
         memcpy(data+128*675,data+128*35,128);
         memcpy(data+128*(count-1),data+128*35,128);
         memcpy(data+128*674,data+128*35,128);
+        if (bsfm_gpu_batch(BSFM_CPU,data,128*count,jobs,4*searches,out,words) ||
+            bsfm_gpu_batch(device,data,128*count,jobs,0,out,words)) exit(1);
         jobs[4*searches-2] = UINT32_MAX;
-        if (bsfm_gpu_batch(BSFM_METAL,data,128*count,jobs,4*searches,out,words)) exit(1);
+        if (bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words)) exit(1);
         jobs[4*searches-2] = 675;
-        if (bsfm_gpu_batch(BSFM_METAL,data,128*count,jobs,4*searches,out,words-1) ||
-            bsfm_gpu_batch(BSFM_METAL,data,128*count-1,jobs,4*searches,out,words)) exit(1);
+        uint32_t saved_nb = jobs[4*searches-1];
+        jobs[4*searches-1] = 1;
+        if (bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words)) exit(1);
+        jobs[4*searches-1] = BSFM_LENS_MAX+1;
+        if (bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words)) exit(1);
+        jobs[4*searches-1] = saved_nb;
+        if (bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words-1) ||
+            bsfm_gpu_batch(device,data,128*count-1,jobs,4*searches,out,words)) exit(1);
         for (size_t i = 0; i < words; ++i) if (out[i] != UINT32_MAX) exit(1);
-        if (!bsfm_gpu_batch(BSFM_METAL,data,128*count,jobs,4*searches,out,words)) {
+        if (!bsfm_gpu_batch(device,data,128*count,jobs,4*searches,out,words)) {
             fprintf(stderr,"Batched search failed\n");
             exit(1);
         }
@@ -131,7 +189,8 @@ int main(int argc, char **argv) {
     if (bsfm_gpu_probe(device) != 1) return 1;
     check(device,2,2);
     check(device,2,2);
-    if (device == BSFM_METAL) check_batch();
+    check_batch_compact(device);
+    check_batch(device);
     check(device,256,192);
     check(device,1800,2047);
     return 0;
