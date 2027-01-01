@@ -79,8 +79,9 @@ out one point puts the others on a line.
 
 After eight refits, a still-changing rival can get up to four more if
 it shares matches with the leading fit and has fewer than four clear
-conflicts. Each extra refit must increase the shared count. The veto
-stands unless the rival loses its conflicting support within that limit.
+conflicts. If an extra refit leaves enough conflicting support to veto,
+the shared count must increase to continue. The veto stands unless the
+rival loses that conflicting support within the limit.
 The matcher tries this for at most 16 distinct sets of supporting pairs
 per comparison and reuses the result for identical sets.
 
