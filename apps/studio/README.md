@@ -110,6 +110,31 @@ version. Standalone walks and the CLI keep their existing layouts.
 The building groups projects without copying the referenced source video.
 See [project storage](../../docs/project-storage.md) before relocating one.
 
+#### Compare versions and try new settings
+
+Select the date and choose **Compare versions**. The two columns can show
+different walks or solved revisions of one walk. Use the arrows to cycle
+through results. The original camera frames identify shared positions.
+Each preview fits its own point cloud, so screen coordinates and scale
+can differ. Placement counts and point totals describe the saved solution,
+even when the preview samples only part of the cloud. Unavailable previews
+are skipped. The original folders stay accessible on the date screen.
+
+**Try new settings** opens a single walk at the exact saved revision and
+shows Run settings. Review the frame and mask reuse note, change the
+matching window or detector and choose **Reconstruct all**. The new solve
+starts from that revision. To change sampling or combine different inputs,
+use **New walk…** or **Multiple videos…** on the same date instead.
+Standalone projects can also use **History → Try new settings**.
+
+Choose **Make current** to pin a result for **Open current** on that date.
+Opening a specific run still follows its normal history. **Hide from list**
+removes an alternative from comparison without deleting files. Use **Show
+hidden → Restore** to bring it back. Current versions cannot be hidden.
+Preferences live in the building folder, separate from solver history.
+Studio checks the saved revision digest and refuses a replacement at the
+same name and number.
+
 ### Multiple videos (experimental)
 
 Choose **Projects → Multiple videos…** to opt in for one visit. Add at
