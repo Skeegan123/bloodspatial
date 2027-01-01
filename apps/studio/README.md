@@ -147,7 +147,15 @@ access, use **Cancel** and select the file through **New walk**.
    intervals. Playback still needs FFmpeg. Packed video uses the default
    decoder and has no toggle. If [native decoding](../../docs/workflows.md#native-x5-video)
    fails, turn it off and start a new walk to retry with FFmpeg.
-6. Start reconstruction. The header and sidebar show the current phase and
+6. **Add multi-view points** starts off for each recording. Turn it on
+   to run [`--density`](../../docs/workflows.md#longer-x5-walks) after
+   alignment. It looks for extra sparse points confirmed from three or
+   four positions and keeps the accepted cameras unchanged. It takes
+   additional time and memory and may find no new points. Both SLAM and
+   fixed interval support it with either decoder. A fixed grid needs at
+   least three pairs. SLAM determines its final selection during the walk.
+   If fewer than three positions remain, retry with the option off.
+7. Start reconstruction. The header and sidebar show the current phase and
    measured counts when available. The Log tab retains the individual batch
    and section counters. The final check verifies the saved project and inputs.
    Closing or leaving during an active walk asks before stopping its process.
