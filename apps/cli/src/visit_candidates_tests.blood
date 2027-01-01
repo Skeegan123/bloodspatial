@@ -36,7 +36,7 @@ test "candidate review shows all pairs including unsampled Strict tracks without
         std.sys.write_text("/pairs.json",json)?
         let args = spatial_args(["visit-checks","/current","/reference","/pairs.json","/review.html","--candidates"])?
         assert refused_gallery(args.paths) && !std.sys.Fs.exists("/review.html")?
-        let message = visit_checks(args.paths,args.flags.contains("--candidates"))?
+        let message = visit_checks(mut args)?
         let html = std.sys.Fs.read_text("/review.html")?
         assert message.contains("UNVERIFIED") && html.contains("UNVERIFIED · NO ALIGNMENT")
         assert !html.contains("accepted") && !html.contains("Error ") && !html.contains("ignored metadata")
@@ -47,6 +47,7 @@ test "candidate review shows all pairs including unsampled Strict tracks without
         for i in 0..20u64 {
             let card = cards[i+1]
             let pair = input.points[i]
+            assert card.contains("<h2>Pair ${i+1} ")
             assert card.contains("Current · Point ${pair.current}</strong>")
             assert card.contains("Reference · Point ${pair.reference}</strong>")
             assert card.split("data:image/png;base64,").len() == 3 && card.contains(r#"cx="80.25" cy="80.75""#)
@@ -70,10 +71,121 @@ test "candidate review shows all pairs including unsampled Strict tracks without
             std.sys.write_text("/pairs.json",std.json.encode(bad))?
             assert refused_gallery(args.paths,true) && !std.sys.Fs.exists("/bad.html")?
         }
-        let published: Option<()> = try publish_visit_gallery("/pairs.json",json,"/bad.html",html)
+        let published: Option<()> = try publish_visit_output("/pairs.json",json,"/bad.html",html)
         assert published.is_none()
         std.sys.write_text("/pairs.json",json)?
         std.sys.write_text("/images/right-2.png","changed")?
         assert refused_gallery(args.paths,true) && !std.sys.Fs.exists("/bad.html")?
+    }
+}
+
+priv fn candidate_request(controls: str, checks: str, tolerance: str) -> SpatialArgs fails { spatial.storage.Invalid } {
+    spatial_args(["visit-checks","/current","/reference","/pairs.json","/points.json","--candidates",
+                  "--reviewed","/review.html","--controls",controls.clone(),"--checks",checks.clone(),"--max-error",tolerance.clone()])?
+}
+
+priv fn refused_selection(args: SpatialArgs) -> bool needs { std.sys.Fs } {
+    let request = args.clone()
+    let result: Option<str> = try visit_checks(mut request)
+    result.is_none()
+}
+
+test "reviewed pair numbers write only the chosen manual roles and leave acceptance to points" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare_visit_checks(3)?
+        let template = spatial_args(["compare-visits","/current","/reference","--template"])?
+        let input = std.json.decode<VisitComparison>(compare_visits(mut template)?)?
+        // The same grid has reversed IDs in the reference. Pair 6 is deliberately wrong.
+        for id in [0u64,255,15,240,119,3,4,204] {
+            input.points.push(VisitPair { name:"leader-${input.points.len()+1}",role:"",current:id,reference:255-id })
+        }
+        input.points[5].reference = 150
+        input.points[5].name = "rival-1"
+        let json = std.json.encode(input).replace(r#""version":1"#,r#""version":1,"warning":"UNVERIFIED candidates""#)
+        std.sys.write_text("/pairs.json",json)?
+        let gallery = spatial_args(["visit-checks","/current","/reference","/pairs.json","/review.html","--candidates"])?
+        let _ = visit_checks(mut gallery)?
+        let html = std.sys.Fs.read_text("/review.html")?
+        assert html.contains("Manual verification required") && html.contains("Pair 6 ") && html.contains("rival-1")
+        let args = candidate_request("1,3,4,5","2,8","0.01")?
+        let message = visit_checks(mut args)?
+        assert message.contains("No alignment computed")
+        let text = std.sys.Fs.read_text("/points.json")?
+        let selected = std.json.decode<VisitComparison>(text)?
+        assert selected.max_error == 0.01 && selected.points.len() == 6
+        assert std.json.encode(selected.current) == std.json.encode(input.current)
+        assert std.json.encode(selected.reference) == std.json.encode(input.reference)
+        let order = [1u64,3,4,5,2,8]
+        for i in 0..order.len() {
+            let p = selected.points[i]
+            let original = input.points[order[i]-1]
+            assert p.name == original.name && p.current == original.current && p.reference == original.reference
+            assert p.role == (if i < 4 { "fit" } else { "check" })
+        }
+        let manual = spatial_args(["compare-visits","/current","/reference","--points","/points.json"])?
+        let result = std.json.decode<VisitResult>(compare_visits(mut manual)?)?
+        assert result.controls == 4 && result.checks == 2 && result.automatic.is_none()
+        assert result.fit_rms < 1e-12 && result.check_rms < 1e-12
+        assert refused_selection(candidate_request("1,3,4","6","0.01")?)
+        assert std.sys.Fs.read_text("/points.json")? == text
+        let wrong = candidate_request("1,3,4","6","0.01")?
+        wrong.paths[3] = "/wrong.json"
+        let _ = visit_checks(mut wrong)?
+        let veto = spatial_args(["compare-visits","/current","/reference","--points","/wrong.json"])?
+        let rejected: Option<str> = try compare_visits(mut veto)
+        assert rejected.is_none()
+        assert std.sys.Fs.read_text("/pairs.json")? == json && std.sys.Fs.read_text("/review.html")? == html
+    }
+}
+
+test "selection rejects partial or repeated picks, invalid tolerance and stale or unsafe inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare_visit_checks(3)?
+        let template = spatial_args(["compare-visits","/current","/reference","--template"])?
+        let input = std.json.decode<VisitComparison>(compare_visits(mut template)?)?
+        input.points = [VisitPair { name:"p$i",role:"",current:i,reference:255-i } for i in [0u64,15,240,255,17]]
+        let json = std.json.encode(input)
+        std.sys.write_text("/pairs.json",json)?
+        let gallery = spatial_args(["visit-checks","/current","/reference","/pairs.json","/review.html","--candidates"])?
+        let _ = visit_checks(mut gallery)?
+        let html = std.sys.Fs.read_text("/review.html")?
+        for (fit,check) in [("1,2","3,4"),("1,2,2","4"),("1,2,3","3"),("1,2,3","4,4"),
+                            ("1,2,3","0"),("1,2,3","6"),("1,2,,3","4"),("1,2,3,","4"),("1,2,3","-1")] {
+            assert refused_selection(candidate_request(fit,check,"0.01")?)
+        }
+        for value in ["NaN","inf","1e999","1e-999","0","-0.1","0.05m"] {
+            assert refused_selection(candidate_request("1,2,3","4",value)?)
+        }
+        let args = candidate_request("1,2,3","4","0.01")?
+        let valid = args.clone()
+        valid.paths[3] = "/valid.json"
+        let _ = visit_checks(mut valid)?
+        for flag in ["--reviewed","--controls","--checks","--max-error","--candidates"] {
+            let bad = args.clone()
+            let _ = bad.flags.remove(flag)
+            assert refused_selection(bad)
+        }
+        for dest in ["/pairs.json","/review.html","/current/a.json","/reference/b.json"] {
+            let bad = args.clone()
+            bad.paths[3] = dest.clone()
+            assert refused_selection(bad)
+        }
+        let swapped = args.clone()
+        swapped.paths[0] = "/reference"
+        swapped.paths[1] = "/current"
+        assert refused_selection(swapped)
+        let reordered = input.clone()
+        reordered.points[0] = input.points[1].clone()
+        reordered.points[1] = input.points[0].clone()
+        for changed in [std.json.encode(reordered),"$json\n",json.replace(input.current.revision_sha256,input.reference.revision_sha256)] {
+            std.sys.write_text("/pairs.json",changed)?
+            assert refused_selection(args)
+        }
+        std.sys.write_text("/pairs.json",json)?
+        std.sys.write_text("/review.html",html.replace("Pair 1 ","Pair 2 "))?
+        assert refused_selection(args)
+        std.sys.write_text("/review.html",html)?
+        std.sys.write_text("/images/right-2.png","changed")?
+        assert refused_selection(args) && !std.sys.Fs.exists("/points.json")?
     }
 }
