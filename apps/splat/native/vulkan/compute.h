@@ -53,6 +53,7 @@ class Compute {
     VkDescriptorSet bound{};
     VkPipelineLayout pipelineLayout{};
     VkPipeline pipelines[KernelCount]{};
+    uint32_t tilePhase[2]{};
     Buffer buffers[BufferCount]{};
     VkDeviceSize peakBytes{}, maxAllocation{};
     uint32_t bufferRange{};
@@ -143,7 +144,7 @@ class Compute {
     }
 
     template<size_t N>
-    void pipeline(Kernel index, const uint32_t (&code)[N], uint32_t phase=0) {
+    void pipeline(Kernel index, const uint32_t (&code)[N], uint32_t phase=0, bool refine=false) {
         VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         info.codeSize=sizeof(code);
         info.pCode=code;
@@ -157,10 +158,11 @@ class Compute {
         pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;
         pipe.stage.module=module;
         pipe.stage.pName="main";
-        // Keep the extra ray moments out of the ordinary tile kernel.
+        // Specialize legacy projection too. A runtime branch can change
+        // instruction contraction and move a bound across a tile edge.
         const VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4}};
         const uint32_t values[]={phase,1};
-        const uint32_t count=index==ReducedOptimize ? 2 : 1;
+        const uint32_t count=(index==ReducedOptimize || refine) ? 2 : 1;
         const VkSpecializationInfo mode{count,keys,count*sizeof(uint32_t),values};
         if (index==Tiles || index==LateTiles || index==Project || index==Optimize || index==ReducedOptimize || index==Edit)
             pipe.stage.pSpecializationInfo=&mode;
@@ -205,7 +207,7 @@ public:
         if (instance) vkDestroyInstance(instance,nullptr);
     }
 
-    void init(bool clearance, uint32_t degree) {
+    void init(uint32_t degree, bool refined) {
         select();
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex=family;
@@ -238,14 +240,10 @@ public:
         pl.setLayoutCount=1;
         pl.pSetLayouts=&layout;
         VK_CHECK(vkCreatePipelineLayout(device,&pl,nullptr,&pipelineLayout));
-        pipeline(Project,projectCode,degree);
+        pipeline(Project,projectCode,degree,refined);
         pipeline(Scan,scanCode);
         pipeline(Scatter,scatterCode);
         pipeline(Order,orderCode);
-        // Only late clearance steps need both prefix sums for layer separation.
-        const uint32_t color=degree ? 4u : 0u;
-        pipeline(Tiles,tilesCode,color | (clearance ? 1u : 0u));
-        if (clearance) pipeline(LateTiles,tilesCode,color | 2u);
         pipeline(Optimize,optimizeCode,degree);
         pipeline(Edit,editCode,degree);
         pipeline(Reduce,reduceCode);
@@ -312,6 +310,23 @@ public:
         VkDeviceSize total=0;
         for (const auto &buffer:buffers) total+=buffer.bytes;
         peakBytes=std::max(peakBytes,total);
+    }
+
+    // The first view carries the checkpoint's color rule. Specialize it
+    // before recording commands. Even an inactive runtime branch can change
+    // contraction and eventually change the parents selected for a split.
+    Kernel prepareTiles(bool late, bool clearance, uint32_t degree, bool corrected, bool filtered) {
+        const Kernel k=late ? LateTiles : Tiles;
+        const uint32_t phase=(late ? 2u : clearance ? 1u : 0u) | (degree ? 4u : 0u) |
+                             (corrected ? 8u : 0u) | (filtered ? 16u : 0u);
+        if (!pipelines[k] || tilePhase[late]!=phase) {
+            // submit() waits for the previous view's fence.
+            vkDestroyPipeline(device,pipelines[k],nullptr);
+            pipelines[k]=VK_NULL_HANDLE;
+            pipeline(k,tilesCode,phase);
+            tilePhase[late]=phase;
+        }
+        return k;
     }
 
     uint8_t *host() { return static_cast<uint8_t *>(buffers[Transfers].mapping); }

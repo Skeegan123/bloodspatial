@@ -223,7 +223,9 @@ def adaptive_check(args, project, photos=None, spec=None):
         out = args.output/f'{name}-growth-{backend}'
         run(*train, out, '--backend', backend, '--max-splats', '1150')
         report = json.loads((out/'run.json').read_bytes())
-        assert report['loss'] == 'rgb_charbonnier_dssim' and report['dssim_weight'] == .2
+        assert report['loss'] == 'rgb_charbonnier_dssim' and report['dssim_weight'] == .29
+        assert report['regularized']
+        assert report['uncovered_weight'] == .12 and report['max_layer_spread_weight'] == .4
         assert report['initial_active'] == report['limit'] == 1024
         assert report['active'] == report['max_splats'] == 1150
         assert [r['step'] for r in report['density']] == [500, 600, 700]

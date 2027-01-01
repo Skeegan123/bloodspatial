@@ -1,0 +1,159 @@
+namespace spatial.splat
+
+/// Checkpoints pin the training rule. Evaluation always uses the display kernel.
+@derive(Copy)
+pub enum DetailRule { Registered, LocalColor, Filtered }
+
+/// Training-only parameters for a single view. The default preserves
+/// the original projection and optimizer, including all replay paths.
+@derive(Copy)
+pub struct Refinement {
+    pub sample: u32 = 0
+    pub skip: u32 = 0
+    pub movement: f64 = 0.0
+    pub pressure: f64 = 0.0
+    pub spread: f64 = 0.0
+    pub local_color: f64 = 0.0
+    pub filter_strength: f64 = 0.0
+    priv short: f64 = 0.0
+    priv settled: bool = false
+}
+
+/// Use every slot, the display footprint and the original Adam rates.
+pub fn unrefined() -> Refinement { Refinement {} }
+
+/// Both composite passes must ignore the same faint tails.
+pub fn Refinement.min_alpha(f: Refinement) -> f64 { f.filter_strength/255.0 }
+
+@derive(Copy)
+pub struct UpdateRates {
+    pub color: f64 = 0.012
+    pub opacity: f64 = 0.045
+    pub width: f64 = 0.026
+    pub turn: f64 = 0.015
+}
+
+pub fn Refinement.rates(f: Refinement) -> UpdateRates {
+    if f.sample == 0 { return UpdateRates {} }
+    UpdateRates { color:0.0016+0.0104*f.short,opacity:0.027+0.045*f.short,
+                  width:0.020+0.024*f.short,turn:0.0035+0.0105*f.short }
+}
+
+pub const DETAIL_STRUCTURE: f64 = 0.29
+/// At this horizon the short-run boost has fully tapered off.
+pub const FULL_SCHEDULE: u64 = 9000
+
+/// At lower resolution a fixed training blur represents a larger angular
+/// footprint. Make the fitted splat supply that support. Otherwise a point
+/// can explain several source pixels and turn into a pinprick on approach.
+pub fn Refinement.pixel_variance(f: Refinement, sx: f64, sy: f64) -> f64 {
+    if f.sample == 0 { return 0.3 }
+    let preview = f.short*f.short*f.short
+    let original = 0.30-0.15*(sx*sy+0.5*preview).min(1.0)
+    if f.filter_strength > 0.0 { return original+f.filter_strength*(0.10-original) }
+    // Version 8 reduced the blur only for downsampled targets.
+    let area = std.num.clamp((sx*sy-0.25)/0.75,0.0,1.0)
+    original+f.local_color*(0.15-0.05*(1.0-area)-original)
+}
+
+priv fn ramp(x: f64) -> f64 {
+    let t = std.num.clamp(x,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+/// Use the absolute one-based step so a resumed fit draws the same mask.
+/// The last part of training fits every visible splat together.
+pub fn refinement(step: u64, horizon: u64, rate: f64, rule: DetailRule = .Filtered) -> Refinement fails { Invalid } {
+    if step == 0 || step > horizon || horizon > 100000 || !(rate > 0.0 && rate <= 1.0) {
+        fail Invalid { message:"Invalid refinement schedule" }
+    }
+    let phase = step.to_f64()/horizon.to_f64()
+    // A short preview has few updates per landmark. Keep the initial
+    // color and shape rates high and put less pressure on visibility.
+    let remaining = std.num.clamp((FULL_SCHEDULE.to_f64()-horizon.to_f64())/7500.0,0.0,1.0)
+    let short = remaining*remaining
+    let preview = short*short*short
+    let pressure = (1.0-short)*(1.0-short)
+    let cutoff = 16777216.0*0.045*pressure*pressure*ramp((rate-0.32)/0.63)
+    // The fit-wide learning rate already falls in the last third. Give
+    // short jobs time to correct positions before damping center motion.
+    let travel = step.to_f64()/std.num.max(horizon,6500u64).to_f64()
+    let local = if rule is .Registered { 0.0f64 } else { ramp((horizon.to_f64()-4000.0)/5000.0) }
+    // A faint tail may span many unrelated pixels. Apply the same opacity
+    // threshold before compositing, voting and differentiating a sample.
+    Refinement { sample:step.to_u32(),skip:cutoff.to_u32(),short,local_color:local,
+        filter_strength:if rule is .Filtered { local } else { 0.0f64 },
+        movement:(0.000975+0.003*preview)*(-2.75*travel).exp(),
+        pressure:0.042*pressure*(1.0-phase).max(0.06),
+        spread:spread_weight(rate) }
+}
+
+/// Continue a completed fit at its terminal position and opacity rates.
+/// The anchor stays fixed across pauses and further extensions. Do not
+/// reintroduce dropout or replace a converged slot to refill the same cap.
+pub fn polish(step: u64, anchor: u64, rule: DetailRule = .Filtered) -> (f64,Refinement) fails { Invalid } {
+    if anchor < FULL_SCHEDULE || step <= anchor || step > 100000 {
+        fail Invalid { message:"Invalid refinement continuation" }
+    }
+    let progress = (step-anchor-1).to_f64()/anchor.to_f64()
+    let rate = 0.10-(0.10-0.015)*progress.min(1.0)
+    let f = refinement(anchor,anchor,rate,rule)?
+    f.sample = step.to_u32()
+    f.settled = true
+    (rate,f)
+}
+
+// Mix a slot and an absolute step, independently of tile and thread order.
+priv fn sample_bits(step: u32, slot: u64) -> u32 {
+    let v = slot.to_u32() ^ step.wrapping_mul(0x9e3779b9)
+    v = (v ^ (v>>16)).wrapping_mul(0x7feb352d)
+    v = (v ^ (v>>15)).wrapping_mul(0x846ca68b)
+    v ^ (v>>16)
+}
+
+// Use 24 bits so the same threshold fits exactly in the GPU packet.
+priv fn omitted(f: Refinement, slot: u64) -> bool {
+    f.skip != 0 && (sample_bits(f.sample+7,slot)>>8) < f.skip
+}
+
+// An exponential race without replacement, weighted by squared residual.
+// Retain the same heap and split budget while giving less dominant
+// features a chance to grow. Midpoints keep the uniform sample in (0,1).
+priv fn priority(score: f32, fit: Refinement, slot: u64) -> f32 {
+    if fit.sample == 0 { return score }
+    let u = ((sample_bits(fit.sample,slot)>>9).to_f64()+0.5)/8388608.0
+    (score.to_f64()/(-u.ln()).sqrt()).to_f32()
+}
+
+// Express a center gradient in principal coordinates and restrict motion
+// across the thin dimensions of the footprint. Use one mean square for
+// all three axes so a rotated gradient cannot be divided by a nearly zero
+// component. The angular radius converts the resulting step to scene units.
+priv fn condition(g: Gaussian, depth: f64, fit: Refinement, mut grad: [f64;13]) -> (f64,f64) {
+    let s = g.log_scale
+    let width = spatial.geometry.v(s.x.exp(),s.y.exp(),s.z.exp())
+    let radius = width.x.max(width.y).max(width.z)
+    let relative = width.scale(1.0/radius)
+    let p = spatial.geometry.v(grad[0],grad[1],grad[2])
+    let axes = g.rotation.axes()
+    let local = axes.apply(p)
+    let tangent = spatial.geometry.v(0.0,0.0,0.0)
+    let sum = relative.dot(relative)
+    let peak = 1.0/sum
+    for i in 0..3u64 {
+        let r = relative.at(i)
+        tangent = tangent.add(axes.row(i).scale(local.at(i)*(0.1+0.9*r)))
+        // Penalize an isolated long axis, leaving two-wide sheets alone.
+        if peak > 0.75 {
+            let excess = if width.at(i) == radius { 1.0f64 } else { -r*r/(sum-1.0).max(1e-6) }
+            grad[3+i] += 0.014*ramp((peak-0.75)/0.19)*excess
+        }
+        let edge = g.rgb.at(i)-0.5
+        grad[10+i] += 0.055*edge*ramp((edge.abs()-0.30)/0.22)
+    }
+    let opacity = 1.0/(1.0+(-g.logit).exp())
+    grad[9] += fit.pressure*(if opacity > 0.5 { 0.25f64 } else { opacity*(1.0-opacity) })
+    for i in 0..3u64 { grad[i] = tangent.at(i) }
+    let angle = radius/radius.max(depth)
+    (angle*angle*p.dot(p)/3.0,fit.movement*radius)
+}

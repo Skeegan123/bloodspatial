@@ -61,6 +61,10 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
         }
     }
     const BSplatDevice *api = init(policy,buffer);
+    if (!api && (policy & BSPLAT_REFINED)) {
+        fprintf(stderr, "BloodSplat Vulkan: cannot start regularized training. Check the device and rebuild older plugins.\n");
+        return 0;
+    }
     if (!api && (policy & BSPLAT_LIMIT_STRETCH)) {
         fprintf(stderr, "BloodSplat Vulkan: cannot start with --limit-stretch. Check the device and rebuild older plugins.\n");
         return 0;

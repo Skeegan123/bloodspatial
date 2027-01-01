@@ -22,8 +22,14 @@ static id<MTLBuffer> buffers[19];
 static uint32_t maxActive, seedCount, degree;
 static uint32_t channels(void) { return 3*degree*(degree+2); }
 static uint32_t shHistory(void) { return 2*(channels()+degree); }
-static struct { uint32_t w,h,n,capacity; float rate; uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch,bands; float lens[3]; } shape;
-static bool training;
+static struct {
+    uint32_t w,h,n,capacity;
+    float rate;
+    uint32_t bits,denominator,robust,collect,geometry,slots,limit,limitStretch,bands;
+    float lens[3];
+    BSplatRefinement fit;
+} shape;
+static bool training,refined;
 static uint32_t stagedRows, reloadedRows, restoredRows;
 
 int bsplat_sh(uint32_t first,uint32_t upload,float *rest,size_t n,float *moments,size_t nm) {
@@ -58,6 +64,7 @@ int bsplat_probe(uint32_t requested, uint32_t policy, uint32_t *buffer, size_t n
     degree=(policy & BSPLAT_DEGREE)>>3;
     if (requested>1 || !bsplat_valid_policy(policy)) return 0;
     shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
+    refined=(policy & BSPLAT_REFINED)!=0;
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device || ![device supportsFamily:MTLGPUFamilyApple7]) return 0;
@@ -221,7 +228,8 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
                 const uint32_t *packed, size_t np, uint32_t bits, uint32_t denom, float rate,
                 const float *ranges, size_t countRanges, float *rgb, size_t nr, uint32_t *stats, size_t ns) {
     unsigned tiles=((shape.w+7)/8)*((shape.h+7)/8), pixels=shape.w*shape.h;
-    if (!shape.n || !camera || nc!=(degree ? 35u : 31u) || !rgb || nr!=(rate>0 ? tiles : 3*pixels) ||
+    if (!shape.n || !bsplat_view(&shape.fit,refined && rate>0,degree,camera,nc) || !rgb ||
+        nr!=(rate>0 ? tiles*(shape.fit.registration ? 6 : 1) : 3*pixels) ||
         !(rate>=0 && rate<=1) || (rate>0 && !training) || !stats || ns!=2) return 0;
     if (degree) {
         if (!(camera[31]>=0 && camera[31]<=degree && camera[31]==(uint32_t)camera[31])) return 0;
@@ -265,7 +273,7 @@ int bsplat_step(const float *camera, size_t nc, const float *target, size_t nt,
         if (table || !target || nt!=4*pixels || !fitImage(7,nt*4)) return 0;
         memcpy(buffers[7].contents,target,nt*4);
     }
-    // Initial scoring writes RGB. Training only writes one loss per tile.
+    // Training returns one loss and optionally five image moments per tile.
     if (!fitImage(8,nr*4)) return 0;
     // Budget bounding boxes as on CPU. Only the rendered prefix of
     // each tile needs gradients. Retry either overflow before Adam.

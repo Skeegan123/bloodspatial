@@ -60,9 +60,10 @@ pub enum Visibility { Nearest, Surface, Clearance { rate: f64 } }
 pub const LAYER_VIOLATION: f64 = 0.35
 pub const LAYER_SPREAD: f64 = 0.40
 pub const COVER_BONUS: f64 = 0.12
+pub const UNCOVERED: f64 = 0.12
 
 priv fn uncovered_cost(surface: bool, measured: f64, clearance: bool) -> f64 {
-    let empty = if !surface { 0.12 } else if measured > 0.0 { 0.36 } else { 0.24 }
+    let empty = if !surface { UNCOVERED } else if measured > 0.0 { 0.36 } else { 0.24 }
     if clearance { empty+COVER_BONUS } else { empty }
 }
 
@@ -126,7 +127,9 @@ pub fn composite_parallel(t: Tiles, target: [f32], train: bool, loss: Loss, rang
                 if strength > 0.005 && hits-hits.floor() < 500.0f32/512.0 {
                     evidence[j+2] += 1.0f32/512.0
                 }
-            } else if tiles <= 128 && det <= 1.0 {
+            } else if (t.fit.sample != 0 || tiles <= 128) && det <= 1.0 {
+                // Keep the per-tile normalization. A close-up still needs
+                // a path to subdivision when no distant view sees it.
                 evidence[j] += (residual/tiles.to_f32()).sqrt()
                 if peak > 0.0001 { evidence[j+2] += 1.0 }
             }
@@ -214,7 +217,11 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                    mut stats: [f32], collect: bool, policy: Visibility, first: u64, end: u64) -> RasterBand {
     let surface = !(policy is .Nearest)
     let clearance = policy is .Clearance { .. }
-    let strength = if policy is .Clearance { rate } { spread_weight(rate) } else { 0.0 }
+    // Without range hints, use the unmeasured-ray coverage cost and
+    // discourage widely separated layers once the colors have settled.
+    // Explicit geometry policies keep their own visibility terms.
+    let strength = if policy is .Clearance { rate } { spread_weight(rate) }
+                   else if ranges.len == 0 { t.fit.spread } else { 0.0 }
     let nx = (t.width+TILE-1)/TILE
     let begin = t.offsets[first*nx].to_u64()
     let count = t.offsets[end*nx].to_u64()-begin
@@ -238,9 +245,10 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
         let passes = if train { 2u64 } else { 1u64 }
         for pass in 0..passes {
             let extra = if pass == 1 && loss is .Structural {
-                structure(out.rgb[3*(start-base)..3*(next-base)],target[4*start..4*next],
-                          t.width,height,t.offsets[row*nx..(row+1)*nx+1])
-            } else { Vec.new<f32>() }
+                structure(out.rgb[3*(start-base)..3*(next-base)],target[4*start..4*next],t.width,height,
+                          if t.fit.sample == 0 { 0.2f64 } else { DETAIL_STRUCTURE },t.fit.sample,
+                          t.offsets[row*nx..(row+1)*nx+1],t.fit.local_color,t.fit.filter_strength > 0.0)
+            } else { Structure {} }
             // Reuse one tile across scanlines unless recording density.
             // A Gaussian occurs at most once per tile. For votes, visiting
             // columns left to right and lanes low to high preserves the
@@ -255,6 +263,8 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                 if first_ref == end_ref { continue }
                 let left = col*TILE
                 let width = std.num.min(TILE,t.width-left)
+                let local = !extra.local.is_empty()
+                let penalty = if local { extra.local[4*col+3].to_f64() } else { 0.0f64 }
                 let pixel = y*t.width+left
                 let targets = [ScanTarget { error:zero.rgb };8]
                 let ends = [zero;8]
@@ -273,10 +283,19 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                         hi = std.num.max(hi,q.end)
                         ends[x] = q
                         let error = q.rgb.sub(triple(target,4*i))
+                        if local {
+                            let bias = triple(extra.local,4*col)
+                            error = error.sub(bias.scale(ramp((q.mass-0.70)/0.25)))
+                        }
                         if collect { targets[x].energy = error.dot(error).min(0.27) }
                         if !(loss is .Squared) {
                             error = spatial.geometry.v(robust(error.x),robust(error.y),robust(error.z))
-                            if loss is .Structural { error = error.add(triple(extra,3*(i-start))) }
+                            if loss is .Structural { error = error.add(triple(extra.gradient,3*(i-start))) }
+                        }
+                        if extra.disagreement.len() > 0 {
+                            let trust = agreement(extra.disagreement[col],q.mass)
+                            error = error.scale(trust)
+                            targets[x].energy *= trust
                         }
                         targets[x].error = error
                     } else {
@@ -309,6 +328,7 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                         let distance = values[x]
                         let trans = rays[x].trans
                         let alpha = opacity*(-0.5*distance).exp()
+                        if alpha < t.fit.min_alpha() { continue }
                         let weight = trans*alpha
                         rays[x].rgb = rays[x].rgb.add(color.scale(weight))
                         rays[x].trans = trans*(1.0-alpha)
@@ -356,7 +376,7 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                             q.rgb.sub(rays[x].rgb).scale(1.0/(1.0-alpha))
                         }
                         let d = error.dot(color.scale(trans).sub(suffix))*alpha
-                        if ranges.len != 0 {
+                        if ranges.len != 0 || t.fit.sample != 0 {
                             let cost = if alpha == 1.0 { trans*uncovered_cost(surface,measured,clearance) }
                                        else { (q.cost-rays[x].penalty)/(1.0-alpha) }
                             d += alpha*(trans*price-cost)
@@ -365,8 +385,9 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
                         }
                         let dx = (left+x).to_f64()+0.5-ellipse[0].to_f64()
                         let (u,v,_) = conic_sample(ellipse[2].to_f64(),ellipse[3].to_f64(),ellipse[4].to_f64(),dx,dy)
+                        let dc = color_gradient(error,color,q.rgb,q.mass,penalty)
                         let g = [d*u,d*v,0.5*d*u*u,d*u*v,0.5*d*v*v,d*(1.0-opacity),
-                                 weight*error.x,weight*error.y,weight*error.z]
+                                 weight*dc.x,weight*dc.y,weight*dc.z]
                         let offset = (j-begin)*STRIDE
                         add_gradient(mut out.gradient[offset..offset+STRIDE],g)
                     }
@@ -395,7 +416,8 @@ priv fn paint_rows(t: Tiles, target: [f32], train: bool, loss: Loss, ranges: [f3
 // also needs RGB, a terminal state and a structural derivative.
 priv fn band_bytes(width: u64, rows: u64, references: u64, collect: bool) -> u64 {
     let votes = if collect { TILE*TILE*std.mem.size_of<Vote>() } else { 0u64 }
-    let row = TILE*width*(std.mem.size_of<Terminal>()+6*4)+std.mem.size_of<RasterBand>()+std.mem.size_of<u64>()
+    let structure_bytes = 5*4*((width+TILE-1)/TILE)
+    let row = TILE*width*(std.mem.size_of<Terminal>()+6*4)+std.mem.size_of<RasterBand>()+std.mem.size_of<u64>()+structure_bytes
     rows*row+references*(STRIDE*4+votes)
 }
 

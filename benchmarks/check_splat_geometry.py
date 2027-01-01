@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 
 import room
 from check_splat import backends, digest, model, run, masked_project, snapshot
+from compare_splat_detail import matched, unsupported_dots
 
 
 def alignment(report):
@@ -202,6 +203,7 @@ def score(ply, transform, fine_png=None):
     metrics = []
     if fine_png is not None:
         fine_metrics = []
+        dots = []
         side = 4*96
         sheet = Image.new('RGB', (32 + 5*(side+4), 32 + 6*(side+4)), '#202020')
     walls, _ = room._texture('loop')
@@ -211,6 +213,7 @@ def score(ply, transform, fine_png=None):
         metrics.append(coarse.metrics)
         if fine_png is not None:
             fine = render_view(scene, eye, forward, walls, side)
+            dots.append(unsupported_dots(fine.color, fine.photo))
             excess = excess_contrast(fine.color, fine.photo)
             base = excess_contrast(coarse.color, coarse.photo)
             fine_metrics.append((*fine.metrics, fine.layers[:, :, 2].mean(),
@@ -222,6 +225,9 @@ def score(ply, transform, fine_png=None):
           *np.round([dist.mean(), *values[:4], -10*np.log10(values[4])], 6))
     if fine_png is not None:
         detail = np.mean(fine_metrics, axis=0)
+        valid, extra, clustered = np.sum(dots, axis=0)
+        print(ply.parent.name, 'unsupported dots and clustered dots per MP, interior pixels',
+              round(extra*1e6/valid, 3), round(clustered*1e6/valid, 3), valid)
         print(ply.parent.name, side, 'px translated error, early opacity, uncovered, holes, PSNR,',
               'late opacity, excess contrast > 0.1 (96 px, 384 px)',
               *np.round([*detail[:4], -10*np.log10(detail[4]), *detail[5:]], 6))
@@ -616,6 +622,20 @@ def check_filtered_viewer(args, project, original, viewer):
     assert not bad.exists()
 
 
+def compare_classic(args, project, current, report, flags):
+    """A/B the training policy without re-solving or changing the seed, masks or cameras."""
+    dest = current.with_name('classic-' + current.name)
+    run(args.bsplat, 'train', project, dest, '--detail', '--classic-detail',
+        '--steps', str(report['steps']), '--size', str(report['size']),
+        '--max-splats', str(report['max_splats']), '--seed', str(report['seed']),
+        '--backend', args.backend, *flags)
+    previous, _ = matched(dest, current)
+    if flags:
+        check_policy(previous, flags)
+    print(dest.name, 'held-out capture dB', round(previous['final']['psnr_db'], 4))
+    return dest
+
+
 def check(args):
     check_reference()
     root = args.output
@@ -652,6 +672,9 @@ def check(args):
             assert max(s['references'] for s in report['training']) > initial
         print(name, 'held-out capture dB', round(report['final']['psnr_db'], 4))
         scores.append(score(dest/'model.ply', transform, root/f'{name}-fine.png' if args.fine else None))
+        if args.compare_classic:
+            previous = compare_classic(args, project, dest, report, flags)
+            score(previous/'model.ply', transform, root/f'{previous.name}-fine.png' if args.fine else None)
     assert len(schedules[0]) == 3500 and all(schedule == schedules[0] for schedule in schedules[1:])
     baseline, fitted = scores[0], scores[-1]
     assert fitted[0] < .75*baseline[0] and fitted[1] < baseline[1]
@@ -675,6 +698,8 @@ if __name__ == '__main__':
     cli.add_argument('--surface', action='store_true', help='use surface training in the geometry arm')
     cli.add_argument('--clearance', action='store_true', help='also compare stacked-layer and depth penalties')
     cli.add_argument('--fine', action='store_true', help='also score translated views at 384 px and save comparison PNGs')
+    cli.add_argument('--compare-classic', action='store_true',
+                     help='repeat each adaptive arm with the old optimizer and verify matching inputs')
     options = cli.parse_args()
     if options.clearance and not options.surface:
         cli.error('--clearance requires --surface')

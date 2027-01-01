@@ -5,7 +5,7 @@ namespace spatial.splat
 /// A negative first coefficient signals the factored form below.
 pub const STRIDE: u64 = 9
 pub const TILE: u64 = 8
-// Shared training layout: 128 bytes per Adam state, 48 per gradient.
+// Allow 128 bytes per Adam state and up to 48 bytes per gradient.
 // Keep the entire byte range addressable by a u32 on both adapters.
 pub const MAX_SPLATS: u64 = 4294967295/128
 pub const MAX_REFERENCES: u64 = 4294967295/48
@@ -49,13 +49,14 @@ pub struct Tiles {
     pub offsets: Vec<u32>, pub indices: Vec<u32>
     priv visible: Vec<Visible>
     priv lens: spatial.geometry.V3, priv active: Bands
+    priv fit: Refinement = Refinement {}
 }
 
 // An eccentric footprint can lose all falloff along its major axis if
 // the three entries of its inverse round independently to float32.
 // For those cases complete the square: -a*dx² + c*(dy-b*dx)².
-// Expand the Gram determinant so the 0.3 pixel variance survives.
-priv fn conic(x: spatial.geometry.V3,y: spatial.geometry.V3,xx: f64,xy: f64,yy: f64)
+// Expand the Gram determinant so the pixel variance survives.
+priv fn conic(x: spatial.geometry.V3,y: spatial.geometry.V3,xx: f64,xy: f64,yy: f64,filter: f64 = 0.3)
     -> (f64,f64,f64) fails { Invalid } {
     let det = xx*yy-xy*xy
     let factor = det < 0.001*xx*yy
@@ -64,27 +65,34 @@ priv fn conic(x: spatial.geometry.V3,y: spatial.geometry.V3,xx: f64,xy: f64,yy: 
         // A device that flushes it to zero would use the wrong formula.
         if xx > 8.507059173023462e37 { fail Invalid { message:"Gaussian footprint exceeds f32 range" } }
         let normal = x.cross(y)
-        det = normal.dot(normal)+0.3*(x.dot(x)+y.dot(y))+0.09
+        det = normal.dot(normal)+filter*(x.dot(x)+y.dot(y))+filter*filter
     }
     if !(det > 0.0 && det.is_finite()) { fail Invalid { message:"Singular Gaussian footprint" } }
     if factor { (-1.0/xx,xy/xx,xx/det) } else { (yy/det,-xy/det,xx/det) }
 }
 
 // The screen-space ellipse is shared between optimization and inspection.
-priv fn footprint(g: Gaussian, du: spatial.geometry.V3, dv: spatial.geometry.V3)
+priv fn footprint(g: Gaussian, du: spatial.geometry.V3, dv: spatial.geometry.V3, filter: f64)
     -> (f64,f64,f64,f64,f64) fails { Invalid } {
     let axes = lengths(g)
     let x = axes.apply(du)
     let y = axes.apply(dv)
-    let xx = x.dot(x)+0.3
+    let xx = x.dot(x)+filter
     let xy = x.dot(y)
-    let yy = y.dot(y)+0.3
-    let (a,b,c) = conic(x,y,xx,xy,yy)?
+    let yy = y.dot(y)+filter
+    let (a,b,c) = conic(x,y,xx,xy,yy,filter)?
     (xx,yy,a,b,c)
 }
 
 priv fn tile(x: f64, limit: u64) -> u64 {
     std.num.clamp(x,0.0,(limit-1).to_f64()).to_u64()/TILE
+}
+
+// Samples are half a pixel inside the tile. Keep a subpixel guard for
+// f32 center and conic rounding. Never expand the original rectangle.
+priv fn tile_span(variance: f64, inset: bool) -> f64 {
+    let span = 3.0*variance.sqrt()
+    if inset { span-(0.48-0.002*span).max(0.0) } else { span }
 }
 
 /// Center and first-order sensor covariance, in pixel-edge coordinates.
@@ -103,10 +111,14 @@ pub fn project_bounded(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: s
 /// Only the projected RGB changes. Tile ordering and visibility stay geometric.
 pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor: spatial.camera.Sensor,
                          width: u64, height: u64, capacity: u64, sh: Harmonics, active: Bands,
-                         references: u64 = MAX_REFERENCES) -> Tiles fails { Invalid } {
+                         references: u64 = MAX_REFERENCES, fit: Refinement = Refinement {},
+                         displacement: [f32] = []) -> Tiles fails { Invalid } {
     sh.validate(scene.len,active)?
     if !sensor.valid() || !valid_dimensions(width,height) || scene.len > capacity || capacity > MAX_SPLATS {
         fail Invalid { message:"Invalid sensor, output dimensions or active Gaussian count" }
+    }
+    if displacement.len > 0 && (fit.sample == 0 || !valid_registration(displacement,width,height)) {
+        fail Invalid { message:"Invalid training image displacement" }
     }
     let ext = sensor.sensor_from_rig
     let r = ext.r.mul(pose.r)
@@ -122,20 +134,31 @@ pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor:
     let order = Vec.with_capacity<u64>(scene.len)
     let visible = Vec.with_capacity<Visible>(scene.len)
     let limit = reference_budget(width,height,capacity,references)
+    let filter = fit.pixel_variance(sx,sy)
     let total: u64 = 0
     for i in 0..scene.len {
+        if omitted(fit,i) { continue }
         let g = scene[i]
         let p = r.apply(g.center).add(t)
         let .Some(d) = sensor.differential(p) else { continue }
         let u = d.pixel.x*sx
         let v = d.pixel.y*sy
+        if displacement.len > 0 {
+            let grid = cell(u,v,width,height)
+            u += interpolate(displacement,2*grid.node,grid)
+            v += interpolate(displacement,2*grid.node+1,grid)
+            if u < 0.0 || u >= width.to_f64() || v < 0.0 || v >= height.to_f64() { continue }
+        }
         let du = rt.apply(d.du).scale(sx)
         let dv = rt.apply(d.dv).scale(sy)
-        let (xx,yy,a,b,c) = footprint(g,du,dv)?
-        let left = tile(u-3.0*xx.sqrt(),width)
-        let right = tile(u+3.0*xx.sqrt(),width)+1
-        let top = tile(v-3.0*yy.sqrt(),height)
-        let bottom = tile(v+3.0*yy.sqrt(),height)+1
+        let (xx,yy,a,b,c) = footprint(g,du,dv,filter)?
+        let inset = fit.sample != 0 && a > 0.0
+        let dx = tile_span(xx,inset)
+        let dy = tile_span(yy,inset)
+        let left = tile(u-dx,width)
+        let right = tile(u+dx,width)+1
+        let top = tile(v-dy,height)
+        let bottom = tile(v+dy,height)+1
         total += (right-left)*(bottom-top)
         if total > limit { fail Invalid { message:"Tile budget exceeded ($limit references). Reduce --size or splats, or raise --memory-mib if memory-bound." } }
         for row in top..bottom {
@@ -164,5 +187,5 @@ pub fn project_harmonics(scene: [Gaussian], pose: spatial.geometry.Pose, sensor:
             }
         }
     }
-    Tiles { width,height,lens,active,screen:move screen,offsets:move offsets,indices:move indices,visible:move visible }
+    Tiles { width,height,lens,active,fit,screen:move screen,offsets:move offsets,indices:move indices,visible:move visible }
 }

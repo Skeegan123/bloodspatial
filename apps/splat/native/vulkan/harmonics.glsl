@@ -41,7 +41,7 @@ vec3 updateSH(uint id,vec3 ray,vec3 color) {
                 vec2 m=vec2(0.9,0.999)*history[offset+term]+vec2(0.1*grad,0.001*grad*grad);
                 float delta=(s.rate/clock.x)*m.x/(sqrt(m.y/clock.y)+1e-8);
                 if (!finite(delta) || !finite(m.y)) { atomicOr(stats.invalidStep,1); return vec3(0); }
-                coefficients[slot]=clamp(value-0.003*delta,-2.0,2.0);
+                coefficients[slot]=clamp(value-(s.iteration!=0 ? 0.0005 : 0.003)*delta,-2.0,2.0);
                 history[offset+term]=m;
             }
         }

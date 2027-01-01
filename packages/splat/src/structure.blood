@@ -1,16 +1,56 @@
 namespace spatial.splat
 
-/// Derivative of 0.2 N (1 − SSIM) / 2 per channel on the N valid
+priv struct Structure {
+    gradient: Vec<f32> = []
+    disagreement: Vec<f32> = []
+    // Three channels of exposure residual and one color penalty per tile.
+    local: Vec<f32> = []
+}
+
+// Use the bias of a whole tile. A slightly misregistered edge has opposite
+// residuals on its two sides. A moving foreground tends to change both in
+// the same direction, even after most views agree on the background.
+priv fn disagreement(step: u32, bias2: f64) -> f64 {
+    let r = bias2/(3.0*0.09*0.09)
+    let phase = ramp((step.to_f64()-1100.0)/1100.0)
+    0.98*phase*(1.0-1.0/(1.0+r*r))
+}
+
+// Keep fitting holes. Only a ray with established coverage can downweight
+// a photometric update or a split vote. Range constraints remain independent.
+priv fn agreement(tile: f32, mass: f64) -> f64 {
+    1.0-tile.to_f64()*ramp((mass-0.58)/0.33)
+}
+
+// A weakly visible bright splat can compensate for a dark one behind
+// it. A new camera can expose either color alone. Penalize the weighted
+// variance among contributing colors, excluding the background. Freeze
+// the weights so that hiding a surface cannot pay down this penalty.
+priv fn color_gradient(error: spatial.geometry.V3, color: spatial.geometry.V3, rgb: spatial.geometry.V3,
+                       mass: f64, strength: f64) -> spatial.geometry.V3 {
+    if strength == 0.0 { return error }
+    error.add(color.scale(mass).sub(rgb).scale(strength))
+}
+
+/// Derivative of weight N (1 − SSIM) / 2 per channel on the N valid
 /// pixels of each 8x8 tile. Use population moments and unit-range RGB.
 /// A masked pixel contributes to neither the means nor the gradients.
 /// With tile offsets, omit tiles with no references to receive a gradient.
-priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64, offsets: [u32] = []) -> Vec<f32> {
+/// The structural gradient continues to anchor the original colors even
+/// when we discount exposure in the robust residual and split votes.
+priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64,
+                  weight: f64 = 0.2, step: u32 = 0, offsets: [u32] = [],
+                  local_color: f64 = 0.0, filtered: bool = false) -> Structure {
     let grad = Vec.filled(3*w*h,0.0f32)
+    let columns = (w+TILE-1)/TILE
+    let scores = Vec.filled(if step > 1100 { columns*((h+TILE-1)/TILE) } else { 0 },0.0f32)
+    let follow = local_color*ramp((step.to_f64()-500.0)/1300.0)
+    let regularize = 0.75*local_color*ramp((step.to_f64()-500.0)/1800.0)
+    let local = Vec.filled(if follow > 0.0 { 4*columns*((h+TILE-1)/TILE) } else { 0 },0.0f32)
     let ids: [u64;64] = [0;64]
-    let nx = (w+TILE-1)/TILE
     for row in 0..((h+TILE-1)/TILE) {
-        for col in 0..nx {
-            let id = row*nx+col
+        for col in 0..columns {
+            let id = row*columns+col
             if offsets.len != 0 && offsets[id] == offsets[id+1] { continue }
             let size = 0u64
             for y in row*TILE..std.num.min(h,(row+1)*TILE) {
@@ -23,6 +63,11 @@ priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64, offsets: [u32] = []
             }
             if size < 8 { continue }
             let n = size.to_f64()
+            let bias2 = 0.0f64
+            let detail = 0.0f64
+            let light = 0.0f64
+            let bias = 0.0f64
+            let y = [0.2126f64,0.7152,0.0722]
             for c in 0..3u64 {
                 let u = 0.0f64
                 let v = 0.0f64
@@ -33,6 +78,12 @@ priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64, offsets: [u32] = []
                 }
                 u /= n
                 v /= n
+                bias2 += (u-v)*(u-v)
+                if follow > 0.0 {
+                    light += y[c]*u
+                    bias += y[c]*(u-v)
+                    local[4*id+c] = (u+0.08).to_f32()
+                }
                 let cross = 0.0f64
                 let sum = 0.0f64
                 for j in 0..size {
@@ -41,6 +92,7 @@ priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64, offsets: [u32] = []
                     let b = target[4*i+c].to_f64()-v
                     cross += a*b
                     sum += a*a+b*b
+                    detail += b*b
                 }
                 let m = u*u+v*v+0.0001
                 let d = sum/n+0.0009
@@ -50,10 +102,22 @@ priv fn structure(rgb: [f32], target: [f32], w: u64, h: u64, offsets: [u32] = []
                     let i = ids[j]
                     let a = rgb[3*i+c].to_f64()-u
                     let b = target[4*i+c].to_f64()-v
-                    grad[3*i+c] = (0.2*((l*u-v)*s/m+l*(s*a-b)/d)).to_f32()
+                    grad[3*i+c] = (weight*((l*u-v)*s/m+l*(s*a-b)/d)).to_f32()
                 }
             }
+            if follow > 0.0 {
+                // Use a single luminance gain. Bound it near black and
+                // leave actual differences in hue for the model to learn.
+                let change = 0.85*follow*std.num.clamp(bias/(light+0.08),-0.35,0.35)
+                for c in 0..3u64 { local[4*id+c] *= change.to_f32() }
+                let flat = 1.0-ramp((detail/(3.0*n)-0.000225)/0.0028)
+                // Preserve contrast at measured edges. On plain surfaces
+                // clamp down on bright and dark layers hiding one another.
+                let extra = if filtered { 3.82f64 } else { 0.82f64 }
+                local[4*id+3] = (regularize*(0.18+extra*flat)).to_f32()
+            }
+            if scores.len() > 0 { scores[id] = disagreement(step,bias2).to_f32() }
         }
     }
-    move grad
+    Structure { gradient:move grad,disagreement:move scores,local:move local }
 }

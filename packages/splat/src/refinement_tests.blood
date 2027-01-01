@@ -1,0 +1,378 @@
+namespace spatial.splat
+
+test "native training softens only weak texture and reads the original neighbors" {
+    let image = Vec.filled(4*25,0.4f32)
+    for i in 0..25u64 { image[4*i+3] = 1.0 }
+    image[4*12] = 0.416
+    let original = image.clone()
+    filter_target(mut image.view_of_mut(),5,5,0.0)?
+    assert image == original
+    filter_target(mut image.view_of_mut(),5,5,1.0)?
+    assert (image[4*12]-0.4056).abs() < 1e-6
+    for i in [7u64,11,13,17] { assert (image[4*i]-0.4026).abs() < 1e-6 }
+    for i in 0..25u64 { assert image[4*i+1] == 0.4 && image[4*i+3] == 1.0 }
+    for j in [7u64,11,12,13,17] {
+        let masked = original.clone()
+        masked[4*j+3] = 0.0
+        filter_target(mut masked.view_of_mut(),5,5,1.0)?
+        assert masked[4*12] == original[4*12] && masked[4*j+3] == 0.0
+    }
+    let contrast = original.clone()
+    contrast[4*11+2] = 0.3
+    contrast[4*13+2] = 0.5
+    filter_target(mut contrast.view_of_mut(),5,5,1.0)?
+    assert contrast[4*12] == original[4*12] && contrast[4*11+2] == 0.3
+}
+
+test "only covered pixels can discount the shared brightness of a valid window" {
+    let rgb = Vec.filled(3*8*8,0.4f32)
+    let target = Vec.filled(4*8*8,0.35f32)
+    for i in 0..64u64 { target[4*i+3] = 1.0 }
+    // A masked outlier must not change the mean or the texture strength.
+    target[0] = 0.95
+    target[3] = 0.0
+    let a = structure(rgb,target,8,8,DETAIL_STRUCTURE,2300,[],1.0)
+    assert a.local.len() == 4
+    for i in 0..3u64 { assert (a.local[i].to_f64()-0.0425).abs() < 1e-6 }
+    assert (a.local[3].to_f64()-0.75).abs() < 1e-6
+    let flat = structure(rgb,target,8,8,DETAIL_STRUCTURE,2300,[],1.0,true)
+    assert (flat.local[3].to_f64()-3.0).abs() < 1e-6
+    let b = structure(rgb,target,8,8,DETAIL_STRUCTURE,500,[],1.0)
+    assert b.local.is_empty()
+    // Opposite sides of a real edge must survive equal mean brightness.
+    for i in 0..64u64 {
+        target[4*i+3] = 1.0
+        for c in 0..3u64 { target[4*i+c] = if i%2 == 0 { 0.2f32 } else { 0.6f32 } }
+    }
+    let c = structure(rgb,target,8,8,DETAIL_STRUCTURE,2300,[],1.0)
+    assert c.local[0].abs() < 1e-6 && (c.local[3].to_f64()-0.135).abs() < 1e-6
+    let edge = structure(rgb,target,8,8,DETAIL_STRUCTURE,2300,[],1.0,true)
+    assert edge.local[3] == c.local[3]
+    for i in 7..64u64 { target[4*i+3] = 0.0 }
+    let d = structure(rgb,target,8,8,DETAIL_STRUCTURE,2300,[],1.0)
+    assert d.local[3] == 0.0 && d.local[0] == 0.0
+}
+
+test "compensating colors separate in the gradient even at a perfect pixel match" {
+    let zero = spatial.geometry.v(0.0,0.0,0.0)
+    let dark = spatial.geometry.v(0.1,0.1,0.1)
+    let bright = spatial.geometry.v(0.9,0.9,0.9)
+    let rgb = dark.scale(0.6).add(bright.scale(0.2))
+    let a = color_gradient(zero,dark,rgb,0.8,1.0)
+    let b = color_gradient(zero,bright,rgb,0.8,1.0)
+    assert (a.x+0.16).abs() < 1e-10 && (b.x-0.48).abs() < 1e-10
+    assert (0.6*a.x+0.2*b.x).abs() < 1e-10
+    // A single translucent splat must never be pulled toward black.
+    let lone = color_gradient(zero,bright,bright.scale(0.3),0.3,1.0)
+    assert lone.dot(lone) == 0.0
+}
+
+test "a covered foreground disagreement loses influence but a hole or a balanced edge does not" {
+    let rgb = Vec.filled(3*16*8,0.5f32)
+    let target = Vec.filled(4*16*8,1.0f32)
+    for j in 0..128u64 {
+        let x = j%16
+        let value = if x < 8 || x >= 12 { 0.9f32 } else { 0.1f32 }
+        for k in 0..3u64 { target[4*j+k] = value }
+    }
+    let early = structure(rgb,target,16,8,DETAIL_STRUCTURE,1100)
+    let late = structure(rgb,target,16,8,DETAIL_STRUCTURE,2200)
+    assert early.disagreement.len() == 0 && late.disagreement.len() == 2
+    let first = late.disagreement[0]
+    let trust = agreement(first,1.0)
+    assert trust > 0.019 && trust < 0.03
+    assert agreement(first,0.5) == 1.0 && agreement(first,0.75) > trust
+    assert agreement(late.disagreement[1],1.0) > 0.999
+    // Seven valid samples in a partial tile cannot veto a visible surface.
+    for i in 0..8u64 { target[4*i+3] = if i == 7 { 0.0f32 } else { 1.0f32 } }
+    let partial = structure(rgb[0..24],target[0..32],8,1,DETAIL_STRUCTURE,2200)
+    assert partial.disagreement[0] == 0.0
+}
+
+test "a transient patch weakens both color and subdivision without erasing a range conflict" {
+    let g = spot(2.0,0.0)
+    g.log_scale = spatial.geometry.v(2.0,2.0,2.0)
+    g.logit = 4.0
+    g.rgb = spatial.geometry.v(0.0,0.0,0.0)
+    let target = Vec.filled(256,1.0f32)
+    let fit = refinement(1100,15000,0.1)?
+    let t = project_harmonics([move g],origin(),pinhole(),8,8,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    let early = Vec.filled(4,0.0f32)
+    let late = Vec.filled(4,0.0f32)
+    let first = composite(t,target,true,.Structural,mut early)?
+    t.fit = refinement(2200,15000,0.1)?
+    let last = composite(t,target,true,.Structural,mut late)?
+    assert first.rgb == last.rgb && early[1] == late[1] && early[1] > 0.9
+    assert first.gradient[6] < 0.0 && last.gradient[6].abs() < 0.04*first.gradient[6].abs()
+    assert early[0] > 0.0 && late[0] > 0.0 && late[0] < 0.2*early[0]
+    let conflict = Vec.filled(4,0.0f32)
+    let _ = composite_ranges(t,target,true,.Structural,Vec.filled(64,3.0f32),mut conflict,true)?
+    assert conflict[0] < 0.0 && conflict[2] == 1.0f32/512.0
+}
+
+test "regularized center movement rotates and scales with the scene" {
+    let fit = refinement(250,15000,1.0)?
+    let p = spatial.geometry.v(3.0,-2.0,0.0)
+    let frame = Rotation { w:0.9,v:spatial.geometry.v(-0.2,0.4,0.25) }.unit()
+    let r = frame.axes().transpose()
+    let g = spot(3.0,0.4)
+    let h = g.clone()
+    h.center = r.apply(g.center).scale(7.0)
+    h.rotation = frame.compose(g.rotation)
+    let k = 7.0f64.ln()
+    h.log_scale = g.log_scale.add(spatial.geometry.v(k,k,k))
+    let first = optimizer(g)
+    let second = optimizer(h)
+    let a = [0.0f64;13]
+    let b = [0.0f64;13]
+    for i in 0..3u64 {
+        a[i] = p.at(i)
+        b[i] = r.apply(p).at(i)/7.0
+    }
+    // A zero Cartesian component can carry motion after the principal
+    // axis transform. Dividing it by its own second moment is unstable.
+    let one = update(g,mut first,a,1.0,[],0,false,fit,3.0)?
+    let two = update(h,mut second,b,1.0,[],0,false,fit,21.0)?
+    let offset = one.center.sub(g.center)
+    assert offset.norm() > 0.0 && offset.norm() < 0.005 && offset.dot(p) < 0.0
+    assert two.center.sub(h.center).sub(r.apply(offset).scale(7.0)).norm() < 1e-7
+    let late = refinement(15000,15000,0.1)?
+    assert late.movement < fit.movement/10.0 && late.skip == 0
+    let invalid: Option<Refinement> = try refinement(0,0,1.0)
+    assert invalid.is_none()
+}
+
+test "a short fit can learn detail before all of its seeds have appeared often" {
+    let quick = refinement(200,1500,1.0)?
+    let long = refinement(200,15000,1.0)?
+    assert quick.skip == 0 && long.skip > 0
+    assert quick.movement > long.movement && quick.rates().opacity > long.rates().opacity
+    assert quick.rates().color > long.rates().color && quick.rates().width > long.rates().width
+    assert quick.pixel_variance(0.3,0.3) > long.pixel_variance(0.3,0.3)
+    assert quick.pixel_variance(1.0,1.0) > long.pixel_variance(1.0,1.0)
+}
+
+test "regularized subdivision preserves longitudinal variance and transverse coverage" {
+    let g = spot(3.0,0.4)
+    let axis = g.rotation.axes().row(0)
+    let (a,b) = split(g,true)
+    let offset = g.center.sub(a.center)
+    assert offset.sub(b.center.sub(g.center)).norm() < 1e-12
+    assert offset.cross(axis).norm() < 1e-12
+    assert ((2.0*a.log_scale.x).exp()+offset.dot(offset)-(2.0*g.log_scale.x).exp()).abs() < 1e-12
+    for j in 1..3u64 { assert (a.log_scale.at(j)-g.log_scale.at(j)).exp() > 0.9 }
+    assert a.logit == b.logit && a.logit < g.logit
+    let h = History {}
+    limit_splits(mut h,1.0,0.65,true)?
+    assert h.levels == 0
+    limit_splits(mut h,1.0,0.64,true)?
+    assert h.levels == 1 && (child_base(0.0,true).exp()-0.8).abs() < 1e-12
+}
+
+test "regularized growth spreads a tied budget without admitting unsupported parents" {
+    let h = histories(100)
+    let values = Vec.filled(400,0.0f32)
+    let logits = Vec.filled(100,0.0f32)
+    for j in 0..100u64 {
+        values[4*j] = 1.0
+        values[4*j+1] = 0.3
+        values[4*j+2] = 3.0
+        values[4*j+3] = 10.0
+    }
+    // Two slots have weak peak support. Only the one with both low
+    // opacity and enough observed views may be replaced.
+    values[1] = 0.03
+    values[5] = 0.03
+    values[7] = 4.0
+    logits[0] = -4.0
+    logits[1] = -4.0
+    let scratch = Vec.new<u64>()
+    let replay = histories(100)
+    let fit = refinement(500,15000,1.0)?
+    let a = plan_reusing(mut h,mut scratch,values,logits,500,100,105,false,fit)?
+    let b = plan_reusing(mut replay,mut scratch,values,logits,500,100,105,false,fit)?
+    assert a.active == 105 && a.eligible == 98 && a.recycled == 1
+    assert a.destinations[0] == 0 && a.parents.len() == 6
+    let distant = false
+    for i in 0..6u64 {
+        assert a.parents[i] == b.parents[i] && a.parents[i] >= 2
+        for j in 0..i { assert a.parents[j] != a.parents[i] }
+        if a.parents[i] < 90 { distant = true }
+    }
+    assert distant
+}
+
+test "continued refinement keeps pressure and motion cool without recycling dim slots" {
+    let end = refinement(15000,15000,0.1)?
+    let (rate,start) = polish(15001,15000)?
+    let (late,finish) = polish(30001,15000)?
+    assert start.sample == 15001 && start.skip == 0 && finish.skip == 0
+    assert rate == 0.1 && (late-0.015).abs() < 1e-10
+    assert start.movement == end.movement && finish.movement == end.movement
+    assert start.pressure == end.pressure && start.spread == end.spread
+    let h = histories(100)
+    let v = Vec.filled(400,0.0f32)
+    let logits = Vec.filled(100,0.0f32)
+    for j in 0..100u64 {
+        v[4*j] = 1.0
+        v[4*j+1] = 0.3
+        v[4*j+2] = 3.0
+        v[4*j+3] = 10.0
+    }
+    v[1] = 0.03
+    logits[0] = -4.0
+    let scratch = Vec.new<u64>()
+    let p = plan_reusing(mut h,mut scratch,v,logits,15100,100,100,false,start)?
+    assert p.weak == 1 && p.eligible == 99 && p.recycled == 0 && p.parents.is_empty()
+    let invalid: Option<(f64,Refinement)> = try polish(15000,15000)
+    assert invalid.is_none()
+}
+
+test "shape pressure damps an isolated spike without thickening a sheet" {
+    let fit = refinement(1,15000,1.0)?
+    let g = spot(3.0,0.4)
+    for i in 0..3u64 {
+        g.log_scale = spatial.geometry.identity().row(i).scale(1.8)
+        let force = [0.0f64;13]
+        let _ = condition(g,3.0,fit,mut force)
+        assert force[3+i] > 0.0
+        assert (force[3]+force[4]+force[5]).abs() < 1e-10
+        g.log_scale = g.log_scale.scale(-1.0)
+        let blank = [0.0f64;13]
+        let _ = condition(g,3.0,fit,mut blank)
+        for j in 3..6u64 { assert blank[j] == 0.0 }
+    }
+}
+
+test "training visibility is repeatable and evaluation retains every projected slot" {
+    let fit = refinement(31,15000,1.0)?
+    let scene = [spot(3.0,0.0) for _ in 0..6u64]
+    let a = project_harmonics(scene,origin(),pinhole(),8,8,6,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    assert a.visible.len() == 4 && a.visible[2].id == 3 && a.visible[3].id == 5
+    let b = project(scene,origin(),pinhole(),8,8)?
+    assert b.visible.len() == 6 && b.fit.sample == 0
+}
+
+test "a tiny splat cannot borrow the full viewer footprint at native training resolution" {
+    let g = spot(3.0,0.0)
+    g.log_scale = spatial.geometry.v(-12.0,-12.0,-12.0)
+    let fit = refinement(15000,15000,0.1)?
+    let scene = [move g]
+    let t = project_harmonics(scene,origin(),pinhole(),8,8,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    let half = project_harmonics(scene,origin(),pinhole(),4,4,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    let replay = project(scene,origin(),pinhole(),8,8)?
+    // At this scale the projected object contributes < 1e-8 pixel².
+    // The preview kernel should leave more of the footprint to the model.
+    let native = 1.0f64/t.screen[2].to_f64()
+    let small = 1.0f64/half.screen[2].to_f64()
+    let full = 1.0f64/replay.screen[2].to_f64()
+    assert (full-0.30).abs() < 1e-6 && (native-0.10).abs() < 1e-6
+    assert (small-0.10).abs() < 1e-6
+    let local = refinement(15000,15000,0.1,.LocalColor)?
+    assert (local.pixel_variance(1.0,1.0)-0.15).abs() < 1e-6
+    assert (local.pixel_variance(0.5,0.5)-0.10).abs() < 1e-6
+    let legacy = refinement(15000,15000,0.1,.Registered)?
+    assert (legacy.pixel_variance(0.5,0.5)-0.2625).abs() < 1e-6
+}
+
+test "only filtered training ignores subthreshold alpha in color, votes and gradients" {
+    let g = spot(2.0,1.0)
+    g.logit = -6.0
+    let scene = [move g]
+    let pixels = Vec.filled(4*64,0.0f32)
+    pixels[4*36+3] = 1.0
+    let old = refinement(15000,15000,0.1,.LocalColor)?
+    let fit = refinement(15000,15000,0.1)?
+    let short = refinement(4000,4000,0.1)?
+    let middle = refinement(6500,6500,0.1)?
+    assert short.filter_strength == 0.0 && middle.filter_strength == 0.5
+    assert old.min_alpha() == 0.0 && fit.min_alpha() == 1.0/255.0
+    for f in [unrefined(),old,fit] {
+        let t = project_harmonics(scene,origin(),pinhole(4.5),8,8,1,Harmonics {},dc(),MAX_REFERENCES,f)?
+        let votes = Vec.filled(4,0.0f32)
+        let a = composite(t,pixels,true,.Squared,mut votes)?
+        let peak = a.rgb[3*36]
+        let delta = 0.0f32
+        for x in a.gradient { delta += x.abs() }
+        if f.min_alpha() == 0.0 {
+            assert peak > 0.002 && peak < 0.003 && delta > 0.0
+        } else {
+            assert peak == 0.0 && delta == 0.0
+            // Density still records the projection opportunity in slot 3.
+            assert votes[0] == 0.0 && votes[1] == 0.0 && votes[2] == 0.0 && votes[3] == 1.0
+        }
+    }
+}
+
+test "a resolved close-up can request subdivision even when it covers the frame" {
+    // At 96 px, f = 72 and the 0.5 m radius projects to 18 px at 2 m.
+    let g = seed(spatial.geometry.v(0.0,0.0,2.0),spatial.geometry.v(0.1,0.2,0.3),0.5)
+    let scene = [move g]
+    let fit = refinement(15000,15000,0.1)?
+    let old = project(scene,origin(),pinhole(),96,96)?
+    let t = project_harmonics(scene,origin(),pinhole(),96,96,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    assert old.indices.len() == 144 && t.indices.len() == 144
+    let pixels = Vec.filled(96*96*4,1.0f32)
+    let classic = Vec.filled(4,0.0f32)
+    let votes = Vec.filled(4,0.0f32)
+    let _ = composite(old,pixels,true,.Structural,mut classic)?
+    let _ = composite(t,pixels,true,.Structural,mut votes)?
+    assert classic[0] == 0.0 && classic[2] == 0.0 && classic[1] > 0.0
+    assert votes[0] > 0.0 && votes[2] == 1.0
+}
+
+test "training tile bounds include the first sample but skip the empty half pixel" {
+    // At z = 2 the horizontal focal length is 12 and the projected
+    // three-sigma extent is about 1.73 px. The next sample is x = 8.5.
+    let fit = refinement(15000,15000,0.1)?
+    let g = seed(spatial.geometry.v(-0.25,0.0,2.0),spatial.geometry.v(0.5,0.5,0.5),0.08)
+    // Keep even the outer edge of the footprint above the training cutoff.
+    g.logit = 0.0
+    let scene = [move g]
+    let before = project_harmonics(scene,origin(),pinhole(),16,8,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    assert before.indices.len() == 1
+    // At x = 6.98 the sample at (8.5,4.5) is inside the ellipse,
+    // including the half-pixel displacement from its vertical center.
+    scene[0].center.x = -0.17
+    let after = project_harmonics(scene,origin(),pinhole(),16,8,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    assert after.indices.len() == 2
+    let target = Vec.filled(16*8*4,1.0f32)
+    let evidence = Vec.new<f32>()
+    let out = composite(after,target,true,.Structural,mut evidence)?
+    assert out.rgb[3*(4*16+8)] > 0.0
+}
+
+test "a valid black pixel needs coverage but a masked pixel contributes nothing" {
+    let fit = refinement(15000,15000,0.1)?
+    let g = spot(3.0,0.0)
+    g.rgb = spatial.geometry.v(0.0,0.0,0.0)
+    let t = project_harmonics([move g],origin(),pinhole(),8,8,1,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    let target = Vec.filled(256,0.0f32)
+    let evidence = Vec.new<f32>()
+    let masked = composite(t,target,true,.Structural,mut evidence)?
+    assert masked.gradient[5] == 0.0
+    target[4*(4*8+4)+3] = 1.0
+    let observed = composite(t,target,true,.Structural,mut evidence)?
+    assert observed.gradient[5] < 0.0 && observed.gradient[6] == 0.0
+}
+
+test "detail penalizes late layer spread once and respects an explicit geometry policy" {
+    let camera = pinhole()
+    let .Mei { calibration:m } = camera.lens else { assert false; return }
+    camera.lens = .Mei { calibration:spatial.camera.Mei { cx:4.5,cy:4.5,..m } }
+    let scene = [spot(2.0,0.0),spot(4.0,0.0)]
+    for i in 0..2u64 { scene[i].rgb = spatial.geometry.v(0.0,0.0,0.0) }
+    let fit = refinement(15000,15000,0.1)?
+    let t = project_harmonics(scene,origin(),camera,8,8,2,Harmonics {},dc(),MAX_REFERENCES,fit)?
+    let target = Vec.filled(256,0.0f32)
+    target[4*36+3] = 1.0
+    let empty = Vec.new<f32>()
+    let free = composite(t,target,true,.Squared,mut empty)?
+    let nearest = composite_ranges(t,target,true,.Squared,Vec.filled(64,0.0f32),mut empty)?
+    // On the central ray both alphas are 1/2. Differentiate the
+    // uncovered cost 0.12 (1-a)(1-b) and spread 0.4 (1-2/4) a(1-a)b
+    // with respect to the two logits. The front spread derivative vanishes.
+    for i in [5u64,STRIDE+5] { assert (nearest.gradient[i]+0.015).abs() < 1e-6 }
+    assert (free.gradient[5]+0.015).abs() < 1e-6
+    assert (free.gradient[STRIDE+5]+0.0025).abs() < 1e-6
+}

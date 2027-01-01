@@ -953,6 +953,55 @@ and 0.25 dB less translated PSNR. Reconcile unique supported and
 unsupported pixels with the valid count in the scheduled photographs.
 Both groups remain in the training set.
 
+Append `--compare-classic` to train the previous adaptive detail recipe
+alongside each arm. The check requires identical initial PLYs, solution
+and revision hashes, training order, photos, masks and valid pixel count.
+Use `--fine` to inspect the six translated views at 384 px. The report
+counts bright and dark islands with at least 0.042 luma contrast to a
+two-pixel ring. It ignores an island near a same-sign reference peak
+above 0.017 within three pixels in x and y. A clustered island has at
+least two other unmatched islands within 20 pixels in each direction.
+Rates are per million interior pixels after a six-pixel border exclusion.
+Check these against detail in the reference, opacity and translated
+error. A blurred image can have a low island count.
+
+To check real capture lenses, train `--detail` twice at the source
+resolution with the same project, options and seed. Add `--classic-detail`
+to the first command. Keep the original prepared capture and both
+output directories. Run the comparison manually with
+
+```sh
+python benchmarks/compare_splat_detail.py PREPARED CLASSIC REGULARIZED
+```
+
+The script checks the training schedules, initial models, photo hashes
+and held-out masks. It scores the unfiltered final PNGs against the raw
+photos in `PREPARED/frames` using `PREPARED/rig.json`. For fits using
+`--training-images`, pass that higher-resolution preparation as `PREPARED`.
+A second pass on
+3×3 area averages catches larger, softer islands. Every sample in each
+block must be valid. Its rates use the corresponding area in original
+pixels. Inspect the per-view counts as well as the aggregate. Keep the
+two scales separate since they can detect the same island. Edge agreement
+gives partial credit for matching direction and strength within one
+pixel. On straight rendered edges, compare fine contrast along the edge
+with contrast across it. High values along an edge can indicate streaks
+or a ragged contour. A drop in both values can also mean lost detail.
+Check the edge sample count and agreement with the photo.
+
+On smooth areas of the photo, `stroke_fraction` measures the fraction
+of pixels with extra directional contrast. `diagonal_fraction` counts
+only orientations within 10 degrees of either diagonal, using the same
+denominator. Both are null if no smooth pixels qualify. The comparison
+excludes dark or saturated values, a 22-pixel margin around invalid
+samples and areas with local luma deviation at least 4.5 levels out of
+255. It requires three times the strongest fine gradient energy in the
+surrounding 5 × 5 reference patch. Motion or registration errors can
+also increase these fractions. Inspect the reported slot and lens in
+each run's `final` directory
+and check displaced views as well. The held-out photos can still have
+contributed to poses or sparse landmarks.
+
 Use `--backend cpu` for CPU only. With `--backend metal` or
 `--backend vulkan` the shorter fits also compare against CPU.
 First, divide every camera translation,

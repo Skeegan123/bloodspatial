@@ -54,12 +54,61 @@ typedef struct {
 } BSplatDevice;
 
 // The low two bits select nearest (0), surface (1) or clearance (2).
-// Bit 2 limits stretch. Bits 3 and 4 select the stored SH degree. Fail closed at probe time on any other bits.
+// Bit 2 limits stretch, bits 3 and 4 select the stored SH degree, and bit
+// 5 negotiates regularized updates. Fail at probe time on any other bits.
 #define BSPLAT_LIMIT_STRETCH 4u
 #define BSPLAT_DEGREE 24u
+#define BSPLAT_REFINED 32u
 #define BSPLAT_MODEL_BLOCK 4096u
 static inline int bsplat_valid_policy(uint32_t policy) {
-    return (policy & ~(BSPLAT_LIMIT_STRETCH | BSPLAT_DEGREE)) <= 2u;
+    return (policy & ~(BSPLAT_LIMIT_STRETCH | BSPLAT_DEGREE | BSPLAT_REFINED)) <= 2u;
+}
+
+// Only training submissions with BSPLAT_REFINED append the eleven scalar
+// parameters, optionally followed by the 9 x 9 displacement field. The
+// Blood caller updates it once, after a successful step (never on retry).
+typedef struct {
+    uint32_t iteration, skip;
+    float movement, pressure, variance, colorRate, opacityRate, widthRate, turnRate;
+    float offsets[162];
+    uint32_t registration;
+    float localColor, filterStrength;
+} BSplatRefinement;
+static inline int bsplat_view(BSplatRefinement *fit, int refined, uint32_t degree,
+                              const float *camera, size_t count) {
+    const size_t n=degree ? 35u : 31u;
+    const int field=refined && count==n+11u+162u;
+    if (!camera || (!field && count!=n+(refined ? 11u : 0u))) return 0;
+    BSplatRefinement value={0,0,0,0,0.3f,0.012f,0.045f,0.026f,0.015f,{0},0,0,0};
+    if (refined) {
+        const float *p=camera+n;
+        if (!(p[0]>=1 && p[0]<=100000 && p[0]==(uint32_t)p[0] &&
+              p[1]>=0 && p[1]<16777216 && p[1]==(uint32_t)p[1] &&
+              p[2]>0 && p[2]<=1 && p[3]>=0 && p[3]<=1 &&
+              p[4]>=0.1f && p[4]<=0.3f && p[9]>=0 && p[9]<=1 &&
+              p[10]>=0 && p[10]<=p[9])) return 0;
+        for (int i=5;i<9;i++) if (!(p[i]>0 && p[i]<=1)) return 0;
+        value.iteration=(uint32_t)p[0];
+        value.skip=(uint32_t)p[1];
+        value.movement=p[2];
+        value.pressure=p[3];
+        value.variance=p[4];
+        value.colorRate=p[5];
+        value.opacityRate=p[6];
+        value.widthRate=p[7];
+        value.turnRate=p[8];
+        value.localColor=p[9];
+        value.filterStrength=p[10];
+        if (field) {
+            value.registration=1;
+            for (int i=0;i<162;i++) {
+                if (!(p[11+i]>=-512 && p[11+i]<=512)) return 0;
+                value.offsets[i]=p[11+i];
+            }
+        }
+    }
+    *fit=value;
+    return 1;
 }
 // Optional checkpoint extension. Lengths count floats. A read never
 // clears density votes or ends training. Restoration writes contiguous

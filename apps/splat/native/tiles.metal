@@ -18,23 +18,20 @@ inline float4 sample_target(device const uint *data, uint i, constant Shape &s) 
     return float4(float3(rgb)/float(s.denominator),1);
 }
 
-// One SIMD group covers a complete structural window. Use only
-// valid samples, including at partial border tiles and mask boundaries.
-inline void structure(thread float3 *error, thread const float3 *rgb, thread const float4 *truth) {
-    float a=truth[0].w, b=truth[1].w;
-    float n=simd_sum(a+b);
-    if (n<8) return;
-    float3 u=simd_sum(a*rgb[0]+b*rgb[1])/n;
-    float3 v=simd_sum(a*truth[0].xyz+b*truth[1].xyz)/n;
-    float3 x0=a*(rgb[0]-u), x1=b*(rgb[1]-u);
-    float3 y0=a*(truth[0].xyz-v), y1=b*(truth[1].xyz-v);
-    float3 m=u*u+v*v+0.0001f;
-    float3 d=simd_sum(x0*x0+x1*x1+y0*y0+y1*y1)/n+0.0009f;
-    float3 l=(2*u*v+0.0001f)/m;
-    float3 s=(2*simd_sum(x0*y0+x1*y1)/n+0.0009f)/d;
-    float3 mean=(l*u-v)*s/m;
-    error[0]+=0.2f*(a*mean+l*(s*x0-y0)/d);
-    error[1]+=0.2f*(b*mean+l*(s*x1-y1)/d);
+// Match filter_target on the original, exposure-corrected lens samples.
+inline float4 training_target(device const uint *data, uint x, uint y, constant Shape &s) {
+    uint i=y*s.w+x;
+    float4 center=sample_target(data,i,s);
+    if (s.filterStrength==0 || center.w==0 || x==0 || y==0 || x+1>=s.w || y+1>=s.h) return center;
+    float4 l=sample_target(data,i-1,s), r=sample_target(data,i+1,s);
+    float4 u=sample_target(data,i-s.w,s), d=sample_target(data,i+s.w,s);
+    if (min(min(l.w,r.w),min(u.w,d.w))==0) return center;
+    float3 delta=.25f*(l.rgb+r.rgb+u.rgb+d.rgb)-center.rgb;
+    float3 contrast=max(abs(l.rgb-r.rgb),abs(u.rgb-d.rgb));
+    float edge=max(contrast.x,max(contrast.y,contrast.z));
+    float peak=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
+    float weight=(1.f-smoothstep(.03f,.105f,edge))*(1.f-smoothstep(.021f,.057f,peak));
+    return float4(center.rgb+delta*weight*.65f*s.filterStrength,center.w);
 }
 
 struct Samples {
@@ -42,7 +39,74 @@ struct Samples {
     float4 truth[2];
     float energy[2], measured[2], cost[2];
     float mass[2], inverseDepth[2];
+    float consistency;
 };
+
+// One SIMD group covers a complete structural window. Use only
+// valid samples, including at partial border tiles and mask boundaries.
+inline float structure(thread Samples &p, uint iteration, float localColor, bool filtered) {
+    float a=p.truth[0].w, b=p.truth[1].w;
+    float n=simd_sum(a+b);
+    if (n<8) return 0.0f;
+    float3 u=simd_sum(a*p.result[0]+b*p.result[1])/n;
+    float3 v=simd_sum(a*p.truth[0].xyz+b*p.truth[1].xyz)/n;
+    float3 x0=a*(p.result[0]-u), x1=b*(p.result[1]-u);
+    float3 y0=a*(p.truth[0].xyz-v), y1=b*(p.truth[1].xyz-v);
+    if (localColor>0 && iteration>500) {
+        const float3 Y=float3(.2126f,.7152f,.0722f);
+        float follow=localColor*.85f*smoothstep(500.f,1800.f,float(iteration));
+        float3 bias=(u+.08f)*clamp(dot(u-v,Y)/(.08f+dot(u,Y)),-.35f,.35f);
+        for (int i=0;i<2;i++) {
+            float amount=follow*p.truth[i].w*smoothstep(.70f,.95f,p.mass[i]);
+            float3 r=p.result[i]-p.truth[i].xyz-amount*bias;
+            p.energy[i]=min(dot(r,r),.27f);
+            p.error[i]=r*rsqrt(r*r+.0016f);
+        }
+        float variance=simd_sum(dot(y0,y0)+dot(y1,y1))/(3.f*n);
+        float smoothness=1.f-smoothstep(.000225f,.003025f,variance);
+        float limit=filtered ? 4.f : 1.f;
+        p.consistency=localColor*.75f*smoothstep(500.f,2300.f,float(iteration))*mix(.18f,limit,smoothness);
+    }
+    float3 m=u*u+v*v+0.0001f;
+    float3 d=simd_sum(x0*x0+x1*x1+y0*y0+y1*y1)/n+0.0009f;
+    float3 l=(2*u*v+0.0001f)/m;
+    float3 s=(2*simd_sum(x0*y0+x1*y1)/n+0.0009f)/d;
+    float3 mean=(l*u-v)*s/m;
+    float weight=iteration ? 0.29f : 0.2f;
+    p.error[0]+=weight*(a*mean+l*(s*x0-y0)/d);
+    p.error[1]+=weight*(b*mean+l*(s*x1-y1)/d);
+    if (iteration<=1100) return 0.0f;
+    float r=dot(u-v,u-v)/(3.0f*.09f*.09f);
+    float phase=smoothstep(1100.0f,2200.0f,float(iteration));
+    return .98f*phase*(1.0f-1.0f/(1.0f+r*r));
+}
+
+// One SIMD group owns the tile. Discard pairs crossing the mask or image edge.
+inline void registration(thread const Samples &p, uint lane, device float *out) {
+    const float3 Y=float3(.2126f,.7152f,.0722f);
+    float a=p.truth[0].w,b=p.truth[1].w;
+    float3 residual=a*(p.result[0]-p.truth[0].xyz)+b*(p.result[1]-p.truth[1].xyz);
+    float bias=.63f*simd_sum(dot(residual,Y))/max(1.0f,simd_sum(a+b));
+    float3 m=0;
+    float2 rhs=0;
+    for (int i=0;i<2;i++) {
+        float r=dot(p.result[i],Y), t=dot(p.truth[i].xyz,Y);
+        float mid=mix(r,t,.48f), valid=p.truth[i].w;
+        float2 x=simd_shuffle_xor(float2(mid,valid),1);
+        float2 y=simd_shuffle_xor(float2(mid,valid),8);
+        float u=(x.x-mid)*((lane&1)==0 ? 1.0f : -1.0f)*valid*x.y;
+        float v=(y.x-mid)*((lane&8)==0 ? 1.0f : -1.0f)*valid*y.y;
+        float d=r-t-bias, w=rsqrt(1.0f+125.0f*d*d);
+        m+=w*float3(u*u,u*v,v*v);
+        rhs+=w*d*float2(u,v);
+    }
+    m=simd_sum(m);
+    rhs=simd_sum(rhs);
+    if (!lane) {
+        out[0]=m.x; out[1]=m.y; out[2]=m.z;
+        out[3]=rhs.x; out[4]=rhs.y;
+    }
+}
 
 inline float uncoveredCost(bool measured) {
     float empty=BSPLAT_SURFACE ? (measured ? 0.36f : 0.24f) : 0.12f;
@@ -57,7 +121,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                       uint first, uint last, uint base, thread Samples &p) {
     uint x=8*coord.x+lane%8, y=8*coord.y+lane/8;
     float penalty[2]={0,0};
-    bool separate=BSPLAT_SURFACE==2 && s.rate>0 && s.rate<1;
+    bool separate=(BSPLAT_SURFACE==2 || (s.iteration && !s.geometry)) && s.rate>0 && s.rate<1;
     float strength=separate ? 0.40f*smoothstep(0.0f,0.6f,1.0f-s.rate) : 0.0f;
     float depthPrefix[2]={0,0}, inversePrefix[2]={0,0}, spread[2]={0,0};
     float3 prefix[2]={float3(0),float3(0)};
@@ -96,6 +160,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                 }
                 if (r>9.0f) continue;
                 float a=opacity*exp(-0.5f*r);
+                if (a<s.filterStrength/255.f) continue;
                 float weight=trans[i]*a;
                 prefix[i]+=weight*color;
                 float price=0;
@@ -130,7 +195,7 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                     // A fully opaque sample leaves only the uncovered-ray cost.
                     float3 suffix=a==1.0f ? float3(0) : (p.result[i]-prefix[i])/(1.0f-a);
                     float v=a*dot(p.error[i],trans[i]*color-suffix);
-                    if (s.geometry) {
+                    if (s.geometry || s.iteration) {
                         float cost=a==1.0f ? trans[i]*uncoveredCost(haveRanges && p.measured[i]>0)
                                            : (p.cost[i]-penalty[i])/(1.0f-a);
                         v+=a*(trans[i]*price-cost);
@@ -140,6 +205,8 @@ inline uint composite(device const Ellipse *ellipses, device uint *refs, device 
                     covGrad+=v*float3(0.5f*q.x*q.x,q.x*q.y,0.5f*q.y*q.y);
                     opacityGrad+=v*(1.0f-opacity);
                     colorGrad+=weight*p.error[i];
+                    if (s.localColor>0)
+                        colorGrad+=weight*p.consistency*(p.mass[i]*color-p.result[i]);
                 }
                 trans[i]*=1.0f-a;
             }
@@ -192,7 +259,7 @@ kernel void tiles(device const Ellipse *ellipses [[buffer(1)]], device const uin
     bool geometry=s.geometry && s.rate>0;
     for (uint i=0;i<2;i++) {
         uint row=y+4*i;
-        p.truth[i]=(x<w && row<h) ? sample_target(target,row*w+x,s) : float4(0);
+        p.truth[i]=(x<w && row<h) ? training_target(target,x,row,s) : float4(0);
         if (geometry && p.truth[i].w) p.measured[i]=ranges[row*w+x];
     }
     bool haveRanges=geometry && simd_any(p.measured[0]>0 || p.measured[1]>0);
@@ -210,7 +277,15 @@ kernel void tiles(device const Ellipse *ellipses [[buffer(1)]], device const uin
         }
     }
     if (s.rate==0) return;
-    if (s.robust==2) structure(p.error,p.result,p.truth);
+    if (s.registration) registration(p,lane,rgb+nx*((h+7)/8)+5*tile);
+    if (s.robust==2) {
+        float score=structure(p,s.iteration,s.localColor,s.filterStrength>0);
+        if (s.iteration>1100) for (uint i=0;i<2;i++) {
+            float trust=1.0f-score*smoothstep(.58f,.91f,p.mass[i]);
+            p.error[i]*=trust;
+            if (s.collect) p.energy[i]*=trust;
+        }
+    }
     float3 e0=p.result[0]-p.truth[0].xyz, e1=p.result[1]-p.truth[1].xyz;
     float loss=simd_sum(dot(e0,e0)+dot(e1,e1));
     if (!lane) rgb[tile]=loss;

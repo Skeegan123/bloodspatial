@@ -43,10 +43,39 @@ def compare(a, b):
     assert snapshot(a / 'final') == snapshot(b / 'final')
 
 
+def check_filtered_preview(args, root, project):
+    # The short smoke fits never reach a horizon with full filtering.
+    train = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80',
+             '--limit', '1536', '--max-splats', '1600', '--steps', '9000', '--detail',
+             '--geometry', '--surface', '--clearance', '--min-child-px', '0.5', '--sh-degree', '2',
+             '--checkpoint']
+    direct, paused, restored = (root / name for name in ('filtered', 'filtered-pause', 'filtered-resume'))
+    run(*train, direct)
+    run(*train, paused, '--pause-after', '8301')
+    saved = checkpoint(paused)
+    assert saved['version'] == 9 and saved['recipe']['degree'] == 2 and saved['recipe']['filtered_detail']
+    resume = [args.bsplat, 'resume', project, '--from']
+    run(*resume, paused / 'checkpoint.bspc', restored)
+    compare(direct, restored)
+    assert digest(direct / 'checkpoint.bspc') == digest(restored / 'checkpoint.bspc')
+
+    # Repeat an extension from the same completed checkpoint, interrupting the second one.
+    extend = [*resume, direct / 'checkpoint.bspc', '--steps', '9200']
+    polish, stop, end = (root / name for name in ('polished', 'polish-pause', 'polish-resume'))
+    run(*extend, polish)
+    run(*extend, stop, '--pause-after', '9101')
+    run(*resume, stop / 'checkpoint.bspc', end)
+    compare(polish, end)
+    assert report(end)['resumed_at'] == 9101 and report(end)['steps'] == 9200
+    assert digest(polish / 'checkpoint.bspc') == digest(end / 'checkpoint.bspc')
+
+
 def check(args, root, degree):
     root.mkdir()
     project, photos, spec = masked_project(args.bsfm, root)
     original = snapshot(project)
+    if degree == 3:
+        check_filtered_preview(args, root, project)
     command = [args.bsplat, 'train', project, '--backend', args.backend, '--size', '80', '--limit', '1536',
                '--max-splats', '1600', '--steps', '700', '--geometry', '--detail', '--surface',
                '--clearance', '--limit-stretch', '--min-child-px', '0.5', '--sh-degree', str(degree)]
@@ -57,8 +86,9 @@ def check(args, root, degree):
     compare(base, uninterrupted)
     saved = checkpoint(uninterrupted)
     assert saved['recipe']['backend'] == args.backend and saved['recipe']['degree'] == degree
-    if args.backend != 'cpu':
-        assert saved['version'] == (4 if degree else 3)
+    assert saved['version'] == 9
+    for key in ('regularized', 'local_color', 'filtered_detail'):
+        assert saved['recipe'][key] and report(uninterrupted)[key]
     interrupted(command, stop, 474)
     before = snapshot(stop)
     resume = [args.bsplat, 'resume', project, '--from']
@@ -73,6 +103,18 @@ def check(args, root, degree):
     assert checkpoint(last) == checkpoint(end)
     assert digest(end / 'checkpoint.bspc') == digest(uninterrupted / 'checkpoint.bspc')
     assert snapshot(stop) == before and snapshot(project) == original
+
+    # An old center second moment is in different units. Leave it on the
+    # original schedule even when resuming across the first subdivision.
+    original_fit, paused, resumed = (root / name for name in ('classic', 'old', 'classic-resumed'))
+    run(*command, original_fit, '--classic-detail')
+    run(*command, paused, '--classic-detail', '--checkpoint', '--pause-after', '499')
+    legacy = checkpoint(paused)
+    assert legacy['version'] == (1 if args.backend == 'cpu' else 4 if degree else 3)
+    assert 'regularized' not in legacy['recipe']
+    run(*resume, paused / 'checkpoint.bspc', resumed)
+    compare(original_fit, resumed)
+    assert not report(resumed).get('regularized')
 
     if args.backend != 'cpu':
         # Cross two 2,048-row transfers, with a single Gaussian in the
@@ -97,6 +139,7 @@ def check(args, root, degree):
     assert result.get('sh_degree', 0) == degree
     assert result['planned_splats'] == 256 and result['max_splats'] == 512
     assert result['density'] == [] and result['loss'] == 'rgb_charbonnier_dssim'
+    assert not result.get('regularized')
     assert [s['loss'] for s in result['training_stages']] == ['rgb_charbonnier', result['loss']]
 
     reject = root / 'reject'
@@ -125,6 +168,25 @@ def check(args, root, degree):
     assert 1600 < new['active'] <= 1900 and new['steps'] == 1100
     assert new['training_stages'][-1] == dict(completed=700, horizon=1100, capacity=1900,
                                              loss='rgb_charbonnier_dssim')
+    # The first segment predates registration. Stop after the field has
+    # been updated several times, then require exact continuation.
+    registered, restored = root / 'registered', root / 'restored-registration'
+    run(*resume, end / 'checkpoint.bspc', registered, '--steps', '1100', '--max-splats', '1900',
+        '--pause-after', '1000')
+    assert saved['registrations'] == 0
+    assert checkpoint(registered)['registrations'] == new['train_views']
+    state = registered / 'checkpoint.bspc'
+    run(*resume, state, restored)
+    compare(longer, restored)
+    assert report(restored)['registration_rms_px'] == new['registration_rms_px'] > 0
+    assert digest(longer / 'checkpoint.bspc') == digest(restored / 'checkpoint.bspc')
+    # A valid checksum cannot make a nonfinite image shift usable.
+    invalid = bytearray(state.read_bytes())
+    invalid[-36:-32] = bytes.fromhex('0000c07f')
+    invalid[-32:] = hashlib.sha256(invalid[:-32]).digest()
+    broken = root / 'invalid-field.bspc'
+    broken.write_bytes(invalid)
+    run(*resume, broken, root / 'bad-field', reject='Invalid checkpoint displacement')
     photo = photos / spec['frames'][1]['images'][0]
     initial = photo.read_bytes()
     try:

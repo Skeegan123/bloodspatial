@@ -22,7 +22,7 @@ bin/bsplat render "$scene" "$out-replay" --model "$out/model.ply"
 
 A bare `train PROJECT NEW_DIR` starts the same **Preview** fit as
 [Studio](../apps/studio/README.md). Preview uses 15,000 steps and up to
-1 million Gaussians with SH degree 0. **Balanced** uses 30,000 steps and
+1 million Gaussians with SH degree 2. **Balanced** uses 30,000 steps and
 up to 3 million Gaussians. **Detail** uses 60,000 steps and up to 10 million.
 Both use SH degree 3 for directional color. Use a new output directory for each fit.
 
@@ -177,6 +177,15 @@ If the last training step finished but scoring or export was interrupted,
 resume from that final checkpoint without changing either training budget.
 BloodSplat repeats evaluation and export with no further optimizer updates.
 
+New regularized detail fits store version 9 checkpoints. Version 7
+introduced the center optimizer and image displacements. Version 8 added
+local color correction and a smaller training footprint. Version 9 also
+filters faint contributions and low-contrast noise in the training targets.
+This build retains the saved training rule
+when resuming an earlier fit. Start a new fit to use the new rule on
+an existing reconstruction. Older builds reject newer checkpoints.
+Rendering an exported PLY needs no optimizer state.
+
 To refine a finished model, increase the total steps. You can also increase
 the Gaussian budget. A budget allows growth at future density rounds and
 does not guarantee that many Gaussians.
@@ -188,9 +197,14 @@ bin/bsplat resume "$scene" "$out-refined" --from "$out-finished/checkpoint.bspc"
 
 Keeping the original budget continues the original schedule. Increasing
 either budget starts a refinement stage. Completed steps retain their old
-loss, learning rates and split decisions. Future steps use the new horizon
-and capacity, with the original SH activation interval. The result can
-differ from a fit trained with the larger budget from step one.
+loss, learning rates and split decisions. If a regularized fit finished at
+its Gaussian limit after at least 9,000 steps and only the step budget
+increases, keep all slots. The learning rate multiplier starts at 0.10,
+falls to 0.015 over the original number of steps and stays there on
+further extensions. Increasing capacity or extending an interrupted
+first stage allows growth on the new schedule. The original SH activation
+interval still applies. The result can differ from a fit trained with
+the larger budget from step one.
 `run.json` records the restart step, each stage's loss and budgets, and
 the full step history. The top-level loss describes the last stage.
 Timings cover the current invocation.
@@ -200,14 +214,19 @@ per Gaussian plus 64 for geometry and up to 588 for degree-three color.
 GPU checkpoints use 192 bytes per Gaussian plus 116, 304 or 564 bytes
 for directional color at degree 1, 2 or 3. Resume rebuilds the original surface
 constraints. Both formats add 24 bytes for adaptive history and
-16 while density votes are accumulating. Allow for the step log and for
-two copies during periodic replacement. The preflight includes these bytes
-in `--output-mib`. A PLY alone cannot resume training.
+16 while density votes are accumulating. Once registration starts,
+allow 648 bytes per training photograph for the displacements. The
+checkpoint stores them in training photograph order, before the final
+checksum. Allow for the step log and for two copies during periodic
+replacement. The preflight includes these bytes in `--output-mib`.
+A PLY alone cannot resume training.
 
 The [resume check](../benchmarks/check_splat_resume.py) terminates a
 masked room run between saves, resumes through a split and compares the
 model, held-out images, losses and density rounds to uninterrupted training.
-It also exercises a new revision, damaged input and refinement. On GPU,
+It also exercises a new revision, damaged input and refinement. A degree
+two fit checks exact resume with full filtering at 9,000 steps and again
+during a 200-step extension. On GPU,
 it repeats the check for degrees zero and three, including a transfer
 whose last block contains one Gaussian.
 
@@ -267,8 +286,13 @@ bin/bsplat render "$scene" "$out-sh-replay" --model "$out-sh/model.ply"
 bin/bsplat export "$scene" "$out-sh-viewer" --model "$out-sh/model.ply"
 ~~~
 
-Manual and Preview use degree zero. Balanced and Detail use degree three. When fitting or replaying directional color,
-automatic selection uses the CPU and announces this on stderr. Choose
+Preview uses degree two so broad brightness changes across views can be
+represented in color. At a million Gaussians this adds 96 MB to the PLY
+compared with constant color. Use `--preset preview --sh-degree 0` to keep
+the Preview schedule with constant color. Manual fits default to degree
+zero. Balanced and Detail use degree three. The presets prefer the GPU.
+For directional fits and replay, `--backend auto` uses the CPU and announces
+this on stderr. Choose
 `--backend metal` or `--backend vulkan` to keep the color and optimizer
 state on the GPU. Rebuild the Vulkan plugin to use directional color.
 An incompatible plugin fails before training. Render and export infer
@@ -284,8 +308,9 @@ zero for all terms above DC.
   negative channels to zero before compositing. Values above one remain
   in the floating-point loss and are clipped when writing previews.
 * The derivative includes the change of direction as the center moves.
-  The optimizer uses an Adam step of 0.003 times the current rate for
-  directional coefficients, bounded to [−2, 2]. Each band has its own
+  The Adam step for directional coefficients is 0.0005 times the current
+  rate under regularized detail and 0.003 otherwise. Coefficients stay
+  within [−2, 2]. Each band has its own
   update clock per Gaussian. Both children of a split inherit the parent
   coefficients and start with fresh moments and clocks, including when
   reusing a weak slot.
@@ -601,7 +626,8 @@ sizes. Driver overhead, other applications and host allocations are
 outside that sum. Measure process time separately for a comparison
 that includes data preparation, transfers, synchronization and export.
 
-Vulkan reports `tiles` and `late_tiles` separately for clearance runs.
+Vulkan reports `tiles` and `late_tiles` separately for clearance runs
+and for regularized detail without `--geometry`.
 Multiply each mean by its dispatch count and add the totals to measure
 both phases. The second kernel includes the ordered depth penalty and
 runs only once the learning rate drops below one. For very small splats,
@@ -636,6 +662,108 @@ the number of initial seeds selected by `--limit`. Growth leaves the
 chosen PLY layout unchanged. It stores a scene for rendering, without
 optimizer history.
 
+New `--detail` fits with room for growth and at least one scheduled
+density decision use regularized training. The report includes
+`"regularized": true`. Add `--classic-detail` to the same training command
+to repeat the earlier policy in a separate directory. Fixed counts, short
+fits without a growth window and training without `--detail` retain their
+previous behavior. Rebuild the GPU plugin with the CLI. A device must
+acknowledge the new policy before accepting an update.
+
+Center movement follows the current ellipsoid. Project the gradient onto
+its principal axes and scale each component by `0.1 + 0.9 σᵢ / σmax`.
+Use a common second moment for all three components, based on the
+unscaled gradient and the angular radius at the observing lens. Scale
+the step by the current largest radius and reduce it over the run.
+This helps a splat move along a wall without moving as far through it.
+Penalize a single axis carrying more than three quarters of the total
+variance. This leaves broad, thin sheets alone. For splats without a
+plane constraint, bound the longest to shortest axis ratio at six.
+The optional `--limit-stretch` still limits the longest relative to
+the **middle** axis. A weak RGB penalty near the ends of the display
+range discourages isolated saturated contributors.
+
+To discourage reliance on individual splats, omit a small deterministic
+sample during early training. At most 4.5% of slots are omitted in
+expectation. The mask depends on the schedule, slot and absolute step,
+so a retry or a resumed step sees the same contributors. The last part of
+training, evaluation and PLY replay use all visible splats.
+
+Short previews have fewer visits per splat. Use
+`h = clamp((9000 − planned steps) / 7500, 0, 1)²` to interpolate the
+initial Adam rates between the long and short columns. The global
+learning rate multiplier still applies.
+
+| Parameter | Long (9,000 steps or more) | Short (up to 1,500 steps) |
+| --- | ---: | ---: |
+| Base color | 0.0016 | 0.012 |
+| Opacity logit | 0.027 | 0.072 |
+| Log scale | 0.020 | 0.044 |
+| Rotation | 0.0035 | 0.014 |
+
+The initial center rate is `0.000975 + 0.003 h³`. Reduce opacity pressure
+by a factor of `(1 − h)²` and the omission probability by `(1 − h)⁴`.
+
+Small disagreements between the projection and a training photograph
+can turn a high-contrast edge into several offset copies. Starting at
+step `max(880, 2 × training photos + 1)`, estimate residual image motion
+separately for each training photograph. Use only valid pairs of pixels
+within an 8 × 8 tile. Combine their luminance gradients and residuals
+on a 9 × 9 grid. One update per visit pulls each node toward its
+neighbors and the whole-image estimate. Displacement is bounded by
+five pixels at a 1,024 × 1,024 target and scales with mean image size.
+
+On later visits, bilinearly interpolate the displacement at the projected
+center. Apply it in target pixels before binning. Keep the original
+projection Jacobian for the footprint and derivatives. `run.json`
+records `registration_start` and the final root mean square displacement
+over all training grid nodes in `registration_rms_px`. There are no grids
+for held-out views. The solution, scored cameras and PLY viewer retain
+the original projection.
+
+For long fits, estimate shared brightness error on the same valid
+8 × 8 tiles. The correction ramps from zero at step 500 to full strength
+at 1,800. A single gain derived from luminance discounts at most 85% of
+the difference on well-covered rays. It leaves uncovered pixels and the
+structural term alone. A second term pulls overlapping contributors
+toward their composited color, most strongly in areas where the photo
+is smooth. It changes the color gradient at fixed weights. Its full
+strength falls from 3.0 to 0.135 as the tile's RMS contrast rises
+from 0.015 to 0.055 on the unit intensity scale. Both effects
+fade out on shorter schedules. Neither edits an input photograph or adds
+a dependency to a PLY viewer.
+
+A moving foreground can leave a large error over a surface that most
+photographs already explain. From step 1,100 to 2,200, gradually reduce
+the influence of this error. Compute the mean RGB residual of each
+8 × 8 tile over at least eight valid pixels. Let `b` be the RMS of the
+three mean residuals on the unit scale. For each pixel, multiply both
+the color loss gradient and its positive split vote by
+
+~~~
+1 − 0.98 smoothstep(1100, 2200, step) smoothstep(0.58, 0.91, coverage)
+    × b⁴ / (b⁴ + 0.09⁴)
+~~~
+
+Here coverage is the sum of the compositing weights along the ray.
+Each smoothstep is a clamped cubic ramp. The trainer holds this weight
+fixed during differentiation. Sparse coverage still gets the full
+photometric update. Range, clearance and coverage penalties keep their
+original weights. A sharp edge with opposite residuals on either side
+can still drive a split.
+
+Use appropriate masks when a person or another moving object is in
+view. This rule estimates disagreement from the current render. It
+doesn't identify objects. Reflections, changing displays and parts of
+the scene visible in only a few photographs can lose detail or retain
+an earlier appearance.
+
+With no range measurements requested, regularized detail charges 0.12
+for uncovered mass on valid pixels and applies the ordered depth spread
+penalty from `--clearance` as the learning rate falls. This discourages
+layers far apart on the same ray. It uses no additional depth targets.
+With `--geometry`, the selected visibility policy sets these costs.
+
 The following rules also apply to `--geometry`. Adding `--surface`
 lets [visibility affect split and recycling decisions](#growth-with-geometry).
 
@@ -644,35 +772,42 @@ lets [visibility affect split and recycling decisions](#growth-with-geometry).
   fitting without further splits. The manual 256-step run has no
   density changes even with a larger cap.
 * Each valid training pixel votes for the Gaussians that contributed
-  to its color. Weight the squared RGB error, clipped at 0.27, by
+  to its color. Clip the squared RGB error at 0.27. Apply the above
+  disagreement weight on regularized fits, then multiply by
   transmittance times alpha. For each view take the square root of
-  this sum divided by the number of bounding-box tiles. A projection
-  over 128 tiles contributes no error score. This keeps a near-camera
-  footprint from winning on size alone.
+  this sum divided by the number of bounding-box tiles. This keeps a
+  near-camera footprint from winning on size alone. Regularized detail
+  counts close-ups even if they cover the entire frame. Other fits
+  ignore projections over 128 tiles when scoring positive residuals.
 * Suppress split votes below one square pixel in the product of the two
   filtered screen standard deviations. In the accepted footprint range,
   count a training visit if its peak compositing weight exceeds 0.0001.
-  Rank the accumulated scores divided by the square root of that
-  count, breaking ties by slot. Require at least two such visits, peak
-  weight of 0.01, opacity of 0.05, accumulated error score above 0.0001
-  and at least 300 steps of age. Use up to 5% more slots per round,
-  rounded up and clamped to the cap.
+  Divide the accumulated score by the square root of that count.
+  Regularized detail samples parents without replacement, with weight
+  proportional to the squared result. Other fits rank by the result.
+  Require at least two such visits, peak weight of 0.05 (0.01 for other
+  fits), opacity of 0.05, accumulated error score above 0.0001 and at
+  least 300 steps of age. Use up to 5% more slots per round, rounded up
+  and clamped to the cap.
 * Reuse up to 2% of existing slots per round, including at the cap.
   Require two epochs of age, eight projections and a decaying peak
-  weight below 0.005. Either opacity must also be below 0.005 or the
-  decaying peak below 0.001. The peak has a one-epoch half-life. A
+  weight below 0.05. Either opacity must also be below 0.04 or the
+  decaying peak below 0.0125. Other fits use 0.005, 0.005 and 0.001,
+  respectively. The peak has a one-epoch half-life. A
   replacement needs a qualifying split parent. Projections with no
   visible contribution count toward the eight, including occluded ones.
-* Place two children symmetrically along the longest rotated axis.
-  Multiply its standard deviation by 0.70 and offset each center by
-  √(1 − 0.70²) times the old standard deviation to preserve variance on
-  that axis. Multiply the other two widths by 0.85 and set each child's
-  opacity to `1 − (1 − α)^0.76` for parent opacity α. This reduces
-  opacity proportionally less on already opaque surfaces.
-  Each generation inherits 70% of its parent's reference radius for
-  center updates and scale bounds, with a numerical lower bound. Reset
-  Adam only for the two children. All other slots keep their moments
-  and update clocks.
+* Place the children symmetrically along the longest rotated axis.
+  Multiply its standard deviation by `r` and offset each center by
+  `√(1 − r²)` times the original standard deviation. This preserves
+  variance on the split axis. For parent opacity α and optical depth
+  fraction `f`, each child gets opacity `1 − (1 − α)^f`. Reset Adam
+  only for the children. The wider transverse axes preserve coverage
+  across the split. The inherited radius sets the scale bounds.
+
+| Policy | Split axis r | Other widths | Optical depth f | Inherited radius |
+|---|---:|---:|---:|---:|
+| Regularized detail | 0.64 | 0.95 | 0.60 | 0.80 |
+| Other adaptive fits | 0.70 | 0.85 | 0.76 | 0.70 |
 
 The progress log reports the active count after each decision. In
 `run.json`, `initial_active` and `active` count vertices in each snapshot.
@@ -721,7 +856,9 @@ supported landmarks.
 Only training observations provide range hints. Convert the packed
 measurement to local lens coordinates and scale it to the training
 grid. Masked or invalid centers supply no hint. In both modes, masked
-pixels contribute no training loss.
+pixels contribute no training loss or registration terms. Registration
+moves projected splats during training. The measured ranges stay at the
+original observation pixels.
 
 **With `--geometry` alone**, spread each measurement over a square of
 radius `floor(size / 384)` pixels, clipped at the image boundary. At
@@ -801,14 +938,15 @@ optimizer and the scoring mask stays unchanged.
 
 ### Growth with geometry
 
-With `--geometry` alone, growth still uses ordinary image error.
+With `--geometry` alone, growth uses the [image error](#adaptive-training)
+of the selected training policy.
 During adaptive training with `--surface`, visible opacity in front of
 a measured surface can count against splitting a Gaussian. A pixel must lie
 within two standard deviations of its center, have visible weight
 at least 0.005 and incur a foreground penalty above 0.6 before
 weighting. Subtract half the excess over 0.6 from the clipped RGB
-error before weighting the split vote. This adjustment affects
-growth decisions only.
+error after any photometric downweighting and before multiplying by
+the compositing weight. This adjustment affects growth decisions only.
 
 For a negative sum S, the view contributes `−sqrt(|S| / tile_count)`
 even for broad or unresolved footprints. Count scores below −0.005
@@ -854,7 +992,8 @@ solution using the full capture. The seed radius uses the mean distance
 to all its observing lenses, including those held out. It also sets
 the scale of the displacement bounds. The constraints can preserve
 errors in that solution. They do not estimate new camera poses or
-infer the contents of unseen spaces.
+infer the contents of unseen spaces. A held-out score measures how the
+model predicts photographs withheld from training on that fixed solve.
 
 ### Limit single-axis stretch
 
@@ -902,13 +1041,15 @@ training schedule may skip. It ignores occlusion. The existing visibility
 and error tests still decide which parents can split.
 
 Multiply this rate by the seed's initial radius after spacing adjustment.
-Each split multiplies that nominal radius by 0.7 for both children,
+Each split multiplies that nominal radius by the split-axis ratio
+(0.64 for regularized detail, otherwise 0.70) for both children,
 including a child placed in a recycled slot. Splitting stops if the next
 radius would fall below the requested threshold. Seeds without a usable
 observation can still be optimized. Their split budget is zero.
 
-The threshold applies to the inherited scale. A fitted axis can shrink
-below it or grow to about 4.5 times its nominal radius. The final count
+This threshold limits the number of generations. A fitted axis can
+shrink below the threshold or grow within the optimizer's separate
+scale bounds. The final count
 may stay below the cap. A high threshold can leave coarse surfaces or
 lose real texture. If all eligible parents exhaust their budgets, growth
 and recycling stop. Check corners and flat regions on a held-out stretch.
@@ -936,6 +1077,7 @@ The [Studio preset table](../apps/studio/README.md) lists the shared budgets.
 | `--max-splats` | initial count | Upper bound for adaptive training and PLY replay. Accepts 1 through 33,554,431. Training requires room for all selected seeds. |
 | `--sh-degree` | 0 | Train [view-dependent color](#view-dependent-color-with-spherical-harmonics) at degree 1, 2 or 3. Automatic selection uses CPU for these degrees. |
 | `--detail` | off | Train with spacing-based radii, higher starting opacity and a robust RGB loss. Leave this off when replaying either model. |
+| `--classic-detail` | off | With `train --detail`, use the previous optimizer and growth policy for comparisons. |
 | `--balance-exposure` | off | Estimate relative brightness from shared training tracks before fitting. |
 | `--geometry` | off | Train with local plane constraints and nearest-range squares. |
 | `--surface` | off | Requires `train` with `--geometry`. Use color-connected hints, stronger coverage penalties and visibility checks during growth. |
@@ -1070,9 +1212,27 @@ before starting.
   projection, including rays behind the lens plane. RGB is the exact
   box average of the encoded source samples scaled to [0,1]. Any overlapping
   nonopaque source pixel or mask luminance below 128 invalidates the bin.
+* New regularized fits soften low-contrast noise only while training.
+  Blend each valid pixel up to 65% toward the average of its four axial
+  neighbors. Skip borders and require all four neighbors to be valid.
+  The blend falls smoothly to zero with opposite-neighbor contrast
+  (0.030 to 0.105) and center-to-average difference (0.021 to 0.057).
+  Use the largest absolute channel difference in each case. A smoothstep
+  from 4,000 to 9,000 planned steps scales the blend. The per-step MSE
+  and image registration use this training target. Evaluation and replay
+  use the unfiltered target. The source photographs and cache stay intact.
 * Project the three principal axes through the local camera Jacobian.
-  The screen covariance is JΣJᵀ + 0.3I in squared pixels. Clip at three
-  standard deviations. Composite front to back on black by radial distance
+  The display covariance is JΣJᵀ + 0.3I in squared pixels. Clip at
+  three standard deviations. Short regularized fits add variance
+  `0.3 − 0.15 min(1, sₓ sᵧ + 0.5p)` on each axis. Here sₓ and sᵧ are
+  target dimensions divided by sensor dimensions and p = h³ from the
+  short preview schedule above. For new fits, blend this variance toward
+  0.1 with the same 4,000 to 9,000 step ramp. This makes the model supply
+  more of the footprint at all resolutions. The ramp brings the minimum
+  sample alpha from zero to 1/255. Ignore smaller values in both raster
+  passes, including gradient and split evidence. Scoring and replay keep
+  the display covariance and do not apply this threshold.
+  Composite front to back on black by radial distance
   with seed order breaking ties. Stop below 0.0001 transmittance.
 * All backends differentiate color through the complete composited
   suffix. With Metal or Vulkan, the model and Adam moments stay
@@ -1083,8 +1243,11 @@ before starting.
   depth and seed ordinal, then render 8 × 8 tiles. If a buffer needs to
   grow within the reference ceiling, the adapter repeats the view
   before applying Adam. Both GPU backends sum each
-  Gaussian's gradients in row-major tile order. Training returns tile
-  errors and counts. Scoring returns RGB.
+  Gaussian's gradients in row-major tile order. Vulkan stores ten
+  32-bit gradient components per reference, or 40 bytes. The preflight
+  still allows for older 48-byte layouts. Training returns tile errors,
+  counts and, while learning image motion, five 32-bit normal equation
+  terms per tile. Scoring returns RGB.
   All backends update center, three log scales, rotation, opacity logit
   and RGB. Rotation uses a three-dimensional tangent increment and a
   normalized quaternion. The local projection Jacobian, ordering and
@@ -1095,10 +1258,13 @@ before starting.
   √(e² + 0.04²) over valid channels, where e is the channel error on
   the unit intensity scale. Adaptive detail runs add a structural term
   throughout training, including after growth stops. For each RGB channel
-  of each 8 × 8 tile, add 0.2 N (1 − SSIM) / 2 for N valid pixels.
+  of each 8 × 8 tile, add w N (1 − SSIM) / 2 for N valid pixels.
+  The weight w is 0.29 for regularized fits and 0.2 for classic fits.
   Use population moments over valid pixels, constants 0.01² and 0.03²,
   and skip the structural term for tiles with fewer than eight valid
-  pixels. This local training loss is separate from independent scoring
+  pixels. In regularized fits the [disagreement weight](#adaptive-training)
+  applies to the sum of the Charbonnier and structural derivatives.
+  This local training loss is separate from independent scoring
   on held-out images. All modes report mean squared error per
   valid channel. Pooled PSNR is −10 log₁₀(MSE), capped at 160 dB.
   MSE uses unrounded floating-point renders. Comparing the saved 8-bit

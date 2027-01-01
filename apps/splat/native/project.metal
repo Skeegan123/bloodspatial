@@ -11,7 +11,17 @@ struct Ellipse {
     uint4 box;
 };
 struct Jacobian { packed_float3 du, dv; };
-struct Shape { uint w, h, n, capacity; float rate; uint bits, denominator, robust, collect, geometry, slots, limit, limitStretch, bands; float lens[3]; };
+struct Shape {
+    uint w,h,n,capacity;
+    float rate;
+    uint bits,denominator,robust,collect,geometry,slots,limit,limitStretch,bands;
+    float lens[3];
+    uint iteration, skip;
+    float movement, pressure, variance, colorRate, opacityRate, widthRate, turnRate;
+    packed_float2 offsets[81];
+    uint registration;
+    float localColor, filterStrength;
+};
 struct Stats { atomic_uint refs, changed, error, rendered; };
 struct Gradient { packed_float3 xyA, bcOpacity, color; };
 
@@ -86,27 +96,47 @@ kernel void project(device const Gaussian *model [[buffer(0)]], device Ellipse *
     uint id=pos.x+pos.y*groups.x*128u;
     if (id>=s.n) return;
     ellipses[id].box=uint4(0);
+    if (s.skip) {
+        uint h=id^((s.iteration+7u)*0x9e3779b9u);
+        h=(h^(h>>16))*0x7feb352du;
+        h=(h^(h>>15))*0x846ca68bu;
+        if (((h^(h>>16))>>8)<s.skip) return;
+    }
     Gaussian g=model[id];
     float3x3 rt=float3x3(float3(c[0],c[1],c[2]),float3(c[4],c[5],c[6]),float3(c[8],c[9],c[10]));
     float3 p=g.centerLogit.xyz*rt+float3(c[3],c[7],c[11]);
     float2 uv;
     float3 u,v;
     if (!differential(c,p,uv,u,v) || !all(uv>=0 && uv<float2(s.w,s.h))) return;
+    if (s.registration) {
+        float2 xy=uv*(8.0f/float2(s.w,s.h));
+        uint2 cell=min(uint2(xy),uint2(7));
+        float2 f=xy-float2(cell);
+        uint i=9*cell.y+cell.x;
+        uv+=mix(mix(float2(s.offsets[i]),float2(s.offsets[i+1]),f.x),
+                mix(float2(s.offsets[i+9]),float2(s.offsets[i+10]),f.x),f.y);
+        if (!all(uv>=0 && uv<float2(s.w,s.h))) return;
+    }
     u=rt*u;
     v=rt*v;
     float3x3 basis=axes(g);
     float3 x=u*basis, y=v*basis;
-    float a=dot(x,x)+0.3f, b=dot(x,y), d=dot(y,y)+0.3f;
+    float blur=s.variance;
+    float a=dot(x,x)+blur, b=dot(x,y), d=dot(y,y)+blur;
     // The stabilizer can vanish when two nearly collinear axes have
     // large projections. Evaluate the Gram determinant before rounding.
     float3 normal=cross(x,y);
-    float det=dot(normal,normal)+0.3f*(dot(x,x)+dot(y,y))+0.09f;
+    // Preserve the original contraction and rounding for checkpoint replay.
+    float det=s.iteration ? dot(normal,normal)+blur*(dot(x,x)+dot(y,y))+blur*blur
+                          : dot(normal,normal)+0.3f*(dot(x,x)+dot(y,y))+0.09f;
     bool factored=det<0.001f*a*d;
     if (!(det>0 && isfinite(det)) || (factored && a>8.507059173023462e37f)) {
         atomic_fetch_or_explicit(&stats.error,1u,memory_order_relaxed);
         return;
     }
     float2 span=3*sqrt(float2(a,d));
+    // Pixel centers lie half a pixel inside the tile. See spatial.splat.tile_span.
+    if (s.iteration && !factored) span-=max(0.48f-0.002f*span,0.0f);
     uint2 lo=uint2(max(uv-span,0.0f))/8;
     uint2 hi=uint2(min(uv+span,float2(s.w-1,s.h-1)))/8+1;
     uint n=(hi.x-lo.x)*(hi.y-lo.y);

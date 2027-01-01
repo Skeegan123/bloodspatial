@@ -5,6 +5,8 @@ layout(constant_id=0) const uint phase=0;
 const bool clearance=(phase&3u)!=0;
 const bool separate=(phase&3u)==2;
 const bool directional=(phase&4u)!=0;
+const bool corrected=(phase&8u)!=0;
+const bool filtered=(phase&16u)!=0;
 
 // Compact targets store two header words per 32 pixels. The payload has
 // 8, 10, 12 or 16 bits per component, plus one zero lookahead word.
@@ -28,12 +30,58 @@ vec4 sampleTarget(uint i) {
     return vec4(vec3(channels)/float(s.denominator),1);
 }
 
+// Match filter_target on the original, exposure-corrected lens samples.
+vec4 trainingTarget(uint x, uint y, uint i) {
+    vec4 center=sampleTarget(i);
+    if (s.filterStrength==0 || center.w==0 || x==0 || y==0 || x+1>=s.w || y+1>=s.h) return center;
+    vec4 l=sampleTarget(i-1), r=sampleTarget(i+1);
+    vec4 u=sampleTarget(i-s.w), d=sampleTarget(i+s.w);
+    if (min(min(l.w,r.w),min(u.w,d.w))==0) return center;
+    vec3 delta=.25*(l.rgb+r.rgb+u.rgb+d.rgb)-center.rgb;
+    vec3 contrast=max(abs(l.rgb-r.rgb),abs(u.rgb-d.rgb));
+    float edge=max(contrast.x,max(contrast.y,contrast.z));
+    float peak=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
+    float weight=(1.-smoothstep(.03,.105,edge))*(1.-smoothstep(.021,.057,peak));
+    return vec4(center.rgb+delta*weight*.65*s.filterStrength,center.w);
+}
+
 struct Samples {
     vec4 truth[2];
     vec3 result[2], error[2];
     float measured[2], cost[2], energy[2];
     vec2 mass, inverseDepth;
+    float consistency;
 };
+
+// Same paired finite differences and weighted equations as registration.blood.
+// All lanes participate. Neither end of a pair may be masked or off the image.
+void registration(Samples p, uint tile) {
+    const vec3 Y=vec3(.2126,.7152,.0722);
+    uint lane=gl_SubgroupInvocationID;
+    float a=p.truth[0].w,b=p.truth[1].w;
+    vec3 residual=a*(p.result[0]-p.truth[0].xyz)+b*(p.result[1]-p.truth[1].xyz);
+    float bias=.63*subgroupAdd(dot(residual,Y))/max(1.0,subgroupAdd(a+b));
+    vec3 matrix=vec3(0);
+    vec2 rhs=vec2(0);
+    for (int i=0;i<2;i++) {
+        float r=dot(p.result[i],Y), t=dot(p.truth[i].xyz,Y);
+        float mid=mix(r,t,.48), valid=p.truth[i].w;
+        vec2 x=subgroupShuffleXor(vec2(mid,valid),1u);
+        vec2 y=subgroupShuffleXor(vec2(mid,valid),8u);
+        float u=(x.x-mid)*((lane&1)==0 ? 1 : -1)*valid*x.y;
+        float v=(y.x-mid)*((lane&8)==0 ? 1 : -1)*valid*y.y;
+        float d=r-t-bias, w=inversesqrt(1.0+125.0*d*d);
+        matrix+=w*vec3(u*u,u*v,v*v);
+        rhs+=w*d*vec2(u,v);
+    }
+    matrix=subgroupAdd(matrix);
+    rhs=subgroupAdd(rhs);
+    if (lane==0) {
+        uint j=tileCount()+5*tile;
+        rgb[j]=matrix.x; rgb[j+1]=matrix.y; rgb[j+2]=matrix.z;
+        rgb[j+3]=rhs.x; rgb[j+4]=rhs.y;
+    }
+}
 
 // Each lane handles a pair of pixels four rows apart. The subgroup covers
 // an entire 8x8 structural window, including masked and partial tiles.
@@ -44,18 +92,47 @@ void structure(inout Samples p) {
     vec3 v=subgroupAdd(a*p.truth[0].xyz+b*p.truth[1].xyz)/n;
     vec3 x0=a*(p.result[0]-u), x1=b*(p.result[1]-u);
     vec3 y0=a*(p.truth[0].xyz-v), y1=b*(p.truth[1].xyz-v);
+    if (corrected && s.localColor>0 && s.iteration>500) {
+        // Remove only shared brightness error on covered rays. Keep
+        // original colors for SSIM, registration, scoring and export.
+        const vec3 Y=vec3(.2126,.7152,.0722);
+        float follow=s.localColor*.85*smoothstep(500.,1800.,float(s.iteration));
+        vec3 bias=(u+.08)*clamp(dot(u-v,Y)/(.08+dot(u,Y)),-.35,.35);
+        for (int i=0;i<2;i++) {
+            float amount=follow*p.truth[i].w*smoothstep(.70,.95,p.mass[i]);
+            vec3 r=p.result[i]-p.truth[i].xyz-amount*bias;
+            p.energy[i]=min(dot(r,r),.27);
+            p.error[i]=r*inversesqrt(r*r+.0016);
+        }
+        float variance=subgroupAdd(dot(y0,y0)+dot(y1,y1))/(3.*n);
+        float smoothness=1.-smoothstep(.000225,.003025,variance);
+        float limit=filtered && s.filterStrength>0 ? 4. : 1.;
+        p.consistency=s.localColor*.75*smoothstep(500.,2300.,float(s.iteration))*mix(.18,limit,smoothness);
+    }
     vec3 m=u*u+v*v+0.0001;
     vec3 d=subgroupAdd(x0*x0+x1*x1+y0*y0+y1*y1)/n+0.0009;
     vec3 l=(2*u*v+0.0001)/m;
     vec3 contrast=(2*subgroupAdd(x0*y0+x1*y1)/n+0.0009)/d;
     vec3 mean=(l*u-v)*contrast/m;
-    p.error[0]+=0.2*(a*mean+l*(contrast*x0-y0)/d);
-    p.error[1]+=0.2*(b*mean+l*(contrast*x1-y1)/d);
+    float weight=s.iteration!=0 ? 0.29 : 0.2;
+    p.error[0]+=weight*(a*mean+l*(contrast*x0-y0)/d);
+    p.error[1]+=weight*(b*mean+l*(contrast*x1-y1)/d);
+    if (s.iteration>1100) {
+        // Suppress coherent outliers only where the model covers the ray.
+        float r=dot(u-v,u-v)/(3.*.09*.09);
+        float phase=smoothstep(1100.,2200.,float(s.iteration));
+        float score=.98*phase*(1.-1./(1.+r*r));
+        for (int i=0;i<2;i++) {
+            float trust=1.-score*smoothstep(.58,.91,p.mass[i]);
+            p.error[i]*=trust;
+            p.energy[i]*=trust;
+        }
+    }
 }
 
 float uncoveredCost(float measured) {
     float empty=s.surface!=0 ? (measured>0 ? 0.36 : 0.24) : 0.12;
-    return clearance ? empty+0.12 : empty;
+    return clearance && s.geometry!=0 ? empty+0.12 : empty;
 }
 
 // Suffix differentiation only needs the composited totals and a second
@@ -99,8 +176,9 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
                     r2=-centerAB.z*delta.x*delta.x+q.y*residual;
                 }
                 if (r2>9.0) continue;
-                touched=true;
                 float alpha=opacity*exp(-0.5*r2);
+                if (filtered && alpha<s.filterStrength/255.) continue;
+                touched=true;
                 float weight=trans[i]*alpha;
                 prefix[i]+=weight*colorC.xyz;
                 float price=0;
@@ -130,7 +208,7 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
                     // A fully opaque sample leaves only the uncovered-ray cost.
                     vec3 suffix=alpha==1 ? vec3(0) : (p.result[i]-prefix[i])/(1-alpha);
                     float v=alpha*dot(p.error[i],trans[i]*colorC.xyz-suffix);
-                    if (s.geometry!=0) {
+                    if (s.geometry!=0 || s.iteration!=0) {
                         float cost=alpha==1 ? trans[i]*uncoveredCost(p.measured[i]) : (p.cost[i]-penalty[i])/(1-alpha);
                         v+=alpha*(trans[i]*price-cost);
                     }
@@ -138,6 +216,9 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
                     xyA.xyz+=v*vec3(q,0.5*q.x*q.x);
                     bcOpacity.xyz+=v*vec3(q.x*q.y,0.5*q.y*q.y,1-opacity);
                     color+=weight*p.error[i];
+                    // Pairwise color variance at fixed compositing weights.
+                    if (corrected && s.localColor>0)
+                        color+=weight*p.consistency*(p.mass[i]*colorC.xyz-p.result[i]);
                 }
                 trans[i]*=1-alpha;
             }
@@ -167,8 +248,7 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
         if (backward && written && base+lane<stop) {
             // The sorted ID and the gradient-valid flag have disjoint
             // scalar addresses. No two tiles own the same Gaussian slot.
-            refs[dest].key=1;
-            gradients[dest]=g;
+            storeGradient(dest,g);
         }
     }
     if (!backward) for (uint i=0;i<2;i++) {
@@ -192,9 +272,10 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
     uint page=paged && s.rate>0 ? ranges[index] : 0;
     bool sampleRanges=s.rate>0 && (paged ? page!=0 : s.geometry!=0);
     Samples p;
+    p.consistency=0;
     for (uint i=0;i<2;i++) {
         uint row=y+4*i, pixel=row*s.w+x;
-        p.truth[i]=x<s.w && row<s.h ? sampleTarget(pixel) : vec4(0);
+        p.truth[i]=x<s.w && row<s.h ? (filtered ? trainingTarget(x,row,pixel) : sampleTarget(pixel)) : vec4(0);
         uint at=paged ? page+lane+32*i : pixel;
         p.measured[i]=sampleRanges && p.truth[i].w>0 ? uintBitsToFloat(ranges[at]) : 0;
     }
@@ -213,6 +294,7 @@ uint composite(bool backward, bool measured, uvec2 tile, uint first, uint end, i
             for (uint c=0;c<3;c++) rgb[3*(row*s.w+x)+c]=p.result[i][c];
     }
     if (s.rate==0) return;
+    if (s.registration!=0) registration(p,index);
     if (s.robust==2) structure(p);
     float sum=subgroupAdd(loss);
     if (lane==0) rgb[index]=sum;

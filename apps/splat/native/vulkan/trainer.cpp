@@ -23,8 +23,9 @@ struct Shape {
     float camera[31];
     uint32_t count, limitStretch, bands;
     float lens[3];
+    BSplatRefinement fit;
 };
-static_assert(sizeof(Shape)==196 && offsetof(Shape,camera)==48 && offsetof(Shape,limitStretch)==176);
+static_assert(sizeof(Shape)==892 && offsetof(Shape,camera)==48 && offsetof(Shape,limitStretch)==176 && offsetof(Shape,fit)==196);
 
 void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
@@ -39,7 +40,7 @@ struct Session {
     Compute gpu;
     Shape shape{};
     uint32_t cap{}, limit{}, seeds{}, pixels{}, tiles{}, staged{}, reloaded{}, restored{};
-    bool training{}, rangePages{};
+    bool training{}, rangePages{}, refined{};
     uint32_t degree{};
     uint32_t channels() const { return 3*degree*(degree+2); }
     uint32_t moments() const { return 2*(channels()+degree); }
@@ -211,7 +212,8 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
     return invoke([&](Session &a) {
         auto &s=a.shape;
         auto &gpu=a.gpu;
-        require(s.n && camera && nc==(a.degree ? 35u : 31u) && finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles : 3*a.pixels) &&
+        require(s.n && bsplat_view(&s.fit,a.refined && rate>0,a.degree,camera,nc) &&
+                finite(camera,nc) && rgb && nr==(rate>0 ? a.tiles*(s.fit.registration ? 6 : 1) : 3*a.pixels) &&
                 rate>=0 && rate<=1 && (!rate || a.training) && stats && ns==2,"invalid view");
         const bool measured=rate>0 && s.geometry;
         const bool paged=measured && a.rangePages && countRanges<a.pixels;
@@ -257,8 +259,11 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
         s.rate=rate;
         s.count=a.limit;
         const auto grid=bsplat_grid(s.n);
+        const bool spread=s.surface==2 || (s.fit.iteration && !s.geometry);
+        const auto tiles=gpu.prepareTiles(spread && rate>0 && rate<1,s.surface==2,a.degree,
+                                          s.fit.localColor>0,s.fit.filterStrength>0);
         for (;;) {
-            if (rate>0) gpu.ensure(Gradients,48ull*s.capacity);
+            if (rate>0) gpu.ensure(Gradients,40ull*s.capacity);
             // Each readback overwrites the previous input staging bytes.
             if (packedBytes) std::memcpy(gpu.host(),packed,packedBytes);
             if (floatBytes) std::memcpy(gpu.host()+packedBytes,target,floatBytes);
@@ -275,7 +280,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             // A flat 2048-square image already needs 65536 tile groups,
             // one more than the portable single-axis dispatch limit.
             gpu.dispatch(Order,(s.w+7)/8,(s.h+7)/8);
-            gpu.dispatch(s.surface==2 && rate>0 && rate<1 ? LateTiles : Tiles,(s.w+7)/8,(s.h+7)/8);
+            gpu.dispatch(tiles,(s.w+7)/8,(s.h+7)/8);
             if (rate>0) {
                 // The scan chose the dispatches for this view, even if the
                 // camera just changed or the model came from a checkpoint.
@@ -292,7 +297,7 @@ int step(const float *camera, size_t nc, const float *target, size_t nt, const u
             // A soft overflow skips every downstream kernel, including Adam.
             // No gradient or density history from this view has been applied.
             if (data[2]==4 && data[0]>s.capacity && data[0]<=a.limit) {
-                // Each spare reference costs another 56 bytes in training.
+                // Each spare reference costs another 48 bytes in training.
                 a.reserveReferences(std::min(a.limit,std::max(data[0]+data[0]/16,s.capacity+s.capacity/8)));
                 continue;
             }
@@ -512,7 +517,8 @@ API const BSplatDevice *bsplat_vk_init_v2(uint32_t policy, uint32_t *buffer) {
         session->shape.surface=policy & 3u;
         session->degree=(policy & BSPLAT_DEGREE)>>3;
         session->shape.limitStretch=policy & BSPLAT_LIMIT_STRETCH;
-        session->gpu.init(session->shape.surface==2,session->degree);
+        session->refined=(policy & BSPLAT_REFINED)!=0;
+        session->gpu.init(session->degree,session->refined);
         *buffer=session->gpu.maxBufferRange();
         return &api;
     } catch (const std::exception &e) {
