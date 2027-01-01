@@ -1,0 +1,178 @@
+namespace bsfm
+
+test "sky masking requires the semantic model and plugin before making a walk folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.os.Libc, BackendSetup, NativeMatcher, spatial.volume.Host } {
+        std.sys.write_text("/bsfm","solver")?
+        std.sys.write_text("/walk.insv","recording")?
+        let error = try {
+            let _ = walk_options(["/walk.insv","/new","--mask-sky"],0,"/bsfm")?
+            ""
+        } catch {
+            spatial.storage.Invalid { message } => move message,
+            _ => ?,
+        }
+        assert error.contains("BSFM_SEMANTIC_MODEL") && error.contains("BSFM_SEGMENT_LIBRARY")
+        assert !std.sys.Fs.exists("/new")?
+        let plain = walk_options(["/walk.insv","/new"],0,"/bsfm")?
+        assert !plain.mask_sky
+    }
+}
+
+test "sky intersects prior edits only for reconstruction and refuses changed prior bytes" {
+    provide { std.sys.MemFs } {
+        for dir in ["/project","/sky","/solve"] { std.sys.Fs.create_dir(dir)? }
+        let people = spatial.storage.mask_png(2,2,[0,255,130,255])
+        let person = "${spatial.storage.digest(people)}.png"
+        let frame = Capture { name:"outdoors",images:["a.png","b.png"],masks:[person.clone(),person.clone()] }
+        std.sys.Fs.write_atomic("/project/$person",people)?
+        std.sys.Fs.write_atomic("/sky/outdoors-0.png",spatial.storage.mask_png(2,2,[255,0,255,255]))?
+        let layer = spatial.storage.pin_lens_masks("/sky",["outdoors"],1)?
+        let key = walk_sky_mask(layer,"/project","/solve",frame,0,2)?
+        assert spatial.storage.mask_pixels(std.sys.Fs.read("/solve/$key")?,2,2)? == [0,0,130,255]
+        assert std.bytes.eq(people,std.sys.Fs.read("/project/$person")?)
+        assert spatial.storage.geometry_pixels(layer,"outdoors",0,2,2)? == [255,0,255,255]
+        std.sys.Fs.write_atomic("/project/$person",spatial.storage.mask_png(2,2,[0,0,130,255]))?
+        let changed: Option<str> = try walk_sky_mask(layer,"/project","/solve",frame,0,2)
+        assert changed.is_none()
+    }
+}
+
+test "multi-section sky masks affect first and last requests but never become training masks" {
+    provide { std.sys.MemFs } {
+        let r = rotation_fixture()?
+        let ids = walk_slots(0,r.rig.frames.len(),1)
+        assert ids.len() == 257
+        let first = section_request(r,[0,1,2],false,false,false,false,true)?
+        let last = section_request(r,[254,255,256],false,false,false,false,true)?
+        std.sys.Fs.create_dir("/sky")?
+        let sky = Vec.filled(32*32,255u8)
+        sky[0] = 0
+        let png = spatial.storage.mask_png(32,32,sky)
+        for frame in r.rig.frames {
+            for lens in 0..2u64 { std.sys.Fs.write_atomic("/sky/${frame.name}-$lens.png",png)? }
+        }
+        let layer = spatial.storage.pin_lens_masks("/sky",[f.name.clone() for f in r.rig.frames],2)?
+        let digest = layer.sha256.clone()
+        apply_walk_sky(mut r,move layer)?
+        assert first.key != section_request(r,[0,1,2],false,false,false,false,true)?.key
+        assert last.key != section_request(r,[254,255,256],false,false,false,false,true)?.key
+        let report = rotation_report(r,ids,true)
+        assert !report.views[256].masks.is_empty()
+        let backup = report.clone()
+        walk_sky_header(r,mut report)?
+        assert report.geometry_masks_sha256 == .Some(digest)
+        for v in report.views { assert v.masks.is_empty() }
+        std.sys.Fs.write_atomic("/sky/${r.rig.frames[256].name}-1.png","changed")?
+        let changed = try { walk_sky_header(r,mut backup)?; false } catch {
+            spatial.storage.Invalid { .. } => true,
+            _ => ?,
+        }
+        assert changed
+    }
+}
+
+priv fn sky_retry_job(ids: [u64]) -> spatial.storage.WalkJob
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let r = rotation_fixture()?
+    let job = move r.job
+    let rig = move r.rig
+    rig.frames = x5_frames(ids,false)
+    rig.width = 256
+    rig.height = 256
+    let png = spatial.storage.mask_png(256,256,Vec.filled(256*256,128u8))
+    let capture = WalkCapture { hashes:Map.new(),lenses:[] }
+    for f in rig.frames {
+        for image in f.images {
+            std.sys.Fs.write_atomic("/frames/$image",png)?
+            capture.hashes.insert(image.clone(),spatial.storage.digest(png))
+        }
+    }
+    job.spec = std.json.encode(rig)
+    job.capture = std.json.encode(capture)
+    move job
+}
+
+test "sky releases the adapter before SAM and reopens only for new exposures" {
+    let env = std.sys.EnvMap.from([("BSFM_SEMANTIC_MODEL","/model")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Null, std.tasks.PoolTasks, SemanticVision } {
+        std.sys.write_text("/model","changed")?
+        let run = solving_run([1])?
+        let job = sky_retry_job([1,2])?
+        let rig = std.json.decode<RigInput>(job.spec)?
+        let capture = std.json.decode<WalkCapture>(job.capture)?
+        let dir = "/walk/geometry-masks"
+        std.sys.Fs.create_dir(dir)?
+        let png = spatial.storage.mask_png(256,256,Vec.filled(256*256,255u8))
+        for image in rig.frames[0].images {
+            std.sys.Fs.write_atomic("$dir/$image",png)?
+            run.sky_pins.insert(image.clone(),WalkSkyPin {image:capture.hashes.get(image) ?? "",png:spatial.storage.digest(png)})
+        }
+        let retry = job.clone()
+        rig.frames.truncate(1)
+        job.spec = std.json.encode(rig)
+        let _ = walk_sky_predictions(mut run,job)?
+        let failed = try {
+            let _ = walk_sky_predictions(mut run,retry)?
+            false
+        } catch {
+            spatial.storage.Invalid { message } => message.contains(MOBILESEG_SHA),
+            _ => ?,
+        }
+        assert failed && run.sky_pins.len() == 2
+    }
+
+    // Opt in with BSFM_TEST_WALK_SKY=none, sam-tiny or sam and the normal
+    // plugin/model settings. Only the adapters access real files during
+    // the walk. All generated and deliberately changed bytes are in MemFs.
+    provide { std.sys.Host, std.tasks.PoolTasks, SemanticVision, SamVision } {
+        let .Some(mode) = std.sys.Env.var("BSFM_TEST_WALK_SKY") else { return }
+        assert mode == "none" || spatial.masking.sam(mode)
+        let files = sam_files(mode,1)?
+        let model = std.sys.Env.var("BSFM_SEMANTIC_MODEL") ?? ""
+        let plugin = std.sys.Env.var("BSFM_SEGMENT_LIBRARY") ?? ""
+        let weights = std.sys.Fs.read(model)?
+        let library = std.sys.Fs.read(plugin)?
+        provide { std.sys.MemFs } {
+            spatial.storage.make_parents(spatial.storage.project_parent(model))?
+            spatial.storage.make_parents(spatial.storage.project_parent(plugin))?
+            std.sys.Fs.write_atomic(model,weights)?
+            std.sys.Fs.write_atomic(plugin,library)?
+            let run = solving_run([1])?
+            let job = sky_retry_job([1,2])?
+            let retry = job.clone()
+            let rig = std.json.decode<RigInput>(job.spec)?
+            rig.frames.truncate(1)
+            job.spec = std.json.encode(rig)
+            check_walk_sky(mut run)?
+            sam_open(files)?
+            assert sam_close(files)
+            let first = walk_sky_predictions(mut run,job)?
+            sam_open(files)?
+            assert sam_close(files)
+            let missing = std.json.decode<RigInput>(retry.spec)?.frames[1].images[1].clone()
+            let data = std.sys.Fs.read("/frames/$missing")?
+            std.sys.write_text("/frames/$missing","changed")?
+            let failed: Option<spatial.storage.GeometryMasks> = try walk_sky_predictions(mut run,retry)
+            assert failed.is_none() && run.sky_pins.len() == 3
+            sam_open(files)?
+            assert sam_close(files)
+            std.sys.Fs.write_atomic("/frames/$missing",data)?
+            let next = walk_sky_predictions(mut run,retry)?
+            assert first.sha256 != next.sha256 && run.sky_pins.len() == 4
+            sam_open(files)?
+            assert sam_close(files)
+            close_walk_sky(open_walk_sky(mut run)?)?
+            std.sys.write_text(plugin,"changed")?
+            let cached = walk_sky_predictions(mut run,retry)?
+            assert cached.sha256 == next.sha256
+            let refused = try {
+                close_walk_sky(open_walk_sky(mut run)?)?
+                false
+            } catch {
+                spatial.storage.Invalid { message } => message.contains("Sky plugin changed"),
+                _ => ?,
+            }
+            assert refused
+        }
+    }
+}

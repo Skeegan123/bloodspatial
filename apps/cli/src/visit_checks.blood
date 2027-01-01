@@ -1,0 +1,120 @@
+namespace bsfm
+
+priv const VISIT_CHECK_USAGE: str = """
+    Usage: bsfm spatial visit-checks CURRENT REFERENCE REPORT.json NEW.html
+           bsfm spatial visit-checks CURRENT REFERENCE INPUT.json NEW.html --candidates
+           bsfm spatial visit-checks CURRENT REFERENCE INPUT.json NEW.json --candidates
+                --reviewed GALLERY.html --controls N,... --checks N,... --max-error T
+                [--independent CURRENT_ID,REFERENCE_ID]
+    Experimental review of shared landmarks.
+    By default use the saved JSON from compare-visits --auto.
+    For unverified review only, use --candidates with a pinned template, max_error 0,
+    and 1–20 named Strict pairs with empty roles. No alignment is computed.
+    After manual verification, pass the unchanged gallery and its 1-based pair numbers.
+    Choose at least three well-spread controls and one independent check. Set a positive
+    finite tolerance in reference units. This only writes input for compare-visits --points.
+    For competing placements, Leader and Rival pairs were chosen to agree with their own
+    placement. Gallery checks alone cannot confirm the room. Also verify another fixed
+    detail in Studio or spatial track. Pass --independent CURRENT_ID,REFERENCE_ID using
+    zero-based Strict IDs outside all suggestions in their respective visits.
+    Do not exceed review_tolerance when supplied. If you cannot establish a tolerance
+    or verify another landmark, stop. Unselected suggestions remain unverified measures.
+    Keep this offline gallery private. It contains photographs.
+    Choose a new file outside both projects. Check the marked details in each pair.
+    """
+priv const BAD_VISIT_REPORT: str = "Expected an unchanged automatic visit report for these projects"
+
+// Reconstruct the hashed input, including the original order of the controls
+// and held-out pairs. No name from the report is used in the gallery.
+priv fn check_visit_input(r: VisitResult) -> VisitComparison fails { spatial.storage.Invalid } {
+    let .Some(e) = r.automatic else { fail spatial.storage.Invalid { message:BAD_VISIT_REPORT } }
+    let n = e.candidates.to_u64()
+    let distinct = e.distinct_pairs.to_u64()
+    let held = e.held_out.to_u64()
+    let extra = e.extra_pairs_tested.to_u64()
+    spatial.storage.require(r.version == 1 && r.max_error.is_finite() && r.max_error > 0.0 &&
+        n == std.num.min(distinct,VISIT_LIMIT) && held == n/3 &&
+        extra == std.num.min(distinct-n,VISIT_LIMIT),BAD_VISIT_REPORT)?
+    spatial.storage.require(r.controls >= 6 && r.controls <= n-held && 3*r.controls >= n-held &&
+        r.checks >= 3 && r.checks <= held && 3*r.checks >= held &&
+        r.points.len() == r.controls+r.checks && e.rival.to_u64() <= n+extra-r.points.len(),BAD_VISIT_REPORT)?
+    for (count,positions,span) in [(e.current_descriptors,e.current_positions,e.current_span),
+                                   (e.reference_descriptors,e.reference_positions,e.reference_span)] {
+        spatial.storage.require(count <= 48*2*1024 && count >= e.distinct_pairs &&
+            positions >= 2 && positions <= 48 && positions <= count &&
+            span.is_finite() && span > 2.0*r.max_error,BAD_VISIT_REPORT)?
+    }
+    let input = VisitComparison { version:1,current:r.current.clone(),reference:r.reference.clone(),
+                                  max_error:r.max_error,points:[] }
+    let names = Set.new<str>()
+    for k in 0..n { let _ = names.insert("match-$k") }
+    for i in 0..r.points.len() {
+        let p = r.points[i]
+        let role = if i < r.controls { "fit" } else { "check" }
+        spatial.storage.require(p.role == role && names.remove(p.name),BAD_VISIT_REPORT)?
+        input.points.push(VisitPair { name:p.name.clone(),role,current:p.current,reference:p.reference })
+    }
+    spatial.storage.require(spatial.storage.digest(std.json.encode(input)) == r.input_sha256,BAD_VISIT_REPORT)?
+    move input
+}
+
+// Start with the largest accepted check error. Then maximize the minimum
+// 3D distance to a displayed check in the reference reconstruction.
+priv fn spread_checks(r: VisitResult, xyz: [spatial.geometry.V3]) -> Vec<u64> {
+    let chosen = Vec.new<u64>()
+    while chosen.len() < std.num.min(6u64,r.checks) {
+        let best = -1.0f64
+        let next = r.controls
+        for i in r.controls..r.points.len() {
+            if chosen.contains(i) { continue }
+            let score = if chosen.is_empty() { r.points[i].distance } else { std.f64.INFINITY }
+            for j in chosen { score = score.min(xyz[i].sub(xyz[j]).norm()) }
+            if score > best { best = score; next = i }
+        }
+        chosen.push(next)
+    }
+    move chosen
+}
+
+priv fn visit_checks(mut args: SpatialArgs) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let paths = args.paths
+    let candidates = args.flags.remove("--candidates").is_some()
+    spatial.storage.require(candidates || args.flags.is_empty(),VISIT_CHECK_USAGE)?
+    let report = spatial.storage.absolute(paths[2])?
+    let bytes = spatial.storage.read_file(report,1048576)?
+    if candidates { return visit_candidates(paths,report,bytes,mut args.flags)? }
+    let r = std.json.decode_bytes<VisitResult>(bytes) catch {
+        _ => fail spatial.storage.Invalid { message:BAD_VISIT_REPORT }
+    }
+    let input = check_visit_input(r)?
+    let (a,b) = visit_sources(paths,.Some(r.current.revision),.Some(r.reference.revision))?
+    let dest = spatial.storage.inspection_destination(a.root,paths[3])?
+    let _ = spatial.storage.inspection_destination(b.root,dest)?
+    let x = visit_positions(a,r.current,[p.current for p in r.points],"Current")?
+    let y = visit_positions(b,r.reference,[p.reference for p in r.points],"Reference")?
+    // Replay the small similarity fit against the saved Strict landmarks,
+    // without repeating descriptor extraction, matching or consensus.
+    let replay = visit_differences(input,x,y,r.input_sha256.clone(),r.automatic)?
+    spatial.storage.require(std.json.encode(replay) == std.json.encode(r),BAD_VISIT_REPORT)?
+    let scale = replay.reference_from_current.scale
+    spatial.storage.require(visit_patch(x[r.controls..],r.max_error/scale) &&
+                            visit_patch(y[r.controls..],r.max_error),BAD_VISIT_REPORT)?
+    let chosen = spread_checks(r,y)
+    let current = visit_crops(paths[0],r.current,[r.points[i].current for i in chosen],"Current")?
+    let reference = visit_crops(paths[1],r.reference,[r.points[i].reference for i in chosen],"Reference")?
+    publish_visit_output(report,bytes,dest,visit_gallery(r,chosen,current,reference))?
+    "Saved ${chosen.len()} held-out pairs. Keep the gallery private."
+}
+
+priv fn publish_visit_output(report: str, bytes: [u8], dest: str, contents: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    spatial.storage.require(spatial.storage.file_hash(report,1048576)? == spatial.storage.digest(bytes),
+                            "Visit input changed during export")?
+    let file = std.sys.AtomicFile.create(dest,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(contents)?
+    }
+    spatial.storage.inspection_publish(move file,dest)?
+}

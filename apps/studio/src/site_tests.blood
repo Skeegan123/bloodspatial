@@ -1,0 +1,143 @@
+namespace studio
+
+test "multi-selection accepts complete UTF-8 paths and rejects an invalid batch without changing existing choices" {
+    let path=if std.path.host_flavor()==.Windows {"C:/site/"} else {"/site/"}
+    let a="${path}indoor café.insv"
+    let b="${path}outside.INSV"
+    let raw="$a\0$b\0"
+    let rows=site_selection(std.bytes.of_str(raw),raw.len(),[])?
+    assert rows.len()==2 && rows[0].path==a && rows[1].path==b
+    assert !rows[0].sky && !rows[1].sky
+    rows[1].sky=true
+    assert site_selection([],0,rows)?.is_empty()
+    assert (try site_selection([],std.u64.MAX,rows)).is_err()
+    assert (try site_selection(std.bytes.of_str(raw),raw.len(),rows)).is_err()
+    for bad in ["$a\0$b","$a\0$a\0","$a\0\0","$a\0relative.insv\0","$a\0${path}other.mp4\0"] {
+        assert (try site_selection(std.bytes.of_str(bad),bad.len(),[])).is_err()
+    }
+    assert rows.len()==2 && rows[1].sky
+}
+
+priv fn site_fixture(root:str,solution:bool,combined:bool=false) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let hash=spatial.storage.digest("test data")
+    let key=if solution {"\"$hash\""} else {"null"}
+    let count=if combined {",\"recordings\":2"} else {""}
+    let row="""
+        {"id":0,"kind":"import","previous":null,"parent":null,
+         "capture":"$hash","constraints":"$hash","solution":$key$count}
+        """
+    let record=spatial.storage.digest(row)
+    std.sys.Fs.make_dir_all("$root/project/records")?
+    std.sys.write_text("$root/project/records/$record.json",row)?
+    std.sys.write_text("$root/project/project.json","""
+        {"format":"bloodspatial","version":1,"cache_mib":64,"history":["$record"]}
+        """)?
+    move record
+}
+
+test "saved walks must have a solved head and cannot be pending, combined or repeated" {
+    provide {std.sys.MemFs} {
+        let p=SiteSetup {}
+        let _=site_fixture("/walk",true)?
+        let _=site_fixture("/partial",false)?
+        let _=site_fixture("/combined",true,true)?
+        let _=site_fixture("/pending",true)?
+        std.sys.write_text("/pending/project/.studio-verification.json",r#"{"state":"pending"}"#)?
+        for path in ["/missing","/partial","/combined","/pending"] {
+            assert (try site_saved(mut p,path)).is_err()
+        }
+        assert p.inputs.is_empty()
+        site_saved(mut p,"/walk")?
+        assert (try site_saved(mut p,"/walk/project")).is_err()
+        assert p.inputs.len()==1 && p.inputs[0].path=="/walk/project" && p.inputs[0].saved && !p.inputs[0].sky
+    }
+}
+
+test "Multiple videos is opt-in and sky masking follows each new clip across pages and removals" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Empty,std.os.Libc,Desktop} {
+        let s=Welcome {screen:Screen {w:800.0,h:540.0}}
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        let home=visible_setup(mut s)?
+        assert home.contains("recording") && home.contains("site-new") && !home.contains("site-add")
+        assert welcome_key(mut s,36,0,0)=="open"
+        let _=site_action(mut s,"site-new","")?
+        assert welcome_key(mut s,53,0,0)=="back" && welcome_key(mut s,36,0,0).is_empty()
+        s.site.root="/new"
+        let _=site_fixture("/walk",true)?
+        site_saved(mut s.site,"/walk")?
+        assert !visible_setup(mut s)?.contains("site-start")
+        for i in 1..5u64 {s.site.inputs.push(spatial.session.SiteRecording {path:"/clip $i.insv"})}
+        let setup=visible_setup(mut s)?
+        assert setup.contains("site-next") && setup.contains("site-start") && !setup.contains("site-sky-0")
+        let _=site_action(mut s,"site-sky-0","")?
+        let _=site_action(mut s,"site-sky-1","")?
+        let _=site_action(mut s,"site-next","")?
+        let second=visible_setup(mut s)?
+        assert second.contains("site-prev") && second.contains("site-sky-4") && !second.contains("site-sky-1")
+        let off=setup_mark(s.screen,"site-sky-4",false)
+        let _=site_action(mut s,"site-sky-4","")?
+        let _=site_action(mut s,"site-prev","")?
+        let _=site_action(mut s,"site-next","")?
+        let _=visible_setup(mut s)?
+        assert setup_mark(s.screen,"site-sky-4",true)!=off
+        let _=site_action(mut s,"site-cut-3","")?
+        assert s.site.inputs[3].sky && s.site.inputs[3].path=="/clip 4.insv"
+        let _=site_action(mut s,"site-cut-3","")?
+        assert s.site.offset==0 && !s.site.inputs[0].sky && s.site.inputs[1].sky && !s.site.inputs[2].sky
+    }
+}
+
+test "failed reconstruction retains walks and retries in an unused destination with the same settings" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Empty,std.os.Libc,Desktop} {
+        let s=Welcome {screen:Screen {w:800.0,h:540.0}}
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        let root="/Projects/Multi-video walk"
+        std.sys.Fs.make_dir_all("$root/walk-1")?
+        s.site=SiteSetup {active:true,root:root.clone(),inputs:[
+            spatial.session.SiteRecording {path:"/first.insv",sky:true},
+            spatial.session.SiteRecording {path:"/saved",saved:true}]}
+        let panel=work_panel(s.screen,"","")
+        site_line(mut s.site,mut panel,"Recording 1 of 2")
+        assert panel.title=="Recording 1 of 2"
+        site_line(mut s.site,mut panel,"Recording changed during preflight")
+        site_line(mut s.site,mut panel,"Walk failed for /first.insv")
+        assert s.site.detail=="Recording changed during preflight"
+        site_line(mut s.site,mut panel,"Joining recordings")
+        site_line(mut s.site,mut panel,"Could not connect all recordings.")
+        finish_site(mut s.site,false)
+        let stopped=visible_setup(mut s)?
+        assert stopped.contains("site-retry") && stopped.contains("site-log") && stopped.contains("site-reveal")
+        assert !stopped.contains("site-result") && site_action(mut s,"site-result","")?.is_none()
+        assert s.site.detail=="Could not connect all recordings."
+        let _=site_action(mut s,"site-retry","")?
+        assert !s.site.finished && s.site.root=="$root 2" && s.site.log.is_empty()
+        assert s.site.inputs[0].sky && s.site.inputs[1].saved && std.sys.Fs.exists("$root/walk-1")?
+        assert visible_setup(mut s)?.contains("site-start")
+    }
+}
+
+test "Open project requires a matching report and pins the combined solution" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Empty,std.os.Libc,Desktop} {
+        let s=Welcome {screen:Screen {w:800.0,h:540.0}}
+        let key=site_fixture("/out",true,true)?
+        let path="/out/reconstruction.json"
+        let summary="""
+            {"revision":0,"revision_sha256":"$key","recordings":2,"points":120,"shared_tracks":50}
+            """
+        s.site=SiteSetup {active:true,root:"/out",inputs:[
+            spatial.session.SiteRecording {path:"/first.insv"},spatial.session.SiteRecording {path:"/second.insv"}]}
+        finish_site(mut s.site,true)
+        assert s.site.result.is_none()
+        std.sys.write_text(path,summary.replace(key,spatial.storage.digest("changed")))?
+        let changed:Option<spatial.session.CaptureResult>=try site_summary("/out",2)
+        assert changed.is_none()
+        std.sys.write_text(path,summary)?
+        let wrong_count:Option<spatial.session.CaptureResult>=try site_summary("/out",3)
+        assert wrong_count.is_none()
+        finish_site(mut s.site,true)
+        let .Some(p)=site_action(mut s,"site-result","")? else {assert false;return}
+        assert p.project.root=="/out/project" && p.project.revision==.Some(0) && p.project.expected_record==key
+    }
+}

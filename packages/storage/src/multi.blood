@@ -1,0 +1,176 @@
+namespace spatial.storage
+
+// Validated timed captures contain one contiguous run per recording.
+// Still images have separate image identities, not recording fingerprints.
+priv fn combined_capture(cap: SavedCapture) -> bool {
+    let first = cap.lenses[0][0]
+    first.frame.is_some() && first.source != cap.lenses[cap.lenses.len()-1][0].source
+}
+
+priv fn recording_sources(cap: SavedCapture) -> Vec<str> {
+    if cap.lenses[0][0].frame.is_none() { return [] }
+    let sources: Vec<str> = [cap.lenses[0][0].source.clone()]
+    if combined_capture(cap) {
+        for row in cap.lenses {
+            if row[0].source != sources[sources.len()-1] { sources.push(row[0].source.clone()) }
+        }
+    }
+    move sources
+}
+
+// Frame indices and clocks restart at a take boundary. Only the local
+// filenames acquire a prefix; the authenticated exposure ID stays intact.
+priv fn validate_takes(rig: PreparedRig, rows: Vec<Vec<LensSample>>) fails { Invalid } {
+    let seen = Set.new<str>()
+    let i = 0u64
+    while i < rows.len() {
+        require(rows[i].len() == 2 && rows[i][0].frame.is_some(),"Expected timed X5 lenses")?
+        let source = rows[i][0].source
+        let prefix = "take-${seen.len()}-"
+        require(seen.insert(source.clone()),"Repeated source recording")?
+        let one = PreparedRig {width:rig.width,height:rig.height,sensors:rig.sensors.clone(),frames:[]}
+        let samples = Vec.new<Vec<LensSample>>()
+        while i < rows.len() && rows[i].len() == 2 && rows[i][0].source == source {
+            let frame = rig.frames[i].clone()
+            require(frame.name.starts_with(prefix) && frame.images.len() == 2,"Wrong take or lens count")?
+            frame.name = frame.name[prefix.len()..].clone()
+            let pair = rows[i].clone()
+            for j in 0..2u64 {
+                require(frame.images[j].starts_with(prefix) && frame.images[j] == pair[j].image,
+                        "Wrong recording image")?
+                frame.images[j] = frame.images[j][prefix.len()..].clone()
+                pair[j].image = frame.images[j].clone()
+            }
+            samples.push(move pair)
+            one.frames.push(move frame)
+            i += 1
+        }
+        require(samples.len() >= 2,"A take needs at least two positions")?
+        validate_one_source(one,samples)?
+    }
+    require(seen.len() >= 2,"A composite capture needs two different recordings")?
+}
+
+/// Staged archive of one reconstruction spanning several X5 recordings.
+pub struct MultiBuild {
+    priv root:str, priv header:str, priv ids:Vec<Vec<str>>, priv rig:ArchiveRig
+    priv totals:TrackTotals, priv blocks:BlockWriter, priv capture:str, priv constraints:str
+    priv stage:str, priv destination:str, priv staged:std.sys.FileId, priv reserved:std.sys.FileId
+    priv checked:Vec<(str,std.sys.Stat)>
+}
+
+priv fn copy_take(p:Photographs, take:u64, root:str, images:str, mut cap:SavedCapture, mut masks:Map<str,str>)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let original = p.source.root
+    let input = decode_capture(record(original,p.capture)?)?
+    require(p.timed && input.spec.sensors.len()==2 && input.spec.width==cap.spec.width && input.spec.height==cap.spec.height &&
+            same_sensors(input.spec.sensors,cap.spec.sensors,true)?,"Use walks from the same X5 calibration and lens resolution.")?
+    require(!input.spec.frames.is_empty() && !input.spec.frames[0].name.starts_with("take-") &&
+            input.lenses.len()==input.spec.frames.len() && p.samples.len()==2*input.lenses.len(),
+            "Choose each original walk separately, before combining recordings.")?
+    let prefix = "take-$take-"
+    for i in 0..input.lenses.len() {
+        let frame=input.spec.frames[i].clone()
+        frame.name="$prefix${frame.name}"
+        let row=input.lenses[i].clone()
+        for j in 0..2u64 {
+            let photo=p.samples[2*i+j]
+            let name="$prefix${photo.name}"
+            let _=copy_image(std.path.join(p.images,photo.name),std.path.join(images,name),photo.hash)?
+            cap.hashes.insert(name.clone(),photo.hash.clone())
+            frame.images[j]=name.clone()
+            row[j].image=move name
+            if photo.mask is .Some(key) {
+                let data=get_object("$original/masks",key,".png",IMAGE_LIMIT)?
+                masks.insert(photo.id.clone(),put_object("$root/masks",data,".png",IMAGE_LIMIT)?)
+            }
+        }
+        cap.spec.frames.push(move frame)
+        cap.lenses.push(move row)
+    }
+}
+
+/// Use common capture calibration. Per-walk optical refinements must be
+/// reprojected before the caller streams any landmarks.
+pub fn multi_sensors(p:Photographs) -> str needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let input=decode_capture(record(p.source.root,p.capture)?)?
+    require(p.timed && input.spec.sensors.len()==2,"Expected an X5 recording.")?
+    std.json.encode(input.spec.sensors)
+}
+
+pub fn multi_begin(stage:str, destination:str, staged:std.sys.FileId, reserved:std.sys.FileId,
+                   sources:[Photographs], move header:str) -> MultiBuild
+    needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    require(sources.len>=2,"Choose at least two recordings.")?
+    require(std.sys.Fs.lstat(stage)?.file_id()==.Some(staged) && std.sys.Fs.lstat(destination)?.file_id()==.Some(reserved),
+            "Reconstruction directory was replaced.")?
+    let root="$stage/project"
+    let images="$stage/frames"
+    for path in [root.clone(),images.clone(),"$root/records","$root/masks","$root/objects"] {
+        std.sys.Fs.create_dir_mode(path,0o700)?
+    }
+    let first=sources[0]
+    let spec=decode_capture(record(first.source.root,first.capture)?)?.spec
+    spec.frames.clear()
+    let cap=SavedCapture {spec:move spec,images:absolute("$destination/frames")?,hashes:Map.new(),lenses:[],video:.None}
+    let masks=Map.new<str,str>()
+    let stop=std.tasks.CancelSource.new()
+    defer stop.close()
+    let checked=Vec.new<(str,std.sys.Stat)>()
+    for i in 0..sources.len {
+        let stamps=sources[i].pin_solution(stop)?
+        for stamp in move stamps {checked.push(move stamp)}
+        copy_take(sources[i],i,root,images,mut cap,mut masks)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(images))?
+    inspect_capture(root,cap,masks,.Images,images)?
+    compatible_report(header,std.json.encode(cap.spec))?
+    let capture=store_record(root,std.json.encode(cap))?
+    let constraints=store_record(root,std.json.encode(masks))?
+    let ids=[[l.id.clone() for l in row] for row in cap.lenses]
+    let rig=archive_rig(header,ids)?
+    let totals=track_totals(rig)?
+    MultiBuild {root,header:move header,ids:move ids,rig:move rig,totals:move totals,blocks:BlockWriter {},capture,constraints,
+                stage:stage.clone(),destination:destination.clone(),staged,reserved,checked:move checked}
+}
+
+pub fn MultiBuild.add(mut b:MultiBuild,point:Landmark) needs {std.sys.Fs} fails {std.sys.IoError,Invalid} {
+    check_landmark(b.rig,mut b.totals,point)?
+    write_record(mut b.blocks,"${b.root}/objects",2,point)?
+}
+
+/// Publish the checked index last. The reserved output directory belongs to
+/// the caller, which also holds each original, independently usable walk.
+pub fn multi_finish(move b:MultiBuild, sources:[Photographs],lineage:str) -> str
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,std.json.Bad,Invalid} {
+    let root=b.root.clone()
+    flush_block(mut b.blocks,"$root/objects")?
+    let key=finish_archive(root,move b.header,b.rig,b.ids,move b.totals,move b.blocks.chunks)?
+    verify_archive(root,open_archive(root,key,b.ids)?)?
+    let index=Index {format:"bloodspatial",version:1,cache_mib:4096,history:[]}
+    let p=Project {root:root.clone(),original:std.json.encode(index),index:move index}
+    let rev=next_revision(p,"import",.None,b.capture,b.constraints)
+    rev.solution=.Some(move key)
+    let text=append(p,rev,lineage)?
+    for source in sources {
+        require(source.source.done(),"Missing recording archive data.")?
+        source.verify()?
+    }
+    for (path,info) in b.checked {
+        require(std.sys.Fs.lstat(path)?==info,"Input solution changed: $path")?
+    }
+    let destination=b.destination
+    let stage=b.stage
+    require(std.sys.Fs.lstat(stage)?.file_id()==.Some(b.staged) &&
+            std.sys.Fs.lstat(destination)?.file_id()==.Some(b.reserved),"Reconstruction directory was replaced.")?
+    require(!std.sys.Fs.exists("$destination/frames")? && !std.sys.Fs.exists("$destination/project")?,
+            "Choose a new directory for the combined reconstruction.")?
+    std.sys.Fs.rename("$stage/frames","$destination/frames")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(destination))?
+    require(std.sys.Fs.lstat(stage)?.file_id()==.Some(b.staged) &&
+            std.sys.Fs.lstat(destination)?.file_id()==.Some(b.reserved) && !std.sys.Fs.exists("$destination/project")?,
+            "Reconstruction directory changed during publication.")?
+    std.sys.Fs.rename(root,"$destination/project")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(destination))?
+    digest(text)
+}

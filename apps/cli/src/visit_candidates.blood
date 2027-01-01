@@ -1,0 +1,152 @@
+namespace bsfm
+
+// Only the outer object allows extra fields, such as a reason for refusal.
+// Keep the pins and pairs as strict as those in a manual comparison.
+@derive(std.Json)
+priv struct VisitCandidates {
+    version: u64, current: VisitRevision, reference: VisitRevision
+    max_error: std.json.Value, points: Vec<VisitPair>
+    warning: Option<str> = .None, review_tolerance: Option<f64> = .None
+}
+
+// Older automatic drafts have only the warning. Never infer provenance
+// from user-editable pair names or interpolate the warning into HTML.
+priv fn disputed_candidates(input: VisitCandidates) -> bool {
+    input.warning.is_some() || input.review_tolerance.is_some()
+}
+
+// This is a sentinel. A positive tolerance that underflows to 0.0 is still
+// a comparison request, so inspect the exact JSON significand.
+priv fn candidate_zero(value: std.json.Value) -> bool {
+    let .Number(n) = value else { return false }
+    for c in n.text.chars() {
+        if c == 'e' || c == 'E' { break }
+        if c >= '1' && c <= '9' { return false }
+    }
+    true
+}
+
+priv fn read_visit_candidates(bytes: [u8]) -> VisitCandidates fails { spatial.storage.Invalid } {
+    let input = std.json.decode_bytes<VisitCandidates>(bytes) catch {
+        _ => fail spatial.storage.Invalid { message:"Expected a pinned visit template with named candidate pairs, a string warning and numeric review_tolerance if present" }
+    }
+    // Option decoding treats explicit null as absence. Only a missing key
+    // may opt out of the corresponding review safeguard.
+    for (name,missing) in [("warning",input.warning.is_none()),("review_tolerance",input.review_tolerance.is_none())] {
+        if missing {
+            let field = std.json.Cursor.new(bytes).get_field(name) catch {
+                _ => fail spatial.storage.Invalid { message:"Invalid candidate metadata" }
+            }
+            spatial.storage.require(field.is_none(),"Candidate $name cannot be null")?
+        }
+    }
+    if input.review_tolerance is .Some(limit) {
+        spatial.storage.require(limit.is_finite() && limit > 0.0,"Expected positive finite review_tolerance in reference units")?
+    }
+    spatial.storage.require(input.version == 1 && candidate_zero(input.max_error),
+                            "Candidates require version 1 and max_error 0")?
+    spatial.storage.require(input.points.len() >= 1 && input.points.len() <= 20,
+                            "Expected 1 to 20 candidate pairs")?
+    let names = Set.new<str>()
+    for p in input.points {
+        spatial.storage.require(p.role.is_empty(),"Candidate roles must be empty strings")?
+        spatial.storage.require(!p.name.trim().is_empty() && names.insert(p.name.trim()),
+                                "Missing or repeated candidate name")?
+    }
+    move input
+}
+
+priv fn independent_visit_check(input: VisitCandidates, ids: Option<str>) -> VisitPair fails { spatial.storage.Invalid } {
+    let .Some(text) = ids else {
+        fail spatial.storage.Invalid { message:"Competing placements. Suggested pairs favor their own placement. Verify another landmark in both visits and pass --independent CURRENT_ID,REFERENCE_ID outside the entire gallery." }
+    }
+    let pair = text.split(",")
+    spatial.storage.require(pair.len() == 2,"Use --independent CURRENT_ID,REFERENCE_ID with two zero-based Strict point IDs")?
+    let current = spatial_number(pair[0])?
+    let reference = spatial_number(pair[1])?
+    for p in input.points {
+        spatial.storage.require(current != p.current && reference != p.reference,
+                                "Choose an independent landmark outside all suggestions in both visits")?
+    }
+    VisitPair { name:"Independent check",role:"check",current,reference }
+}
+
+priv fn select_visit_points(input: VisitCandidates, mut flags: Map<str,str>) -> (str,Option<VisitPair>)
+    fails { spatial.storage.Invalid } {
+    let .Some(controls) = flags.remove("--controls") else { fail spatial.storage.Invalid { message:VISIT_CHECK_USAGE } }
+    let .Some(checks) = flags.remove("--checks") else { fail spatial.storage.Invalid { message:VISIT_CHECK_USAGE } }
+    let .Some(tolerance) = flags.remove("--max-error") else { fail spatial.storage.Invalid { message:VISIT_CHECK_USAGE } }
+    let independent: Option<VisitPair> = if disputed_candidates(input) {
+        .Some(independent_visit_check(input,flags.remove("--independent"))?)
+    } else { .None }
+    spatial.storage.require(flags.is_empty(),VISIT_CHECK_USAGE)?
+    let max_error = std.num.parse_f64(tolerance) catch {
+        _ => fail spatial.storage.Invalid { message:"Expected --max-error in reference units" }
+    }
+    if input.review_tolerance is .Some(limit) {
+        spatial.storage.require(max_error <= limit,"Use --max-error at or below the original review tolerance of $limit reference units")?
+    }
+    let selected = VisitComparison { version:input.version,current:input.current.clone(),reference:input.reference.clone(),
+                                     max_error,points:[] }
+    let used = Set.new<u64>()
+    for (role,list) in [("fit",controls),("check",checks)] {
+        for item in list.split(",") {
+            let number = spatial_number(item)?
+            spatial.storage.require(number >= 1 && number <= input.points.len(),
+                                    "Choose gallery pair numbers from 1 to ${input.points.len()}")?
+            spatial.storage.require(used.insert(number),"Gallery pair $number was selected more than once")?
+            let pair = input.points[number-1]
+            selected.points.push(VisitPair { name:pair.name.clone(),role:role.clone(),current:pair.current,reference:pair.reference })
+        }
+    }
+    if independent is .Some(check) {
+        selected.points.push(check.clone())
+        for i in 0..input.points.len() {
+            if used.contains(i+1) { continue }
+            let p = input.points[i]
+            selected.points.push(VisitPair { name:"UNVERIFIED pair ${i+1} · ${p.name}",role:"measure",current:p.current,reference:p.reference })
+        }
+    }
+    validate_visits(selected)?
+    let json = std.json.encode(selected)
+    spatial.storage.require(json.len() <= 1048576,"Selected points exceed the 1 MiB limit")?
+    (move json,move independent)
+}
+
+priv fn visit_candidates(paths: [str], report: str, bytes: [u8], mut flags: Map<str,str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let input = read_visit_candidates(bytes)?
+    let reviewed = flags.remove("--reviewed")
+    spatial.storage.require(reviewed.is_some() || flags.is_empty(),VISIT_CHECK_USAGE)?
+    let (points,independent) = if reviewed.is_some() { select_visit_points(input,mut flags)? } else { ("",Option<VisitPair>.None) }
+    let (a,b) = visit_sources(paths,.Some(input.current.revision),.Some(input.reference.revision))?
+    spatial.storage.require(a.root != b.root,"Choose two distinct visit projects")?
+    let dest = spatial.storage.inspection_destination(a.root,paths[3])?
+    let _ = spatial.storage.inspection_destination(b.root,dest)?
+    let left = [p.current for p in input.points]
+    let right = [p.reference for p in input.points]
+    if independent is .Some(check) {
+        left.push(check.current)
+        right.push(check.reference)
+    }
+    // Check both pins and the distinct Strict IDs before decoding any photographs.
+    let _ = visit_positions(a,input.current,left,"Current")?
+    let _ = visit_positions(b,input.reference,right,"Reference")?
+    // Replay exactly the proposed cards. The user checked the extra landmark separately.
+    let current = visit_crops(paths[0],input.current,left[..input.points.len()],"Current",true)?
+    let reference = visit_crops(paths[1],input.reference,right[..input.points.len()],"Reference",true)?
+    let html = visit_candidate_gallery(input,current,reference,spatial.storage.digest(bytes))
+    if reviewed is .Some(path) {
+        // Replay every card, including unselected pairs. The embedded digest also
+        // binds ignored metadata and whitespace to the exact input under review.
+        spatial.storage.require(spatial.storage.file_hash(spatial.storage.absolute(path)?,html.len())? == spatial.storage.digest(html),
+                                "Gallery differs. Create a new candidate gallery and verify each pair again.")?
+        publish_visit_output(report,bytes,dest,points)?
+        if disputed_candidates(input) {
+            return "Saved manual --points input only. No alignment computed. Run compare-visits with --points to test the independent check. Inspect UNVERIFIED measurements for competing placements. They cannot veto a fit."
+        }
+        return "Saved manual --points input only. No alignment computed. Run compare-visits with --points to test it."
+    }
+    publish_visit_output(report,bytes,dest,html)?
+    "UNVERIFIED · NO ALIGNMENT. Saved ${input.points.len()} candidate pairs. Keep the gallery private."
+}

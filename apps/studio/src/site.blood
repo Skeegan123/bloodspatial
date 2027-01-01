@@ -1,0 +1,274 @@
+namespace studio
+
+priv const SITE_NAME:str="Multi-video walk"
+
+priv struct SiteSetup {
+    active:bool=false, root:str="", inputs:Vec<spatial.session.SiteRecording>=[], offset:u64=0
+    finished:bool=false, retained:bool=false, detail:str="", log:Vec<str>=[]
+    result:Option<spatial.session.CaptureResult>=.None
+}
+
+priv fn site_status(p:SiteSetup) -> str {
+    if p.finished {return p.detail.clone()}
+    if p.inputs.len()<2 {return "Add at least two overlapping X5 recordings."}
+    if p.root.is_empty() {return "Choose a folder to save the reconstruction."}
+    ""
+}
+
+// Purpose 4 returns NUL-terminated UTF-8 paths. Validate the entire selection
+// before changing the list so cancellation or one bad choice cannot drop rows.
+priv fn site_selection(bytes:[u8],n:u64,previous:[spatial.session.SiteRecording]) -> Vec<spatial.session.SiteRecording>
+    fails {spatial.storage.Invalid} {
+    need(n<=bytes.len,"Could not read the selection. Try adding fewer videos at once.")?
+    let out=Vec.new<spatial.session.SiteRecording>()
+    let seen=Set.new<str>()
+    for row in previous {let _=seen.insert(row.path.clone())}
+    let start=0u64
+    for i in 0..n {
+        if bytes[i]!=0 {continue}
+        let .Some(path)=picked_path(bytes[start..i],i-start)? else {
+            fail spatial.storage.Invalid {message:"Empty video path."}
+        }
+        need(std.text.ascii_lower_str(path).ends_with(".insv"),"Choose original X5 .insv recordings.")?
+        need(seen.insert(path.clone()),"That recording was already selected.")?
+        out.push(spatial.session.SiteRecording {path:move path})
+        start=i+1
+    }
+    need(start==n,"Incomplete video selection.")?
+    move out
+}
+
+// Check the chosen head here. The solver checks calibration, recording
+// identity and the full archive before it combines any walks.
+priv fn site_saved(mut p:SiteSetup,folder:str) needs {std.sys.Fs} fails {spatial.storage.Invalid} {
+    let path=spatial.session.project_in(folder)
+    let issue="Choose a solved, single-recording project."
+    need(!path.is_empty() && spatial.session.walk_access(path)==.Open,issue)?
+    for row in p.inputs {need(row.path!=path,"That project was already selected.")?}
+    let solved:Option<bool>=try {
+        let project=spatial.storage.open_project(path)?
+        let (text,rev)=spatial.storage.revision(project,project.history().len-1)?
+        rev.solution.is_some() && std.json.Cursor.new(text).get_field("recordings")?.is_none()
+    }
+    need(solved ?? false,issue)?
+    p.inputs.push(spatial.session.SiteRecording {path:move path,saved:true})
+}
+
+priv fn site_line(mut p:SiteSetup,mut panel:WorkPanel,line:str) {
+    if line.is_empty() {return}
+    if p.log.len()>=100 {let _=p.log.try_remove(0)}
+    p.log.push(line.clone())
+    if line.starts_with("Recording ") && line.contains(" of ") {
+        panel.title=path_caption(line,45)
+        panel.note="Checking recording…"
+        p.detail=""
+    } else if line=="Joining recordings" {
+        panel.title="Joining recordings"
+        panel.note="Checking shared landmarks and fitting tracks."
+        p.detail=""
+    } else if line.starts_with("Progress ") || line.starts_with("Prepared ") || line.starts_with("Solving ") {
+        panel.note=path_caption(line,64)
+    } else if !line.starts_with("Walk failed for ") || p.detail.is_empty() {p.detail=line.clone()}
+    panel.dirty=true
+}
+
+// A split UTF-8 sequence stays in bytes until the end of the line. Limit
+// each turn's work so that busy solvers cannot starve input or cancellation.
+priv fn follow_site(mut p:SiteSetup,mut panel:WorkPanel,mut child:std.sys.IoChild) -> bool
+    needs {Desktop} fails {std.sys.IoError} {
+    let line=std.bytes.Bytes.new()
+    let data=std.bytes.Bytes.new()
+    let eof=false
+    while !panel.cancel {
+        work_event(mut panel)
+        if panel.cancel {break}
+        for _ in 0..16 {
+            if eof {break}
+            data.clear()
+            let n=child.read_stderr_within(mut data,0) catch {
+                std.sys.IoError {kind:.TimedOut,..} => break,
+                _ => ?,
+            }
+            if n==0 {eof=true;break}
+            for i in 0..data.len() {
+                let byte=data.byte(i)
+                if byte==10 || byte==13 {
+                    site_line(mut p,mut panel,std.text.from_utf8_lossy(line).trim())
+                    line.clear()
+                } else if line.len()<2048 {line.push_byte(byte)}
+            }
+        }
+        if eof && child.try_wait()? is .Some(exit) {
+            site_line(mut p,mut panel,std.text.from_utf8_lossy(line).trim())
+            return exit==.Code(0)
+        }
+    }
+    p.detail="Canceled. Any completed walks are still available."
+    false
+}
+
+priv fn site_summary(root:str,count:u64) -> spatial.session.CaptureResult needs {std.sys.Fs}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let data=spatial.storage.read_file("$root/reconstruction.json",65536)?
+    let doc=std.json.Cursor.new(data)
+    let project=spatial.storage.open_project("$root/project")?
+    let id=doc.field("revision")?.as_u64()?
+    let key=doc.field("revision_sha256")?.as_str()?
+    let shared=doc.field("shared_tracks")?.as_u64()?
+    let points=doc.field("points")?.as_u64()?
+    need(id<project.history().len && project.history()[id]==key && doc.field("recordings")?.as_u64()?==count &&
+        shared>0 && shared<=points,"The reconstruction changed.")?
+    let (_,rev)=spatial.storage.revision(project,id)?
+    need(rev.solution.is_some(),"Missing combined solution.")?
+    spatial.session.CaptureResult {ok:true,revision:id,record_hash:move key,
+        message:"${number(points)} points   ·   ${number(shared)} shared tracks   ·   $count recordings"}
+}
+
+priv fn finish_site(mut p:SiteSetup,success:bool) needs {std.sys.Fs} {
+    p.finished=true
+    p.retained=std.sys.Fs.exists(p.root) ?? false
+    if success {
+        p.result=try site_summary(p.root,p.inputs.len())
+        p.detail=if p.result is .Some(result) {result.message.clone()} else {"Could not confirm the saved reconstruction."}
+    } else if p.detail.is_empty() {p.detail="The solver stopped before joining the recordings."}
+}
+
+priv fn solve_site(mut s:Welcome,binary:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let issue=site_status(s.site)
+    need(issue.is_empty(),issue)?
+    let child=spatial.session.begin_site(s.site.inputs,s.site.root,binary)?
+    let panel=work_panel(s.screen,"Preparing recordings","Checking inputs…")
+    panel.tip="Cancel stops reconstruction and keeps files already written."
+    let success={
+        defer std.sys.IoChild.abort(move child)
+        follow_site(mut s.site,mut panel,mut child) catch {
+            std.sys.IoError {..} => {s.site.detail="Lost contact with the reconstruction process.";false}
+        }
+    }
+    s.screen.w=panel.screen.w
+    s.screen.h=panel.screen.h
+    s.screen.ratio=panel.screen.ratio
+    if panel.quit {s.next=Destination {op:"quit"};return}
+    finish_site(mut s.site,success)
+}
+
+priv fn site_action(mut s:Welcome,op:str,binary:str) -> Option<Launch>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    if op=="site-new" {
+        s.site=SiteSetup {active:true}
+        s.rows=0
+        Desktop.title("Multiple videos · Experimental")
+        let location:Option<str>=try spatial.session.project_folder(true)
+        if location is .Some(folder) {s.site.root=spatial.session.named_walk(folder,SITE_NAME)?}
+    } else if !s.site.active {return .None}
+    else if s.site.finished {
+        if op=="site-result" && s.site.result is .Some(result) {
+            return verified_walk(mut s,"${s.site.root.clone()}/project",result.clone())?
+        }
+        if op=="site-reveal" && s.site.retained {path_action(s.site.root,true)?}
+        if op=="site-log" {copy_text(std.text.join(s.site.log,"\n"))?}
+        if op=="site-retry" {
+            let folder=spatial.storage.project_parent(s.site.root)
+            let fresh=spatial.session.named_walk(folder,SITE_NAME)?
+            s.site=SiteSetup {active:true,inputs:s.site.inputs.clone(),offset:s.site.offset,root:move fresh}
+        }
+    } else if op=="site-start" {solve_site(mut s,binary)?}
+    else if op=="site-destination" {
+        if choose_input(2)? is .Some(folder) {s.site.root=spatial.session.named_walk(folder,SITE_NAME)?}
+    } else if op=="site-add" {
+        let buf=Vec.filled(1048576,0u8)
+        let n=Desktop.choose_path(mut buf,4)
+        let selected=site_selection(buf,n,s.site.inputs)?
+        if !selected.is_empty() {
+            s.site.inputs.append_move(move selected)
+            s.site.offset=(s.site.inputs.len()-1)/3*3
+        }
+    } else if op=="site-saved" {
+        if choose_input(0)? is .Some(folder) {
+            site_saved(mut s.site,folder)?
+            s.site.offset=(s.site.inputs.len()-1)/3*3
+        }
+    } else if op=="site-next" && s.site.offset+3<s.site.inputs.len() {s.site.offset+=3}
+    else if op=="site-prev" {s.site.offset=s.site.offset.saturating_sub(3)}
+    else if op.starts_with("site-sky-") || op.starts_with("site-cut-") {
+        let i=std.num.parse_u64(op[9..]) ?? std.u64.MAX
+        need(i<s.site.inputs.len(),"Choose a recording.")?
+        if op.starts_with("site-sky-") {
+            if !s.site.inputs[i].saved {s.site.inputs[i].sky= !s.site.inputs[i].sky}
+        } else {
+            let _=s.site.inputs.try_remove(i)
+            if s.site.offset>=s.site.inputs.len() {s.site.offset=s.site.offset.saturating_sub(3)}
+        }
+    }
+    .None
+}
+
+priv fn site_folder(mut u:UI,x:f64,y:f64,w:f64,title:str,value:str,hint:str,action:Item)
+    needs {Desktop} {
+    rect(x,y,w,78.0,PANEL,9.0)
+    let space=w-158.0
+    let text=if value.is_empty() {hint.clone()} else {path_caption(value,(space/7.8).to_u64())}
+    label(title,x+18.0,y+25.0,space,15.0,INK,2)
+    label(text,x+18.0,y+52.0,space,12.5,DIM)
+    if !action.op.is_empty() {
+        button(mut u,box(x+w-128.0,y+21.0,112.0,36.0),action.title,action.op,"",false,0,false,"$title · ${action.title} · $value")
+    }
+}
+
+priv fn site_view(s:Welcome,mut u:UI) needs {Desktop} {
+    let p=s.site
+    let w=std.num.min(816.0,s.screen.w-72.0)
+    let x=(s.screen.w-w)*0.5
+    let y=std.num.max(10.0,(s.screen.h-506.0)*0.5)
+    let right=x+w
+    button(mut u,box(x,y,98.0,34.0),"‹  Projects","back")
+    let title=if !p.finished {"Multiple videos · Experimental"} else if p.result.is_some() {"Reconstruction saved"} else {"Reconstruction stopped"}
+    label(title,x,y+67.0,w,25.0,INK,2)
+    if p.finished {
+        label(path_caption(p.detail,(w/7.8).to_u64()),x,y+105.0,w,14.0,if p.result.is_some() {INK} else {0xffffabb4u32})
+        let note=if p.result.is_some() {"Open the combined project to inspect all registered views."}
+            else if p.retained {"Use Saved walk to reuse completed recordings when you retry."}
+            else {"Edit inputs to check the recordings and try again."}
+        label(note,x,y+137.0,w,13.0,DIM)
+        site_folder(mut u,x,y+173.0,w,if p.result.is_some() {"Project folder"} else if p.retained {"Retained files"} else {"No result saved"},
+            p.root,"",Item {title:"Show folder",op:if p.retained {"site-reveal"} else {""}})
+        button(mut u,box(x,y+282.0,124.0,40.0),"Edit inputs","site-retry")
+        if !p.log.is_empty() {button(mut u,box(x+136.0,y+282.0,112.0,40.0),"Copy log","site-log")}
+        if p.result.is_some() {button(mut u,box(right-166.0,y+282.0,166.0,40.0),"Open project","site-result","",false,0,true)}
+        return
+    }
+    button(mut u,box(right-272.0,y,126.0,36.0),"Saved walk…","site-saved")
+    button(mut u,box(right-134.0,y,134.0,36.0),"Add videos…","site-add","",false,0,p.inputs.is_empty())
+    label("Use overlapping X5 recordings from one visit. The first sets the coordinate frame.",x,y+98.0,w,13.0,DIM)
+    let n=p.inputs.len()
+    label("Recordings  ·  $n",x,y+132.0,204.0,14.0,INK,2)
+    if n>3 {
+        label("${p.offset+1}–${std.num.min(n,p.offset+3)} of $n",right-200.0,y+132.0,115.0,13.0,DIM,8)
+        if p.offset>0 {tool(mut u,box(right-72.0,y+116.0,32.0,32.0),"chevron.left","site-prev",false,"","Previous recordings")}
+        if p.offset+3<n {tool(mut u,box(right-32.0,y+116.0,32.0,32.0),"chevron.right","site-next",false,"","Next recordings")}
+    }
+    if n==0 {
+        rect(x,y+155.0,w,148.0,PANEL,9.0)
+        label("Select several .insv files together or add them one at a time.",x+19.0,y+211.0,w-38.0,15.0,INK,1)
+        label("You can also reuse a previously solved walk.",x+19.0,y+240.0,w-38.0,13.0,DIM,1)
+    }
+    for i in p.offset..std.num.min(n,p.offset+3) {
+        let row=p.inputs[i]
+        let top=y+155.0+51.0*(i-p.offset).to_f64()
+        rect(x,top,w,47.0,PANEL,6.0)
+        label("${i+1}",x+10.0,top+23.0,31.0,13.0,DIM,1)
+        label(path_caption(row.path,((w-257.0)/7.8).to_u64()),x+48.0,top+23.0,w-252.0,13.0,INK)
+        if row.saved {label("Saved walk",right-181.0,top+23.0,120.0,12.5,DIM)}
+        else {setup_check(mut u,box(right-181.0,top+6.0,124.0,35.0),"Mask sky","site-sky-$i",row.sky,"Mask sky · ${row.path}")}
+        tool(mut u,box(right-40.0,top+8.0,32.0,32.0),"xmark","site-cut-$i",false,"","Remove ${row.path}")
+    }
+    label("Mask sky affects reconstruction only. Photos and splat training keep the sky.",x,y+324.0,w,12.5,DIM)
+    site_folder(mut u,x,y+345.0,w,"Save to",p.root,"Choose a parent folder.",Item {title:"Change…",op:"site-destination"})
+    if !s.message.is_empty() {return}
+    let issue=site_status(p)
+    if issue.is_empty() {
+        label("One project with shared 3D landmarks.",x,y+463.0,w-212.0,13.0,DIM)
+        button(mut u,box(right-190.0,y+441.0,190.0,42.0),"Reconstruct","site-start","",false,0,true)
+    } else {label(issue,x,y+463.0,w,14.0,DIM)}
+}

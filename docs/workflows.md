@@ -558,7 +558,25 @@ patches as measured features. If the trial fails, the lens-corrected map
 is retained. The test measures agreement on the available images. Check
 metric accuracy separately with known distances.
 
+### Experimental multi-video reconstruction
+
+Use [Multiple videos](align-walks.md) to build one project from overlapping
+X5 recordings. Each new clip runs independently before registration. You
+can reuse solved single walks, inspect [shared landmarks](compare-visits.md)
+and retry a failed connection without repeating successful solves.
+
 ### Exclude sky from one reconstruction
+
+For experimental sky masking on an outdoor X5 video, choose **Mask sky** in **Multiple videos** or run
+`bsfm walk outside.insv outside --mask-sky`. For a combined visit,
+[use `--outdoor` on just those recordings](align-walks.md). Install
+[the semantic model and adapter](../tools/masking/README.md#sky-masks)
+before launching Studio. The option runs PP-MobileSeg on selected lens images
+after frame selection. It excludes sky during reconstruction, including section
+solves, while retaining the original photographs and people masks for training.
+The geometry files stay in the walk's `geometry-masks` folder. This option
+requires a full video solve. Preview-only tracking and combining person
+masking with explicit track-overlap checks are unsupported.
 
 For a rig of 2–256 positions, keep person masks in the rig or project and supply a separate directory of sky masks. Use one opaque PNG per lens at the working lens dimensions (1- or 8-bit grayscale or 8-bit RGB). Name each file `<frame name>-<lens>.png` using the exact `frames[].name` from the rig and a zero-based lens number, for example `frame-00000016-0.png`. Frame names must be simple filenames. Paint sky black and everything else white. A feature center must have luminance at least 128 in every supplied mask.
 
@@ -569,7 +587,7 @@ bin/bsplat train "$scene" runs/exterior-splat
 
 You can also use the same sky-only layer to [fit a separate panoramic background](bloodsplat.md#fit-a-distant-sky).
 
-The solve records a digest of the sky mask names and contents as `geometry_masks_sha256` in its settings and rig report. Project masks stay unchanged, so splat training can still use the sky and exclude people. Keep the PNGs for replay and pass the option again for each solve, including with `--fresh`. Missing or invalid files and edits during a solve cause it to fail. The same option works on `bsfm rig` with or without `--cache`. Sectioned walks and `repair` do not support this layer.
+The solve records a digest of the sky mask names and contents as `geometry_masks_sha256` in its settings and rig report. Project masks stay unchanged, so splat training can still use the sky and exclude people. Keep the PNGs for replay and pass the option again for each solve, including with `--fresh`. Missing or invalid files and edits during a solve cause it to fail. The same option works on `bsfm rig` with or without `--cache`. Manually supplied mask folders remain unsupported for sectioned walks and `repair`.
 
 ## Repair a gap in a walk
 

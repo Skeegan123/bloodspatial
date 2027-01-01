@@ -87,6 +87,35 @@ bin/studio runs/scene --smoke runs/inspect
 
 Studio opens a window for one project. The solver defaults to the `bsfm` executable beside Studio. Use `--binary PATH` to choose a different trusted build. No local server, Python, Node or Swift toolchain is required. Keep the project, source files, screenshots, logs and exported point clouds private. Saved masks exclude feature locations in new reconstructions and pixels in new fits. The original image stays visible. On Linux use Ctrl+Q to quit, Ctrl+Z for undo and the scroll wheel to zoom the scene. Use a trackpad pinch or Ctrl+scroll to zoom a photograph. The Cairo output surface can be up to 32,767 pixels along an edge. Larger sources are sampled into the visible area. Apple Vision and VideoToolbox require macOS.
 
+### Multiple videos (experimental)
+
+Choose **Projects → Multiple videos…** to opt in for one visit. Add at
+least two overlapping recordings. Use **Add videos…** to select one or
+more original X5 files, or **Saved walk…** to reuse a solved single
+recording. You can mix both types. All recordings must have compatible X5
+calibration and lens resolution. Each needs a reliable visual connection
+to another recording. For indoor and outdoor walks, film the entrance and
+fixed surroundings from several positions on both sides.
+
+**Mask sky** starts off for every new video. Enable it per outdoor clip
+for reconstruction only. This optional
+[geometry layer](../../docs/workflows.md#exclude-sky-from-one-reconstruction)
+keeps the sky in the photographs and splat inputs. It requires the local
+PP-MobileSeg model and segmentation plugin. Reused walks retain their
+original solve.
+
+Choose **Reconstruct**. Studio solves new recordings separately, aligns
+the walks to the first one and refits tracks across recordings. After
+success, **Open project** shows the combined reconstruction. If a connection
+is ambiguous, **Show folder** reveals any completed walks. Select those
+with **Saved walk…** in place of their original clips to avoid solving
+them again. **Edit inputs** keeps your choices and picks an unused output
+folder. **Copy log** includes local paths. Keep the log private.
+
+**Reconstruct all** works on single recordings. To rebuild a combined
+project, make corrections in the individual walks and use **Multiple
+videos…** again with the updated walks. Each recording has its own clock.
+
 ### Follow a new X5 walk
 
 Open **Projects** and choose **New walk…**, or drop a dual-fisheye X5
@@ -134,8 +163,8 @@ access, use **Cancel** and select the file through **New walk**.
    3,840 px. Every setting stops at the original resolution.
    **Mask people** starts on when a supported model is installed. Turn it
    off to hide model choices. Studio prefers Vision with X5 seam recovery on
-   macOS and installed SAM 2.1 Tiny then Base+ elsewhere. Sky segmentation
-   requires a prepared rig.
+   macOS and installed SAM 2.1 Tiny then Base+ elsewhere. **New walk**
+   only offers people masks.
 4. **Verify loops** checks return visits. **Refine lenses** tests calibration
    on eligible SLAM sections. Both start enabled. Turning them off corresponds
    to `--no-loops` and `--factory-lenses` respectively. Fixed interval uses

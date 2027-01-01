@@ -1,0 +1,124 @@
+namespace bsfm
+
+priv fn refused_site(args:[str],root:str) -> bool needs {std.sys.Fs} {
+    let selected:Option<Vec<SiteInput>>=try site_inputs(args,root)
+    selected.is_none()
+}
+
+test "reconstruction preflight protects inputs and requires complete argument pairs" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/site/project")?
+        std.sys.write_text("/site/project/project.json","untouched")?
+        assert refused_site(["--video","/outside.insv","--outdoor"],"/out")
+        assert refused_site(["--project","/site/project"],"/site/project/nested")
+        assert refused_site(["--video","/site/project/project.json"],"/out")
+        assert refused_site(["--typo","/site/project"],"/out")
+        assert !std.sys.Fs.exists("/out")?
+        assert std.sys.Fs.read_text("/site/project/project.json")?=="untouched"
+    }
+}
+
+// Build actual saved walks with distinct recording identities but identical
+// frame numbers and times. Joining here needs no visual matching or video.
+priv fn site_fixture() needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    for dir in ["/images","/run","/stage"] {std.sys.Fs.create_dir(dir)?}
+    let sensor=SensorSpec {model:"equidistant",f:9.0,cx:16.0,cy:16.0,max_angle_deg:130.0}
+    let frames=x5_frames([0,1,2],false)
+    let header=MultiHeader {width:64,height:32,registered:3,sensors:[sensor.clone(),move sensor]}
+    for frame in frames {
+        for name in frame.images {std.sys.write_text("/images/$name",name)?}
+        header.views.push(MultiView {name:frame.name.clone(),images:frame.images.clone(),registered:true,
+            r:rows(spatial.geometry.identity()),t:[header.views.len().to_f64(),0.0,0.0]})
+    }
+    let rig=x5_rig(X5Options {source:"",size:32},std.json.encode(header.sensors),frames,"separate")?
+    std.sys.write_text("/rig.json",rig)?
+    let report=std.json.encode(header)
+    std.sys.write_text("/run/run.json","${report[0..report.len()-1]},\"points\":[]}")?
+    let src=spatial.storage.Prepared {rig:"/rig.json",images:"/images"}
+    for root in ["/a","/b","/c"] {
+        let stream=spatial.x5.Stream {index:0,width:64,height:32,num:1,den:30,ticks:[0,1,2]}
+        let rec=spatial.storage.Recording {source:spatial.storage.digest(root),count:3,streams:[move stream]}
+        std.sys.write_text("/source-frames.json",spatial.storage.exposure_data(rec,[0,1,2])?.sidecar)?
+        let _=spatial.storage.initialize(root,src,"/run",0)?
+    }
+    site_join("/a","/combined")?
+}
+
+priv fn site_join(first:str,dir:str) needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    std.sys.Fs.create_dir(dir)?
+    let projects=[spatial.storage.photographs(first,.None)?,spatial.storage.photographs("/b",.None)?]
+    let graph=MultiGraph {fits:[multi_gauge(),multi_gauge()]}
+    let scene=multi_scene(projects,graph)?
+    let build=spatial.storage.multi_begin("/stage",dir,align_directory("/stage")?,
+        align_directory(dir)?,projects,std.json.encode(scene.header))?
+    let _=spatial.storage.multi_finish(move build,projects,"{}")?
+}
+
+test "planning and solving stop before using recording-local indices from a combined result" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks,std.sys.Env.Empty,AlignProcess} {
+        site_fixture()?
+        let root="/combined/project"
+        let photos=spatial.storage.photographs(root,.None)?
+        photos.verify()?
+        let _=spatial.storage.operate(root,.None,.Verify(false))?
+        assert photos.samples.len()==12 && photos.source.poses()?.len()==6
+        std.sys.write_text("/solver","fixture")?
+        let options=spatial.storage.SolveOptions {binary:"/solver",threads:1}
+        let _=spatial.storage.walk_job("/a",.None,options)?
+        for specialized in [false,true] {
+            options.refine_lenses=specialized
+            let reason=try {let _=spatial.storage.walk_job(root,.Some(0),options)?;""} catch {
+                spatial.storage.Invalid {message} => move message,
+                _ => ?
+            }
+            assert reason.contains("bsfm reconstruct")
+        }
+        // A direct storage solve must reject the capture before opening a solver.
+        options.binary="/missing"
+        let direct=try {let _=spatial.storage.operate(root,.None,.Solve(move options))?;""} catch {
+            spatial.storage.Invalid {message} => move message,
+            _ => ?
+        }
+        assert direct.contains("bsfm reconstruct")
+        assert !std.sys.Fs.exists("$root/scratch")? && !std.sys.Fs.exists("$root/cache")?
+        photos.verify()?
+    }
+}
+
+test "saved alignment and reconstruction inputs must be individual recordings" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks} {
+        site_fixture()?
+        let root="/combined/project"
+        let reason=try {let _=align_saved(root,.Some(0),"/out",spatial.storage.digest("/b"))?;""} catch {
+            spatial.storage.Invalid {message} => move message,
+            _ => ?
+        }
+        assert reason.contains("single recording")
+        let repeated:Option<VisitRevision>=try align_saved("/b",.None,"/out",spatial.storage.digest("/b"))
+        assert repeated.is_none()
+        assert refused_site(["--project",root,"--project","/c"],"/out")
+        assert refused_site(["--project","/b","--project","/b"],"/out")
+        assert site_inputs(["--project","/b","--project","/c"],"/out")?.len()==2
+        assert !std.sys.Fs.exists("/out")?
+    }
+}
+
+test "visit comparisons reject shared recordings in either order and allow independent captures" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.PoolTasks} {
+        site_fixture()?
+        site_join("/c","/other")?
+        let root="/combined/project"
+        for paths in [[root.clone(),"/b"],["/b",root.clone()],[root.clone(),"/a"],[root.clone(),"/other/project"]] {
+            let args=spatial_args(["compare-visits",paths[0].clone(),paths[1].clone(),"--auto","--cloud","/out.ply"])?
+            let reason=try {let _=compare_visits(mut args)?;""} catch {
+                spatial.storage.Invalid {message} => move message,
+                _ => ?
+            }
+            assert reason.contains("share a recording")
+        }
+        let _=visit_sources([root,"/c"],.None,.None)?
+        assert !std.sys.Fs.exists("/out.ply")?
+    }
+}
