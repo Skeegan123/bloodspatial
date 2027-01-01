@@ -17,18 +17,25 @@ priv struct MaskRecipe {
 @derive(std.Json)
 priv struct X5Recipe {
     decode: DecodeRecipe, masks: Option<MaskRecipe>, media: str = ""
+    @std.Json(omit_empty)
+    write_identity: str = ""
     selector_sha256: str = "", seek_sha256: str = ""
 }
 
 @derive(std.Json)
 priv struct PngTable {
     version: u64, recipe: X5Recipe, sha256: Map<str,str>, legacy_frames: Vec<u64>
+    @std.Json(omit_empty)
+    project_frames: Vec<u64> = []
+    @std.Json(omit_empty)
+    project_masks: Vec<u64> = []
 }
 
 @derive(std.Json)
 priv struct PreviousPrep {
     preparation_version: u64, decoder: str, lens_size: u64, png_manifest_sha256: str
     frames: u64, start: u64, every: Option<u64>, mask_mode: Option<str>
+    reused_frames:u64=0, reused_mask_pairs:u64=0
 }
 
 priv fn x5_platform() -> str needs { std.sys.Env, std.sys.Process }
@@ -75,7 +82,8 @@ priv fn x5_recipe(opts: X5Options, original: std.sys.Stat) -> (X5Recipe,str)
     let flag = if version.starts_with("ffmpeg version 6.") || version.starts_with("ffmpeg version n6.") {
         "-filter_complex_script"
     } else { "-/filter_complex" }
-    (X5Recipe { decode:move decode, masks:move masks, media:move media },move flag)
+    let write_identity = spatial.storage.walk_write_identity(original,opts.generation)
+    (X5Recipe { decode:move decode, masks:move masks, media:move media,write_identity },move flag)
 }
 
 priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spatial.storage.Invalid } {
@@ -92,7 +100,9 @@ priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spa
                    "Unknown v1 extraction recipe")?
     } else {
         x5_require(table.version == 2,"Unsupported preparation version")?
-        x5_require(old.media == current.media,
+        x5_require(if !old.write_identity.is_empty() && !current.write_identity.is_empty() {
+            old.write_identity == current.write_identity
+        } else { old.media == current.media },
                    "Original file identity or timestamps changed. Prepare again without --reuse.")?
     }
     x5_require(old.decode == expected,"Reuse requires identical decoding settings and decoder build. Prepare again without --reuse.")?
@@ -109,6 +119,7 @@ priv fn compatible_masks(table: PngTable, current: X5Recipe) -> bool fails { spa
 
 priv struct SharedPng { path: str, hash: str }
 priv struct X5Cache {
+    project_frames: Set<u64> = Set.new<u64>(), project_masks: Set<u64> = Set.new<u64>()
     copied_bytes: u64 = 0
     files: Map<str,SharedPng> = Map.new<str,SharedPng>()
     images: Set<u64> = Set.new<u64>(), masks: Set<u64> = Set.new<u64>()
@@ -139,43 +150,75 @@ priv fn pin_prepared_png(src: SharedPng, target: str, device: u64, side: u64) ->
     0
 }
 
+priv fn previous_masks(opts:X5Options,root:str,info:PreviousPrep,automatic:bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let report = x5_bytes("$root/masking.json")?
+    let fields = std.json.Cursor.new(report)
+    if spatial.masking.sam(opts.mode) {
+        x5_require(fields.field("recipe")?.as_str()? == spatial.masking.SAM_REVISION &&
+                   fields.field("sources")?.decode<Map<str,str>>()? == opts.sam.sources,
+                   "SAM model receipt disagrees with the manifest")?
+    }
+    let padding = std.json.decode_bytes<Option<u64>>(fields.field("padding_px")?.raw()?)?
+    x5_require(info.mask_mode == .Some(opts.mode.clone()) && fields.field("mode")?.as_str()? == opts.mode &&
+               padding == opts.padding,"Mask settings disagree with the manifest")?
+    if automatic {
+        x5_require(info.reused_mask_pairs<=info.reused_frames && info.reused_frames<=info.frames &&
+                   info.frames<=100000000 && fields.field("frames")?.as_u64()?==info.frames-info.reused_mask_pairs &&
+                   fields.field("images")?.as_u64()?==2*(info.frames-info.reused_mask_pairs),
+                   "Inconsistent mask receipt")?
+    }
+}
+
+priv fn previous_pairs(opts:X5Options,rec:spatial.storage.Recording,sensors:str,recipe:X5Recipe,root:str,automatic:bool)
+    -> (PngTable,Vec<u64>,bool) needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let info = std.json.decode_bytes<PreviousPrep>(spatial.storage.read_file("$root/preparation.json",65536)?)?
+    if automatic {
+        x5_require(info.preparation_version==2 && info.decoder==opts.decoder && info.lens_size==opts.size,
+                   "Different sibling preparation")?
+    }
+    let data = x5_bytes("$root/png-manifest.json")?
+    x5_require(spatial.storage.digest(data) == info.png_manifest_sha256,"Damaged PNG manifest")?
+    let table = std.json.decode_bytes<PngTable>(data)?
+    x5_require(info.preparation_version == table.version && info.decoder == opts.decoder && info.lens_size == opts.size &&
+               table.legacy_frames.is_empty(),"Incompatible or unverified preparation")?
+    let masks = compatible_masks(table,recipe)?
+    if masks {
+        if automatic {
+            let checked:Option<()>=try previous_masks(opts,root,info,true)
+            masks=checked.is_some()
+        } else {previous_masks(opts,root,info,false)?}
+    }
+    let ids = spatial.storage.check_exposures(rec,x5_read("$root/rig.json")?,x5_bytes("$root/source-frames.json")?,
+                                              sensors,opts.size,masks)?
+    x5_require(!ids.is_empty() && ids.len() == info.frames && ids[0] == info.start,"Inconsistent prepared frame count or start")?
+    if info.every is .Some(step) {
+        x5_require(step>0,"Invalid prepared frame stride")?
+        for i in 1..ids.len() {
+            x5_require(ids[i]-ids[i-1] == step,"Inconsistent prepared frame stride")?
+        }
+    }
+    if automatic {
+        let selected = x5_bytes("${spatial.storage.project_parent(root)}/selected.json")?
+        x5_require(table.version==2 && std.json.decode_bytes<Vec<u64>>(selected)?==ids &&
+            table.sha256.len()==ids.len()*(if table.recipe.masks.is_some() {4u64} else {2u64}),
+            "Incomplete sibling preparation")?
+    }
+    (move table,move ids,masks)
+}
+
 // Index only compatible requested frames. A volume preflight may read
 // this index, but preparation always validates it again before pinning.
 priv fn x5_reuse_index(opts: X5Options, rec: spatial.storage.Recording, sensors: str,
                        indices: [u64], recipe: X5Recipe) -> X5Cache
     needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let cache = X5Cache {}
-    if opts.reuse.is_empty() { return move cache }
+    if fresh_preparation(opts) { return move cache }
     let wanted = Set.new<u64>()
     for id in indices { let _ = wanted.insert(id) }
     for root in opts.reuse {
-        let info = std.json.decode<PreviousPrep>(x5_read("$root/preparation.json")?)?
-        let data = x5_bytes("$root/png-manifest.json")?
-        x5_require(spatial.storage.digest(data) == info.png_manifest_sha256,"Damaged PNG manifest")?
-        let table = std.json.decode_bytes<PngTable>(data)?
-        x5_require(info.preparation_version == table.version && info.decoder == opts.decoder && info.lens_size == opts.size &&
-                   table.legacy_frames.is_empty(),"Incompatible or unverified preparation")?
-        let masks = compatible_masks(table,recipe)?
-        if masks {
-            let report = x5_bytes("$root/masking.json")?
-            let fields = std.json.Cursor.new(report)
-            if spatial.masking.sam(opts.mode) {
-                x5_require(fields.field("recipe")?.as_str()? == spatial.masking.SAM_REVISION &&
-                           fields.field("sources")?.decode<Map<str,str>>()? == opts.sam.sources,
-                           "SAM model receipt disagrees with the manifest")?
-            }
-            let padding = std.json.decode_bytes<Option<u64>>(fields.field("padding_px")?.raw()?)?
-            x5_require(info.mask_mode == .Some(opts.mode.clone()) && fields.field("mode")?.as_str()? == opts.mode &&
-                       padding == opts.padding,"Mask settings disagree with the manifest")?
-        }
-        let ids = spatial.storage.check_exposures(rec,x5_read("$root/rig.json")?,x5_bytes("$root/source-frames.json")?,
-                                                  sensors,opts.size,masks)?
-        x5_require(ids.len() == info.frames && ids[0] == info.start,"Inconsistent prepared frame count or start")?
-        for i in 0..ids.len() {
-            let id = ids[i]
-            if info.every is .Some(step) {
-                x5_require(step > 0 && (i == 0 || id-ids[i-1] == step),"Inconsistent prepared frame stride")?
-            }
+        let (table,ids,masks) = previous_pairs(opts,rec,sensors,recipe,root,false)?
+        for id in ids {
             if !wanted.contains(id) { continue }
             let _ = cache.images.insert(id)
             if masks { let _ = cache.masks.insert(id) }
@@ -184,6 +227,15 @@ priv fn x5_reuse_index(opts: X5Options, rec: spatial.storage.Recording, sensors:
                 x5_share(mut cache,table,root,name)?
                 if masks { x5_share(mut cache,table,root,"masks/$name")? }
             }
+        }
+    }
+    for root in opts.siblings {
+        if cache.images.len()==indices.len && (opts.mode.is_empty() || cache.masks.len()==indices.len) {break}
+        let prior:Option<(PngTable,Vec<u64>,bool)> = try previous_pairs(opts,rec,sensors,recipe,root,true)
+        let .Some((table,ids,masks)) = move prior else {continue}
+        for id in ids {
+            if !wanted.contains(id) {continue}
+            project_pair(mut cache,table,root,id,masks)?
         }
     }
     move cache

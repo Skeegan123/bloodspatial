@@ -1,0 +1,117 @@
+namespace bsfm
+
+test "marked building discovery checks only direct sibling passes, never linked or nested projects" {
+    provide {std.sys.MemFs,std.sys.Env.Empty,std.os.Libc,BackendSetup,NativeMatcher,spatial.volume.Host} {
+        std.sys.write_text("/bsfm","binary")?
+        std.sys.write_text("/video.insv","recording")?
+        for dir in ["/jobs/a/prepared","/jobs/a/attempt-1/prepared","/jobs/a/other/prepared","/other/prepared"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.symlink("/other","/jobs/alias")?
+        let marker="/jobs/.studio-building.json"
+        std.sys.write_text(marker,r#"{"format":"other"}"#)?
+        let plain=walk_options(["/video.insv","/jobs/plain"],0,"/bsfm")?
+        assert fresh_preparation(plain.opts)
+        std.sys.write_text(marker,r#"{"format":"studio/building/1","title":"Room"}"#)?
+        let run=walk_options(["/video.insv","/jobs/new","--fixed-interval","--live"],0,"/bsfm")?
+        assert run.opts.siblings==["/jobs/a/attempt-1/prepared","/jobs/a/prepared"]
+        let skip=walk_options(["/video.insv","/jobs/skip","--no-reuse"],0,"/bsfm")?
+        assert fresh_preparation(skip.opts)
+    }
+}
+
+test "sibling reuse checks paired bytes and never splices masks from a different photo" {
+    provide {std.sys.MemFs} {
+        let root="/a/prepared"
+        std.sys.Fs.make_dir_all("$root/frames/masks")?
+        let decode=DecodeRecipe {decoder:"cpu",side:32,scale:"lanczos",pixels:"rgb24",orientation:"encoded",build_sha256:"test"}
+        let recipe=X5Recipe {decode,masks:.None,media:spatial.storage.digest("movie")}
+        let table=PngTable {version:2,recipe,sha256:Map.new(),legacy_frames:[]}
+        let raw=image.png_encode(image.Image {w:32,h:32,pixels:Vec.filled(4096,255u8)})?
+        let mask=spatial.storage.mask_png(32,32,Vec.filled(1024,255u8))
+        for lens in 0..2u64 {
+            let leaf="frame-00000015-$lens.png"
+            std.sys.Fs.write_atomic("$root/frames/$leaf",raw)?
+            std.sys.Fs.write_atomic("$root/frames/masks/$leaf",mask)?
+            table.sha256.insert(leaf.clone(),spatial.storage.digest(raw))
+            table.sha256.insert("masks/$leaf",spatial.storage.digest(mask))
+        }
+        let cache=X5Cache {}
+        let image_path="$root/frames/frame-00000015-1.png"
+        std.sys.Fs.write_atomic(image_path,mask)?
+        project_pair(mut cache,table,root,15,true)?
+        assert cache.files.is_empty() && cache.images.is_empty()
+        std.sys.Fs.write_atomic(image_path,raw)?
+        let mask_path="$root/frames/masks/frame-00000015-0.png"
+        std.sys.Fs.write_atomic(mask_path,raw)?
+        project_pair(mut cache,table,root,15,true)?
+        assert cache.files.len()==2 && cache.project_frames.contains(15) && cache.masks.is_empty()
+        std.sys.Fs.write_atomic(mask_path,mask)?
+        let other=table.clone()
+        other.sha256.insert("frame-00000015-1.png",spatial.storage.digest("other"))
+        project_pair(mut cache,other,root,15,true)?
+        assert cache.masks.is_empty()
+        project_pair(mut cache,table,root,15,true)?
+        assert cache.files.len()==4 && cache.project_masks.contains(15)
+    }
+}
+
+test "a write generation reconciles picker grants but rejects changed media and other files" {
+    provide {std.sys.MemFs} {
+        std.sys.write_text("/video","a")?
+        std.sys.write_text("/other","a")?
+        let stat=std.sys.Fs.lstat("/video")?
+        let decode=DecodeRecipe {decoder:"cpu",side:256,scale:"lanczos",pixels:"rgb24",orientation:"encoded",build_sha256:"test"}
+        let recipe=X5Recipe {decode,masks:.None,media:spatial.storage.digest("before"),write_identity:spatial.storage.walk_write_identity(stat,4)}
+        let table=PngTable {version:2,recipe:recipe.clone(),sha256:Map.new(),legacy_frames:[]}
+        recipe.media=spatial.storage.digest("grant")
+        assert (try compatible_masks(table,recipe)).is_ok()
+        for key in ["",spatial.storage.walk_write_identity(stat,5),spatial.storage.walk_write_identity(std.sys.Fs.lstat("/other")?,4)] {
+            recipe.write_identity=key.clone()
+            assert (try compatible_masks(table,recipe)).is_err()
+        }
+    }
+}
+
+test "numbered components reuse standalone and combined walks only in the same building" {
+    provide {std.sys.MemFs,std.sys.Env.Empty,std.os.Libc,BackendSetup,NativeMatcher,spatial.volume.Host} {
+        std.sys.write_text("/bsfm","binary")?
+        std.sys.write_text("/video.insv","recording")?
+        for path in ["first","second/walk-1","second/walk-0","second/walk-009","third/walk-1","nested/walk-2"] {
+            std.sys.Fs.make_dir_all("/jobs/$path/prepared")?
+        }
+        for root in ["/jobs","/jobs/nested"] {
+            std.sys.write_text("$root/.studio-building.json",r#"{"format":"studio/building/1"}"#)?
+        }
+        std.sys.Fs.symlink("/jobs/first","/jobs/second/walk-3")?
+        let run=walk_options(["/video.insv","/jobs/third/walk-2","--building-component"],0,"/bsfm")?
+        assert run.opts.siblings==["/jobs/first/prepared","/jobs/second/walk-1/prepared"]
+        let plain=walk_options(["/video.insv","/jobs/third/walk-4"],0,"/bsfm")?
+        assert fresh_preparation(plain.opts)
+        let direct=walk_options(["/video.insv","/jobs/new"],0,"/bsfm")?
+        assert direct.opts.siblings==["/jobs/first/prepared","/jobs/second/walk-1/prepared","/jobs/third/walk-1/prepared"]
+    }
+}
+
+test "adding a sibling link preserves a checked pair but changed bytes and replacements fail" {
+    provide {std.sys.MemFs,std.tasks.Tasks.Deterministic} {
+        std.sys.Fs.create_dir("/pins")?
+        let data=spatial.storage.mask_png(32,32,Vec.filled(1024u64,255u8))
+        let source=SharedPng {path:"/source.png",hash:spatial.storage.digest(data)}
+        std.sys.Fs.write_atomic(source.path,data)?
+        let device=std.sys.Fs.stat(source.path)?.dev
+        let target="/pins/mask.png"
+        let _=pin_prepared_png(source,target,device,32)?
+        let job=MaskJob {dir:"/pins",mode:"x5",side:32,padding:.None}
+        let p=X5Pipeline {graph_flag:"",job,sensors:[],cache:X5Cache {}}
+        p.cache.files.insert("mask.png",source.clone())
+        x5_digest_batch(mut p,[PngInput {leaf:"mask.png",mask:true}])?
+        let _=pin_prepared_png(source,"/pins/other.png",device,32)?
+        assert prepared_unchanged(p,"mask.png")?
+        p.hashes.insert("mask.png",spatial.storage.digest("different pixels"))
+        assert !prepared_unchanged(p,"mask.png")?
+        p.hashes.insert("mask.png",source.hash.clone())
+        std.sys.Fs.write_atomic(target,data)?
+        assert !prepared_unchanged(p,"mask.png")?
+    }
+}
