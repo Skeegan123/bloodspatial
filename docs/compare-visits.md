@@ -73,8 +73,16 @@ For competing placements, stderr reports the **first stable veto**. Its
 supporters stayed the same after refitting, but they can come from several
 areas. The search stops there, so a stronger rival may exist. If none
 stabilizes, the first unresolved veto reports a refit limit or degenerate
-geometry. Four clear conflicts suffice even if leaving out one point puts
-the others on a line.
+geometry. A clear conflict fits the rival and lies more than three times
+the tolerance from the leading prediction. Four suffice even if leaving
+out one point puts the others on a line.
+
+After eight refits, a still-changing rival can get up to four more if
+it shares matches with the leading fit and has fewer than four clear
+conflicts. Each extra refit must increase the shared count. The veto
+stands unless the rival loses its conflicting support within that limit.
+The matcher tries this for at most 16 distinct sets of supporting pairs
+per comparison and reuses the result for identical sets.
 
 Support counts include all sampled pairs within tolerance, even extra pairs
 and nearby checks. Each rival pair falls into one group.

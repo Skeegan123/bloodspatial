@@ -256,10 +256,48 @@ priv fn visit_rival_baseline(rows: [VisitMatch], ids: [u64], winner: spatial.geo
     false
 }
 
+priv struct VisitContinuation { ids: Vec<u64>, cleared: Option<(spatial.geometry.CenterFit,u64)> }
+
+// A match within one radius of the trial and more than three from the
+// winner must be a conflict. Never extend a trial with four clear conflicts.
+priv fn visit_shared_count(rows: [VisitMatch], ids: [u64], winner: spatial.geometry.CenterFit,
+                           tolerance: f64) -> Option<u64> {
+    let shared = 0u64
+    let clear = 0u64
+    for i in ids {
+        let d = visit_distance(winner,rows[i])
+        if d <= tolerance { shared += 1 }
+        if d > 3.0*tolerance { clear += 1 }
+    }
+    if clear >= 4 || shared == 0 { return .None }
+    .Some(shared)
+}
+
+// A tilted trial can still be returning to the winner at the refit limit.
+// Demand strictly increasing shared support on every extra step, including
+// the last. A cycle, failed fit or continuing conflict leaves the veto intact.
+priv fn visit_converging(rows: [VisitMatch], winner: spatial.geometry.CenterFit, ids: [u64],
+                         tolerance: f64, controls: u64) -> Option<(spatial.geometry.CenterFit,u64)> {
+    let .Some(shared) = visit_shared_count(rows,ids,winner,tolerance) else { return .None }
+    let current = ids.to_vec()
+    for _ in 0..4u64 {
+        let .Some(fit) = visit_fit(rows,current) else { return .None }
+        let next = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+        let .Some(count) = visit_shared_count(rows,next,winner,tolerance) else { return .None }
+        if count <= shared { return .None }
+        let (votes,distinct) = visit_conflict(rows,winner,fit,tolerance,controls)
+        if !distinct { return .Some((fit,votes)) }
+        current = move next
+        shared = count
+    }
+    .None
+}
+
 // Checks may veto but never move the winning fit. A failed refit leaves
 // uncertainty, not proof that a second placement is stable.
 priv fn visit_challenge(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
-                        tolerance: f64, controls: u64) -> (VisitVerdict,spatial.geometry.CenterFit,u64) {
+                        tolerance: f64, controls: u64, mut continuations: Vec<VisitContinuation>)
+    -> (VisitVerdict,spatial.geometry.CenterFit,u64) {
     let fit = other
     let (votes,conflict) = visit_conflict(rows,winner,fit,tolerance,controls)
     if !conflict { return (.Clear,fit,votes) }
@@ -278,7 +316,23 @@ priv fn visit_challenge(rows: [VisitMatch], winner: spatial.geometry.CenterFit, 
     // A refit can acquire more conflicts. Test the final support even when
     // the next refit failed or the iteration budget ran out.
     if !visit_rival_baseline(rows,ids,winner,fit,tolerance) { return (.Clear,fit,0) }
-    if verdict == .Stable && votes <= 4 { verdict = visit_edge_conflict(rows,ids,winner,fit,tolerance) }
+    if verdict == .Unstable {
+        // With a fixed winner and tolerance the ordered support determines
+        // every subsequent fit. Many different seeds reach the same set.
+        for saved in continuations {
+            if saved.ids != ids { continue }
+            if saved.cleared is .Some((resolved,remaining)) { return (.Clear,resolved,remaining) }
+            return (.Unstable,fit,votes)
+        }
+        // At most 64 extra fits across the entire search.
+        if continuations.len() < 16 {
+            let cleared = visit_converging(rows,winner,ids,tolerance,controls)
+            continuations.push(VisitContinuation { ids:move ids,cleared })
+            if cleared is .Some((resolved,remaining)) { return (.Clear,resolved,remaining) }
+        }
+    } else if verdict == .Stable && votes <= 4 {
+        verdict = visit_edge_conflict(rows,ids,winner,fit,tolerance)
+    }
     (verdict,fit,votes)
 }
 
@@ -325,8 +379,9 @@ priv fn visit_rival(rows: [VisitMatch], trials: [spatial.geometry.CenterFit], wi
                     result: VisitConsensus) -> u64 fails { spatial.storage.Invalid } {
     let rival = 0u64
     let unresolved: Option<str> = .None
+    let continuations = Vec.new<VisitContinuation>()
     for other in trials {
-        let (verdict,fit,votes) = visit_challenge(rows,winner,other,result.tolerance,result.controls.len())
+        let (verdict,fit,votes) = visit_challenge(rows,winner,other,result.tolerance,result.controls.len(),mut continuations)
         rival = std.num.max(rival,votes)
         let reason = match verdict {
             .Clear => continue,
