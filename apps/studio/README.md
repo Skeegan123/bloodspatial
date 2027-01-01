@@ -223,8 +223,12 @@ an existing versioned project saves its display name without moving the
 folder or rewriting project history. Studio stores display names, recent
 paths and completed walk logs in private `.studio-*` files outside the
 version history. Recent projects show the source filename, position count,
-resolution, version and time. If an interrupted import left no solution,
-**Reveal** opens its files for inspection. Studio leaves them in place.
+resolution, version and time. Choose **Resume** on an interrupted fixed-rate
+walk and select the original recording. After a completed import the space
+estimate excludes the prepared image set. Before import it still reserves
+space for the full selection. A rejected solve keeps its diagnostics.
+Use a new walk to change settings. **Reveal** opens retained files for
+inspection. See [recovery limits](../../docs/slam.md#resume-an-interrupted-fixed-walk).
 Studio checks external recent projects in the background. If a drive is
 unavailable, reconnect it and choose **Retry** on that project.
 
@@ -237,7 +241,7 @@ access, use **Cancel** and select the file through **New walk**.
 2. Pick **SLAM** to track the whole walk. The tracker checks visible overlap,
    turns, reliability and spacing to select paired photographs. It can retain
    an entire candidate grid when visual support is weak. Use **Fixed interval**
-   for 1, 2 or 4 pairs per second with no SLAM or IMU selection. Studio uses
+   for 1, 2, 3 or 4 pairs per second with no SLAM or IMU selection. Studio uses
    the nearest whole source-frame spacing. The displayed count is the initial
    selection. A solve retry can add or omit positions. Neither mode truncates
    the walk at a preset frame count.
