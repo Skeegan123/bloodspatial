@@ -1,0 +1,139 @@
+namespace bsfm
+
+test "a visit crop pads at the lens edge and drops masked and transparent RGB" {
+    let im = image.Image { w:40,h:48,pixels:Vec.filled(40*48*4,255u8) }
+    let mask = Vec.filled(40*48,255u8)
+    im.pixels[4*(33*40+14)] = 19
+    im.pixels[4*(33*40+15)+3] = 254
+    mask[33*40+13] = 127
+    mask[33*40+14] = 128
+    let tile = visit_tile(im,mask,spatial.geometry.Pixel {x:14.25,y:33.75})
+    let center = 4*(80*161+80)
+    assert tile.w == 161 && tile.h == 161 && tile.pixels[center] == 19
+    assert tile.pixels[center-4] == 0 && tile.pixels[center+4] == 0
+    assert tile.pixels[center-14*4] == 255 && tile.pixels[center-15*4] == 0
+    assert tile.pixels[center+14*161*4] == 255 && tile.pixels[center+15*161*4] == 0
+}
+
+// The recorded measurement is on lens 1, distinct from the projection.
+// Two visits use identical synthetic textures with different point orders.
+priv fn prepare_visit_checks(n: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    std.sys.Fs.make_dir_all("/images/masks")?
+    std.sys.Fs.make_dir_all("/run")?
+    std.sys.Fs.write_atomic("/images/masks/block.png",spatial.storage.mask_png(160,160,Vec.filled(160*160,0u8)))?
+    let rng = std.rand.seeded(47)
+    let frames = Vec.new<str>()
+    let views = Vec.new<str>()
+    for i in 0..n {
+        let pixels = Vec.new<u8>()
+        for _ in 0..160*160u64 {
+            let gray = rng.below(256).to_u8()
+            pixels.push_bytes([gray,gray,gray,255])
+        }
+        let png = image.png_encode(image.Image {w:160,h:160,pixels:move pixels}) catch {
+            _ => fail spatial.storage.Invalid {message:"fixture PNG"}
+        }
+        for side in ["left","right"] { std.sys.Fs.write("/images/$side-$i.png",png)? }
+        let masks = if i == 0 { r#", "masks":["block.png","block.png"]"# } else { "" }
+        let fields = """
+            "name":"view$i","images":["left-$i.png","right-$i.png"]$masks
+            """
+        frames.push("{$fields}")
+        views.push("""
+            {$fields,"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-$i,0,0]}
+            """)
+    }
+    let sensors = r#"[{"model":"mei"},{"model":"mei"}]"#
+    std.sys.write_text("/rig.json","""
+        {"width":160,"height":160,"sensors":$sensors,"frames":[${std.text.join(frames,",")}]}
+        """)?
+    // A longer walk includes one Strict point seen only between sampled positions.
+    let sample = visit_slots(n)
+    let skipped = Vec.new<u64>()
+    for i in 0..n { if !sample.contains(i) { skipped.push(i) } }
+    for dir in ["/current","/reference"] {
+        let points = Vec.new<str>()
+        for j in 0..256u64 {
+            let k = if dir == "/current" { j } else { 255-j }
+            let x = k%16
+            let y = k/16
+            let marks = Vec.new<str>()
+            for slot in 0..3u64 {
+                let i = if k == 0 && skipped.len() >= 3 { skipped[slot] } else { slot }
+                // The most central view is fully excluded by its saved mask.
+                // On the long walk point 253 has only edge views outside the mask,
+                // and point 254 fails the Strict angular error limit.
+                let u = if i == 0 { 240u64 } else if n > 3 && k == 253 { 161 } else { 180+x*8 }
+                let error = if n > 3 && k == 254 { 1u64 } else { 0 }
+                let v = if i == 0 { 80u64 } else { 20+y*8 }
+                marks.push("""
+                    {"i":$i,"sensor":1,"x":$u.25,"y":$v.75,"u":244,"v":48,"error_deg":$error}
+                    """)
+            }
+            points.push("""
+                {"xyz":[$x,$y,5],"rgb":[1,2,3],"obs":[${std.text.join(marks,",")}]}
+                """)
+        }
+        std.sys.write_text("/run/run.json","""
+            {"schema":2,"model":"rig","layout":"separate","width":320,"height":160,"sensors":$sensors,
+             "views":[${std.text.join(views,",")}],"points":[${std.text.join(points,",")}]}
+            """)?
+        let _ = spatial.storage.initialize(dir,spatial.storage.Prepared {rig:"/rig.json",images:"/images"},"/run",0)?
+    }
+}
+
+priv fn refused_gallery(paths: [str], candidates: bool = false) -> bool needs { std.sys.Fs } {
+    let args = SpatialArgs { action:"visit-checks",paths:[p.clone() for p in paths],flags:Map.new<str,str>() }
+    if candidates { args.flags.insert("--candidates","true") }
+    let result: Option<str> = try visit_checks(mut args)
+    result.is_none()
+}
+
+test "visit checks display only spread held-out measurements and refuse stale or edited inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        prepare_visit_checks(3)?
+        let auto = spatial_args(["compare-visits","/current","/reference","--auto"])?
+        let r = std.json.decode<VisitResult>(compare_visits(mut auto)?)?
+        std.sys.write_text("/auto.json",std.json.encode(r))?
+        let args = spatial_args(["visit-checks","/current","/reference","/auto.json","/gallery.html"])?
+        let _ = visit_checks(mut args)?
+        let html = std.sys.Fs.read_text("/gallery.html")?
+        let .Some(e) = r.automatic else { fail spatial.storage.Invalid { message:"Missing automatic evidence" } }
+        assert html.contains("6 shown · ${r.checks} of ${e.held_out} held-out pairs agreed")
+        assert html.contains("Check 6") && !html.contains("Check 7") && html.contains("data:image/png;base64,")
+        assert html.contains(r#"cx="80.25" cy="80.75""#) && html.contains("Lens 1") && !html.contains("Position 1 ·")
+        assert !html.contains("/images") && !html.contains("right-") && !html.contains("<script")
+        let xyz = [spatial.geometry.v((p.current%16).to_f64(),(p.current/16).to_f64(),5.0) for p in r.points]
+        let chosen = spread_checks(r,xyz)
+        let first = xyz[chosen[0]]
+        for i in r.controls..r.points.len() {
+            assert r.points[chosen[0]].distance >= r.points[i].distance
+            assert xyz[chosen[1]].sub(first).norm() >= xyz[i].sub(first).norm()
+        }
+        for i in chosen {
+            assert r.points[i].role == "check" && html.contains("Current · Point ${r.points[i].current}</strong>")
+        }
+        for path in ["/gallery.html","/current/a.html","/reference/b.html","/auto.json"] {
+            assert refused_gallery(["/current","/reference","/auto.json",path.clone()])
+        }
+        assert std.sys.Fs.read_text("/gallery.html")? == html && std.sys.Fs.read_text("/auto.json")? == std.json.encode(r)
+        args.paths[3] = "/bad.html"
+        for i in 0..6u64 {
+            let bad = r
+            if i == 0 { bad.points[0].name = "<script>" }
+            if i == 1 { bad.points[r.controls].role = "fit" }
+            if i == 2 { bad.points[r.controls].distance = 1.0 }
+            if i == 3 { bad.automatic = .None }
+            if i == 4 { bad.checks = std.u64.MAX }
+            if i == 5 { bad.reference_from_current.scale = 2.0 }
+            std.sys.write_text("/auto.json",std.json.encode(bad))?
+            assert refused_gallery(args.paths) && !std.sys.Fs.exists("/bad.html")?
+        }
+        std.sys.write_text("/auto.json",std.json.encode(r))?
+        assert refused_gallery(["/reference","/current","/auto.json","/bad.html"])
+        std.sys.write_text("/images/right-2.png","changed")?
+        assert refused_gallery(args.paths) && !std.sys.Fs.exists("/bad.html")?
+    }
+}

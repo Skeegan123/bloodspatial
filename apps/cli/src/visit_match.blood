@@ -1,0 +1,285 @@
+namespace bsfm
+
+// Sample both ends densely for walks that meet at the same entrance.
+// Keep an evenly spaced interior sample for an unknown start or a reversal.
+priv fn visit_slots(n: u64) -> Vec<u64> {
+    let count = std.num.min(48u64,n)
+    if count == n { return [i for i in 0..n] }
+    let slots = [i for i in 0..8u64]
+    for i in 0..32u64 { slots.push(8+i*(n-17)/31) }
+    for i in (n-8)..n { slots.push(i) }
+    move slots
+}
+
+@derive(Copy)
+priv struct VisitMark {
+    id: u64, slot: u64, xyz: spatial.geometry.V3, pixel: spatial.geometry.Pixel
+}
+priv struct VisitImage { seen: u64 = 0, marks: Vec<VisitMark> = [] }
+
+// Uniform bounded sample in archive order, without favoring the earliest
+// tracks when one camera observes many tens of thousands of landmarks.
+@overflow(wrap)
+priv fn sample_mark(mut photo: VisitImage, point: VisitMark, mut seed: u64) {
+    photo.seen += 1
+    if photo.marks.len() < 1024 { photo.marks.push(point); return }
+    seed = seed*6364136223846793005+1442695040888963407
+    let i = (seed >> 16)%photo.seen
+    if i < photo.marks.len() { photo.marks[i] = point }
+}
+
+priv fn visit_marks(mut p: spatial.storage.Photographs, slots: [u64], lenses: u64, w: u64, h: u64)
+    -> Vec<VisitImage> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let lookup = Map.new<u64,u64>()
+    for i in 0..slots.len { lookup.insert(slots[i],i) }
+    let images = [VisitImage {} for _ in 0..(slots.len*lenses)]
+    let id = 0u64
+    let seed = 574999u64
+    while !p.source.done() {
+        let block = p.source.read()?
+        for track in block {
+            let point = id
+            id += 1
+            if !track.strict { continue }
+            let xyz = spatial.storage.archive_vector(track.point.xyz,0)
+            for o in track.point.obs {
+                let .Some(index) = lookup.lookup(o.i) else { continue }
+                let x = o.x-(w*o.sensor).to_f64()
+                if !(x >= 14.0 && o.y >= 14.0 && x < w.to_f64()-14.0 && o.y < h.to_f64()-14.0) { continue }
+                let pixel = spatial.geometry.Pixel { x,y:o.y }
+                sample_mark(mut images[index*lenses+o.sensor],VisitMark { id:point,slot:o.i,xyz,pixel },mut seed)
+            }
+        }
+    }
+    let _ = p.source.finish()?
+    move images
+}
+
+priv fn visit_visible(im: image.Image, mask: [u8], pixel: spatial.geometry.Pixel) -> bool {
+    for y in (pixel.y.to_u64()-14)..(pixel.y.to_u64()+14) {
+        let first = y*im.w.to_u64()+pixel.x.to_u64()-14
+        for i in first..(first+28) {
+            if im.pixels[4*i+3] != 255 || (mask.len > 0 && mask[i] < 128) { return false }
+        }
+    }
+    true
+}
+
+priv fn describe_visit_image(p: spatial.storage.Photographs, photo: spatial.storage.Photograph,
+                             marks: [VisitMark], w: u64,h: u64,
+                             mut book: spatial.vision.ReturnIndex, mut rows: Vec<VisitMark>)
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    if marks.len == 0 { return }
+    let data = spatial.storage.read_file(std.path.join(p.images,photo.name),spatial.storage.IMAGE_LIMIT)?
+    spatial.storage.require(spatial.storage.digest(data) == photo.hash,"Changed photo: ${photo.name}")?
+    let im = image.decode(data,spatial.storage.photo_caps(data,w*h)) catch {
+        _ => fail spatial.storage.Invalid { message:"Cannot decode photo: ${photo.name}" }
+    }
+    spatial.storage.require(im.w.to_u64() == w && im.h.to_u64() == h,"Unexpected lens dimensions")?
+    let mask: Vec<u8> = if photo.mask is .Some(key) {
+        let raw = spatial.storage.get_object("${p.source.root}/masks",key,".png",spatial.storage.IMAGE_LIMIT)?
+        spatial.storage.mask_pixels(raw,w,h)?
+    } else { [] }
+    let pixels = Vec.new<spatial.geometry.Pixel>()
+    for m in marks {
+        if visit_visible(im,mask,m.pixel) { rows.push(m); pixels.push(m.pixel) }
+    }
+    if pixels.is_empty() { return }
+    let .Some(f) = spatial.vision.describe_pixels(luminance(im),w,h,pixels) else {
+        fail spatial.storage.Invalid { message:"Invalid saved landmark for visit matching" }
+    }
+    spatial.storage.require(book.append_rows(f),"Too many visit measurements")?
+}
+
+priv fn describe_visit(path: str, pin: VisitRevision, mut book: spatial.vision.ReturnIndex)
+    -> (Vec<VisitMark>,Vec<Option<spatial.geometry.Pose>>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let p = spatial.storage.photographs(path,.Some(pin.revision))?
+    spatial.storage.require(p.record_hash == pin.revision_sha256,"Visit revision changed")?
+    let header = std.json.Cursor.new(p.source.header)
+    spatial.storage.require(!p.samples.is_empty(),"No visit photos")?
+    let lenses = p.source.lenses()
+    spatial.storage.require(lenses == 1 || lenses == 2,"Automatic visits require one or two lenses")?
+    let n = p.samples.len()/lenses
+    let w = header.field("width")?.as_u64()?/lenses
+    let h = header.field("height")?.as_u64()?
+    spatial.storage.require(w >= 40 && h >= 40 && w <= 4096 && h <= 4096,
+                            "Expected prepared lens images with sides from 40 to 4096")?
+    let slots = visit_slots(n)
+    let poses = p.source.poses()?
+    let images = visit_marks(mut p,slots,lenses,w,h)?
+    let rows = Vec.new<VisitMark>()
+    for i in 0..images.len() {
+        let slot = slots[i/lenses]
+        let sample = p.samples[slot*lenses+i%lenses]
+        spatial.storage.require(sample.slot == slot && sample.lens == i%lenses,"Invalid visit lens order")?
+        describe_visit_image(p,sample,images[i].marks,w,h,mut book,mut rows)?
+    }
+    (move rows,move poses)
+}
+
+// Several image pairs may support the same landmark pair. Give it one
+// geometric vote, and discard it if another plausible pairing uses either ID.
+@derive(Copy)
+priv struct VisitCandidate { a:u64,b:u64,i:u64,j:u64,count:u64=1,score:f64 }
+
+priv const VISIT_MIN_SCORE: f64 = 0.04
+
+priv fn distinct_visits(x:[VisitMark],y:[VisitMark],votes:[spatial.vision.ReturnVote]) -> Vec<VisitCandidate> {
+    let raw = Vec.new<VisitCandidate>()
+    for vote in votes {
+        if !(vote.score >= VISIT_MIN_SCORE) { continue }
+        let j = vote.b-x.len
+        raw.push(VisitCandidate { a:x[vote.a].id,b:y[j].id,i:vote.a,j,score:vote.score })
+    }
+    raw.sort_by { a,b =>
+        if a.a != b.a { a.a.cmp(b.a) }
+        else if a.b != b.b { a.b.cmp(b.b) }
+        else if a.score != b.score { b.score.cmp(a.score) }
+        else { a.i.cmp(b.i) }
+    }
+    let merged = Vec.new<VisitCandidate>()
+    for hit in raw {
+        let n = merged.len()
+        if n > 0 && merged[n-1].a == hit.a && merged[n-1].b == hit.b {
+            // Rank by the best two observations so long tracks cannot
+            // crowd out distinctive landmarks with fewer exposures.
+            if merged[n-1].count == 1 { merged[n-1].score += hit.score }
+            merged[n-1].count += 1
+        } else { merged.push(hit) }
+    }
+    let left = Map.new<u64,u64>()
+    let right = Map.new<u64,u64>()
+    let ranked = Vec.new<VisitCandidate>()
+    for hit in move merged {
+        // A single view needs a squared descriptor distance at most 40%
+        // of its runner-up. A weaker vote must repeat in another exposure.
+        if hit.count == 1 && hit.score < 0.36 { continue }
+        left.insert(hit.a,(left.lookup(hit.a) ?? 0)+1)
+        right.insert(hit.b,(right.lookup(hit.b) ?? 0)+1)
+        ranked.push(move hit)
+    }
+    ranked.sort_by { a,b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.count != b.count { b.count.cmp(a.count) }
+        else { a.a.cmp(b.a) }
+    }
+    let result = Vec.new<VisitCandidate>()
+    for hit in move ranked {
+        if left.lookup(hit.a) != .Some(1) || right.lookup(hit.b) != .Some(1) { continue }
+        result.push(move hit)
+    }
+    move result
+}
+
+// Keep the best matches for fitting. A sample down the rest of the
+// ranking may reveal a weaker, conflicting location in a large building.
+priv fn visit_pair_sample(count: u64) -> Vec<u64> {
+    if count <= 2*VISIT_LIMIT { return [i for i in 0..count] }
+    let indices = [i for i in 0..VISIT_LIMIT]
+    for i in 0..VISIT_LIMIT { indices.push(VISIT_LIMIT+i*(count-VISIT_LIMIT-1)/(VISIT_LIMIT-1)) }
+    move indices
+}
+
+// Even the descriptor counts are bounded by 48 positions * 2 lenses * 1024.
+@derive(Copy,std.Json)
+priv struct VisitEvidence {
+    current_descriptors:u32, reference_descriptors:u32, candidates:u32
+    current_positions:u32, reference_positions:u32, held_out:u32, rival:u32
+    distinct_pairs:u32, extra_pairs_tested:u32, rival_limit:bool
+    current_span:f64, reference_span:f64
+}
+
+// One vote per accepted landmark, but all of its matched exposures
+// contribute to the view span, even when descriptor scores tie.
+priv fn visit_matching_positions(x:[VisitMark],y:[VisitMark],votes:[spatial.vision.ReturnVote],accepted:Map<u64,u64>)
+    -> (Set<u64>,Set<u64>) {
+    let left = Set.new<u64>()
+    let right = Set.new<u64>()
+    for vote in votes {
+        if !(vote.score >= VISIT_MIN_SCORE) { continue }
+        let a = x[vote.a]
+        let b = y[vote.b-x.len]
+        if accepted.lookup(a.id) != .Some(b.id) { continue }
+        let _ = left.insert(a.slot)
+        let _ = right.insert(b.slot)
+    }
+    (move left,move right)
+}
+
+// Adjacent exposures taken from the same spot cannot corroborate a walk.
+// Measure the widest separation of supporting rig centers in reference units.
+priv fn visit_view_span(poses: [Option<spatial.geometry.Pose>], slots: Set<u64>, scale: f64) -> f64 {
+    let centers = Vec.new<spatial.geometry.V3>()
+    let span = 0.0f64
+    for i in 0..poses.len {
+        if !slots.contains(i) { continue }
+        let .Some(pose) = poses[i] else { continue }
+        let here = pose.center()
+        for p in centers { span = span.max(here.sub(p).norm()) }
+        centers.push(here)
+    }
+    span*scale
+}
+
+priv fn auto_visits(paths: [str], current: VisitRevision, reference: VisitRevision, review: Option<str>) -> VisitResult
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let book = spatial.vision.ReturnIndex.new()
+    let (x,now) = describe_visit(paths[0],current,mut book)?
+    let (y,earlier) = describe_visit(paths[1],reference,mut book)?
+    let stats = spatial.vision.RetrievalStats {}
+    let owners = [m.id for m in x]
+    for m in y { owners.push(m.id) }
+    let votes = spatial.vision.landmark_votes(book,x.len(),128,owners,mut stats)
+    let candidates = distinct_visits(x,y,votes)
+    spatial.storage.require(candidates.len() >= 9,
+        "Found ${candidates.len()} distinct candidate landmarks. Need at least 9. Try walks with more shared detail or use --template to select landmarks.")?
+    let rows = Vec.new<VisitMatch>()
+    for index in visit_pair_sample(candidates.len()) {
+        let c = candidates[index]
+        rows.push(VisitMatch { current:c.a,reference:c.b,x:x[c.i].xyz,y:y[c.j].xyz })
+    }
+    let fit = visit_consensus(rows) catch {
+        VisitAmbiguity { message,winner,other,tolerance } => {
+            if review is .Some(path) {
+                let points = visit_review_pairs(rows,winner,other,tolerance)
+                visit_review(paths,path,current,reference,tolerance,move points) catch {
+                    spatial.storage.Invalid { message:why } => fail spatial.storage.Invalid {
+                        message:"$message Cannot save ambiguity review: $why" },
+                    _ => fail spatial.storage.Invalid { message:"$message Cannot save ambiguity review. Check the destination and both projects." }
+                }
+                message.push(" Saved unverified pairs for review. Neither placement was accepted.")
+            }
+            fail spatial.storage.Invalid { message:move message }
+        },
+        _ => ?
+    }
+    let accepted = Map.new<u64,u64>()
+    let a = Vec.new<spatial.geometry.V3>()
+    let b = Vec.new<spatial.geometry.V3>()
+    let input = VisitComparison { version:1,current:current.clone(),reference:reference.clone(),
+                                  max_error:fit.tolerance,points:[] }
+    for check in [false,true] {
+        let indices = if check { fit.checks.view_of() } else { fit.controls.view_of() }
+        for k in indices {
+            let c = candidates[k]
+            accepted.insert(c.a,c.b)
+            a.push(rows[k].x)
+            b.push(rows[k].y)
+            input.points.push(VisitPair {name:"match-$k",role:if check {"check"} else {"fit"},current:c.a,reference:c.b})
+        }
+    }
+    let (left,right) = visit_matching_positions(x,y,votes,accepted)
+    let current_span = visit_view_span(now,left,fit.scale)
+    let reference_span = visit_view_span(earlier,right,1.0)
+    spatial.storage.require(current_span.is_finite() && reference_span.is_finite() &&
+                            current_span > 2.0*fit.tolerance && reference_span > 2.0*fit.tolerance,
+                            "Overlap needs views from separated camera positions in each walk")?
+    let count = std.num.min(rows.len(),VISIT_LIMIT)
+    let evidence = VisitEvidence { current_descriptors:x.len().to_u32(),reference_descriptors:y.len().to_u32(),
+                                   candidates:count.to_u32(),distinct_pairs:candidates.len().to_u32(),
+                                   extra_pairs_tested:(rows.len()-count).to_u32(),rival_limit:fit.rival_limit,
+                                   current_positions:left.len().to_u32(),reference_positions:right.len().to_u32(),
+                                   current_span,reference_span,held_out:fit.tested.to_u32(),rival:fit.rival.to_u32() }
+    visit_differences(input,a,b,spatial.storage.digest(std.json.encode(input)),.Some(evidence))?
+}

@@ -1,0 +1,80 @@
+namespace bsfm
+
+priv const VISIT_REVIEW_WARNING: str = """
+    UNVERIFIED candidates. Neither placement was accepted. Verify each landmark independently before use.
+    Each group was preselected for agreement with its own placement. Before relying on a placement,
+    check an independent landmark outside this list where the placements disagree.
+    """
+
+// Review metadata stays outside the --points schema. The automatic
+// threshold describes candidate selection and never sets max_error.
+@derive(std.Json)
+priv struct VisitReview {
+    version: u64, warning: str, current: VisitRevision, reference: VisitRevision
+    review_tolerance: f64, max_error: f64, points: Vec<VisitPair>
+}
+
+// Seed with the highest ranked eligible match. Maximize the distance
+// to the nearest selection in either scene, breaking ties in matcher order.
+priv fn visit_review_group(mut points: Vec<VisitPair>, rows: [VisitMatch], ids: [u64], scale: f64, label: str) {
+    if ids.len == 0 { return }
+    let nearest = Vec.filled(ids.len,std.f64.INFINITY)
+    let next = 0u64
+    for k in 1..9u64 {
+        let p = rows[ids[next]]
+        points.push(VisitPair { name:"$label-$k",role:"",current:p.current,reference:p.reference })
+        let best = 0.0f64
+        for i in 0..ids.len {
+            let q = rows[ids[i]]
+            let distance = (p.x.sub(q.x).norm()*scale).min(p.y.sub(q.y).norm())
+            nearest[i] = nearest[i].min(distance)
+            if nearest[i] > best { best = nearest[i]; next = i }
+        }
+        if best == 0.0 { break }
+    }
+}
+
+priv fn visit_review_pairs(rows: [VisitMatch], winner: spatial.geometry.CenterFit,
+                           other: spatial.geometry.CenterFit, tolerance: f64) -> Vec<VisitPair> {
+    let leading = Vec.new<u64>()
+    let conflicts = Vec.new<u64>()
+    for i in 0..rows.len {
+        let p = rows[i]
+        let a = winner.apply(p.x)
+        let b = other.apply(p.x)
+        if b.sub(p.y).norm() <= tolerance {
+            if a.sub(b).norm() > 2.0*tolerance { conflicts.push(i) }
+        } else if a.sub(p.y).norm() <= tolerance { leading.push(i) }
+    }
+    let points = Vec.new<VisitPair>()
+    visit_review_group(mut points,rows,leading,winner.scale,"leader")
+    visit_review_group(mut points,rows,conflicts,other.scale,"rival")
+    move points
+}
+
+priv fn visit_review_destination(path: str, pin: VisitRevision, output: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let root = spatial.storage.absolute(path)?
+    let project = spatial.storage.open_project(root)?
+    let history = project.history()
+    spatial.storage.require(pin.revision < history.len && history[pin.revision] == pin.revision_sha256,
+                            "Visit revision changed since comparison")?
+    spatial.storage.inspection_destination(root,output)?
+}
+
+priv fn visit_review(paths: [str], output: str, current: VisitRevision, reference: VisitRevision,
+                     tolerance: f64, move points: Vec<VisitPair>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    spatial.storage.require(tolerance.is_finite() && tolerance > 0.0,"Invalid ambiguity review tolerance")?
+    let dest = visit_review_destination(paths[0],current,output)?
+    let _ = visit_review_destination(paths[1],reference,dest)?
+    let review = VisitReview { version:1,current:current.clone(),reference:reference.clone(),
+        warning:VISIT_REVIEW_WARNING,
+        review_tolerance:tolerance,max_error:0.0,points:move points }
+    let file = std.sys.AtomicFile.create(dest,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(std.json.encode(review))?
+    }
+    spatial.storage.inspection_publish(move file,dest)?
+}

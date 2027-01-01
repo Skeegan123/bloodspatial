@@ -1,0 +1,119 @@
+namespace bsfm
+
+priv struct MultiGroup { members:Vec<RigPoint>=[], edges:Vec<u64>=[] }
+priv struct MultiOwners { groups:Vec<MultiGroup>=[], lookup:Vec<Map<u64,u64>> }
+priv struct MultiCounts { points:u64=0, shared:u64=0, rejected:u64=0, observed:Vec<u64> }
+
+// The placement graph is a tree. A new take can contribute at most one
+// landmark to an existing group. Keep held-out pairs out of the fusion fit.
+priv fn multi_owners(g:MultiGraph) -> MultiOwners fails {spatial.storage.Invalid} {
+    let out=MultiOwners {lookup:[Map.new<u64,u64>() for _ in g.fits]}
+    let held=[Set.new<u64>() for _ in g.fits]
+    for e in g.joins {
+        for pair in e.fit.points {
+            if pair.role=="check" {
+                let _=held[e.reference].insert(pair.reference)
+                let _=held[e.current].insert(pair.current)
+            }
+        }
+    }
+    for k in 0..g.joins.len() {
+        let e=g.joins[k]
+        let used=Set.new<u64>()
+        for pair in e.fit.points {
+            if pair.role!="fit" || held[e.reference].contains(pair.reference) || held[e.current].contains(pair.current) {continue}
+            let id=out.lookup[e.reference].lookup(pair.reference) ?? out.groups.len()
+            spatial.storage.require(!out.lookup[e.current].contains(pair.current) && used.insert(id),
+                                    "Conflicting point ownership across recordings.")?
+            if id==out.groups.len() {
+                out.lookup[e.reference].insert(pair.reference,id)
+                out.groups.push(MultiGroup {})
+            }
+            out.lookup[e.current].insert(pair.current,id)
+            out.groups[id].edges.push(k)
+        }
+    }
+    move out
+}
+
+priv fn multi_point(move p:spatial.storage.Landmark,fit:spatial.geometry.CenterFit,base:u64) -> RigPoint {
+    let obs=Vec.with_capacity<RigSample>(p.obs.len())
+    for o in p.obs {
+        obs.push(RigSample {i:base+o.i,feature:o.feature,sensor:o.sensor,x:o.x,y:o.y,u:o.u,v:o.v,error_deg:o.error_deg})
+    }
+    RigPoint {xyz:coords(fit.apply(triple(p.xyz,0))),rgb:[v.to_u32() for v in p.rgb],obs:move obs}
+}
+
+priv fn multi_emit(mut build:spatial.storage.MultiBuild,mut results:MultiCounts,move p:RigPoint)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let obs=Vec.with_capacity<spatial.storage.Observation>(p.obs.len())
+    for o in p.obs {
+        obs.push(spatial.storage.Observation {i:o.i,feature:o.feature,sensor:o.sensor,x:o.x,y:o.y,u:o.u,v:o.v,error_deg:o.error_deg})
+        results.observed[o.i]+=1
+    }
+    build.add(spatial.storage.Landmark {xyz:move p.xyz,rgb:[v.to_u8() for v in p.rgb],obs:move obs})?
+    results.points+=1
+}
+
+// Changing world scale changes rig translations but does not scale the
+// physical separation of the lenses. Refit every track before saving it.
+priv fn multi_single(scene:MultiScene,mut build:spatial.storage.MultiBuild,mut results:MultiCounts,move p:RigPoint)
+    needs {std.sys.Fs} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let initial=triple(p.xyz,0)
+    let fitted=RigPoint {xyz:[],rgb:move p.rgb,obs:[]}
+    let limit=spatial.sfm.landmark_limit(scene.header.threshold_deg)
+    if refit_saved(initial,move p.obs,scene.poses,scene.sensors,limit,mut fitted,true) {
+        multi_emit(mut build,mut results,move fitted)?
+    } else {results.rejected+=1}
+}
+
+priv fn multi_joint(scene:MultiScene,group:MultiGroup) -> Option<RigPoint> {
+    let obs=Vec.new<RigSample>()
+    for p in group.members {
+        for o in p.obs {obs.push(o)}
+    }
+    let result=RigPoint {xyz:[],rgb:group.members[0].rgb.clone(),obs:[]}
+    let initial=triple(group.members[0].xyz,0)
+    if !refit_saved(initial,move obs,scene.poses,scene.sensors,0.15,mut result,true) {return .None}
+    .Some(move result)
+}
+
+priv fn multi_fuse(mut projects:Vec<spatial.storage.Photographs>,mut graph:MultiGraph,
+                   scene:MultiScene,mut build:spatial.storage.MultiBuild) -> MultiCounts
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let owners=multi_owners(graph)?
+    let results=MultiCounts {observed:Vec.filled(scene.poses.len(),0)}
+    for i in 0..projects.len() {
+        let id=0u64
+        while !projects[i].source.done() {
+            let block=projects[i].source.read()?
+            for track in move block {
+                let point=multi_point(move track.point,graph.fits[i],scene.offsets[i])
+                if owners.lookup[i].lookup(id) is .Some(index) {
+                    owners.groups[index].members.push(move point)
+                } else {multi_single(scene,mut build,mut results,move point)?}
+                id+=1
+            }
+        }
+        let _=projects[i].source.finish()?
+    }
+    for group in move owners.groups {
+        spatial.storage.require(group.members.len()==group.edges.len()+1,"Missing cross-recording measurement.")?
+        if multi_joint(scene,group) is .Some(point) {
+            multi_emit(mut build,mut results,move point)?
+            for k in group.edges {graph.joins[k].shared_tracks+=1}
+            results.shared+=1
+        } else {
+            for p in move group.members {multi_single(scene,mut build,mut results,move p)?}
+        }
+    }
+    for edge in graph.joins {
+        spatial.storage.require(edge.shared_tracks>=6,
+            "Only ${edge.shared_tracks} tracks fit both walks under the shared camera model. Record more common detail.")?
+    }
+    for i in 0..scene.header.views.len() {
+        spatial.storage.require(!scene.header.views[i].registered || results.observed[i]>=8,
+                                "Too few measurements retained for position $i after fusion.")?
+    }
+    move results
+}

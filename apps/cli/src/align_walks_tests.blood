@@ -1,0 +1,268 @@
+namespace bsfm
+
+test "align walks separates the saved revision from reusable SLAM options" {
+    provide { std.os.Libc } {
+        let opts = align_options(["earlier project","second walk.insv","my output","--threads","1",
+                                  "--size","512","--reference-revision","0","--step","6","--backend","cpu","--decoder","smear"])?
+        assert opts.revision == .Some(0)
+        assert opts.flags == ["--threads","1","--size","512","--step","6","--backend","cpu","--decoder","smear"]
+        assert align_options(["first","second","new"])?.flags.is_empty()
+        assert align_options(["first","second","new","--mask","none"])?.flags == ["--mask","none"]
+        assert (try align_options(["first","second"])).is_err()
+        assert (try align_options(["first","second","--size","512"])).is_err()
+        assert (try align_options(["a","b","c","--threads"])).is_err()
+        assert (try align_options(["a","b","c","--size","512","--size","1024"])).is_err()
+        for pair in [["--threads","0"],["--size","255"],["--step","256"],["--reference-revision","-1"],
+                     ["--decoder","script"],["--mask","mistyped"],["--reuse","prepared"],["--cloud","elsewhere"],["--binary","other"]] {
+            assert (try align_options(["a","b","c",pair[0].clone(),pair[1].clone()])).is_err()
+        }
+    }
+}
+
+test "align walks protects saved project paths and rejects aliases before demux" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old project/records")?
+        std.sys.write_text("/old project/project.json","original")?
+        std.sys.write_text("/clip.insv","recording")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/clip.insv"),std.path.OsPath.from_str("/other.insv"))?
+        for paths in [["/old project","/clip.insv","/old project/records/../new"],
+                      ["/old project","/clip.insv","/old project"],["/old project","/clip.insv","/clip.insv"],
+                      ["/clip.insv","/other.insv","/new"],["/clip.insv","/clip.insv","/new"]] {
+            let reason = try { let _ = align_inputs(paths,.None)?; "" } catch {
+                spatial.storage.Invalid { message } => move message,
+                _ => ?
+            }
+            assert reason == "Export outside the project" || reason == "Export destination already exists" ||
+                   reason == "Choose two distinct recordings."
+        }
+        assert !std.sys.Fs.exists("/old project/new")? && !std.sys.Fs.exists("/new")?
+        assert std.sys.Fs.read_text("/old project/project.json")? == "original"
+    }
+}
+
+// Only video decoding and solving are stubbed. Use two actual saved projects,
+// including their content-addressed capture records, for the comparison.
+priv fn align_copy(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let name = entry.name
+        if entry.kind == .Dir { align_copy("$from/$name","$to/$name")? }
+        else { let _ = std.sys.Fs.copy_file("$from/$name","$to/$name")? }
+    }
+}
+
+priv fn align_fixture(output: str) -> AlignInputs needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, image.Error } {
+    visit_match_fixture()?
+    let videos = Vec.new<AlignRecording>()
+    for root in ["/reference","/current"] {
+        let project = spatial.storage.open_project(root)?
+        let (text,_) = spatial.storage.revision(project,0)?
+        let header = """
+            {"registered":3,"tracks3":256,"p95_deg":0,"peak_bytes":1,"backend":"cpu",
+             "gpu_pairs":0,"gpu_revisit_pairs":0,"gpu_expanded":0,"gpu_fallbacks":0}
+            """
+        let archive = spatial.storage.Archive { key:"",version:1,positions:3,lenses:1,header,summary:"",
+                                                ground:"",crossing:"",chunks:[],count:256 }
+        std.sys.write_text("$root.json",walk_result(archive,text)?)?
+        let pin = VisitRevision { revision:0,revision_sha256:project.history()[0].clone() }
+        let (_,source) = align_capture(root,pin,"unexpected revision")?
+        let path = if root == "/current" { "/in side.insv" } else { "/out side.insv" }
+        std.sys.write_text(path,root)?
+        videos.push(AlignRecording { path:path.clone(),original:std.sys.Fs.lstat(path)?,source })
+    }
+    assert videos[0].source != videos[1].source
+    AlignInputs { reference:.Video(videos[0].clone()),current:videos[1].clone(),output:output.clone() }
+}
+
+priv layer AlignProcess: std.sys.Process needs { std.sys.Fs, std.sys.Clock } {
+    fn self_path() -> str { "/tools with spaces/bsfm.exe" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/tools with spaces/bsfm.exe" && cmd.stderr == .Inherit && cmd.stdout == .Capture
+        let a = cmd.args
+        let failed = std.sys.Output { status:.Code(2),stdout:"partial",stderr:"" }
+        if a[0] == "walk" {
+            let folder = a[2]
+            std.sys.Fs.create_dir(folder)?
+            std.sys.write_text("$folder/args",std.json.encode(a))?
+            if folder == "/fail second/current" { return move failed }
+            let root = if folder.ends_with("/current") { "/current" } else { "/reference" }
+            align_copy(root,"$folder/project")?
+            let summary = std.sys.Fs.read_text("$root.json") catch { std.Malformed { .. } => return move failed, _ => ? }
+            if folder == "/changed/reference" { std.sys.write_text("/in side.insv","replaced recording")? }
+            if folder == "/during reference/reference" || folder == "/during current/current" {
+                std.sys.write_text(a[1],"different file")?
+            }
+            if folder == "/changed earlier/current" { std.sys.Fs.write_atomic("/out side.insv","substitute")? }
+            if folder == "/swap/current" {
+                std.sys.Fs.rename("/swap/reference/project","/swap/original")?
+                align_copy("/current","/swap/reference/project")?
+            }
+            if folder == "/before return/current" {
+                std.sys.Fs.rename("$folder/project","$folder/original")?
+                align_copy("/reference","$folder/project")?
+            }
+            if folder == "/append/current" {
+                let edit = spatial.storage.LensEdit { lens:0,brush:.Exclude { x:2,y:2,width:1,height:1 } }
+                for name in ["reference","current"] {
+                    let _ = spatial.storage.save_masks("/append/$name/project",0,1,[edit.clone()]) catch {
+                        spatial.storage.Invalid { .. } => return move failed,
+                        std.json.Bad { .. } => return move failed,
+                        _ => ?
+                    }
+                }
+            }
+            return std.sys.Output { status:.Code(0),stdout:move summary,stderr:"" }
+        }
+        assert a[0] == "spatial" && a[1] == "compare-visits"
+        let dir = spatial.storage.project_parent(a[6])
+        std.sys.write_text("$dir/compare",std.json.encode(a))?
+        if dir == "/fail alignment" { return move failed }
+        if dir == "/no cloud" { return std.sys.Output { status:.Code(0),stdout:"{}",stderr:"" } }
+        if dir == "/late swap" {
+            std.sys.Fs.rename(a[2],"$dir/temp")?
+            std.sys.Fs.rename(a[3],a[2])?
+            std.sys.Fs.rename("$dir/temp",a[3])?
+        }
+        let report = try {
+            let args = spatial_args(a[1..a.len()])?
+            compare_visits(mut args)?
+        } catch {
+            spatial.storage.Invalid { message } => {
+                assert dir == "/late swap" && (message == VISIT_REFERENCE_CHANGED || message == VISIT_CURRENT_CHANGED)
+                return move failed
+            },
+            std.json.Bad { .. } => return move failed,
+            _ => ?
+        }
+        if dir == "/bad report" { return std.sys.Output { status:.Code(0),stdout:"{",stderr:"" } }
+        if dir == "/collision" { std.sys.write_text("$dir/alignment.json","other report")? }
+        std.sys.Output { status:.Code(0),stdout:"$report\n",stderr:"" }
+    }
+}
+
+test "align walks solves twice with identical settings then publishes only comparison stdout" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+        let inputs = align_fixture("/new folder")?
+        let result = align_stages(inputs,["--threads","1","--size","512"])?
+        for name in ["reference","current"] {
+            let path = "/new folder/$name"
+            let args = std.json.decode<Vec<str>>(std.sys.Fs.read_text("$path/args")?)?
+            let video = if name == "reference" { "/out side.insv" } else { "/in side.insv" }
+            assert args == ["walk",video.clone(),path.clone(),"--threads","1","--size","512"]
+            assert std.sys.Fs.read_text(video)? == "/$name"
+            assert std.sys.Fs.read_text("$path/project/project.json")? == std.sys.Fs.read_text("/$name/project.json")?
+        }
+        let compare = std.json.decode<Vec<str>>(std.sys.Fs.read_text("/new folder/compare")?)?
+        assert compare == ["spatial","compare-visits","/new folder/current/project","/new folder/reference/project",
+                           "--auto","--cloud","/new folder/aligned.ply","--reference-revision","0","--revision","0",
+                           "--reference-sha256",spatial.storage.open_project("/reference")?.history()[0].clone(),
+                           "--current-sha256",spatial.storage.open_project("/current")?.history()[0].clone()]
+        let report = std.json.decode<VisitResult>(result)?
+        assert (report.reference_from_current.scale-2.0).abs() < 1e-10 && report.check_rms < 1e-10
+        assert std.sys.Fs.read_text("/new folder/alignment.json")? == result
+        assert std.sys.Fs.read("/new folder/aligned.ply")?.len() > 512*16
+        let again: Option<str> = try align_stages(inputs,[])
+        assert again.is_none() && std.sys.Fs.read_text("/new folder/alignment.json")? == result
+    }
+}
+
+test "align walks preserves new edits on either project without changing the selected solutions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+        let inputs = align_fixture("/append")?
+        let result = std.json.decode<VisitResult>(align_stages(inputs,[])?)?
+        assert result.current.revision == 0 && result.reference.revision == 0
+        for name in ["current","reference"] {
+            assert spatial.storage.open_project("/append/$name/project")?.history().len == 2
+        }
+    }
+}
+
+test "align walks refuses recording and same number project replacements before publishing" {
+    for dir in ["/before","/during reference","/during current","/changed earlier","/wrong source",
+                "/wrong earlier","/swap","/before return","/late swap"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+            let inputs = align_fixture(dir)?
+            if dir == "/before" { std.sys.Fs.write_atomic("/out side.insv","substitute")? }
+            if dir == "/wrong earlier" {
+                let .Video(video) = inputs.reference else { assert false; return }
+                video.source = spatial.storage.digest("other reference")
+                inputs.reference = .Video(move video)
+            }
+            if dir == "/wrong source" { inputs.current.source = spatial.storage.digest("different recording") }
+            let reason = try { let _ = align_stages(inputs,[])?; "" } catch {
+                spatial.storage.Invalid { message } => move message,
+                _ => ?
+            }
+            if dir == "/before" { assert !std.sys.Fs.exists("$dir/reference/args")? }
+            if dir == "/swap" { assert reason == VISIT_REFERENCE_CHANGED }
+            else if dir == "/before return" { assert reason == VISIT_CURRENT_CHANGED }
+            else if dir == "/late swap" { assert reason == "Automatic comparison failed." }
+            else if dir == "/wrong source" || dir == "/wrong earlier" { assert reason.contains("different recording") }
+            else { assert reason.contains("Recording changed") }
+            assert std.sys.Fs.exists("$dir/compare")? == (dir == "/late swap")
+            assert !std.sys.Fs.exists("$dir/alignment.json")? && !std.sys.Fs.exists("$dir/aligned.ply")?
+        }
+    }
+}
+
+test "align walks stops at a failed second solve or changed recording and preserves completed work" {
+    for dir in ["/fail second","/changed","/fail alignment","/collision","/no cloud","/bad report"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+            let inputs = align_fixture(dir)?
+            let result: Option<str> = try align_stages(inputs,[])
+            assert result.is_none()
+            assert std.sys.Fs.exists("$dir/reference/project/project.json")?
+            if dir == "/fail second" || dir == "/changed" {
+                assert std.sys.Fs.exists("$dir/current/args")? == (dir == "/fail second")
+                assert !std.sys.Fs.exists("$dir/compare")?
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("Reuse $dir/reference/project with --reference-revision 0")
+            } else {
+                assert std.sys.Fs.exists("$dir/current/project/project.json")?
+                assert std.sys.Fs.exists("$dir/compare")?
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("compare-visits CURRENT REFERENCE --auto --cloud NEW.ply --reference-revision 0")
+            }
+            if dir == "/collision" { assert std.sys.Fs.read_text("$dir/alignment.json")? == "other report" }
+            else { assert !std.sys.Fs.exists("$dir/alignment.json")? }
+            assert std.sys.Fs.exists("$dir/aligned.ply")? == (dir == "/collision" || dir == "/bad report")
+        }
+    }
+}
+
+test "align walks reuses only an exact solved reference and keeps pending edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, AlignProcess } {
+        let inputs = align_fixture("/later")?
+        let pin = align_saved("/reference",.None,"/later","fresh")?
+        assert pin.revision == 0
+        inputs.reference = .Saved { root:"/reference",pin:pin.clone() }
+        let edit = spatial.storage.LensEdit { lens:0,brush:.Exclude { x:2,y:2,width:1,height:1 } }
+        let _ = spatial.storage.save_masks("/reference",0,1,[edit])?
+        let index = std.sys.Fs.read_text("/reference/project.json")?
+        let pending: Option<VisitRevision> = try align_saved("/reference",.None,"/later","fresh")
+        let inside: Option<VisitRevision> = try align_saved("/reference",.Some(0),"/images/new","fresh")
+        assert pending.is_none() && inside.is_none()
+        assert align_saved("/reference",.Some(0),"/later","fresh")?.revision_sha256 == pin.revision_sha256
+        let _ = align_stages(inputs,[])?
+        assert !std.sys.Fs.exists("/later/reference")?
+        let compare = std.json.decode<Vec<str>>(std.sys.Fs.read_text("/later/compare")?)?
+        assert compare[3] == "/reference" && compare[8] == "0" && compare[10] == "0"
+        assert compare[11..13] == ["--reference-sha256",pin.revision_sha256.clone()]
+        assert std.sys.Fs.read_text("/reference/project.json")? == index
+        inputs.output = "/fail alignment"
+        let failed: Option<str> = try align_stages(inputs,[])
+        assert failed.is_none() && !std.sys.Fs.exists("/fail alignment/alignment.json")?
+        assert !std.sys.Fs.exists("/fail alignment/aligned.ply")? && std.sys.Fs.exists("/fail alignment/current/project/project.json")?
+        let now = spatial.storage.open_project("/current")?.history()[0].clone()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--reference-revision 0 --revision 0 --reference-sha256 ${pin.revision_sha256} --current-sha256 $now")
+        // Replacing revision zero is different from appending a pending edit.
+        inputs.output = "/replaced"
+        std.sys.write_text("/reference/project.json",index.replace(pin.revision_sha256,spatial.storage.digest("other")))?
+        let changed: Option<str> = try align_stages(inputs,[])
+        assert changed.is_none() && !std.sys.Fs.exists("/replaced/compare")?
+        assert std.sys.Fs.exists("/replaced/current/project/project.json")?
+    }
+}

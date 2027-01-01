@@ -1,0 +1,126 @@
+namespace bsfm
+
+priv const VISIT_RADIUS: u64 = 80
+
+// Lens-local coordinates start at the top left edge, with the first
+// pixel centered at (0.5,0.5). Pad outside the lens instead of shifting
+// the target. Never put hidden RGB into the exported PNG.
+priv fn visit_tile(im: image.Image, mask: [u8], at: spatial.geometry.Pixel) -> image.Image {
+    let side = 2*VISIT_RADIUS+1
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let pixels = Vec.filled(4*side*side,0u8)
+    for y in 0..side {
+        for x in 0..side {
+            let dst = 4*(y*side+x)
+            pixels[dst+3] = 255
+            let u = at.x.to_u64()+x
+            let v = at.y.to_u64()+y
+            if u < VISIT_RADIUS || v < VISIT_RADIUS || u >= w+VISIT_RADIUS || v >= h+VISIT_RADIUS { continue }
+            let src = (v-VISIT_RADIUS)*w+u-VISIT_RADIUS
+            if im.pixels[4*src+3] != 255 || (mask.len > 0 && mask[src] < 128) { continue }
+            for c in 0..3u64 { pixels[dst+c] = im.pixels[4*src+c] }
+        }
+    }
+    image.Image { w:side.to_u32(),h:side.to_u32(),pixels:move pixels }
+}
+
+priv fn visit_figure(im: image.Image, mask: [u8], m: VisitMark, lens: u64, label: str) -> str
+    fails { spatial.storage.Invalid } {
+    let tile = visit_tile(im,mask,m.pixel)
+    let png = image.png_encode(tile) catch { _ => fail spatial.storage.Invalid {message:"Cannot encode visit crop"} }
+    let x = VISIT_RADIUS.to_f64()+(m.pixel.x-m.pixel.x.floor())
+    let y = VISIT_RADIUS.to_f64()+(m.pixel.y-m.pixel.y.floor())
+    """
+    <figure>
+      <figcaption><strong>$label · Point ${m.id}</strong>Position ${m.slot+1} · Lens $lens</figcaption>
+      <svg viewBox="0 0 ${tile.w} ${tile.h}" role="img" aria-label="Recorded measurement on $label point ${m.id}">
+        <image width="${tile.w}" height="${tile.h}" href="data:image/png;base64,${std.enc.base64_str(png,.Standard)}"/>
+        <g fill="none" stroke="#10151a" stroke-width="2.4">
+          <circle cx="$x" cy="$y" r="6"/>
+          <circle cx="$x" cy="$y" r="6" stroke="#55ffd6" stroke-width="1.2"/>
+        </g>
+      </svg>
+    </figure>
+    """
+}
+
+// Manual candidates may never enter the descriptor sample. Keep only the
+// requested tracks while replaying the same validated archive in order.
+priv fn candidate_marks(mut p: spatial.storage.Photographs, ids: [u64], lenses: u64, w: u64, h: u64)
+    -> Vec<VisitImage> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let wanted = Set.new<u64>()
+    for id in ids { let _ = wanted.insert(id) }
+    let images = [VisitImage {} for _ in 0..p.samples.len()]
+    let next = 0u64
+    while !p.source.done() {
+        let block = p.source.read()?
+        for track in block {
+            let id = next
+            next += 1
+            if !track.strict || !wanted.contains(id) { continue }
+            let xyz = spatial.storage.archive_vector(track.point.xyz,0)
+            for o in track.point.obs {
+                let x = o.x-(w*o.sensor).to_f64()
+                if x < 14.0 || o.y < 14.0 || x >= w.to_f64()-14.0 || o.y >= h.to_f64()-14.0 { continue }
+                let pixel = spatial.geometry.Pixel { x,y:o.y }
+                images[o.i*lenses+o.sensor].marks.push(VisitMark { id,slot:o.i,xyz,pixel })
+            }
+        }
+    }
+    let _ = p.source.finish()?
+    move images
+}
+
+// Accepted checks reuse the matcher's bounded sample. The report pins
+// point IDs, not the winning descriptor rows. Prefer more context around
+// the measurement, falling back if the descriptor region is obscured.
+priv fn visit_crops(path: str, pin: VisitRevision, ids: [u64], label: str, candidates: bool = false) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let p = spatial.storage.photographs(path,.Some(pin.revision))?
+    spatial.storage.require(p.record_hash == pin.revision_sha256 && p.source.record_hash == p.record_hash,
+                            "Visit revision changed")?
+    let header = std.json.Cursor.new(p.source.header)
+    let lenses = p.source.lenses()
+    spatial.storage.require(lenses == 1 || lenses == 2,"Expected one or two lenses")?
+    let w = header.field("width")?.as_u64()?/lenses
+    let h = header.field("height")?.as_u64()?
+    spatial.storage.require(w >= 40 && h >= 40 && w <= 4096 && h <= 4096,"Invalid visit image dimensions")?
+    let images = if candidates { candidate_marks(mut p,ids,lenses,w,h)? }
+                 else { visit_marks(mut p,visit_slots(p.samples.len()/lenses),lenses,w,h)? }
+    let out = Vec.new<str>()
+    for id in ids {
+        let views = Vec.new<(f64,u64,VisitMark)>()
+        for i in 0..images.len() {
+            for m in images[i].marks {
+                if m.id != id { continue }
+                let x = m.pixel.x
+                let y = m.pixel.y
+                let margin = x.min(w.to_f64()-x).min(y.min(h.to_f64()-y))
+                views.push((margin,i%lenses,m))
+            }
+        }
+        views.sort_by { a,b => b.0.cmp(a.0) }
+        let before = out.len()
+        for (_,lens,m) in views {
+            let photo = p.samples[m.slot*lenses+lens]
+            spatial.storage.require(photo.slot == m.slot && photo.lens == lens,"Invalid visit lens order")?
+            let data = spatial.storage.read_file(std.path.join(p.images,photo.name),spatial.storage.IMAGE_LIMIT)?
+            spatial.storage.require(spatial.storage.digest(data) == photo.hash,"Changed visit photo")?
+            let im = image.decode(data,spatial.storage.photo_caps(data,w*h)) catch {
+                _ => fail spatial.storage.Invalid { message:"Cannot decode visit photo" }
+            }
+            spatial.storage.require(im.w.to_u64() == w && im.h.to_u64() == h,"Unexpected lens dimensions")?
+            let mask: Vec<u8> = if photo.mask is .Some(key) {
+                let raw = spatial.storage.get_object("${p.source.root}/masks",key,".png",spatial.storage.IMAGE_LIMIT)?
+                spatial.storage.mask_pixels(raw,w,h)?
+            } else { [] }
+            if !visit_visible(im,mask,m.pixel) { continue }
+            out.push(visit_figure(im,mask,m,lens,label)?)
+            break
+        }
+        spatial.storage.require(out.len() > before,"No visible saved measurement for $label point $id")?
+    }
+    p.verify()?
+    move out
+}
