@@ -1,0 +1,71 @@
+#version 450
+// 32 x 32 dot products reused for both directions of a track pair.
+layout(local_size_x = 8, local_size_y = 8) in;
+struct Shape { uint na; uint nb; uint a; uint b; uint scratch; uint row; };
+layout(binding = 0, std430) readonly buffer Input { vec4 rows[]; };
+layout(binding = 1, std430) writeonly buffer Tiles { uvec4 partial[]; };
+layout(binding = 3, std430) readonly buffer Shapes { Shape shapes[]; };
+
+shared vec4 a[32][8];
+shared vec4 b[32][8];
+shared uint tile[32][33];
+
+layout(push_constant) uniform Range { uint start; uint both; };
+void main() {
+    Shape s = shapes[start+gl_WorkGroupID.z];
+    uvec2 block = gl_WorkGroupID.xy;
+    uint ax = 32u * block.x, by = 32u * block.y;
+    // Whole workgroups only. Smaller jobs have fewer tiles and no scratch
+    // space for the padded region of the dispatch.
+    if (ax >= s.na || by >= s.nb) return;
+    uint x = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    uint tid = gl_LocalInvocationIndex;
+    precise float d[4][4];
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j) d[i][j] = 0.0;
+
+    for (uint k = 0; k < 32; k += 8) {
+        for (uint r = y; r < 32; r += 8) {
+            uint i = s.a + min(ax + r, s.na - 1u);
+            uint j = s.b + min(by + r, s.nb - 1u);
+            a[r][x] = rows[32u * i + k + x];
+            b[r][x] = rows[32u * j + k + x];
+        }
+        barrier();
+        for (uint l = 0; l < 8; ++l) {
+            for (uint i = 0; i < 4; ++i) {
+                vec4 left = a[8*i+x][l];
+                for (uint j = 0; j < 4; ++j) {
+                    vec4 right = b[8*j+y][l];
+                    d[i][j] = fma(left.x,right.x,d[i][j]);
+                    d[i][j] = fma(left.y,right.y,d[i][j]);
+                    d[i][j] = fma(left.z,right.z,d[i][j]);
+                    d[i][j] = fma(left.w,right.w,d[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            tile[8*i+x][8*j+y] = floatBitsToUint(d[i][j]);
+    barrier();
+
+    bool left = tid < 32;
+    if (!left && both == 0u) return;
+    uint r = tid & 31u;
+    uint n = left ? s.nb - by : s.na - ax;
+    uvec3 best = uvec3(0);
+    for (uint j = 0; j < 32; ++j) {
+        // Nonnegative unit descriptors. Reserve the low five bits for
+        // the local index. Keep third place to certify the runner-up.
+        uint bits = left ? tile[r][j] : tile[j][r];
+        uint key = j < n ? (bits & ~31u) | (31u-j) : 0u;
+        best.z = max(best.z,min(best.y,key));
+        best.y = max(best.y,min(best.x,key));
+        best.x = max(best.x,key);
+    }
+    uint pa = (s.na+31u) & ~31u, pb = (s.nb+31u) & ~31u;
+    uint offset = left ? block.y*pa + ax+r : (pb/32u)*pa + block.x*pb + by+r;
+    partial[s.scratch+offset] = uvec4(best,0);
+}

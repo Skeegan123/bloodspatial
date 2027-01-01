@@ -14,6 +14,10 @@
 typedef int (*bsfm_batch_fn)(const uint8_t *, size_t, const uint32_t *, size_t, uint32_t *);
 static bsfm_search_fn vulkan_search;
 static bsfm_batch_fn vulkan_batch;
+#ifndef __APPLE__
+typedef int (*rank_fn)(const float *,size_t,const float *,size_t,const uint32_t *,size_t,uint32_t *,size_t);
+static rank_fn vulkan_rank;
+#endif
 typedef int (*probe_fn)(void);
 
 static int probe_vulkan(void) {
@@ -46,6 +50,11 @@ static int probe_vulkan(void) {
 #endif
         return 0;
     }
+#ifdef _WIN32
+    vulkan_rank = (rank_fn)GetProcAddress(lib,"bsfm_vk_rank_v1");
+#elif !defined(__APPLE__)
+    vulkan_rank = (rank_fn)dlsym(lib,"bsfm_vk_rank_v1");
+#endif
     vulkan_batch = batch;
     vulkan_search = search;
     return 1;
@@ -112,6 +121,6 @@ int bsfm_gpu_batch(uint32_t backend, const uint8_t *input, size_t len_input,
 #ifndef __APPLE__
 int bsfm_track_rank(const float *a, size_t la, const float *b, size_t lb,
                     const uint32_t *jobs, size_t len, uint32_t *out, size_t words) {
-    return 0;
+    return vulkan_rank ? vulkan_rank(a,la,b,lb,jobs,len,out,words) : 0;
 }
 #endif
