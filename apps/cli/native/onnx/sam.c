@@ -23,9 +23,13 @@ static const OrtApi *ort;
 static OrtEnv *env;
 static OrtMemoryInfo *host, *gpu;
 static OrtSessionOptions *options;
+static OrtRunOptions *encode_run;
 static OrtSession *detector, *encoder, *decoder;
+static OrtIoBinding *encoder_io;
 static ORTCHAR_T *encoder_path, *decoder_path;
-static OrtValue *embedding[3];
+static OrtValue *embedding[3], *empty_points, *empty_labels;
+static int has_embedding;
+static int64_t empty_prompt;
 static const char *const features[] = {"image_embeddings.0", "image_embeddings.1", "image_embeddings.2"};
 
 static int ok(OrtStatus *status) {
@@ -50,18 +54,36 @@ static ORTCHAR_T *filename(const uint8_t *data, size_t n) {
     return p;
 }
 
-static void discard_image(void) {
+static void release_embeddings(void) {
+    has_embedding = 0;
+    if (encoder_io) {
+        ort->ClearBoundInputs(encoder_io);
+        ort->ClearBoundOutputs(encoder_io);
+        ort->ReleaseIoBinding(encoder_io);
+        encoder_io = NULL;
+    }
     for (int i = 0; i < 3; ++i) {
         if (embedding[i]) ort->ReleaseValue(embedding[i]);
         embedding[i] = NULL;
     }
 }
 
+static void discard_image(void) {
+    if (gpu) {
+        has_embedding = 0;
+        return;
+    }
+    release_embeddings();
+}
+
 API int32_t bsfm_sam_close_v1(void) {
-    discard_image();
+    release_embeddings();
+    if (empty_points) ort->ReleaseValue(empty_points);
+    if (empty_labels) ort->ReleaseValue(empty_labels);
     if (decoder) ort->ReleaseSession(decoder);
     if (encoder) ort->ReleaseSession(encoder);
     if (detector) ort->ReleaseSession(detector);
+    if (encode_run) ort->ReleaseRunOptions(encode_run);
     if (options) ort->ReleaseSessionOptions(options);
     if (gpu) ort->ReleaseMemoryInfo(gpu);
     gpu = NULL;
@@ -70,7 +92,9 @@ API int32_t bsfm_sam_close_v1(void) {
     free(encoder_path);
     free(decoder_path);
     encoder_path = decoder_path = NULL;
+    empty_points = empty_labels = NULL;
     encoder = decoder = detector = NULL;
+    encode_run = NULL;
     options = NULL;
     host = NULL;
     env = NULL;
@@ -87,7 +111,11 @@ static int accelerator(uint32_t device) {
     ID3D12CommandQueue *queue = NULL;
     IUnknown *ml = NULL;
     D3D12_COMMAND_QUEUE_DESC desc = { .Type = D3D12_COMMAND_LIST_TYPE_DIRECT };
-    int valid = device == 1 && ok(ort->DisableMemPattern(options)) &&
+    int valid = device == 1 &&
+        ok(ort->SetSessionExecutionMode(options, ORT_SEQUENTIAL)) &&
+        ok(ort->DisableMemPattern(options)) &&
+        ok(ort->CreateRunOptions(&encode_run)) &&
+        ok(ort->AddRunConfigEntry(encode_run, "disable_synchronize_execution_providers", "1")) &&
         ok(ort->GetExecutionProviderApi("DML", ORT_API_VERSION, (const void **)&dml)) && dml &&
         ok(ort->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &gpu)) &&
         SUCCEEDED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&d3d)) &&
@@ -125,6 +153,7 @@ API int32_t bsfm_sam_open_v1(const uint8_t *det, size_t nd, const uint8_t *enc, 
         // Three long-lived sessions otherwise retain independent high-water arenas.
         ok(ort->DisableCpuMemArena(options)) &&
         ok(ort->AddFreeDimensionOverrideByName(options, "batch_size", 1)) &&
+        ok(ort->AddFreeDimensionOverrideByName(options, "num_boxes_per_image", 1)) &&
         accelerator(device) && ok(ort->CreateSession(env, path, options, &detector));
     if (pool) ort->ReleaseThreadingOptions(pool);
     free(path);
@@ -155,17 +184,26 @@ API int32_t bsfm_sam_detect_v1(const float *image, size_t n, float *boxes, size_
 }
 
 // Leave feature maps on the shared device between encoder and box prompts.
+// Reuse the GPU output buffers and I/O binding across images, and skip the
+// host fence before decode because both sessions share one FIFO D3D12 queue.
 static int encode_gpu(const char *name, const OrtValue *input) {
-    OrtIoBinding *io = NULL;
+    if (encoder_io && embedding[0] && embedding[1] && embedding[2]) {
+        int valid = ok(ort->BindInput(encoder_io, name, input)) &&
+            ok(ort->RunWithBinding(encoder, encode_run, encoder_io));
+        ort->ClearBoundInputs(encoder_io);
+        return valid;
+    }
     OrtAllocator *allocator = NULL;
     OrtValue **bound = NULL;
     size_t n = 0;
-    int valid = ok(ort->CreateIoBinding(encoder, &io)) && ok(ort->BindInput(io, name, input));
+    int valid = ok(ort->CreateIoBinding(encoder, &encoder_io)) &&
+        ok(ort->BindInput(encoder_io, name, input));
     for (int i = 0; valid && i < 3; ++i)
-        valid = ok(ort->BindOutputToDevice(io, features[i], gpu));
-    if (valid) valid = ok(ort->RunWithBinding(encoder, NULL, io)) &&
+        valid = ok(ort->BindOutputToDevice(encoder_io, features[i], gpu));
+    if (valid) valid = ok(ort->RunWithBinding(encoder, NULL, encoder_io)) &&
         ok(ort->GetAllocatorWithDefaultOptions(&allocator)) &&
-        ok(ort->GetBoundOutputValues(io, allocator, &bound, &n)) && n == 3;
+        ok(ort->GetBoundOutputValues(encoder_io, allocator, &bound, &n)) && n == 3;
+    if (encoder_io) ort->ClearBoundInputs(encoder_io);
     if (bound) {
         for (size_t i = 0; i < n; ++i) {
             if (valid) embedding[i] = bound[i];
@@ -173,7 +211,12 @@ static int encode_gpu(const char *name, const OrtValue *input) {
         }
         allocator->Free(allocator, bound);
     }
-    if (io) ort->ReleaseIoBinding(io);
+    if (valid) {
+        ort->ClearBoundOutputs(encoder_io);
+        for (int i = 0; valid && i < 3; ++i)
+            valid = ok(ort->BindOutput(encoder_io, features[i], embedding[i]));
+    }
+    if (!valid) release_embeddings();
     return valid;
 }
 
@@ -188,32 +231,32 @@ API int32_t bsfm_sam_encode_v1(const float *image, size_t n) {
     const OrtValue *feed = input;
     int valid = gpu ? encode_gpu(src, feed) : ok(ort->Run(encoder, NULL, &src, &feed, 1, features, 3, embedding));
     ort->ReleaseValue(input);
-    if (!valid) discard_image();
+    if (valid) has_embedding = 1;
+    else release_embeddings();
     return valid;
 }
 
 API int32_t bsfm_sam_decode_v1(const float *box, size_t n, float *scores, size_t ns, float *masks, size_t nm, uint32_t last) {
-    if (!embedding[0] || !embedding[1] || !embedding[2] || !box || n != 4 ||
+    if (!has_embedding || !embedding[0] || !embedding[1] || !embedding[2] || !box || n != 4 ||
         !scores || ns != 4 || !masks || nm != 3*256*256) return 0;
     if (!decoder && !ok(ort->CreateSession(env, decoder_path, options, &decoder))) return 0;
+    // An empty point sequence is a box-only prompt, with no synthetic clicks.
+    if (!empty_points && !tensor(&empty_points, &empty_prompt, 0, (int64_t[]){1,1,0,2}, 4, FLOAT)) return 0;
+    if (!empty_labels && !tensor(&empty_labels, &empty_prompt, 0, (int64_t[]){1,1,0}, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)) return 0;
     const char *inputs[] = {"input_points", "input_labels", "input_boxes", features[0], features[1], features[2]};
     const char *outputs[] = {"iou_scores", "object_score_logits", "pred_masks"};
-    OrtValue *in[3] = {0}, *out[3] = {0};
-    // An empty point sequence is a box-only prompt, with no synthetic clicks.
-    int64_t empty = 0;
-    int valid = tensor(&in[0], &empty, 0, (int64_t[]){1,1,0,2}, 4, FLOAT) &&
-        tensor(&in[1], &empty, 0, (int64_t[]){1,1,0}, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) &&
-        tensor(&in[2], box, 4*sizeof(float), (int64_t[]){1,1,4}, 3, FLOAT) &&
+    OrtValue *in_box = NULL, *out[3] = {0};
+    int valid = tensor(&in_box, box, 4*sizeof(float), (int64_t[]){1,1,4}, 3, FLOAT) &&
         tensor(&out[0], scores, 3*sizeof(float), (int64_t[]){1,1,3}, 3, FLOAT) &&
         tensor(&out[1], scores+3, sizeof(float), (int64_t[]){1,1,1}, 3, FLOAT) &&
         tensor(&out[2], masks, nm*sizeof(float), (int64_t[]){1,1,3,256,256}, 5, FLOAT);
     if (valid) {
-        const OrtValue *feeds[] = {in[0],in[1],in[2],embedding[0],embedding[1],embedding[2]};
+        const OrtValue *feeds[] = {empty_points,empty_labels,in_box,embedding[0],embedding[1],embedding[2]};
         valid = ok(ort->Run(decoder, NULL, inputs, feeds, 6, outputs, 3, out));
     }
     if (last || !valid) discard_image();
+    if (in_box) ort->ReleaseValue(in_box);
     for (int i = 0; i < 3; ++i) {
-        if (in[i]) ort->ReleaseValue(in[i]);
         if (out[i]) ort->ReleaseValue(out[i]);
     }
     return valid;

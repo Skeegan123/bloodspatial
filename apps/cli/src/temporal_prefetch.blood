@@ -5,6 +5,9 @@ namespace bsfm
 @derive(std.Json)
 priv struct PrefetchInput {
     target: f64 = 0.0, source_sha256: str
+    @std.Json(omit_empty)
+    sam: Option<MaskRecipe> = .None
+    sam_threads: u64 = 0
     grid: Vec<u64>, side: u64, sensors: Vec<SensorSpec>, padding: Option<u64>, backend: str
 }
 
@@ -21,8 +24,13 @@ priv struct PrefetchReport {
     color_bytes: u64 = 0, color_write_failures: u64 = 0, color_reclaimed_bytes: u64 = 0
     mask_s: f64 = 0.0, feature_s: f64 = 0.0, match_s: f64 = 0.0, drain_s: f64 = 0.0
     mask_match_overlap_s: f64 = 0.0
+    @std.Json(omit_empty)
+    sam: Option<StagedSam> = .None
     receipt: str = "", discarded: str = ""
 }
+
+@derive(std.Json)
+priv struct StagedSam { images: u64, encoded: u64, turned: u64, boxes: u64 }
 
 priv fn masked_cache_bytes(n: u64) -> u64 {
     std.num.min(PREFETCH_SCRATCH,n*2*PREFETCH_LENS+PREFETCH_RANKS)
@@ -83,6 +91,10 @@ priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     let input = PrefetchInput { grid:run.report.selected.clone(),side:run.opts.size,target:run.track_overlap,
         source_sha256:prefetch_source(rec,run.report.selected,recipe,sensors)?,
         sensors:std.json.decode<Vec<SensorSpec>>(sensors)?,padding:run.opts.padding,backend:run.report.options.backend.clone() }
+    if spatial.masking.sam(run.opts.mode) {
+        input.sam = recipe.masks.clone()
+        input.sam_threads = run.opts.sam.threads
+    }
     std.sys.Fs.create_dir_mode(dir,0o700)?
     std.sys.Fs.create_dir_mode("$stage/masks",0o700)?
     let text = std.json.encode(input)
@@ -109,6 +121,7 @@ priv fn prefetch_video(mut tracking: PreviewMap, mut time: Timeline, mut plan: S
     x5_require(status == .Code(0),"Full-resolution preview worker failed")?
     let result = std.json.decode_bytes<PrefetchReport>(x5_bytes("$dir/result.json")?)?
     result.drain_s = seconds(start)
+    x5_require(!result.discarded.is_empty() || result.sam.is_some() == input.sam.is_some(),"Wrong preview mask backend")?
     let why = result.discarded.clone()
     prefetch_accept(mut plan,move result,input.grid.len(),expected)?
     if !why.is_empty() {
@@ -124,9 +137,14 @@ priv fn prefetch_accept(mut plan: Selection, move result: PrefetchReport, count:
     fails { spatial.storage.Invalid } {
     x5_require(result.request_sha256 == expected,"Changed full-resolution preview request")?
     if !result.discarded.is_empty() {
-        x5_require(masked && result.receipt.is_empty(),"Unexpected discarded receipt")?
+        x5_require(masked && result.sam.is_none() && result.receipt.is_empty(),"Unexpected discarded receipt")?
     } else {
+        x5_require(masked || result.sam.is_none(),"Unexpected SAM preview")?
         if masked {
+            if result.sam is .Some(info) {
+                x5_require(count >= 32 && count <= 256 && info.images == 2*count && info.encoded <= info.images &&
+                           info.turned <= info.images && info.boxes >= info.encoded,"Invalid SAM preview counts")?
+            }
             x5_require(result.masked == count && (result.cache_limit ?? 0) <= masked_cache_bytes(count) &&
                        result.batches > 0 && result.batches <= count &&
                        result.frames <= result.masked,"Incomplete full-resolution preview")?
@@ -208,7 +226,7 @@ priv fn prefetch_window(stage: str, request: PrefetchInput, backend: u32, masked
 
 priv fn prefetch_worker(stage: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
-            PersonVision, BackendSetup, NativeMatcher }
+            PersonVision, SamVision, BackendSetup, NativeMatcher }
     fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
     let dir = "$stage/prefetch"
     spatial.storage.check_dir(stage)?
@@ -219,8 +237,9 @@ priv fn prefetch_worker(stage: str)
     let request = std.json.decode_bytes<PrefetchInput>(bytes)?
     let report = PrefetchReport { request_sha256:spatial.storage.digest(bytes.view_of()) }
     let n = request.grid.len()
+    let sam = request.sam.is_some()
     x5_require(spatial.storage.valid_key(request.source_sha256) && request.target >= 0.0 && request.target <= 1.0 &&
-               n > 256 && n <= 8192 && request.side == 1024 && request.sensors.len() == 2 &&
+               (n > 256 || sam) && n <= 8192 && request.side == 1024 && request.sensors.len() == 2 &&
                request.padding == .Some(14),"Unexpected full-resolution preview plan")?
     report.cache_limit = .Some(masked_cache_bytes(n))
     for i in 1..n { x5_require(request.grid[i-1] < request.grid[i],"Unordered candidate exposures")? }
@@ -230,6 +249,26 @@ priv fn prefetch_worker(stage: str)
     }
     let state = prefetch_window(stage,request,backend,true)?
     let job = MaskJob { dir:stage.clone(),side:request.side,mode:"x5",padding:request.padding }
+    let files = SamFiles {}
+    let opened = false
+    defer { if opened { let _ = sam_close(files) } }
+    if request.sam is .Some(recipe) {
+        // A normal section requests five neighbors. Keep one spare across
+        // a skipped frame. Wider baselines are still matched on demand.
+        state.reach = 6
+        x5_require(n >= 32 && n <= 256 && request.target == 0.0 && spatial.masking.sam(recipe.mode) &&
+                   recipe.padding == request.padding && request.sam_threads > 0 && request.sam_threads <= 8,
+                   "Invalid SAM preview plan")?
+        let start = std.perf.now_ns()
+        files = sam_files(recipe.mode,request.sam_threads)?
+        x5_require(files.device == "directml" && files.sources == recipe.sources &&
+                   recipe.revision == spatial.masking.SAM_REVISION,"Changed SAM preview runtime")?
+        sam_open(files)?
+        opened = true
+        report.mask_s = seconds(start)
+        job.mode = recipe.mode.clone()
+        job.workers = request.sam_threads
+    }
     let p = X5Pipeline { graph_flag:"",job:move job,sensors:request.sensors.clone(),cache:X5Cache {} }
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
@@ -270,6 +309,13 @@ priv fn prefetch_worker(stage: str)
         batch = move next
     }
     if !early_alive(dir)? || std.sys.Fs.exists("$dir/stop")? { return }
+    if opened {
+        sam_check(files)?
+        x5_require(sam_close(files),"SAM preview did not close")?
+        opened = false
+        report.sam = .Some(StagedSam {images:2*n,encoded:p.vision.sam.encoded,turned:p.vision.sam.turned,boxes:p.vision.sam.boxes})
+        prefetch_files(request.grid,p.hashes,true)?
+    }
     prefetch_publish(dir,p,request,move report)?
 }
 
@@ -298,14 +344,24 @@ priv struct PrefetchBatch {
 }
 
 priv fn prefetch_batch(mut p: X5Pipeline, dir: str, request: PrefetchInput, first: u64, stop: std.tasks.CancelToken)
-    -> PrefetchBatch needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, PersonVision }
+    -> PrefetchBatch needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PersonVision, SamVision }
     fails { std.sys.IoError, spatial.storage.Invalid } {
     if first == request.grid.len() { return PrefetchBatch {end:first} }
     let end = prefetch_ready(dir,first,request.grid.len(),stop)?
     if end > first {
+        // Bound concurrent model and matcher work. The existing receipt
+        // verifies the retained PNG pairs again before project import.
+        if request.sam.is_some() { end = std.num.min(end,first+8) }
         let ids = request.grid[first..end]
         let start_ns = std.perf.now_ns()
         let frames = x5_frames(ids,true)
+        if request.sam.is_some() {
+            let pins = MaskFiles { files:std.mem.take(mut p.hashes) }
+            mask_batch(p.job,p.sensors,frames,mut p.vision,mut pins)?
+            p.hashes = move pins.files
+            std.sys.Stdio.eprintln("Preview masks $end/${request.grid.len()}")
+            return PrefetchBatch {end,frames:move frames,workers:1,start_ns,finish_ns:std.perf.now_ns()}
+        }
         let images: Vec<PngInput> = []
         let masks: Vec<PngInput> = []
         for frame in frames {
