@@ -24,7 +24,10 @@ bin/bsfm spatial compare-visits "$current" "$earlier" --auto --cloud "$out/align
 Omit `--cloud` for the JSON report alone. By default each project must have
 a solved latest revision. To use another, add `--revision N` for the current
 project or `--reference-revision N` for the reference. Use
-`bsfm spatial history PROJECT` to find the numbers.
+`bsfm spatial history PROJECT` to find the numbers. With `--auto`, pair
+`--revision N` with `--current-sha256 HASH` or `--reference-revision N`
+with `--reference-sha256 HASH` to require an exact revision. Each hash is
+the lowercase `revision_sha256` from the corresponding walk result.
 
 1. The matcher looks at up to 48 rig positions per walk, including both ends
    and samples along the route. It reads up to 1,024 Strict observations per

@@ -17,6 +17,10 @@ The projects are saved in `entrance/reference/project` and
 `entrance/current/project`. Optional `--threads`, `--size`, `--step`,
 `--backend`, `--decoder` and `--mask` settings apply to both new walks.
 Defaults follow [the ordinary walk command](workflows.md#longer-x5-walks).
+Keep both videos in place until comparison begins. Each walk must match
+the recording fingerprint checked at startup. The command pins each solved
+revision by number and SHA-256. Later edits can append revisions, but a
+replacement at the same number stops the comparison.
 
 To reuse an earlier solve, pass the directory containing `project.json`.
 Only the new video is solved.
@@ -49,9 +53,11 @@ new folder. If comparison fails, both solved projects remain available.
 Check the diagnostic before retrying. To repeat only the comparison, use
 the current project first. Substitute the printed reference and current
 revision numbers for `4` and `2` below and use fresh output filenames.
-For a saved reference, also copy `--reference-sha256` and its hash from
-the retry command to require the original revision.
+Copy both hash options from the printed retry command so the comparison
+uses exactly the original solutions. In the example, set `REFERENCE_HASH`
+and `CURRENT_HASH` to those revision hashes.
 
 ```sh
-bsfm spatial compare-visits "entrance/current/project" "entrance/reference/project" --auto --cloud "entrance/retry.ply" --reference-revision 4 --revision 2 > "entrance/retry.json"
+bsfm spatial compare-visits "entrance/current/project" "entrance/reference/project" --auto --cloud "entrance/retry.ply" --reference-revision 4 --revision 2 \
+  --reference-sha256 "$REFERENCE_HASH" --current-sha256 "$CURRENT_HASH" > "entrance/retry.json"
 ```
