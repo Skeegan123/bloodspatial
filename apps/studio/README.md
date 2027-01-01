@@ -204,6 +204,10 @@ and open `bin/studio --follow-walk NEW_DIR`. For interval sampling use
 observer reads publications only. It can review prepared interval photos
 when the solver has published the checksum of the original lens timestamps.
 In-app walks also have original-video seeking, process output and cancellation.
+If live snapshots stop, an in-app SLAM walk can still show the number of
+source frames processed. The last image and path stay at their original
+exposure. The solver tries to save the reason and latest count in
+`tracking.log` in the walk folder. These counts cannot verify a reconstruction.
 Keep all walk outputs private. Preview files can contain unmasked lens images,
 timestamps and scene geometry.
 

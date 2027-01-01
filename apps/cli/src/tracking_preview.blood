@@ -10,7 +10,8 @@ priv struct TrackingPhoto {
 priv struct TrackingPreview {
     path: str = "", total: u64 = 0, published: u64 = 0, waiting: bool = false
     scheduled: u64 = 0, last_ns: u64 = 0, failures: u64 = 0
-    source: str = "", original: Option<std.sys.Stat> = .None
+    source: str = "", original: Option<std.sys.Stat> = .None, generation: u64 = 0
+    log: str = "", paused: str = "", reported: u64 = 0, reported_ns: u64 = 0
     // A dropped snapshot still advanced the in-memory geometry checkpoint.
     evaluated: u64 = 0, trail: str = "", stride: u64 = 1
     checkpoint: Option<ScaleCheckpoint> = .None, pending: TrackingPhoto = TrackingPhoto {}
@@ -80,7 +81,7 @@ priv fn tracking_color(pixels: [u8]) -> str {
 priv fn update_tracking_preview(mut out: TrackingPreview, plan: Selection, flush: bool,
                                 left: [u8], right: [u8], live: PreviewTrack, rgb: [Vec<u8>],
                                 sample: Option<u64> = .None, finalized: bool = false)
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, spatial.volume.Host, std.sys.Stdio } {
     if out.path.is_empty() { return }
     let n = plan.views.len()
     let write = tracking_write(out,n,plan.poses,std.perf.now_ns(),flush)
@@ -110,15 +111,44 @@ priv fn update_tracking_preview(mut out: TrackingPreview, plan: Selection, flush
 // A verified return can arrive after the last exposure. Rebuild from
 // the committed poses, retaining only the bounded lens and landmark sample.
 priv fn corrected_tracking(out: TrackingPreview, plan: Selection, corrected: bool = true)
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, spatial.volume.Host, std.sys.Stdio } {
     if out.path.is_empty() || out.published != plan.views.len() || out.published != out.total { return }
-    let fresh = TrackingPreview { path:out.path.clone(),source:out.source.clone(),original:out.original,
+    let fresh = TrackingPreview { path:out.path.clone(),source:out.source.clone(),original:out.original,generation:out.generation,
                                   total:out.total,pending:out.pending.clone() }
     publish_tracking(mut fresh,plan,out.cloud,.Scheduled,corrected)
 }
 
+priv fn tracking_matches(out: TrackingPreview, current: Option<(std.sys.Stat,u64)>) -> bool {
+    let .Some(original) = out.original else { return false }
+    let .Some((info,writes)) = current else { return false }
+    spatial.volume.same(original,out.generation,info,writes)
+}
+
+// Preserve the last good publication. A separate count describes work only,
+// never a newer lens image, pose or verified result.
+priv fn pause_tracking_preview(mut out: TrackingPreview, plan: Selection, reason: str)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    out.path = ""
+    out.paused = reason.clone()
+    tracking_progress(mut out,plan,std.perf.now_ns())
+}
+
+priv fn tracking_progress(mut out: TrackingPreview, plan: Selection, now: u64)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let n = plan.views.len()
+    if out.paused.is_empty() || n <= out.reported || n > out.total { return }
+    if out.reported > 0 && n < out.total && now < out.reported_ns+1000000000 { return }
+    out.reported = n
+    out.reported_ns = now
+    std.sys.Stdio.eprintln("Progress tracked $n/${out.total}")
+    if !out.log.is_empty() {
+        let note = "Preview paused (${out.paused}) at last snapshot ${out.published}. Tracked $n/${out.total}, posed ${plan.poses}.\n"
+        let _ = try std.sys.Fs.write_atomic(out.log,note)
+    }
+}
+
 priv fn publish_tracking(mut out: TrackingPreview, plan: Selection, live: TrackingCloud,
-                         write: TrackingWrite, corrected: bool) needs { std.sys.Fs, std.sys.Stdio } {
+                         write: TrackingWrite, corrected: bool) needs { std.sys.Fs, spatial.volume.Host, std.sys.Stdio } {
     let n = plan.views.len()
     let count = std.num.min(n,TRACKING_PREVIEW_ROWS)
     let w = std.json.Writer.with_capacity(512+count*448+out.trail.len())
@@ -171,10 +201,10 @@ priv fn publish_tracking(mut out: TrackingPreview, plan: Selection, live: Tracki
     }
     w.end_array()
     w.end_object()
-    let current: Option<std.sys.Stat> = try std.sys.Fs.stat(out.source)
-    if current.is_none() || current != out.original {
+    let current: Option<(std.sys.Stat,u64)> = try spatial.volume.read(out.source)
+    if !tracking_matches(out,current) {
         std.sys.Stdio.eprintln("Disabling live tracking preview because the recording changed or became unavailable")
-        out.path = ""
+        pause_tracking_preview(mut out,plan,"recording changed or unavailable")
         return
     }
     // A failed optional preview must leave the last snapshot and solve intact.
@@ -185,7 +215,7 @@ priv fn publish_tracking(mut out: TrackingPreview, plan: Selection, live: Tracki
             out.failures += 1
             if out.failures >= 3 {
                 std.sys.Stdio.eprintln("Disabling live tracking preview after repeated write failures at $path ($kind)")
-                out.path = ""
+                pause_tracking_preview(mut out,plan,"repeated preview write failures")
             }
             return
         },
