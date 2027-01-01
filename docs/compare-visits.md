@@ -112,6 +112,40 @@ the fit and errors, and verifies saved photos and masks. It does not rerun
 matching or authenticate who made a report. Use reports you trust. Missing
 or changed inputs or an existing destination prevent publication.
 
+## Review unverified candidates
+
+If two entrances look alike, you can inspect disputed pairs before choosing
+any controls. Use a candidate list or [create a pinned template](#pin-the-two-solutions)
+with `compare-visits --template`. Keep numeric `version` 1, both projects'
+`revision` and `revision_sha256` values and numeric `max_error` 0. Fill
+`points` with 1–20 pairs, each with an empty `role`. For example, use
+your own Strict point IDs in place of these values.
+
+~~~json
+[
+  {"name":"Leading · west jamb", "role":"", "current":42, "reference":17},
+  {"name":"Competing · east jamb", "role":"", "current":53, "reference":29}
+]
+~~~
+
+~~~sh
+bin/bsfm spatial visit-checks "$current" "$earlier" "$out/candidates.json" "$out/review.html" --candidates
+~~~
+
+**UNVERIFIED · NO ALIGNMENT.** The private offline gallery displays every
+pair in file order. Names are labels supplied by the author. They do not
+establish a ranking or a match. The command ignores extra top-level metadata,
+fits no transform and assigns no roles. Without `--candidates`, the command
+requires an automatic report and refuses templates.
+
+Use two distinct projects, a file up to 1 MiB, unique nonblank names and
+distinct IDs within each visit. Manual picks can come from outside the
+automatic sample. Each point needs a visible saved observation with the
+same 14-pixel margin and mask checks as automatic matching. If any pair
+cannot be shown, the list is too long or an input changes, the command
+withholds the entire gallery. Choose a new file outside both projects.
+Keep it private because it embeds photographs and the supplied names.
+
 ## Choose landmarks manually
 
 Use this mode to identify stable landmarks yourself or measure differences at
