@@ -838,8 +838,8 @@ static uint64_t pick_path(IFileOpenDialog *dialog, uint8_t *out, size_t n, uint3
     const bool many = purpose == 4;
     const bool video = purpose == 1 || many;
     dialog->SetClientGuid(locations[many ? 1 : purpose]);
-    const COMDLG_FILTERSPEC video = {L"Insta360 X5 recording", L"*.insv"};
-    if (video && FAILED(dialog->SetFileTypes(1, &video))) return UINT64_MAX;
+    const COMDLG_FILTERSPEC videoFilter = {L"Insta360 X5 recording", L"*.insv"};
+    if (video && FAILED(dialog->SetFileTypes(1, &videoFilter))) return UINT64_MAX;
     const WCHAR *title = many ? L"Choose recordings from one visit" : purpose == 1 ? L"Choose X5 recording" :
         purpose == 2 ? L"Choose a location for the new walk" : L"Open solved BloodSpatial project";
     FILEOPENDIALOGOPTIONS options;
