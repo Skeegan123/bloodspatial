@@ -1,0 +1,91 @@
+namespace studio
+
+@derive(Copy,std.Json)
+priv struct CoverageGrid {
+    count:u64, last:u64, gyro:bool
+}
+
+// Use the same whole-recording anchors as walk_candidates. The sensor
+// graph is downsampled and cannot tell us how many turns added frames.
+priv fn coverage_grid(path:str,count:u64) -> CoverageGrid needs {std.sys.Fs}
+    fails {std.sys.IoError,spatial.x5.Invalid} {
+    let step=spatial.x5.WALK_STEP
+    let motion:Option<spatial.x5.Motion>=try { .Some(spatial.x5.read_motion(path,count)?) } catch {
+        spatial.x5.Invalid {..}=>.None, _=>?,
+    }
+    if motion is .Some(m) {
+        let ids=spatial.x5.select(m,step)?
+        return CoverageGrid {count:ids.len(),last:ids[ids.len()-1],gyro:true}
+    }
+    let local:Option<spatial.x5.MotionRuns>=try { .Some(spatial.x5.read_motion_runs(path,count)?) } catch {
+        spatial.x5.Invalid {..}=>.None, _=>?,
+    }
+    if local is .Some(m) && !m.gaps.is_empty() && !m.runs.is_empty() {
+        let ids=spatial.x5.select_runs(m,step)?
+        return CoverageGrid {count:ids.len(),last:ids[ids.len()-1],gyro:true}
+    }
+    let intervals=(count-1)/step
+    CoverageGrid {count:intervals+1,last:intervals*step,gyro:false}
+}
+
+// Mirror the solver's prefetch_enabled and staged_cache_space checks.
+// Disk space can change again before the solver reserves its scratch area.
+priv fn coverage_space(n:u64,masked:bool) -> u64 {
+    if !masked {return 2*(65536+512*n)}
+    let cache=std.num.min(7168*1048576u64,n*2*(48+144*12300)+512*1048576)
+    let images=n*(1024*1024*4+65536)
+    let gray=3*384*2*384*384u64
+    2*(cache+images+gray)
+}
+
+priv fn coverage_reason(s:Welcome) -> str {
+    if s.movie.info.is_empty() {return "Choose a recording."}
+    if s.root.is_empty() {return "Choose a project location first."}
+    let mask=setup_mask(s)
+    let settings=spatial.session.CoverageSettings {slam:s.rate==0,smear:s.smear,side:photo_edge(s),
+        step:sample_step(s.movie.rate,s.rate),apple:std.os.macos(),threads:s.threads}
+    let conflict=settings.conflict(mask)
+    if !conflict.is_empty() {return move conflict}
+    let rec=s.movie.info[0]
+    let masked=mask=="x5"
+    if rec.count<10 || (masked && (rec.count<768 || video_time(s.movie,rec.count-1)<=0.2*256.0)) {return "Recording too short for coverage."}
+    let .Some(grid)=s.grid else {return ""}
+    if grid.last>=rec.count {return "Choose the recording again."}
+    let n=grid.count
+    if n<5 {return "Coverage needs 5 candidate frames."}
+    if n>rec.count/2 {return "Too many frames for coverage."}
+    if masked {
+        if !grid.gyro {return "Vision coverage needs gyro data."}
+        if n<257 || n>8192 {return "Vision needs 257–8,192 candidates."}
+        let stream=rec.streams[0]
+        let last=stream.ticks[grid.last].to_f64()*stream.num.to_f64()/stream.den.to_f64()
+        let first=stream.ticks[0].to_f64()*stream.num.to_f64()/stream.den.to_f64()
+        if last-first<=0.2*(n-1).to_f64() {return "Vision candidates are too close in time."}
+    } else if n>spatial.storage.META_LIMIT/180 {return "Too many frames for coverage."}
+    if s.free<coverage_space(n,masked) {return "Coverage needs more free disk space."}
+    ""
+}
+
+// Only an explicit opt-in pays for reading the full motion grid. Keep a
+// blocked provider off the event thread and leave the preview reader alone.
+priv fn check_coverage(mut s:Welcome) needs {std.sys.Process,Desktop,spatial.volume.Host}
+    fails {std.sys.IoError,spatial.storage.Invalid} {
+    if s.grid.is_none() {
+        let cmd=std.sys.command(std.sys.Process.self_path()?)
+        cmd.args=["--inspect-coverage",s.source.clone()]
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer std.sys.IoChild.abort(move child)
+        let panel=work_panel(s.screen,"Checking frame coverage","Checking frame spacing and motion data.")
+        let result=read_probe(mut panel,mut child)?
+        s.screen.w=panel.screen.w
+        s.screen.h=panel.screen.h
+        s.screen.ratio=panel.screen.ratio
+        if panel.quit {s.next=Destination {op:"quit"}}
+        if panel.cancel {return}
+        need(result.issue.is_empty(),result.issue)?
+        need(result.identity==s.movie.identity && result.grid.is_some(),"Choose the original recording again.")?
+        s.grid=result.grid
+    }
+    s.free=spatial.volume.Host.available(std.bytes.of_str(s.folder))
+    setup_option(mut s,"coverage")
+}

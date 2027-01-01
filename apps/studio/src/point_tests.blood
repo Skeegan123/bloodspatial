@@ -1,0 +1,176 @@
+namespace studio
+
+test "point distance uses all three scene axes and needs two valid IDs" {
+    let p=spatial.inspection.Point {x:-1.0,y:2.0,z:10.0,rgba:0,count:2,first:0,last:1,rms:0.0,strict:false}
+    let points=[p,spatial.inspection.Point {x:2.0,y:-2.0,z:22.0,..p},p]
+    assert point_distance(points,0,1)==.Some(13.0)
+    assert point_distance(points,1,0)==.Some(13.0)
+    assert point_distance(points,0,0).is_none() && point_distance(points,0,2)==.Some(0.0)
+    assert point_distance(points,3,0).is_none() && point_distance(points,0,std.u64.MAX).is_none()
+    assert distance_label(13.0)=="13.0000 raw scene units"
+    assert distance_label(0.000001)=="<0.0001 raw scene units"
+}
+
+priv fn load_spans(mut a:App,root:str) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.sys.IoError,std.json.Bad,spatial.storage.Invalid} {
+    let points:Vec<spatial.storage.Landmark>=[cut_track([0,1]),cut_track([0,1]),cut_track([0,1]),cut_track([0,1])]
+    points[1].xyz=[3.0,4.0,10.0]
+    points[2].xyz=[3.0,4.0,22.0]
+    std.sys.Fs.make_dir_all("$root/points")?
+    std.sys.write_text("$root/points/run.json","""
+        {"model":"rig","schema":2,"width":64,"height":32,"sensors":[{},{}],"views":[
+         {"name":"a","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+         {"name":"b","registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]}],
+         "points":${std.json.encode(points)}}
+        """)?
+    a.scene=[spatial.inspection.open_run("$root/points/run.json")?]
+    first_cloud(mut a)?
+}
+
+test "the point card keeps the start through observations and drops it on filter, exit and reload" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks,Desktop} {
+        let temp=std.r#test.TempDir.with_prefix("studio-distance")?
+        defer temp.close_quiet()
+        let root=std.sys.Fs.resolve(temp.path())?
+        let (a,c)=photo_editor(root)?
+        defer spatial.session.close(mut a.session,move c)
+        load_spans(mut a,root)?
+        let mark=Command {op:"measure-from"}
+        let missing:Option<()>=try change(mut a,mut c,mark)
+        assert missing.is_none()
+        change(mut a,mut c,Command {op:"pick",id:0})?
+        change(mut a,mut c,mark)?
+        change(mut a,mut c,Command {op:"pick",id:0})?
+        assert a.measure_from==.Some(0) && a.point==.Some(0)
+        change(mut a,mut c,Command {op:"pick",id:1})?
+        change(mut a,mut c,Command {op:"observation",id:1})?
+        assert a.measure_from==.Some(0) && a.point==.Some(1) && a.selection==1 && a.track[1].point==1
+        assert (try inspect_point(mut a,4)) is .Err(_)
+        assert a.measure_from==.Some(0) && a.point.is_none() && a.track.is_empty() && measured_span(a).is_none()
+        inspect_point(mut a,1)?
+        assert Desktop.open(a.screen.w,a.screen.h,0)!=0
+        defer Desktop.close()
+        render(mut a)?
+        let view_box=a.screen.view
+        assert hit(a.screen,view_box.x+view_box.w/2.0,view_box.y+view_box.h/2.0).op.is_empty()
+        let controls=0u64
+        for zone in a.screen.zones {
+            if zone.op!="measure-from" && zone.op!="clear-measure" && zone.op!="observation" {continue}
+            let b=zone.rect
+            assert inside(a.screen.view,b.x,b.y) && inside(a.screen.view,b.x+b.w-1.0,b.y+b.h-1.0)
+            assert hit(a.screen,b.x+b.w/2.0,b.y+b.h/2.0).op==zone.op
+            controls+=1
+        }
+        assert controls==4
+        change(mut a,mut c,mark)?
+        assert a.measure_from==.Some(1)
+        change(mut a,mut c,Command {op:"clear-measure"})?
+        assert a.measure_from.is_none() && a.point==.Some(1) && track_slot(a)==.Some(1)
+        change(mut a,mut c,mark)?
+        change(mut a,mut c,Command {op:"pick-mode"})?
+        assert !a.pick && a.point.is_none() && a.measure_from.is_none()
+        inspect_point(mut a,0)?
+        change(mut a,mut c,mark)?
+        set_filter(mut a,spatial.inspection.Filter {minimum:3})?
+        assert a.point.is_none() && a.measure_from.is_none()
+        set_filter(mut a,spatial.inspection.Filter {})?
+        inspect_point(mut a,0)?
+        change(mut a,mut c,mark)?
+        change(mut a,mut c,Command {op:"reload"})?
+        assert a.point.is_none() && a.measure_from.is_none() && a.track.is_empty()
+    }
+}
+
+test "the ruler uses the unrounded reference and rejects invalid lengths and scales" {
+    let r=make_ruler(5.0,"2.5")?
+    assert estimate_label(r,5.0)=="Estimate  2.500 m"
+    assert estimate_label(r,13.0)=="Estimate  6.500 m"
+    assert estimate_label(r,0.00001)=="Estimate <0.001 m"
+    assert estimate_label(r,0.0)=="Estimate unavailable"
+    assert make_ruler(0.00001,"0.001")?.metres_per_unit==100.0
+    for invalid in ["","0","0.0","-2.5","NaN","inf","1e999","1.2.3","2,5","9m","1234567890123"] {
+        assert (try make_ruler(5.0,invalid)).is_err()
+    }
+    for distance in [0.0f64,-1.0,std.f64.NAN,std.f64.INFINITY,1e-308] {
+        assert (try make_ruler(distance,"10")).is_err()
+    }
+}
+
+priv fn ruler_click(s:Screen,op:str) -> Vec<f64> fails {spatial.storage.Invalid} {
+    for z in s.zones {
+        if z.op!=op || (op=="entry" && z.value!="metres") {continue}
+        let b=z.rect
+        let x=b.x+b.w/2.0;let y=b.y+b.h/2.0
+        need(inside(s.view,b.x,b.y) && inside(s.view,b.x+b.w-1.0,b.y+b.h-1.0) && hit(s,x,y).op==op,"Unreachable $op")?
+        return [x,y,0.0,0.0,0.0,0.0,1.0,0.0,0.0]
+    }
+    fail spatial.storage.Invalid {message:"Missing $op"}
+}
+
+test "a temporary ruler follows new picks without changing landmark IDs or the exported cloud" {
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks,Desktop} {
+        let temp=std.r#test.TempDir.with_prefix("studio-ruler")?
+        defer temp.close_quiet()
+        let root=std.sys.Fs.resolve(temp.path())?
+        let (a,c)=photo_editor(root)?
+        defer spatial.session.close(mut a.session,move c)
+        load_spans(mut a,root)?
+        let before=std.sys.Fs.read("$root/points/run.json")?
+        let mask=std.sys.Fs.read("$root/frames/masks/left.png")?
+        let _=spatial.inspection.export_ply(a.scene[0],"$root/before.ply",a.filter)?
+        assert Desktop.open(a.screen.w,a.screen.h,0)!=0
+        defer Desktop.close()
+        inspect_point(mut a,0)?
+        change(mut a,mut c,Command {op:"measure-from"})?
+        let set=Command {op:"set-ruler",value:"2.5"}
+        assert (try set_ruler(mut a,set.value)).is_err()
+        inspect_point(mut a,3)?
+        assert (try set_ruler(mut a,set.value)).is_err()
+        inspect_point(mut a,1)?
+        render(mut a)?
+        let field=ruler_click(a.screen,"entry")?
+        let _=handle(mut a,mut c,1,field)?
+        let _=key_event(mut a,mut c,0,49,0)?
+        let _=key_event(mut a,mut c,53,0,0)?
+        assert a.screen.entry.is_empty() && a.ruler.is_none() && measured_span(a)==.Some(5.0)
+        let _=handle(mut a,mut c,1,field)?
+        for ch in "-2.5".chars() {let _=key_event(mut a,mut c,0,ch.to_u64(),0)?}
+        let rejected:Option<bool>=try key_event(mut a,mut c,36,0,0)
+        assert rejected.is_none() && a.ruler.is_none() && measured_span(a)==.Some(5.0)
+        let _=handle(mut a,mut c,1,field)?
+        for ch in "2.5".chars() {let _=key_event(mut a,mut c,0,ch.to_u64(),0)?}
+        render(mut a)?
+        let apply=ruler_click(a.screen,"apply-ruler")?
+        let _=handle(mut a,mut c,1,apply)?
+        let .Some(r)=a.ruler else {fail spatial.storage.Invalid {message:"Missing ruler"}}
+        assert r.metres_per_unit==0.5 && a.screen.entry.is_empty()
+        inspect_point(mut a,2)?
+        render(mut a)?
+        assert a.measure_from==.Some(0) && a.point==.Some(2) && a.track[0].point==2
+        assert measured_span(a)==.Some(13.0) && a.ruler.is_some()
+        let b=a.screen.view
+        assert hit(a.screen,b.x+b.w/2.0,b.y+b.h/2.0).op.is_empty()
+        let clear=ruler_click(a.screen,"clear-ruler")?
+        let _=spatial.inspection.export_ply(a.scene[0],"$root/after.ply",a.filter)?
+        assert std.sys.Fs.read("$root/after.ply")? == std.sys.Fs.read("$root/before.ply")?
+        assert std.sys.Fs.read("$root/points/run.json")? == before && std.sys.Fs.read("$root/frames/masks/left.png")? == mask
+        let _=handle(mut a,mut c,1,clear)?
+        assert a.ruler.is_none() && measured_span(a)==.Some(13.0)
+        render(mut a)?
+        let _=handle(mut a,mut c,1,field)?
+        for ch in "6.5".chars() {let _=key_event(mut a,mut c,0,ch.to_u64(),0)?}
+        let _=key_event(mut a,mut c,36,0,0)?
+        assert a.ruler.is_some() && a.screen.entry.is_empty()
+        click_scene(mut a,-100.0,-100.0,false)?
+        assert a.point.is_none() && measured_span(a).is_none() && a.ruler.is_some()
+        inspect_point(mut a,1)?
+        assert measured_span(a)==.Some(5.0)
+        change(mut a,mut c,Command {op:"input",id:0})?
+        assert a.ruler.is_none() && measured_span(a).is_none()
+        change(mut a,mut c,Command {op:"measure-from"})?
+        inspect_point(mut a,0)?
+        change(mut a,mut c,set)?
+        change(mut a,mut c,Command {op:"reload"})?
+        assert a.ruler.is_none() && a.point.is_none()
+    }
+}

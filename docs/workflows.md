@@ -166,6 +166,11 @@ The project CLI reads original INSV clocks in Blood without Python or `ffprobe`.
 
 ### Longer X5 walks
 
+For separate indoor and outdoor recordings with a shared entrance, use
+[`bsfm align-walks`](align-walks.md) to solve both videos and place their
+sparse clouds together. You can also pass an earlier project and a new video.
+If both walks are already solved, [compare the projects](compare-visits.md).
+
 The [native walk command](phase-6n4.md) solves overlapping sections, checks their shared measurements and saves one project. The 256-position limit applies to each individual solve. Choose [a video decoder](#native-x5-video) independently of the matcher. Return-visit search scores 128-component descriptors with [Blood SIMD](../packages/walk/src/track_descriptor.blood) on all platforms. On Apple silicon with macOS 15 or newer, `--backend auto` and `--backend metal` also use [Metal](../apps/cli/native/track.metal) to shortlist candidates for large searches. Blood rechecks close rankings and computes the final scores.
 
 For an X5 video, build the release binary above and choose a fresh destination.
@@ -259,18 +264,63 @@ Only planning accepts `--cut`.
 
 In the [generated walk](../benchmarks/README.md#check-a-section-repair),
 cut 54 separates slots 53 and 54 in the accepted walk. After inserting
-six exposures, the same cut maps to slots 53 and 60. Use a denser manifest
-that keeps every existing camera in order with the same pixels and clocks.
+six exposures, the same cut maps to slots 53 and 60. The boundary frames
+stay at 848 and 960. The number of unselected indices drops from 111 to
+105, and the suggested frame changes from 904 to 856.
+
+On timed walks with strictly increasing source IDs, `connection.source_gap`
+reports `left_frame` and `right_frame` as zero-based display indices in the
+original recording. `unselected_count` and `unselected_ranges` cover only
+indices strictly between them, excluding all current selections. Each range
+includes both `first` and `last`. `candidate_frame` is the lower midpoint of
+the first widest range, or null when the ranges are empty. These are gaps
+in the selection. The plan does not check whether a decoder can read those
+frames or whether they will match. Untimed or out-of-order walks omit
+`source_gap`.
+
+To try one candidate on X5 footage, close the project and set `trial` to
+a fresh private directory outside it. [Copy the whole project](project-storage.md)
+to `$trial/project`. Set `video` to the original INSV and `prepared` to the
+preparation used for import or a later insertion on this branch. Match its
+`--size`, `--decoder`, `--mask-mode` and `--mask-padding` settings. This example
+uses the defaults.
 
 ~~~sh
-bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
-bin/bsfm spatial insert "$scene" "$denser/rig.json" "$denser/frames"
-bin/bsfm spatial solve "$scene" --threads 8 --plan --cut 54
-bin/bsfm spatial solve "$scene" --threads 8 --all-sections
+denser="$trial/denser"
+bin/bsfm x5 prepare "$video" "$denser" --fill-cut "$trial/project" 54 --reuse "$prepared"
 ~~~
 
+`--fill-cut PROJECT N` reads the current revision and uses the same one-based
+accepted cut as `--plan --cut N`. It keeps every current display index,
+including earlier insertions, and adds the suggested frame by default. It requires one
+matching native v2 preparation and stops if there is no candidate. Leave out
+other selection flags. Use the latest matching preparation to reuse earlier
+insertions.
+
+If the suggested frame is blurry, choose a sharper exposure from the current
+plan's `connection.source_gap.unselected_ranges`. For example, if frame 901
+is in one of those ranges, append `--source-index 901` to the prepare command
+above. Use the zero-based display index in the original INSV. A slot in the
+prepared walk can refer to a different exposure. This option works only with
+`--fill-cut` and one `--reuse`. The command rejects either endpoint, any
+already selected frame and any index outside that cut.
+
+Preparation leaves the project unchanged. Check the reported revision, frame
+and images. Only if you approve the insertion and the project is still at that
+revision, run these commands on the copy.
+
+~~~sh
+bin/bsfm spatial insert "$trial/project" "$denser/rig.json" "$denser/frames" --video "$video" &&
+  bin/bsfm spatial solve "$trial/project" --threads 8 --plan --cut 54
+~~~
+
+Review the new plan before running
+`bin/bsfm spatial solve "$trial/project" --threads 8 --all-sections`
+on the copy. Keep the denser preparation available. Insertion requires
+every existing camera in order with the same pixels and clocks.
+
 `connection.left_slot` and `right_slot` index the current capture.
-Look up their original exposures in `source_frames` on timed recordings.
+The full `source_frames` array remains available on timed recordings.
 `connection.sections` lists the sections spanning any part of that
 interval. Each section's `edited_slots` lists insertions and mask changes
 within it, including edits shared by overlapping sections.

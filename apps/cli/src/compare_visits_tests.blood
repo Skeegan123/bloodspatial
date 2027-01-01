@@ -1,0 +1,116 @@
+namespace bsfm
+
+priv fn visit_comparison_fixture() -> VisitComparison {
+    VisitComparison { version:1,max_error:0.05,
+        current:VisitRevision {revision:1,revision_sha256:"a"},
+        reference:VisitRevision {revision:3,revision_sha256:"b"},
+        points:[
+            VisitPair { name:"west",role:"fit",current:41,reference:70 },
+            VisitPair { name:"door",role:"check",current:43,reference:71 },
+            VisitPair { name:"east",role:"fit",current:3,reference:21 },
+            VisitPair { name:"lift",role:"measure",current:0,reference:9 },
+            VisitPair { name:"north",role:"fit",current:42,reference:12 }
+        ] }
+}
+
+test "compare visits keeps the far door and moving lift out of the fit" {
+    let input = visit_comparison_fixture()
+    validate_visits(input)?
+    let now = [spatial.geometry.v(0.0,0.0,0.0),spatial.geometry.v(8.0,5.0,1.0),
+               spatial.geometry.v(2.0,0.0,0.0),spatial.geometry.v(4.0,2.0,3.0),spatial.geometry.v(0.0,2.0,0.0)]
+    // Independent target = 2 * quarter turn around Z, then (3,4,5).
+    let before = [spatial.geometry.v(3.0,4.0,5.0),spatial.geometry.v(-7.0,20.0,7.02),
+                  spatial.geometry.v(3.0,8.0,5.0),spatial.geometry.v(-1.0,12.0,9.0),spatial.geometry.v(-1.0,4.0,5.0)]
+    let out = visit_differences(input,now,before,"test")?
+    assert out.controls == 3 && out.checks == 1 && out.fit_rms < 1e-12 && (out.check_rms-0.02).abs() < 1e-12
+    assert (out.reference_from_current.scale-2.0).abs() < 1e-12
+    assert (out.reference_from_current.r[1]+1.0).abs() < 1e-12 && (out.reference_from_current.r[3]-1.0).abs() < 1e-12
+    assert out.points[3].name == "lift" && (out.points[3].delta.z-2.0).abs() < 1e-12
+    before[1] = spatial.geometry.v(-7.0,23.0,7.0)
+    assert (try visit_differences(input,now,before,"test")) is .Err(_)
+    before[1] = spatial.geometry.v(3.01,4.0,5.0)
+    now[1] = spatial.geometry.v(0.0,-0.005,0.0)
+    assert (try visit_differences(input,now,before,"test")) is .Err(_)
+    now[1] = spatial.geometry.v(8.0,5.0,1.0)
+    before[1] = spatial.geometry.v(-7.0,20.0,7.0)
+    now[4] = spatial.geometry.v(1.0,0.0,0.0)
+    before[4] = spatial.geometry.v(3.0,6.0,5.0)
+    assert (try visit_differences(input,now,before,"test")) is .Err(_)
+}
+
+test "compare visits rejects an unverified fit and ambiguous roles" {
+    let input = visit_comparison_fixture()
+    input.points[1].role = "measure"
+    assert (try validate_visits(input)) is .Err(_)
+    input.points[1].role = "check"
+    input.points[3].role = "measur"
+    assert (try validate_visits(input)) is .Err(_)
+    input.points[3].role = "measure"
+    input.points[3].name = " door "
+    assert (try validate_visits(input)) is .Err(_)
+}
+
+test "the fit cannot flip about a line hidden inside the visit tolerance" {
+    let input = visit_comparison_fixture()
+    input.max_error = 0.08
+    // The check lies on the rotation axis. Reflecting the third fit point
+    // by only 0.06 would move the stationary measurement by two units.
+    let now = [spatial.geometry.v(-5.0,0.0,10.0),spatial.geometry.v(8.0,0.0,10.0),
+               spatial.geometry.v(5.0,0.0,10.0),spatial.geometry.v(0.0,1.0,10.0),spatial.geometry.v(0.0,0.03,10.0)]
+    let before = now
+    before[4] = spatial.geometry.v(0.0,-0.03,10.0)
+    assert (try visit_differences(input,now,before,"test")) is .Err(_)
+}
+
+test "a copy of a solution or an unreliable imported scale cannot validate a visit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/images")?
+        std.sys.Fs.make_dir_all("/run")?
+        for name in ["a","b"] { std.sys.write_text("/images/$name",name)? }
+        std.sys.write_text("/rig.json","""
+            {"width":32,"height":32,"sensors":[{"model":"mei"}],"frames":[
+            {"name":"one","images":["a"]},{"name":"two","images":["b"]}]}
+            """)?
+        let prepared = spatial.storage.Prepared { rig:"/rig.json",images:"/images" }
+        for dir in ["/current","/copy","/unreliable","/earlier"] {
+            let suspect = dir == "/unreliable"
+            let offset = if dir == "/earlier" { 2u64 } else { 1u64 }
+            std.sys.write_text("/run/run.json","""
+                {"schema":2,"model":"rig","layout":"separate","width":32,"height":32,"sensors":[{"model":"mei"}],
+                 "views":[{"name":"one","images":["a"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+                          {"name":"two","images":["b"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-$offset,0,0]}],
+                 "suspect_scale":$suspect,"points":[]}
+                """)?
+            let _ = spatial.storage.initialize(dir,prepared,"/run",0)?
+        }
+        let _ = visit_sources(["/current","/earlier"],.None,.None)?
+        for path in ["/copy","/unreliable"] {
+            let pair: Option<(spatial.storage.InspectionSource,spatial.storage.InspectionSource)> =
+                try visit_sources(["/current",path.clone()],.None,.None)
+            assert pair.is_none()
+        }
+    }
+}
+
+test "automatic comparison refuses either replacement at the same revision before export" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        visit_cloud_fixture()?
+        let (original,_) = spatial.storage.landmark_source("/reference",.Some(0))?
+        let pin = visit_pin(original)?
+        std.sys.Fs.rename("/reference","/other")?
+        std.sys.Fs.rename("/current","/reference")?
+        for current in [false,true] {
+            let paths = if current { ["/reference","/other"] } else { ["/other","/reference"] }
+            let revision = if current { "--revision" } else { "--reference-revision" }
+            let digest = if current { "--current-sha256" } else { "--reference-sha256" }
+            let args = spatial_args(["compare-visits",paths[0].clone(),paths[1].clone(),"--auto","--cloud","/aligned.ply",
+                                     revision,"0",digest,pin.revision_sha256.clone()])?
+            let reason = try { let _ = compare_visits(mut args)?; "" } catch {
+                spatial.storage.Invalid { message } => move message,
+                _ => ?
+            }
+            assert reason == (if current { VISIT_CURRENT_CHANGED } else { VISIT_REFERENCE_CHANGED })
+            assert !std.sys.Fs.exists("/aligned.ply")?
+        }
+    }
+}

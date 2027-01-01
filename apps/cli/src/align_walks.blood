@@ -1,0 +1,229 @@
+namespace bsfm
+
+priv const ALIGN_WALKS_USAGE: str = """
+    Usage: bsfm align-walks REFERENCE CURRENT_VIDEO NEW_DIR [--reference-revision N]
+           [--threads N] [--size 256..3840] [--step 1..255] [--backend cpu|auto|metal|vulkan]
+           [--decoder cpu|videotoolbox|smear|smear-videotoolbox] [--mask none|auto|x5|sam-tiny|sam]
+    Use an X5 recording or a solved project directory as REFERENCE. Record the same
+    entrance from several positions in both walks. No manual landmarks are needed.
+    New videos use independent SLAM solves with the same walk options. A saved
+    reference stays read-only. For pending edits, select a solved revision explicitly.
+    On success see NEW_DIR/aligned.ply and NEW_DIR/alignment.json.
+    """
+
+priv struct AlignOptions { flags: Vec<str> = [], revision: Option<u64> = .None }
+
+priv fn align_options(args: [str]) -> AlignOptions needs { std.os.Libc } fails { spatial.storage.Invalid } {
+    x5_require(args.len() >= 3,ALIGN_WALKS_USAGE)?
+    for path in args[0..3] { x5_require(!path.is_empty() && !path.starts_with("--"),ALIGN_WALKS_USAGE)? }
+    let o = AlignOptions {}
+    let seen = Set.new<str>()
+    let i = 3u64
+    while i < args.len() {
+        let key = args[i]
+        x5_require(i+1 < args.len() && !args[i+1].starts_with("--"),ALIGN_WALKS_USAGE)?
+        x5_require(seen.insert(key.clone()),"Duplicate option $key")?
+        let value = args[i+1]
+        i += 2
+        if key == "--reference-revision" { o.revision = .Some(spatial_number(value)?); continue }
+        if key == "--threads" {
+            let limit = std.num.min(64u64,std.os.cpu_count())
+            let threads = spatial_number(value)?
+            x5_require(threads >= 1 && threads <= limit,"Expected 1 to $limit threads")?
+        } else if key == "--size" {
+            x5_require(spatial.x5.valid_prepared_size(spatial_number(value)?),"Expected --size 256..3840")?
+        } else if key == "--step" {
+            let step = spatial_number(value)?
+            x5_require(step >= 1 && step <= 255,"Expected --step 1..255")?
+        } else if key == "--backend" {
+            x5_require(value == "cpu" || value == "auto" || value == "metal" || value == "vulkan",ALIGN_WALKS_USAGE)?
+        } else if key == "--decoder" {
+            x5_require(spatial.x5.video_decoder(value),ALIGN_WALKS_USAGE)?
+        } else if key == "--mask" {
+            x5_require(value == "auto" || value == "none" || value == "x5" || spatial.masking.sam(value),ALIGN_WALKS_USAGE)?
+        } else { fail spatial.storage.Invalid { message:ALIGN_WALKS_USAGE } }
+        o.flags.push(key.clone())
+        o.flags.push(value.clone())
+    }
+    move o
+}
+
+priv struct AlignRecording { path: str, original: std.sys.Stat, source: str }
+priv enum AlignReference { Saved { root: str, pin: VisitRevision }, Video(AlignRecording) }
+priv struct AlignInputs { reference: AlignReference, current: AlignRecording, output: str }
+
+priv fn align_index(root: str, pin: VisitRevision, changed: str) -> spatial.storage.Project
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let project = spatial.storage.open_project(root)?
+    x5_require(pin.revision < project.history().len && project.history()[pin.revision] == pin.revision_sha256,changed)?
+    move project
+}
+
+// All timed samples in a validated capture share one recording fingerprint.
+// Follow the pinned record to its capture without reopening the original video.
+priv fn align_capture(root: str, pin: VisitRevision, changed: str) -> (str,str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let (_,rev) = spatial.storage.revision(align_index(root,pin,changed)?,pin.revision)?
+    x5_require(rev.solution.is_some(),"Expected a solved walk revision.")?
+    let data = spatial.storage.get_object("$root/records",rev.capture,".json",spatial.storage.META_LIMIT)?
+    let capture = std.json.Cursor.new(data)
+    let sample = capture.field("lenses")?.index(0)?.index(0)?
+    (capture.field("images")?.as_str()?,sample.field("source")?.as_str()?)
+}
+
+priv fn align_saved(root: str, selected: Option<u64>, output: str, current_source: str) -> VisitRevision
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let (saved,_) = spatial.storage.landmark_source(root,selected) catch {
+        spatial.storage.Invalid { message } => fail spatial.storage.Invalid {
+            message:"$message Check bsfm spatial history and select a solved reference with --reference-revision N."
+        },
+        _ => ?
+    }
+    let pin = visit_pin(saved)?
+    let (images,source) = align_capture(root,pin,VISIT_REFERENCE_CHANGED)?
+    let _ = spatial.storage.inspection_destination(images,output)?
+    x5_require(source != current_source,"The reference already uses this recording.")?
+    move pin
+}
+
+priv fn align_recording(path: str, original: std.sys.Stat) -> AlignRecording
+    needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    let recording = spatial.storage.open_recording(path) catch {
+        spatial.storage.Invalid { message } => fail spatial.storage.Invalid { message:"Cannot use $path. $message" },
+        _ => ?
+    }
+    x5_require(std.sys.Fs.lstat(path)? == original,"Recording changed during preflight: $path")?
+    AlignRecording { path:path.clone(),original,source:move recording.source }
+}
+
+priv fn align_inputs(args: [str], selected: Option<u64>) -> AlignInputs
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let reference = spatial.storage.absolute(args[0])?
+    let current = spatial.storage.absolute(args[1])?
+    let info = std.sys.Fs.lstat(reference)?
+    let saved = info.kind == .Dir && std.sys.Fs.exists("$reference/project.json")?
+    x5_require(saved || info.kind == .File,"Choose an X5 video or the project directory containing project.json.")?
+    x5_require(saved || selected.is_none(),"--reference-revision requires a saved project.")?
+    let output = spatial.storage.inspection_destination(reference,args[2])?
+    let original = std.sys.Fs.lstat(current)?
+    x5_require(original.kind == .File,"Choose an X5 recording as CURRENT_VIDEO.")?
+    x5_require(current != reference && (original.file_id().is_none() || original.file_id() != info.file_id()),
+               "Choose two distinct recordings.")?
+    let now = align_recording(current,original)?
+    let earlier: AlignReference = if saved {
+        let pin = align_saved(reference,selected,output,now.source)?
+        .Saved { root:move reference,pin:move pin }
+    } else {
+        let video = align_recording(reference,info)?
+        x5_require(video.source != now.source,"Choose two distinct recordings.")?
+        .Video(move video)
+    }
+    AlignInputs { reference:move earlier,current:move now,output:move output }
+}
+
+priv fn align_directory(dir: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    spatial.storage.check_dir(dir)?
+    let .Some(id) = std.sys.Fs.lstat(dir)?.file_id() else {
+        fail spatial.storage.Invalid { message:"Cannot identify the alignment directory." }
+    }
+    id
+}
+
+priv fn align_unchanged(recording: AlignRecording) needs { std.sys.Fs } fails { std.sys.IoError, spatial.storage.Invalid } {
+    x5_require(std.sys.Fs.lstat(recording.path)? == recording.original,"Recording changed: ${recording.path}")?
+}
+
+priv fn align_solve(binary: str, recording: AlignRecording, folder: str, flags: [str], changed: str) -> VisitRevision
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    align_unchanged(recording)?
+    let video = recording.path
+    std.sys.Stdio.eprintln("Solving $video in $folder")
+    let cmd = std.sys.command(binary)
+    cmd.args = ["walk",video.clone(),folder.clone()]
+    for flag in flags { cmd.args.push(flag.clone()) }
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    x5_require(result.status == .Code(0),"Walk failed for $video. Any partial files remain in $folder.")?
+    align_unchanged(recording)?
+    let summary = std.json.Cursor.new(result.stdout)
+    let pin = VisitRevision { revision:summary.field("revision")?.as_u64()?,
+                              revision_sha256:summary.field("revision_sha256")?.as_str()? }
+    let (_,source) = align_capture("$folder/project",pin,changed)?
+    x5_require(source == recording.source,"Walk used a different recording from $video.")?
+    std.sys.Stdio.eprintln("Solved $folder/project at revision ${pin.revision}")
+    move pin
+}
+
+priv fn align_stages(inputs: AlignInputs, flags: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let binary = std.sys.Process.self_path()?
+    let dir = inputs.output
+    spatial.storage.make_parents(spatial.storage.project_parent(dir))?
+    std.sys.Fs.create_dir_mode(dir,0o700)?
+    let reserved = align_directory(dir)?
+    let (reference,earlier) = match inputs.reference {
+        .Saved { root,pin } => (root.clone(),pin.clone()),
+        .Video(video) => ("$dir/reference/project",align_solve(binary,video,"$dir/reference",flags,VISIT_REFERENCE_CHANGED)?)
+    }
+    let id = earlier.revision
+    std.sys.Stdio.eprintln("Reference project $reference (revision $id)")
+    let replaced = "The alignment directory was replaced."
+    x5_require(align_directory(dir)? == reserved,replaced)?
+    let now = {
+        errdefer {
+            std.sys.Stdio.eprintln("Reuse $reference with --reference-revision $id and a new output directory to retry the current video.")
+        }
+        align_solve(binary,inputs.current,"$dir/current",flags,VISIT_CURRENT_CHANGED)?
+    }
+    x5_require(align_directory(dir)? == reserved,replaced)?
+    let current = "$dir/current/project"
+    let cloud = "$dir/aligned.ply"
+    let report = "$dir/alignment.json"
+    if inputs.reference is .Video(video) { align_unchanged(video)? }
+    let _ = align_index(reference,earlier,VISIT_REFERENCE_CHANGED)?
+    let pins: Vec<str> = ["--reference-revision","$id","--revision","${now.revision}",
+                          "--reference-sha256",earlier.revision_sha256.clone(),"--current-sha256",now.revision_sha256.clone()]
+    errdefer {
+        let options = std.text.join(pins," ")
+        std.sys.Stdio.eprintln("The independent projects remain available. CURRENT is $current and REFERENCE is $reference.")
+        std.sys.Stdio.eprintln("Retry without solving using a fresh cloud path and redirect stdout to a fresh JSON file.")
+        std.sys.Stdio.eprintln("bsfm spatial compare-visits CURRENT REFERENCE --auto --cloud NEW.ply $options")
+    }
+    std.sys.Stdio.eprintln("Comparing the two walks automatically")
+    let cmd = std.sys.command(binary)
+    cmd.args = ["spatial","compare-visits",current.clone(),reference.clone(),"--auto","--cloud",cloud.clone()]
+    for flag in pins { cmd.args.push(flag.clone()) }
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    x5_require(result.status == .Code(0),"Automatic comparison failed.")?
+    x5_require(align_directory(dir)? == reserved,replaced)?
+    let info = std.sys.Fs.lstat(cloud)?
+    x5_require(info.kind == .File && info.len > 0,"Comparison did not produce an aligned cloud.")?
+    std.sys.Stdio.eprintln("Aligned cloud saved in $cloud")
+    let comparison = std.json.decode<VisitResult>(result.stdout)?
+    x5_require(comparison.current == now && comparison.reference == earlier,
+               "Comparison reported different walk revisions.")?
+    let file = std.sys.AtomicFile.create(report,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all(result.stdout)?
+    }
+    spatial.storage.inspection_publish(move file,report)?
+    std.sys.Stdio.eprintln("Alignment report saved in $report")
+    move result.stdout
+}
+
+priv fn run_align_walks(args: [str]) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(ALIGN_WALKS_USAGE); return 0 }
+    try {
+        let options = align_options(args)?
+        let inputs = align_inputs(args,options.revision)?
+        let report = align_stages(inputs,options.flags)?
+        std.sys.Stdio.write_out(report)?
+        0u8
+    } catch {
+        spatial.storage.Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
+        std.json.Bad { at,expected,.. } => { std.sys.Stdio.eprintln("Expected $expected at JSON byte $at"); 2 },
+        std.sys.IoError { path,kind } => { std.sys.Stdio.eprintln("Could not access $path ($kind)"); 1 },
+    }
+}

@@ -3,12 +3,14 @@ namespace studio
 priv struct Welcome {
     badge:Vec<u8>=[], build_id:str=""
     stem:str="Walk", issue:str="", retained:str="", kept:str="", started:bool=false
-    verified:Option<Launch>=.None, rejected:bool=false, retry_key:str="", after_notice:Destination=Destination {}
+    recovery:Recovery=.Partial, from_saved:bool=false, after_notice:Destination=Destination {}
     screen:Screen, dirty:bool=true, source:str="", folder:str="", root:str=""
     lens_size:u64=spatial.x5.WALK_SIZE, message:str="", page:u64=0, pages:u64=0
     movie:Movie=Movie {}, cards:Vec<ProjectCard>=[], library:str="", offset:u64=0, rows:u64=0
     rate:u64=0, last_rate:u64=2, modes:Vec<str>=[], model:u64=0, masking:bool=true
-    loops:bool=true, refine:bool=true, smear:bool=false, expanded:bool=false, next:Destination=Destination {}
+    loops:bool=true, refine:bool=true, smear:bool=false, density:bool=false
+    coverage:bool=false, grid:Option<CoverageGrid>=.None, free:u64=0, threads:u64=0
+    expanded:bool=false, next:Destination=Destination {}
     track:Box=Box{x:0.0,y:0.0,w:0.0,h:0.0}
 }
 
@@ -36,11 +38,18 @@ priv fn load_recording(mut s:Welcome,mut player:Player,path:str) needs {std.sys.
     if s.source.is_empty() {
         s.modes=spatial.masking.choices(true)
     }
+    use_recording(mut s,move movie)
+    Desktop.title(spatial.session.walk_title(s.root))
+}
+
+priv fn use_recording(mut s:Welcome,move movie:Movie) {
     s.smear=false
+    s.density=false
+    s.coverage=false
+    s.grid=.None
     s.source=movie.path.clone()
     s.movie=move movie
     s.expanded=false
-    Desktop.title(spatial.session.walk_title(s.root))
 }
 
 priv fn choose_input(purpose:u32) -> Option<str> needs {std.sys.Fs,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
@@ -60,6 +69,12 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str) -> Option<L
     need(!s.source.is_empty() && !root.is_empty(),"Choose a recording and a project name.")?
     need(!s.smear || paired_video(s),"Turn off Use Smear for packed video.")?
     if !confirm_source(mut s,mut preview)? {return .None}
+    if s.coverage {
+        s.free=spatial.volume.Host.available(std.bytes.of_str(s.folder))
+        need(s.grid.is_some(),"Check frame coverage again.")?
+        let reason=coverage_reason(s)
+        if !reason.is_empty() {s.coverage=false;fail spatial.storage.Invalid {message:move reason}}
+    }
     let w=Follow {screen:Screen {w:s.screen.w,h:s.screen.h,ratio:s.screen.ratio},owned:true,
         raster:spatial.viewport.Raster.new(),orbit:spatial.viewport.frame([],[],.None,false)}
     w.name=spatial.session.walk_title(root)
@@ -77,15 +92,13 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str) -> Option<L
     need(s.movie.stamp.is_some() && spatial.storage.valid_key(s.movie.identity),"Choose the recording again with New walk.")?
     let stride=sample_step(s.movie.rate,s.rate)
     need(w.total>stride,"This recording is too short. Choose more pairs per second or a longer video.")?
-    let refinement=spatial.session.WalkRefinement {loops:s.loops,refine_lenses:s.refine}
+    let refinement=setup_refinement(s)
     let job=spatial.session.begin_capture(s.source,root,binary,.None,photo_edge(s),stride,.Some(w.auto_mask),
         !w.fixed,mode,s.movie.identity,s.movie.stamp,refinement,s.smear)?
     s.started=true
-    s.rejected=false
-    s.retry_key=""
-    s.verified=.None
+    s.recovery=.Partial
     defer spatial.session.close_capture(move job)
-    let result=spatial.session.CaptureResult {ok:false,message:"Walk stopped. Your recording and any saved files are intact."}
+    let result=spatial.session.CaptureResult {ok:false,message:"Reconstruction stopped before the final check."}
     defer stop_movie(mut preview)
     let last_log=0u64
     while !walk_tick(mut w,root,{ => spatial.session.stop_capture(mut job) })? {
@@ -101,8 +114,7 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str) -> Option<L
         }
         if spatial.session.poll_capture(mut job) is .Some(check) {
             w.log=spatial.session.capture_log(job)
-            result=check_finished(mut w,mut s.retry_key,check,root,s.source,binary)
-            s.rejected=!result.ok
+            result=check_finished(mut w,mut s.recovery,check,root,s.source,binary)
             break
         }
         while spatial.session.take_capture_counter(mut job) is .Some(counter) {
@@ -115,15 +127,14 @@ priv fn solve_recording(mut s:Welcome,mut preview:Player,binary:str) -> Option<L
     s.screen.w=w.screen.w
     s.screen.h=w.screen.h
     s.screen.ratio=w.screen.ratio
-    s.verified=verified_walk(root,result)?
-    if s.verified.is_none() {s.message=result.message.clone();return .None}
-    s.verified.clone()
+    if !result.ok {s.message=result.message.clone();return .None}
+    verified_walk(mut s,"$root/project",result)?
 }
 
 // Keep the stopped walk in the title bar and setup until the recovery
 // notice is dismissed. Only a restart needs a fresh destination.
 priv fn prepare_next_walk(mut s:Welcome,binary:str)
-    needs {std.sys.Fs,std.sys.Process,std.sys.Env,Desktop,spatial.volume.Host} {
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.os.Libc,Desktop,spatial.volume.Host} {
     let next:Option<str>=try spatial.session.named_walk(s.folder,s.stem)
     s.root=next ?? ""
     Desktop.title(spatial.session.walk_title(s.root))
@@ -140,20 +151,20 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
         return .None
     }
     if action.op=="verify-kept" {
-        need(!s.retry_key.is_empty() && !s.retained.is_empty(),"No walk is waiting for verification.")?
-        let project="${s.retained}/project"
-        let key=s.retry_key.clone()
-        let launch=open_saved(mut s,project,binary,key)?
-        if launch.is_some() {s.verified=launch.clone();s.retry_key="";s.rejected=false}
-        return move launch
+        let .Verify {key}=s.recovery else {fail spatial.storage.Invalid {message:"No walk is waiting for verification."}}
+        let project=recovery_project(s)
+        let expected=key.clone()
+        return open_saved(mut s,project,binary,expected)?
     }
     if action.op=="open-kept" {
-        need(!s.retained.is_empty() && s.verified.is_some(),"This walk has no verified solution.")?
-        return s.verified.clone()
+        refresh_recovery(mut s)
+        let .Open {request}=s.recovery else {fail spatial.storage.Invalid {message:"The verified walk changed. Check the saved folder."}}
+        return .Some(request.clone())
     }
     if !s.retained.is_empty() {
+        let restart=!s.from_saved
         dismiss_recovery(mut s)
-        prepare_next_walk(mut s,binary)
+        if restart {prepare_next_walk(mut s,binary)}
     }
     s.message=""
     s.screen.keyboard=""
@@ -218,6 +229,8 @@ priv fn welcome_action(mut s:Welcome,mut player:Player,action:Destination,binary
     else if op=="preflight" {
         setup_checks(mut s,binary)
         s.message=s.issue.clone()
+    } else if op=="coverage" && !s.coverage && coverage_reason(s).is_empty() {
+        check_coverage(mut s)?
     } else if op=="solve" {
         return solve_recording(mut s,mut player,binary)?
     } else {
@@ -366,12 +379,14 @@ priv fn welcome(dest:Destination,defaults:Option<Launch>=.None) -> u8
             std.sys.IoError {path,kind} => "Cannot access $path ($kind)",
             std.json.Bad {..} => "The project could not be read. Choose a solved project folder.",
         }
-        if !outcome.is_empty() {s.message=move outcome}
+        let failed=!outcome.is_empty()
+        if failed {s.message=move outcome}
         if s.next.op=="quit" {return 0}
         if op=="solve" && !s.root.is_empty() {
             retained_walk(mut s)
             if s.retained.is_empty() {prepare_next_walk(mut s,binary)}
         }
+        if !s.retained.is_empty() && (failed || op=="solve" || op=="verify-kept") {refresh_recovery(mut s)}
     }
     0u8
 }

@@ -13,6 +13,8 @@ test "Studio requires successful verification of the published record across res
         assert walk_access(project)==.Retained
         let (record,key)=stage_verification(CaptureCheck {record:.Some(c.clone())})?
         assert record==history[1] && key==verification_key(project)?
+        let legacy=std.sys.Fs.read_text(verification_path(project))?
+        assert !legacy.contains("coverage") && !legacy.contains("density") && spatial.storage.digest(legacy)==key
         std.sys.Fs.rename(project,"/walk/renamed")?
         assert walk_access("/walk/renamed")==.Verify
         let moved:Option<()>=try require_verified("/walk/renamed",history)
@@ -40,6 +42,8 @@ test "Studio requires successful verification of the published record across res
         assert stale.is_none() && walk_access(project)==.Verify
         accept_verification(project,key,success)?
         assert walk_access(project)==.Open
+        assert verified_walk_matches(project,success.revision,record)
+        assert !verified_walk_matches(project,success.revision,history[0])
         require_verified(project,history)?
         let more:Vec<str>=[history[0].clone(),history[1].clone(),spatial.storage.digest("new edit")]
         require_verified(project,more)?
@@ -47,7 +51,84 @@ test "Studio requires successful verification of the published record across res
         let replaced:Option<()>=try require_verified(project,more)
         assert replaced.is_none()
         std.sys.write_text("$project/.studio-verification.json","unfinished")?
-        assert walk_access(project)==.Retained
+        assert walk_access(project)==.Retained && !verified_walk_matches(project,success.revision,record)
+    }
+}
+
+test "a density retry requires the original choice and matching measurements even with zero additions" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record(false,false,false,true)?
+        c.mask_model="none"
+        let project="/walk/project"
+        let path=verification_path(project)
+        std.sys.write_text(path,r#"{"state":"pending"}"#)?
+        let (_,key)=stage_verification(CaptureCheck {record:.Some(c.clone())})?
+        let request=VerificationRequest {project:project.clone(),source:c.source.clone(),key:key.clone()}
+        let check=read_request(request,c.binary)?
+        assert check_capture(check).ok
+
+        let file="/walk/measurements.json"
+        let original=std.sys.Fs.read_text(file)?
+        for bad in [original.replace("\"density\":true","\"density\":false"),original.replace("\"density\":true,",""),
+                    original.replace("$CAPTURE_DENSITY,",""),original.replace("0.25","0.5")] {
+            std.sys.write_text(file,bad)?
+            assert !check_capture(check).ok && walk_access(project)==.Verify
+        }
+        // Even agreeing terminal and measurement reports cannot override the archive.
+        std.sys.write_text(file,original.replace("0.25","0.5"))?
+        c.report=c.report.replace("0.25","0.5")
+        assert capture_checked(c).message.contains("saved multi-view points")
+        std.sys.write_text(file,original)?
+
+        let ticket=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,ticket.replace(",\"density\":true",""))?
+        let stale:Option<CaptureCheck>=try read_request(request,c.binary)
+        assert stale.is_none()
+        request.key=verification_key(project)?
+        assert !check_capture(read_request(request,c.binary)?).ok
+        std.sys.write_text(path,ticket)?
+        request.key=key.clone()
+        let result=check_capture(read_request(request,c.binary)?)
+        accept_verification(project,key,result)?
+        assert walk_access(project)==.Open
+    }
+}
+
+test "fixed interval checks density in both the saved settings and the reusable walk plan" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record(false,false,true,true)?
+        c.step=1
+        c.slam=false
+        let rec=spatial.storage.open_recording(c.source)?
+        let grid=spatial.storage.IntervalGrid {source:rec.source.clone(),calibration_sha256:capture_calibration(c.source,256)?,
+            length:3,step:1,clocks_sha256:spatial.storage.file_hash("/walk/prepared/source-frames.json")?}
+        let _=fixed_capture_report(c,grid)?
+        let verified=capture_checked(c)
+        assert verified.ok
+        let index="/walk/project/project.json"
+        let history=std.sys.Fs.read_text(index)?
+        let record=std.sys.Fs.read_text("/walk/project/records/${verified.record_hash}.json")?
+        for field in ["settings","walk_plan"] {
+            let changed=record.replace("\"$field\":{\"density\":true}","\"$field\":{\"density\":false}")
+            let key=spatial.storage.digest(changed)
+            std.sys.write_text("/walk/project/records/$key.json",changed)?
+            std.sys.write_text(index,history.replace(verified.record_hash,key))?
+            assert capture_checked(c).message.contains("different point density")
+        }
+    }
+}
+
+test "legacy walk evidence is valid only with density off" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record(false,true)?
+        assert capture_checked(c).ok
+        c.density=true
+        assert !capture_checked(c).ok
+        c.density=false
+        let path="/walk/measurements.json"
+        let text=std.sys.Fs.read_text(path)?
+        std.sys.write_text(path,text.replace("\"loops\":true","\"loops\":true,\"density\":true"))?
+        assert !capture_checked(c).ok
     }
 }
 
@@ -96,4 +177,65 @@ test "recording metadata keeps both inode words and nanosecond times through the
         changed:std.time.Timestamp {ns:2312345678901234567},nlink:2,len:3210000021}
     let stored=std.json.decode<RecordingStamp>(std.json.encode(recording_stamp(file,157)))?
     assert stored.generation==157 && recording_stat(stored)==file
+}
+
+test "coverage verification after restart requires matching strict measurements and keyframe selection" {
+    provide { spatial.volume.Host, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty } {
+        let c=capture_test_record()?
+        c.mask_model="none"
+        c.coverage=true
+        let project="/walk/project"
+        std.sys.write_text(verification_path(project),r#"{"state":"pending"}"#)?
+        let (_,key)=stage_verification(CaptureCheck {record:.Some(c.clone())})?
+        let request=VerificationRequest {project:project.clone(),source:c.source.clone(),key:key.clone()}
+        let check=read_request(request,c.binary)?
+        assert !check_capture(check).ok
+        let report="/walk/measurements.json"
+        let plan="/walk/keyframes.json"
+        let fields=r#""track_overlap":0.8,"status""#
+        let measured=std.sys.Fs.read_text(report)?.replace("\"status\"",fields)
+        let tracked=std.sys.Fs.read_text(plan)?.replace("\"version\"",r#""track_overlap":0.8,"version""#)
+        std.sys.write_text(plan,tracked)?
+        std.sys.write_text(report,measured)?
+        assert !check_capture(check).ok
+        let strict=measured.replace("\"loops\":true",r#""loops":true,"strict":true"#)
+        std.sys.write_text(report,strict)?
+        assert check_capture(check).ok
+        std.sys.write_text(plan,tracked.replace("0.8","0.7"))?
+        assert !check_capture(check).ok
+        std.sys.write_text(plan,tracked)?
+        std.sys.write_text(report,strict.replace("0.8","0.7"))?
+        assert !check_capture(check).ok
+        std.sys.write_text(report,strict)?
+        c.coverage=false
+        assert !capture_checked(c).ok
+    }
+}
+
+test "canceling or losing the original recording preserves the pending walk and its solution" {
+    provide {spatial.volume.Host,std.sys.MemFs,std.sys.Clock.Fixed,std.tasks.Tasks.Deterministic,std.sys.Process.Test,std.sys.Env.Empty} {
+        let c=capture_test_record()?
+        c.mask_model="none"
+        c.people=.Some(false)
+        let project="/walk/project"
+        let path=verification_path(project)
+        std.sys.write_text(path,r#"{"state":"pending"}"#)?
+        let (record,key)=stage_verification(CaptureCheck {record:.Some(c.clone())})?
+        let request=VerificationRequest {project:project.clone(),source:c.source.clone(),key:key.clone()}
+        let pending=std.sys.Fs.read_text(path)?
+        let solution=std.sys.Fs.read_text("$project/records/$record.json")?
+        let stop=std.tasks.CancelSource.new()
+        defer stop.close()
+        stop.cancel()
+        let canceled=check_capture_until(read_request(request,c.binary)?,stop)
+        assert !canceled.ok && canceled.message.contains("verification stopped")
+        assert !verified_walk_matches(project,1,record)
+        std.sys.Fs.remove(c.source)?
+        for replaced in [false,true] {
+            if replaced {std.sys.Fs.write(c.source,capture_movie().into_vec())?}
+            let result=check_capture(read_request(request,c.binary)?)
+            assert !result.ok && verification_key(project)?==key
+            assert std.sys.Fs.read_text(path)?==pending && std.sys.Fs.read_text("$project/records/$record.json")?==solution
+        }
+    }
 }

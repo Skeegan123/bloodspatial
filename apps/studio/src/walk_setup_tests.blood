@@ -13,7 +13,7 @@ test "only a started walk reports retained files and the next attempt uses the o
         assert s.retained.is_empty()
         s.started=true
         retained_walk(mut s)
-        assert s.retained=="/walks/Hall 2" && s.verified.is_none() && s.kept=="2 files · 6 bytes"
+        assert s.retained=="/walks/Hall 2" && s.recovery is .Partial && s.kept=="2 files · 6 bytes"
         assert spatial.session.named_walk(s.folder,s.stem)?=="/walks/Hall 3"
         assert recovery_note(s).contains("cannot resume")
         let count=KeptFiles {remaining:1}
@@ -30,15 +30,15 @@ test "a published file cannot bypass verification and recovery pins the checked 
         std.sys.write_text("$root/project/objects/model","saved")?
         let record=spatial.storage.digest("accepted")
         let result=spatial.session.CaptureResult {ok:false,message:"Recording changed",revision:7,record_hash:record.clone()}
-        let s=Welcome {screen:Screen {},root:root.clone(),started:true,rejected:true}
-        s.verified=verified_walk(root,result)?
+        let s=Welcome {screen:Screen {},root:root.clone(),started:true}
+        assert verified_walk(mut s,"$root/project",result)?.is_none()
         retained_walk(mut s)
-        assert s.verified.is_none() && recovery_note(s).contains("No result")
+        assert s.recovery is .Partial
         result.ok=true
-        let .Some(p)=verified_walk(root,result)? else {assert false;return}
+        let .Some(p)=verified_walk(mut s,"$root/project",result)? else {assert false;return}
         assert p.project.root=="/runs/Hall/project" && p.project.revision==.Some(7) && p.project.expected_record==record
         result.record_hash=""
-        assert (try verified_walk(root,result)) is .Err(_)
+        assert (try verified_walk(mut s,"$root/project",result)) is .Err(_)
     }
 }
 
@@ -58,8 +58,8 @@ test "confirmed navigation survives recovery once but closing the window never n
 }
 
 priv fn setup_example() -> Welcome {
-    let stream=spatial.x5.Stream {index:0,width:5760,height:2880,num:1,den:60,ticks:[0,1]}
-    let rec=spatial.storage.Recording {source:"movie",count:2,streams:[stream]}
+    let stream=spatial.x5.Stream {index:0,width:5760,height:2880,num:1,den:60,ticks:[i.to_i64() for i in 0..121u64]}
+    let rec=spatial.storage.Recording {source:"movie",count:121,streams:[stream]}
     Welcome {screen:Screen {},source:"Hall.insv",root:"/walks/Hall",modes:["x5","sam-tiny","sam"],
              movie:Movie {info:[rec],rate:60.0}}
 }
@@ -90,8 +90,43 @@ test "walk options preserve the chosen mask and respect the original lens resolu
 priv fn paired_setup() -> Welcome {
     let s=setup_example()
     s.movie.info[0].streams[0].width=2880
-    s.movie.info[0].streams.push(spatial.x5.Stream {index:2,width:2880,height:2880,num:1,den:60,ticks:[0,1]})
+    let rear=s.movie.info[0].streams[0].clone()
+    rear.index=2
+    s.movie.info[0].streams.push(move rear)
     move s
+}
+
+test "multi-view points follow this recording across retries independently of Smear and sampling" {
+    let s=paired_setup()
+    assert !setup_refinement(s).density && !setup_summary(s).contains("multi-view")
+    setup_option(mut s,"density")
+    assert setup_refinement(s).density && !s.smear && setup_summary(s).contains("multi-view")
+    setup_option(mut s,"smear")
+    setup_option(mut s,"fixed")
+    setup_option(mut s,"loops")
+    dismiss_recovery(mut s)
+    assert s.smear && setup_refinement(s).density && !setup_refinement(s).loops
+    setup_option(mut s,"density")
+    assert s.smear && !setup_refinement(s).density
+    setup_option(mut s,"density")
+    let packed=setup_example()
+    use_recording(mut s,move packed.movie)
+    assert !s.density && !s.smear && !s.loops
+    setup_option(mut s,"density")
+    assert setup_refinement(s).density && !s.smear
+}
+
+test "a two-position interval clears density and returning to an eligible grid needs a new opt-in" {
+    let s=setup_example()
+    s.movie.info[0].count=61
+    setup_option(mut s,"fps2")
+    setup_option(mut s,"density")
+    assert setup_refinement(s).density
+    setup_option(mut s,"fps1")
+    assert !density_available(s) && !s.density
+    setup_option(mut s,"density")
+    setup_option(mut s,"auto")
+    assert density_available(s) && !setup_refinement(s).density
 }
 
 test "Smear is opt-in for paired walks and removes only the reconstruction FFmpeg requirement" {
@@ -122,7 +157,7 @@ priv fn visible_setup(mut s:Welcome) -> Vec<str> needs {Desktop} fails {spatial.
         if z.caption.is_empty() {continue}
         assert available(s.screen,i)
         let b=z.rect
-        assert b.y>=0.0 && b.y+b.h<=s.screen.h
+        assert b.x>=0.0 && b.x+b.w<=s.screen.w && b.y>=0.0 && b.y+b.h<=s.screen.h
         names.push(z.op.clone())
     }
     move names
@@ -153,6 +188,8 @@ test "new walks put Standard in the middle and keep all active options reachable
         s.screen.h=540.0
         let names=visible_setup(mut s)?
         let smear=setup_mark(s.screen,"smear",false)
+        let points=setup_mark(s.screen,"density",false)
+        setup_option(mut s,"density")
         setup_option(mut s,"smear")
         let people=setup_mark(s.screen,"people",true)
         let loops=setup_mark(s.screen,"loops",true)
@@ -173,8 +210,15 @@ test "new walks put Standard in the middle and keep all active options reachable
         let fixed=visible_setup(mut s)?
         assert fixed.contains("fps4") && fixed.contains("maximum") && fixed.contains("solve")
         assert smear!=setup_mark(s.screen,"smear",true)
+        assert points!=setup_mark(s.screen,"density",true)
+        let bottom=0.0
         for z in s.screen.zones {
-            if z.op=="smear" {assert z.rect.y+z.rect.h<=s.screen.h-57.0}
+            if z.op=="smear" {bottom=z.rect.y+z.rect.h}
+            if z.op=="density" {
+                assert z.rect.y>=bottom && z.caption.contains("time and memory")
+                bottom=z.rect.y+z.rect.h
+            }
+            if z.op=="solve" {assert z.rect.y>=bottom+17.0 && z.caption.contains("multi-view")}
         }
         assert fixed.contains("loops") && !fixed.contains("refine")
         setup_option(mut s,"people")
@@ -184,5 +228,202 @@ test "new walks put Standard in the middle and keep all active options reachable
         s.modes=[]
         let unavailable=visible_setup(mut s)?
         assert unavailable.contains("mask-help") && !unavailable.contains("people")
+    }
+}
+
+priv fn coverage_example() -> Welcome {
+    let s=paired_setup()
+    s.threads=4
+    s.free=coverage_space(257,true)
+    s.movie.info[0].count=4865
+    for stream in mut s.movie.info[0].streams {stream.ticks=[i.to_i64() for i in 0..4865u64]}
+    s.grid=.Some(CoverageGrid {count:257,last:4864,gyro:true})
+    move s
+}
+
+test "coverage uses the measured grid, including the unmasked path without motion data" {
+    provide {std.sys.MemFs} {
+        std.sys.write_text("/empty.insv","no motion")?
+        let grid=coverage_grid("/empty.insv",77)?
+        assert grid.count==5 && grid.last==76 && !grid.gyro
+        let s=setup_example()
+        setup_option(mut s,"people")
+        s.grid=.Some(grid)
+        s.free=coverage_space(5,false)
+        assert coverage_reason(s).is_empty()
+        s.free-=1
+        assert coverage_reason(s).contains("disk")
+        s.free+=1
+        s.grid=.Some(coverage_grid("/empty.insv",76)?)
+        assert coverage_reason(s).contains("5 candidate")
+        s.grid=.Some(CoverageGrid {count:61,last:120,gyro:true})
+        assert coverage_reason(s).contains("Too many")
+    }
+}
+
+test "Vision checks gyro, real timing, candidate count and scratch space before strict selection" {
+    if !std.os.macos() {return}
+    let s=coverage_example()
+    assert coverage_reason(s).is_empty()
+    s.free-=1
+    assert coverage_reason(s).contains("disk")
+    s.free+=1
+    s.grid=.Some(CoverageGrid {count:257,last:4864,gyro:false})
+    assert coverage_reason(s).contains("gyro")
+    s.grid=.Some(CoverageGrid {count:256,last:4864,gyro:true})
+    assert coverage_reason(s).contains("257")
+    s.grid=.Some(CoverageGrid {count:257,last:3072,gyro:true})
+    assert coverage_reason(s).contains("close")
+    s.grid=.Some(CoverageGrid {count:257,last:3073,gyro:true})
+    assert coverage_reason(s).is_empty()
+}
+
+test "incompatible choices clear coverage without changing masks, sampling, decoder or point density" {
+    let s=coverage_example()
+    assert !s.coverage && !setup_refinement(s).coverage
+    setup_option(mut s,"density")
+    if std.os.macos() {
+        for op in ["smear","high","model-sam","model-sam-tiny"] {
+            setup_option(mut s,"coverage")
+            assert setup_refinement(s).coverage
+            setup_option(mut s,op)
+            assert !s.coverage && !coverage_reason(s).is_empty() && s.masking && s.density
+            if op=="smear" {assert s.smear;setup_option(mut s,"smear")}
+            else if op=="high" {assert photo_edge(s)==1536;setup_option(mut s,"standard")}
+            else {assert spatial.masking.sam(setup_mask(s));setup_option(mut s,"model-x5")}
+            assert !s.coverage && coverage_reason(s).is_empty()
+        }
+    }
+    setup_option(mut s,"people")
+    setup_option(mut s,"smear")
+    setup_option(mut s,"high")
+    setup_option(mut s,"coverage")
+    assert s.smear && setup_mask(s)=="none" && setup_refinement(s).coverage && setup_refinement(s).density
+    setup_option(mut s,"fixed")
+    setup_option(mut s,"coverage")
+    setup_option(mut s,"auto")
+    assert !s.coverage && s.smear && !s.masking
+    setup_option(mut s,"coverage")
+    setup_option(mut s,"people")
+    assert s.masking && s.smear && !s.coverage
+    setup_option(mut s,"people")
+    assert !s.coverage
+    setup_option(mut s,"coverage")
+    let another=paired_setup()
+    use_recording(mut s,move another.movie)
+    assert !s.coverage && s.grid.is_none() && !s.masking
+}
+
+test "minimum New walk shows coverage costs, the checked state and a strict Start summary" {
+    provide {Desktop} {
+        assert Desktop.open(800.0,540.0,0)!=0
+        defer Desktop.close()
+        let s=coverage_example()
+        s.screen.w=800.0
+        s.screen.h=540.0
+        if !std.os.macos() {setup_option(mut s,"people")}
+        let names=visible_setup(mut s)?
+        assert names.contains("coverage") && names.contains("density") && names.contains("solve")
+        let off=setup_mark(s.screen,"coverage",false)
+        setup_option(mut s,"coverage")
+        let _=visible_setup(mut s)?
+        assert off!=setup_mark(s.screen,"coverage",true)
+        let bottom=0.0
+        for z in s.screen.zones {
+            if z.op=="coverage" {
+                assert z.caption.contains("add frames") && z.caption.contains("longer") && z.caption.contains("Strict")
+                bottom=z.rect.y+z.rect.h
+            }
+            if z.op=="standard" {assert bottom>0.0 && z.rect.y>=bottom+25.0}
+            if z.op=="density" {bottom=z.rect.y+z.rect.h}
+            if z.op=="solve" {assert z.rect.y>=bottom+17.0 && z.caption.contains("Strict solve")}
+        }
+        setup_option(mut s,"coverage")
+        assert !s.coverage && !setup_summary(s).contains("Strict")
+        if !s.masking {setup_option(mut s,"people")}
+        setup_option(mut s,"model-sam")
+        let disabled=visible_setup(mut s)?
+        assert !disabled.contains("coverage") && setup_summary(s).contains("unavailable with SAM")
+        setup_option(mut s,"fixed")
+        let fixed=visible_setup(mut s)?
+        assert fixed.contains("fps2") && !fixed.contains("coverage")
+    }
+}
+
+test "opening a walk without a checked solution keeps its folder reachable without changing setup" {
+    provide {std.sys.MemFs,std.sys.Process.Test,Desktop} {
+        let project="/walks/Stopped/project"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text("$project/.studio-verification.json",r#"{"state":"pending"}"#)?
+        let s=setup_example()
+        let before=s.root.clone()
+        let result:Option<Option<Launch>>=try open_saved(mut s,project,"")
+        assert result.is_none() && s.retained==project
+        dismiss_recovery(mut s)
+        assert s.retained.is_empty() && s.root==before && s.next.op.is_empty()
+    }
+}
+
+test "a saved verification retry pins the selected folder and cannot reopen a replaced result" {
+    provide {std.sys.MemFs} {
+        let project="/walks/Hall/renamed"
+        std.sys.Fs.make_dir_all(project)?
+        let s=Welcome {screen:Screen {}}
+        retain_saved(mut s,project,.Verify {key:spatial.storage.digest("pending")})
+        assert recovery_project(s)==project && s.after_notice.op=="projects"
+        let previous=spatial.storage.digest("input")
+        let row="""
+            {"id":1,"kind":"rig","previous":"$previous","parent":0,
+             "capture":"$previous","constraints":"$previous","solution":"$previous"}
+            """
+        let record=spatial.storage.digest(row)
+        std.sys.Fs.make_dir_all("$project/records")?
+        std.sys.write_text("$project/records/$record.json",row)?
+        let index="""
+            {"format":"bloodspatial","version":1,"cache_mib":64,"history":["$previous","$record"]}
+            """
+        std.sys.write_text("$project/project.json",index)?
+        std.sys.write_text("$project/.studio-verification.json","""
+            {"state":"accepted","revision":1,"record_hash":"$record"}
+            """)?
+        refresh_recovery(mut s)
+        assert s.recovery is .Unavailable
+        let result=spatial.session.CaptureResult {ok:true,message:"",revision:1,record_hash:record.clone()}
+        let .Some(p)=verified_walk(mut s,project,result)? else {assert false;return}
+        refresh_recovery(mut s)
+        assert s.recovery is .Open {..} && p.project.root==project && p.project.expected_record==record
+        std.sys.write_text("$project/project.json",index.replace(record,spatial.storage.digest("replacement")))?
+        refresh_recovery(mut s)
+        assert s.recovery is .Unavailable && s.retained==project
+        dismiss_recovery(mut s)
+        assert s.next.op=="projects" && !s.from_saved
+    }
+}
+
+test "walk recovery offers only the safe action at minimum and large window sizes" {
+    provide {Desktop} {
+        for (width,height) in [(800.0f64,540.0f64),(1440.0f64,900.0f64)] {
+            assert Desktop.open(width,height,0)!=0
+            defer Desktop.close()
+            let s=setup_example()
+            s.screen.w=width
+            s.screen.h=height
+            s.retained=s.root.clone()
+            s.kept="12 files · 8 MiB"
+            s.message="Reconstruction stopped before the final check."
+            let files:Vec<str>=["reveal-kept","copy-kept","dismiss"]
+            assert visible_setup(mut s)?==files
+            s.recovery=.Verify {key:spatial.storage.digest("ticket")}
+            s.message="The recording changed or is a different file. Select the original recording used for this walk."
+            assert visible_setup(mut s)?==["reveal-kept","copy-kept","dismiss","verify-kept"]
+            assert recovery_note(s).contains("original .insv")
+            s.message="Could not open the saved project."
+            let result=spatial.session.CaptureResult {ok:true,message:"",revision:3,record_hash:spatial.storage.digest("walk")}
+            let _=verified_walk(mut s,"/walks/Hall/project",result)?
+            assert visible_setup(mut s)?==["reveal-kept","copy-kept","dismiss","open-kept"]
+            assert recovery_title(s).contains("Version 3")
+            s.recovery=.Unavailable
+            assert visible_setup(mut s)?==files
+        }
     }
 }

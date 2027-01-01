@@ -1,0 +1,167 @@
+namespace bsfm
+
+test "the matching sample covers both entrances without duplicating a short walk" {
+    for n in [3u64,47,48,49,127,256,257,2900] {
+        let sample = visit_slots(n)
+        assert sample.len() == std.num.min(48u64,n)
+        for i in 1..sample.len() { assert sample[i-1] < sample[i] }
+        for i in 0..std.num.min(8u64,n) {
+            assert sample[i] == i && sample[sample.len()-1-i] == n-1-i
+        }
+    }
+}
+
+priv fn match_mark(id:u64,slot:u64) -> VisitMark {
+    VisitMark { id,slot,xyz:spatial.geometry.v(1.0,2.0,3.0),pixel:spatial.geometry.Pixel { x:30.5,y:40.5 } }
+}
+
+test "repeat observations support one vote and a plausible second owner cancels both matches" {
+    let x = [match_mark(2,1),match_mark(2,2),match_mark(5,2),match_mark(7,4),match_mark(1,3)]
+    let y = [match_mark(9,5),match_mark(9,6),match_mark(6,3),match_mark(6,4),match_mark(3,3)]
+    let v = [spatial.vision.ReturnVote { a:0,b:5,score:0.15 },
+             spatial.vision.ReturnVote { a:1,b:6,score:0.07 },
+             spatial.vision.ReturnVote { a:2,b:7,score:0.87 },
+             spatial.vision.ReturnVote { a:3,b:8,score:0.93 },
+             spatial.vision.ReturnVote { a:4,b:9,score:0.19 }]
+    let hits = distinct_visits(x,y,v)
+    assert hits.len() == 1 && hits[0].a == 2 && hits[0].b == 9 && hits[0].count == 2
+}
+
+test "only the best two scores rank a landmark but all matching positions count" {
+    let x = [match_mark(2,1),match_mark(2,2),match_mark(2,3),match_mark(2,4),match_mark(8,5)]
+    let y = [match_mark(9,5),match_mark(9,6),match_mark(9,7),match_mark(9,8),match_mark(3,9)]
+    let votes = [spatial.vision.ReturnVote { a:0,b:5,score:0.25 },
+                 spatial.vision.ReturnVote { a:1,b:6,score:0.25 },
+                 spatial.vision.ReturnVote { a:2,b:7,score:0.25 },
+                 spatial.vision.ReturnVote { a:3,b:8,score:0.01 },
+                 spatial.vision.ReturnVote { a:4,b:9,score:0.6 }]
+    let hits = distinct_visits(x,y,votes)
+    assert hits.len() == 2 && hits[0].a == 8 && hits[1].score == 0.5
+    let accepted = Map.new<u64,u64>()
+    accepted.insert(hits[1].a,hits[1].b)
+    let (left,right) = visit_matching_positions(x,y,votes,accepted)
+    assert left.len() == 3 && right.len() == 3
+    for i in 1..4u64 { assert left.contains(i) && right.contains(i+4) }
+}
+
+test "masked or transparent border pixels disqualify the whole descriptor" {
+    let im = image.Image { w:64,h:64,pixels:Vec.filled(4*64*64,255u8) }
+    let center = spatial.geometry.Pixel { x:30.5,y:30.5 }
+    let mask = Vec.filled(64*64,255u8)
+    assert visit_visible(im,mask,center)
+    mask[16*64+16] = 0
+    assert !visit_visible(im,mask,center) && visit_visible(im,[],center)
+    im.pixels[4*(43*64+43)+3] = 0
+    assert !visit_visible(im,[],center)
+}
+
+// Identical textures at measured pixels, different track order and frames
+// of reference. No point number is shared by a matching pair.
+priv fn visit_match_fixture() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid, image.Error } {
+    std.sys.Fs.make_dir_all("/images")?
+    std.sys.Fs.make_dir_all("/run")?
+    let rng = std.rand.seeded(47)
+    for name in ["a.png","b.png","c.png"] {
+        let pixels = Vec.new<u8>()
+        for _ in 0..160*160u64 {
+            let value = rng.below(256).to_u8()
+            pixels.push_bytes([value,value,value,255])
+        }
+        std.sys.Fs.write_atomic("/images/$name",image.png_encode(image.Image { w:160,h:160,pixels:move pixels })?)?
+    }
+    let _ = std.sys.Fs.copy_file("/images/a.png","/images/other.png")?
+    let prepared = spatial.storage.Prepared { rig:"/rig.json",images:"/images" }
+    for dir in ["/current","/reference","/split","/unrelated"] {
+        let first = if dir == "/current" { "a.png" } else { "other.png" }
+        std.sys.write_text("/rig.json","""
+            {"width":160,"height":160,"sensors":[{"model":"mei"}],"frames":[
+            {"name":"a","images":["$first"]},{"name":"b","images":["b.png"]},{"name":"c","images":["c.png"]}]}
+            """)?
+        let points = Vec.new<str>()
+        for i in 0..256u64 {
+            let k = if dir == "/current" { i } else { 255-i }
+            let x = k%16
+            let y = k/16
+            let u = 20+8*x
+            let v = 20+8*y
+            let z = if dir == "/split" && y >= 12 { 23u64 } else { 15u64 }
+            let xyz = if dir == "/current" { "$x,$y,5" }
+                      else if dir == "/unrelated" { "${rng.unit()*20.0},${rng.unit()*20.0},15" }
+                      else { "${40-2*y},${4+2*x},$z" }
+        points.push("""
+                {"xyz":[$xyz],"rgb":[1,2,3],"obs":[
+                  {"i":0,"sensor":0,"x":${u+4},"y":$v,"u":${u+4},"v":$v,"error_deg":0},
+                  {"i":1,"sensor":0,"x":$u,"y":$v,"u":$u,"v":$v,"error_deg":0},
+                  {"i":2,"sensor":0,"x":${u-4},"y":$v,"u":${u-4},"v":$v,"error_deg":0}]}
+                """)
+        }
+        let tracks = std.text.join(points,",")
+        std.sys.write_text("/run/run.json","""
+            {"schema":2,"model":"rig","layout":"separate","width":160,"height":160,"sensors":[{"model":"mei"}],
+             "views":[{"name":"a","images":["$first"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[0,0,0]},
+                      {"name":"b","images":["b.png"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-1,0,0]},
+                      {"name":"c","images":["c.png"],"registered":true,"r":[1,0,0,0,1,0,0,0,1],"t":[-2,0,0]}],
+             "points":[$tracks]}
+            """)?
+        let _ = spatial.storage.initialize(dir,prepared,"/run",0)?
+    }
+}
+
+test "automatic comparison saves review pairs only for competing placements" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        visit_match_fixture()?
+        let args = spatial_args(["compare-visits","/current","/reference","--auto","--cloud","/both.ply",
+                                 "--review-ambiguity","/review.json"])?
+        let good = compare_visits(mut args)?
+        let plain = spatial_args(["compare-visits","/current","/reference","--auto"])?
+        assert good == compare_visits(mut plain)? && !std.sys.Fs.exists("/review.json")?
+        let result = std.json.decode<VisitResult>(good)?
+        assert (result.reference_from_current.scale-2.0).abs() < 1e-10 && result.check_rms < 1e-10
+        let .Some(evidence) = result.automatic else { assert false; return }
+        assert evidence.current_positions == 3 && evidence.reference_positions == 3
+        assert result.checks >= 3 && std.sys.Fs.exists("/both.ply")?
+        for p in result.points { assert p.current+p.reference == 255 }
+        let unrelated = spatial_args(["compare-visits","/current","/unrelated","--auto","--review-ambiguity","/review.json"])?
+        let none: Option<str> = try compare_visits(mut unrelated)
+        assert none.is_none() && !std.sys.Fs.exists("/review.json")?
+        let ordinary = spatial_args(["compare-visits","/current","/split","--auto"])?
+        let refusal = try { let _ = compare_visits(mut ordinary)?; "" } catch {
+            spatial.storage.Invalid { message } => move message,
+            _ => ?
+        }
+        assert refusal.contains("competing placements") && !std.sys.Fs.exists("/review.json")?
+        let split = spatial_args(["compare-visits","/current","/split","--auto","--cloud","/split.ply",
+                                  "--review-ambiguity","/review.json"])?
+        let reason = try { let _ = compare_visits(mut split)?; "" } catch {
+            spatial.storage.Invalid { message } => move message,
+            _ => ?
+        }
+        assert reason.starts_with(refusal) && reason.contains("unverified") && !std.sys.Fs.exists("/split.ply")?
+        let raw = std.sys.Fs.read_text("/review.json")?
+        assert !raw.contains("/current") && !raw.contains("/split") && !raw.contains("reference_from_current")
+        let tolerance = std.json.Cursor.new(raw).field("review_tolerance")?.as_f64()?
+        assert tolerance.is_finite() && tolerance > 0.0
+        assert refusal.contains("tolerance $tolerance, all in reference units")
+        let review = std.json.decode<VisitReview>(raw)?
+        let (now,earlier) = visit_sources(["/current","/split"],.None,.None)?
+        assert review.current.revision_sha256 == now.record_hash && review.reference.revision_sha256 == earlier.record_hash
+        assert review.current.revision == 0 && review.reference.revision == 0 && review.warning.contains("UNVERIFIED")
+        assert review.warning.contains("preselected") && review.warning.contains("outside this list")
+        assert review.version == 1 && review.max_error == 0.0 && review.points.len() == 16
+        for i in 0..16u64 {
+            let p = review.points[i]
+            assert p.role.is_empty() && p.current+p.reference == 255
+            if i < 8 { assert p.name == "leader-${i+1}" && p.current < 192 }
+            else { assert p.name == "rival-${i-7}" && p.current >= 192 }
+        }
+        let manual = spatial_args(["compare-visits","/current","/split","--points","/review.json"])?
+        let denied: Option<str> = try compare_visits(mut manual)
+        assert denied.is_none()
+        std.sys.write_text("/images/b.png","changed")?
+        let bad = spatial_args(["compare-visits","/current","/reference","--auto","--cloud","/refused.ply",
+                                "--review-ambiguity","/bad.json"])?
+        let report: Option<str> = try compare_visits(mut bad)
+        assert report.is_none() && !std.sys.Fs.exists("/refused.ply")? && !std.sys.Fs.exists("/bad.json")?
+    }
+}

@@ -5,6 +5,7 @@ namespace studio
 // Keep the read-only demux in an owned child so Cancel can reap it promptly.
 @derive(std.Json)
 priv struct MovieCheck {
+    grid:Option<CoverageGrid>=.None
     path:str="", bytes:u64=0, issue:str="", sensor_error:str="", identity:str=""
     stamp:Option<spatial.session.RecordingStamp>=.None
     recording:Option<spatial.storage.Recording>=.None, sensors:spatial.x5.SensorTrace=spatial.x5.SensorTrace {}
@@ -12,12 +13,19 @@ priv struct MovieCheck {
 
 // Resolve the path and check the same regular file around both readers.
 // Access grants may change ctime on APFS without a write to the recording.
-priv fn inspect_recording(input:str) -> (MovieCheck,Option<std.sys.Stat>,u64) needs {std.sys.Fs,spatial.volume.Host} {
+priv fn inspect_recording(input:str,coverage:bool=false) -> (MovieCheck,Option<std.sys.Stat>,u64) needs {std.sys.Fs,spatial.volume.Host} {
     try {
         let path=spatial.storage.absolute(input)?
         let (before,generation)=spatial.volume.read(path)?
         let rec=spatial.storage.open_recording(path)?
         need(rec.count<=1000000,"Choose a recording with at most 1,000,000 frames.")?
+        if coverage {
+            let grid=coverage_grid(path,rec.count) catch {
+                spatial.x5.Invalid {message}=>fail spatial.storage.Invalid {message}, _=>?,
+            }
+            let checked=check_recording(path,before,generation,rec)?
+            return (MovieCheck {identity:spatial.session.preview_identity(checked,generation),grid:.Some(grid)},.None,generation)
+        }
         let issue=""
         let sensors=spatial.x5.sensor_trace(path,rec.count,960) catch {
             spatial.x5.Invalid {message} => {issue=move message;spatial.x5.SensorTrace {}},
@@ -29,7 +37,7 @@ priv fn inspect_recording(input:str) -> (MovieCheck,Option<std.sys.Stat>,u64) ne
                      sensors:move sensors,sensor_error:move issue},.Some(checked),generation)
     } catch {
         spatial.storage.Invalid {message} => (MovieCheck {issue:move message},.None,0u64),
-        std.sys.IoError {kind,..} => (MovieCheck {issue:"Cannot read the recording ($kind). Choose it again with New walk."},.None,0u64),
+        std.sys.IoError {kind,..} => (MovieCheck {issue:"Cannot read the recording ($kind). Choose the original file again."},.None,0u64),
     }
 }
 
@@ -46,9 +54,9 @@ priv fn check_recording(path:str,stat:std.sys.Stat,generation:u64,rec:spatial.st
 
 // Keep the checked clocks in the helper. One request per decoded frame
 // avoids reopening a blocked file on the event thread, even after setup.
-priv fn inspect_process(path:str,watch:bool) needs {std.sys.Fs,spatial.volume.Host,std.sys.Stdio}
+priv fn inspect_process(path:str,watch:bool,coverage:bool) needs {std.sys.Fs,spatial.volume.Host,std.sys.Stdio}
     fails {std.sys.IoError} {
-    let (result,before,generation)=inspect_recording(path)
+    let (result,before,generation)=inspect_recording(path,coverage)
     std.sys.Stdio.write_out(std.json.encode(result))?
     std.sys.Stdio.write_out("\n")?
     if !watch {return}
@@ -81,7 +89,7 @@ priv fn read_probe(mut panel:WorkPanel,mut child:std.sys.IoChild) -> MovieCheck
         need(n>0 && bytes.len()<=48*1024*1024,"The recording inspection did not return a valid clock table.")?
         if bytes.byte(bytes.len()-1)==10 {
             return std.json.decode_bytes<MovieCheck>(bytes) catch {
-                std.json.Bad {..} => fail spatial.storage.Invalid {message:"Could not inspect the recording. Choose it again with New walk."}
+                std.json.Bad {..} => fail spatial.storage.Invalid {message:"Could not inspect the recording. Choose the original file again."}
             }
         }
         if elapsed(started)>65.0 && elapsed(panel.drawn)>100.0 {work_event(mut panel)}
@@ -91,20 +99,27 @@ priv fn read_probe(mut panel:WorkPanel,mut child:std.sys.IoChild) -> MovieCheck
 
 priv fn read_recording(mut s:Welcome,mut player:Player,path:str) -> Option<Movie>
     needs {std.sys.Process,spatial.volume.Host,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
+    let panel=work_panel(s.screen,"Opening recording","Checking the X5 video, calibration and frame times.")
+    defer {
+        s.screen.w=panel.screen.w
+        s.screen.h=panel.screen.h
+        s.screen.ratio=panel.screen.ratio
+        if panel.quit {s.next=Destination {op:"quit"}}
+    }
+    probe_movie(mut panel,mut player,path)?
+}
+
+priv fn probe_movie(mut panel:WorkPanel,mut player:Player,path:str) -> Option<Movie>
+    needs {std.sys.Process,Desktop} fails {std.sys.IoError,spatial.storage.Invalid} {
     let cmd=std.sys.command(std.sys.Process.self_path()?)
     cmd.args.append_move(["--watch-recording",path.clone()])
     let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
-    let panel=work_panel(s.screen,"Opening recording","Checking the X5 video, calibration and frame times.")
     let result={
         errdefer std.sys.IoChild.abort(move child)
         read_probe(mut panel,mut child)?
     }
-    s.screen.w=panel.screen.w
-    s.screen.h=panel.screen.h
-    s.screen.ratio=panel.screen.ratio
     if panel.cancel {
         std.sys.IoChild.abort(move child)
-        if panel.quit {s.next=Destination {op:"quit"}}
         return .None
     }
     let movie={
@@ -132,13 +147,13 @@ priv fn preview_ready(mut p:Player) -> bool needs {std.sys.Process} fails {std.s
         }
         let n=child.read_stdout_within(mut answer,500000) catch {
             std.sys.IoError {kind:.TimedOut,..} => {
-                need(elapsed(p.checking)<12000.0,"Recording access stalled. Choose it again with New walk.")?
+                need(elapsed(p.checking)<12000.0,"Recording access stalled. Choose the original file again.")?
                 std.u64.MAX
             },
             _ => ?,
         }
         if n!=std.u64.MAX {
-            need(n==1 && answer.byte(0)=='+',"Recording changed or unavailable. Choose it again with New walk.")?
+            need(n==1 && answer.byte(0)=='+',"Recording changed or unavailable. Choose the original file again.")?
             p.checking=0
         }
     }

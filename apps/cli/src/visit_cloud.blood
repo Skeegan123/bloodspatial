@@ -1,0 +1,58 @@
+namespace bsfm
+
+// Keep archive order, including tracks outside the Strict comparison filter.
+// Apply the similarity in double precision before narrowing to PLY floats.
+priv fn visit_vertices(file: std.sys.AtomicFile, mut source: spatial.storage.InspectionSource,
+                       fit: Option<spatial.geometry.CenterFit>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let visit: u8 = if fit.is_some() { 1 } else { 0 }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    while !source.done() {
+        let block = source.read()?
+        for track in block {
+            let p = track.point
+            let xyz = spatial.storage.archive_vector(p.xyz,0)
+            if fit is .Some(f) { xyz = f.apply(xyz) }
+            for value in [xyz.x,xyz.y,xyz.z] {
+                let coord = value.to_f32()
+                spatial.storage.require(coord.is_finite(),"Visit coordinate exceeds the PLY float range")?
+                buf.push_u32_le(coord.to_bits())
+            }
+            for channel in p.rgb { buf.push_byte(channel) }
+            buf.push_byte(visit)
+        }
+        file.write_all(buf)?
+        buf.clear()
+    }
+    let _ = source.finish()?
+}
+
+priv fn visit_cloud(paths: [str], output: str, result: VisitResult)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, spatial.storage.Invalid } {
+    let transform = result.reference_from_current
+    spatial.storage.require(transform.scale.is_finite() && transform.scale > 0.0,"Invalid visit scale")?
+    let t = transform.t
+    let pose = spatial.storage.archive_pose(transform.r,[t.x,t.y,t.z])?
+    let fit = spatial.geometry.CenterFit { r:pose.r,scale:transform.scale,t }
+    let (current,reference) = visit_sources(paths,.Some(result.current.revision),.Some(result.reference.revision))?
+    spatial.storage.require(current.record_hash == result.current.revision_sha256 &&
+                            reference.record_hash == result.reference.revision_sha256,
+                            "Visit revision changed since comparison")?
+    let dest = spatial.storage.inspection_destination(current.root,output)?
+    let _ = spatial.storage.inspection_destination(reference.root,dest)?
+    let (a,_) = reference.size()
+    let (b,_) = current.size()
+    spatial.storage.require(a > 0 && b > 0 && a <= std.u64.MAX-b,"Invalid visit cloud size")?
+    let file = std.sys.AtomicFile.create(dest,0o600)?
+    {
+        errdefer file.abort()
+        file.write_all("ply\nformat binary_little_endian 1.0\n")?
+        file.write_all("comment Reference world axes and scene units, saved point order per visit\n")?
+        file.write_all("comment visit 0 reference, then visit 1 current\nelement vertex ${a+b}\n")?
+        file.write_all("property float x\nproperty float y\nproperty float z\n")?
+        file.write_all("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar visit\nend_header\n")?
+        visit_vertices(file,mut reference,.None)?
+        visit_vertices(file,mut current,.Some(fit))?
+    }
+    spatial.storage.inspection_publish(move file,dest)?
+}

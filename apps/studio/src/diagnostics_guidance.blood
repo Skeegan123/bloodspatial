@@ -1,0 +1,160 @@
+namespace studio
+
+@derive(Copy,Eq)
+priv enum GuidanceState { Unknown, Inconsistent, Sections, Positions }
+
+@derive(Copy)
+priv struct SolveGuidance {
+    state:GuidanceState=.Unknown, dense:bool=false, starts:u64=0, used:u64=0, verified_sections:u64=0, sections:u64=0
+}
+
+@derive(Copy,std.Json)
+priv struct GuidanceCounts { initialized:u64, used:u64 }
+
+@derive(std.Json,Eq)
+priv struct GuidanceIds { initialized:Vec<u64>, used:Vec<u64> }
+
+@derive(std.Json,Eq)
+priv struct GuidanceStart {
+    status:str, seeded:Vec<u64>, retained_pairs:Vec<u64>=[], lost_scale:bool=false
+}
+
+@derive(std.Json,Eq)
+priv struct GuidanceSection {
+    sha256:str, frames:Vec<u64>, seeded:Vec<u64>, initialization:Option<GuidanceStart>=.None
+    exposures:Option<GuidanceIds>=.None
+}
+
+@derive(std.Json)
+priv struct GuidanceSettings { slam_route_sha256:str="", route_fallback:bool=false }
+
+@derive(std.Json)
+priv struct GuidanceSolve { key:str="" }
+
+@derive(std.Json)
+priv struct GuidanceWindow { start:u64, count:u64, registered:u64, accepted:bool, section_key:str }
+
+@derive(std.Json)
+priv struct GuidanceWalk { count:u64, sections:Vec<GuidanceWindow>, status:str="" }
+
+@derive(std.Json)
+priv struct GuidanceArchive { walk:Option<GuidanceWalk>=.None, slam_route:Option<GuidanceSection>=.None }
+
+// The archive carries a complete route receipt only for a single section.
+// For fused walks match the final solve keys and the ordered section windows.
+// Unguided sections have no route row. Retries are never a source of rows.
+priv fn published_sections(h:GuidanceArchive,record:TimingRecord,last:TimingSolve,a:TimingRoute) -> bool {
+    let n=a.frames.len()
+    let rows=a.sections
+    let total=rows.len()+a.unguided_sections
+    if total==0 || total>n || (record.settings.route_fallback && !rows.is_empty()) {return false}
+    if h.walk is .Some(walk) {
+        if walk.status=="rejected" || walk.count!=n || walk.sections.len()!=total ||
+           (!rows.is_empty() && !spatial.storage.valid_key(record.slam_route_sha256)) {return false}
+        let keys=Set.new<str>()
+        for solve in last.solves {let _=keys.insert(solve.key.clone())}
+        let j=0u64
+        let end=0u64
+        for w in walk.sections {
+            if !w.accepted || w.registered!=w.count || w.count<2 || w.start>end || w.count>n-w.start ||
+               !spatial.storage.valid_key(w.section_key) || !keys.contains(w.section_key) {return false}
+            end=std.num.max(end,w.start+w.count)
+            if j<rows.len() && rows[j].frames[..]==a.frames[w.start..w.start+w.count] {j+=1}
+        }
+        if end!=n || j!=rows.len() {return false}
+    } else {
+        if total!=1 {return false}
+        if rows.is_empty() {
+            return h.slam_route.is_none() && (record.settings.route_fallback || record.settings.slam_route_sha256.is_empty())
+        }
+        if rows[0].frames!=a.frames || rows[0].sha256!=record.settings.slam_route_sha256 {return false}
+    }
+    if h.slam_route is .Some(receipt) {return total==1 && rows.len()==1 && receipt==rows[0]}
+    total>1 || rows.is_empty()
+}
+
+// All cameras in a published section registered. A verified rotation can
+// still fail a cycle check. Only retained pairs and accepted starts count.
+priv fn section_guidance(s:GuidanceSection,init:GuidanceStart,mut starts:Set<u64>,mut used:Set<u64>) -> bool {
+    let n=s.frames.len()
+    if n<2 || n>256 || !spatial.storage.valid_key(s.sha256) || init.lost_scale || init.status.is_empty() {return false}
+    let pose=Vec.filled(n,false)
+    let helped=Vec.filled(n,false)
+    if init.status=="accepted" {
+        if init.seeded.is_empty() {return false}
+        for i in init.seeded {
+            if i>=n || pose[i] {return false}
+            pose[i]=true
+            helped[i]=true
+        }
+    }
+    let pairs=Set.new<u64>()
+    // A pair code packs two section-local indices as 256*a + b.
+    for pair in s.seeded {
+        if pair/256>=pair%256 || pair%256>=n || !pairs.insert(pair) {return false}
+    }
+    for pair in init.retained_pairs {
+        if !pairs.contains(pair) {return false}
+        helped[pair/256]=true
+        helped[pair%256]=true
+    }
+    if s.exposures is .Some(ids) {
+        if ids.initialized!=[s.frames[i] for i in 0..n if pose[i]] ||
+           ids.used!=[s.frames[i] for i in 0..n if helped[i]] {return false}
+    }
+    for i in 0..n {
+        if pose[i] {let _=starts.insert(s.frames[i])}
+        if helped[i] {let _=used.insert(s.frames[i])}
+    }
+    true
+}
+
+priv fn solve_guidance(m:TimingReport,p:TimingPrefix,record:TimingRecord,header:str) -> SolveGuidance {
+    let mismatch=SolveGuidance {state:.Inconsistent}
+    if p.attempts.is_empty() || p.attempts.len()!=m.attempts.len() {return mismatch}
+    let i=p.attempts.len()-1
+    let a=p.attempts[i]
+    if m.guidance.is_empty() || p.guidance.is_empty() || m.seeded_pairs.is_none() ||
+       a.unguided_sections==std.u64.MAX {return SolveGuidance {}}
+    let archive=std.json.decode<GuidanceArchive>(header) catch {std.json.Bad {..}=>return mismatch}
+    if a.status!="accepted" || a.frames!=m.selected || m.guidance!=p.guidance || a.unguided_sections>a.frames.len() ||
+       !published_sections(archive,record,m.attempts[i],a) {return mismatch}
+    let starts=Set.new<u64>()
+    let used=Set.new<u64>()
+    let pairs=0u64
+    let verified=0u64
+    for s in a.sections {
+        let .Some(init)=s.initialization else {return SolveGuidance {}}
+        if a.exposures.is_some() && s.exposures.is_none() {return SolveGuidance {}}
+        if !section_guidance(s,init,mut starts,mut used) {return mismatch}
+        if !s.seeded.is_empty() {verified+=1}
+        pairs+=s.seeded.len()
+    }
+    let status=if !starts.is_empty() {m.guidance=="verified poses"} else if pairs>0 {m.guidance=="verified rotations"}
+               else {m.guidance=="selection only" || m.guidance=="dense fallback"}
+    if !status || m.seeded_pairs!=.Some(pairs) {return mismatch}
+    let result=SolveGuidance {state:.Sections,dense:m.guidance=="dense fallback",starts:starts.len(),verified_sections:verified,
+                              sections:a.sections.len()+a.unguided_sections}
+    if a.exposures is .Some(ids) {
+        let .Some(counts)=m.route_exposures else {return SolveGuidance {}}
+        if counts.initialized!=starts.len() || counts.used!=used.len() ||
+           ids.initialized!=[id for id in a.frames if starts.contains(id)] ||
+           ids.used!=[id for id in a.frames if used.contains(id)] {return mismatch}
+        result.state=.Positions
+        result.used=used.len()
+    } else if m.route_exposures.is_some() {return SolveGuidance {}}
+    move result
+}
+
+priv fn guidance_label(g:SolveGuidance) -> str {
+    if g.state==.Inconsistent {return "SLAM records disagree. Solve guidance unknown."}
+    if g.state==.Unknown {return "SLAM guidance for this solve was not recorded in full."}
+    if g.state==.Sections && g.verified_sections>0 {
+        let where=if g.sections==1 {"the only section"} else {"${g.verified_sections} of ${g.sections} sections"}
+        return "${number(g.starts)} pose starts. Rotations verified in $where. Retained use unknown."
+    }
+    if g.starts==0 && g.used==0 {return "No SLAM pose starts or retained rotations."}
+    if g.starts==0 {return "Retained rotations only. The solver estimated all poses."}
+    if g.state==.Sections || g.starts==g.used {return "The solver refined ${number(g.starts)} SLAM pose starts."}
+    "${number(g.starts)} pose starts · ${number(g.used-g.starts)} via rotations only. The solver refined the poses."
+}

@@ -1,0 +1,466 @@
+namespace bsfm
+
+priv const VISIT_TRIPLES: u64 = 2048
+priv const VISIT_LIMIT: u64 = 512
+
+@derive(Copy)
+priv struct VisitMatch { current: u64, reference: u64, x: spatial.geometry.V3, y: spatial.geometry.V3 }
+
+priv struct VisitConsensus {
+    controls: Vec<u64>, checks: Vec<u64>, tested: u64, rival: u64, tolerance: f64, scale: f64, rival_limit: bool
+}
+
+priv fn visit_distance(fit: spatial.geometry.CenterFit, p: VisitMatch) -> f64 {
+    fit.apply(p.x).sub(p.y).norm()
+}
+
+priv fn visit_fit(rows: [VisitMatch], ids: [u64]) -> Option<spatial.geometry.CenterFit> {
+    spatial.geometry.fit_centers([rows[i].x for i in ids],[rows[i].y for i in ids])
+}
+
+// Use short-to-typical reference baselines so isolated far matches cannot
+// dictate the error budget. The held-out rows never set the scene scale.
+priv fn visit_tolerance(rows: [VisitMatch], pool: [u64]) -> f64 {
+    let lengths = Vec.new<f64>()
+    for i in 0..pool.len {
+        for j in 0..i { lengths.push(rows[pool[i]].y.sub(rows[pool[j]].y).norm()) }
+    }
+    0.02*spatial.adjust.percentile(lengths,0.25)
+}
+
+// A planar patch is usable. Require at least a third of the evidence
+// clear of the longest baseline by more than two error radii.
+priv fn visit_patch(points: [spatial.geometry.V3], tolerance: f64) -> bool {
+    if points.len < 3 { return false }
+    let a = points[0]
+    let b = points[0]
+    let span = 0.0f64
+    for i in 0..points.len {
+        for j in 0..i {
+            let d = points[i].sub(points[j]).norm()
+            if d > span { span = d; a = points[i]; b = points[j] }
+        }
+    }
+    if !(span > 2.0*tolerance) { return false }
+    let axis = b.sub(a).scale(1.0/span)
+    let off = 0u64
+    for p in points { if p.sub(a).cross(axis).norm() > 2.0*tolerance { off += 1 } }
+    3*off >= points.len
+}
+
+priv fn visit_coverage(rows: [VisitMatch], ids: [u64], scale: f64, tolerance: f64) -> bool {
+    visit_patch([rows[i].x for i in ids],tolerance/scale) && visit_patch([rows[i].y for i in ids],tolerance)
+}
+
+priv fn visit_separate(p: VisitMatch, rows: [VisitMatch], ids: [u64], scale: f64, tolerance: f64) -> bool {
+    for i in ids {
+        if p.x.sub(rows[i].x).norm()*scale <= tolerance || p.y.sub(rows[i].y).norm() <= tolerance { return false }
+    }
+    true
+}
+
+priv fn visit_trial(mut trials: Vec<spatial.geometry.CenterFit>, a: VisitMatch, b: VisitMatch, c: VisitMatch,
+                    tolerance: f64) {
+    let .Some(fit) = spatial.geometry.fit_centers([a.x,b.x,c.x],[a.y,b.y,c.y]) else { return }
+    for p in [a,b,c] { if !(visit_distance(fit,p) <= tolerance) { return } }
+    trials.push(fit)
+}
+
+// Each edge of a supporting triangle changes by at most two error
+// radii under a common scale. Intersect the three possible scale ranges.
+priv fn visit_triangle(a: VisitMatch, b: VisitMatch, c: VisitMatch, tolerance: f64) -> bool {
+    let lo = 0.0f64
+    let hi = std.f64.INFINITY
+    for (p,q) in [(a,b),(b,c),(c,a)] {
+        let x = p.x.sub(q.x).norm()
+        let y = p.y.sub(q.y).norm()
+        lo = lo.max((y-2.0*tolerance)/x)
+        hi = hi.min((y+2.0*tolerance)/x)
+        if hi < lo { return false }
+    }
+    a.x.sub(b.x).cross(c.x.sub(b.x)).norm() > 0.0 && a.y.sub(b.y).cross(c.y.sub(b.y)).norm() > 0.0
+}
+
+// Enumerate small control pools and sample larger ones.
+priv fn visit_trials(rows: [VisitMatch], pool: [u64], tolerance: f64) -> Vec<spatial.geometry.CenterFit> {
+    let trials = Vec.new<spatial.geometry.CenterFit>()
+    if visit_fit(rows,pool) is .Some(fit) { trials.push(fit) }
+    let n = pool.len
+    if n <= 24 {
+        for i in 0..n {
+            for j in 0..i {
+                for k in 0..j { visit_trial(mut trials,rows[pool[i]],rows[pool[j]],rows[pool[k]],tolerance) }
+            }
+        }
+    } else {
+        let rng = std.rand.seeded(47)
+        for _ in 0..VISIT_TRIPLES {
+            let i = pool[rng.below(n)]
+            let j = pool[rng.below(n)]
+            let k = pool[rng.below(n)]
+            if i != j && j != k && i != k { visit_trial(mut trials,rows[i],rows[j],rows[k],tolerance) }
+        }
+    }
+    move trials
+}
+
+// A competing rotation can share an edge with the winner. Pair two
+// disagreements with an inlier, including when both were held out.
+// Enumerate small cases and sample the larger product for vetoes only.
+priv fn visit_edge_trials(mut trials: Vec<spatial.geometry.CenterFit>, rows: [VisitMatch],
+                          rejected: [u64], shared: [u64], tolerance: f64) -> bool {
+    let n = rejected.len
+    let sampled = n*(n-1)/2*shared.len > VISIT_TRIPLES
+    if sampled {
+        let rng = std.rand.seeded(89)
+        for _ in 0..VISIT_TRIPLES {
+            let i = rng.below(n)
+            let j = rng.below(n-1)
+            if j >= i { j += 1 }
+            let k = shared[rng.below(shared.len)]
+            visit_trial(mut trials,rows[rejected[i]],rows[rejected[j]],rows[k],tolerance)
+        }
+    } else {
+        for i in 0..n {
+            for j in 0..i {
+                for k in shared { visit_trial(mut trials,rows[rejected[i]],rows[rejected[j]],rows[k],tolerance) }
+            }
+        }
+    }
+    sampled
+}
+
+// Sweep narrow windows across all residual ranks before widening them.
+// Collinear triples consume only the scan budget. Report whether the
+// bounded search finished so a partial search can veto but never approve.
+priv fn visit_rejected_trials(mut trials: Vec<spatial.geometry.CenterFit>, rows: [VisitMatch],
+                              rejected: [u64], tolerance: f64) -> bool {
+    if visit_fit(rows,rejected) is .Some(fit) { trials.push(fit) }
+    let start = trials.len()
+    let scanned = 0u64
+    for gap in 2..rejected.len {
+        for i in gap..rejected.len {
+            let a = rows[rejected[i-gap]]
+            let b = rows[rejected[i]]
+            for j in (i-gap+1)..i {
+                scanned += 1
+                if scanned > 2097152 || trials.len()-start >= 65536 { return false }
+                let c = rows[rejected[j]]
+                if visit_triangle(a,b,c,tolerance) { visit_trial(mut trials,a,b,c,tolerance) }
+            }
+        }
+    }
+    true
+}
+
+priv fn visit_winner(rows: [VisitMatch], pool: [u64], trials: [spatial.geometry.CenterFit], tolerance: f64)
+    -> (spatial.geometry.CenterFit,Vec<u64>) fails { spatial.storage.Invalid } {
+    let best: Option<spatial.geometry.CenterFit> = .None
+    let count = 0u64
+    let cost = std.f64.INFINITY
+    for fit in trials {
+        let votes = 0u64
+        let sum = 0.0f64
+        for i in pool {
+            let d = visit_distance(fit,rows[i])
+            if d <= tolerance { votes += 1; sum += d*d }
+        }
+        if votes > count || (votes == count && sum < cost) { best = .Some(fit); count = votes; cost = sum }
+    }
+    let .Some(fit) = best else { fail spatial.storage.Invalid { message:"No consistent visit geometry" } }
+    let ids = [i for i in pool if visit_distance(fit,rows[i]) <= tolerance]
+    for _ in 0..8u64 {
+        spatial.storage.require(ids.len() >= 6 && 3*ids.len() >= pool.len,"Weak visit control support")?
+        let .Some(refit) = visit_fit(rows,ids) else { break }
+        let next = [i for i in pool if visit_distance(refit,rows[i]) <= tolerance]
+        if next == ids { return (refit,move ids) }
+        ids = move next
+    }
+    fail spatial.storage.Invalid { message:"Unstable or degenerate visit controls" }
+}
+
+// A tighter fit can discard the very controls that inflated its
+// tolerance. Rescore the same hypotheses until the final controls support the
+// tolerance, without ever widening it or consulting held-out matches.
+priv fn visit_refined_winner(rows: [VisitMatch], pool: [u64], trials: [spatial.geometry.CenterFit], initial: f64)
+    -> (spatial.geometry.CenterFit,Vec<u64>,f64) fails { spatial.storage.Invalid } {
+    let tolerance = initial
+    for _ in 0..8u64 {
+        let (fit,controls) = visit_winner(rows,pool,trials,tolerance)?
+        let local = visit_tolerance(rows,controls)
+        spatial.storage.require(local.is_finite() && local > 0.0,"Invalid control extent")?
+        if tolerance <= local { return (fit,move controls,tolerance) }
+        tolerance = local
+    }
+    fail spatial.storage.Invalid { message:"Visit control tolerance did not stabilize" }
+}
+
+// Only disjoint prediction balls count as conflicting evidence. A fourth
+// vote corroborates a second triple. Two can also disambiguate rotations
+// sharing an edge if the alternative explains a substantial patch.
+priv fn visit_conflict(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                       tolerance: f64, controls: u64) -> (u64,bool) {
+    let votes = 0u64
+    let total = 0u64
+    for p in rows {
+        let q = other.apply(p.x)
+        if q.sub(p.y).norm() <= tolerance {
+            total += 1
+            if q.sub(winner.apply(p.x)).norm() > 2.0*tolerance { votes += 1 }
+        }
+    }
+    (votes,votes >= 4 || (votes >= 2 && total >= 6 && 7*total >= controls))
+}
+
+@derive(Copy,std.Eq)
+priv enum VisitVerdict { Clear, Stable, Degenerate, Unstable }
+
+// Four observations more than three radii from the winner have disjoint
+// prediction balls even allowing a radius of error in the rival. For a
+// marginal quartet or a shared edge, require two leave-one-out predictions.
+priv fn visit_edge_conflict(rows: [VisitMatch], ids: [u64], winner: spatial.geometry.CenterFit,
+                            other: spatial.geometry.CenterFit, tolerance: f64) -> VisitVerdict {
+    let confirmed = 0u64
+    let clear = 0u64
+    let degenerate = false
+    for i in ids {
+        let p = rows[i]
+        if other.apply(p.x).sub(winner.apply(p.x)).norm() <= 2.0*tolerance { continue }
+        if visit_distance(winner,p) > 3.0*tolerance { clear += 1 }
+        let rest = [j for j in ids if j != i]
+        // A collinear remainder cannot predict this point. Other points
+        // can still establish a stable veto regardless of iteration order.
+        let .Some(predicted) = visit_fit(rows,rest) else { degenerate = true; continue }
+        if visit_distance(predicted,p) <= tolerance { confirmed += 1 }
+        if confirmed >= 2 { return .Stable }
+    }
+    if clear >= 4 { return .Stable }
+    if degenerate { .Degenerate } else { .Clear }
+}
+
+// The same two conflicts must span a baseline in both scenes and both fits.
+// A shared hinge can help fit a rotation but cannot resolve a moving detail.
+priv fn visit_rival_baseline(rows: [VisitMatch], ids: [u64], winner: spatial.geometry.CenterFit,
+                             other: spatial.geometry.CenterFit, tolerance: f64) -> bool {
+    let scale = other.scale.min(winner.scale)
+    let conflicts = Vec.new<u64>()
+    for i in ids {
+        let p = rows[i]
+        if other.apply(p.x).sub(winner.apply(p.x)).norm() <= 2.0*tolerance { continue }
+        for j in conflicts {
+            let q = rows[j]
+            if p.x.sub(q.x).norm()*scale > 2.0*tolerance && p.y.sub(q.y).norm() > 2.0*tolerance { return true }
+        }
+        conflicts.push(i)
+    }
+    false
+}
+
+priv struct VisitContinuation { ids: Vec<u64>, cleared: Option<(spatial.geometry.CenterFit,u64)> }
+
+// A match within one radius of the trial and more than three from the
+// winner must be a conflict. Never extend a trial with four clear conflicts.
+priv fn visit_shared_count(rows: [VisitMatch], ids: [u64], winner: spatial.geometry.CenterFit,
+                           tolerance: f64) -> Option<u64> {
+    let shared = 0u64
+    let clear = 0u64
+    for i in ids {
+        let d = visit_distance(winner,rows[i])
+        if d <= tolerance { shared += 1 }
+        if d > 3.0*tolerance { clear += 1 }
+    }
+    if clear >= 4 || shared == 0 { return .None }
+    .Some(shared)
+}
+
+// A tilted trial can still be returning to the winner at the refit limit.
+// Losing the conflict can leave shared support unchanged. Require growth
+// only to continue refitting a still-conflicting trial.
+priv fn visit_converging(rows: [VisitMatch], winner: spatial.geometry.CenterFit, ids: [u64],
+                         tolerance: f64, controls: u64) -> Option<(spatial.geometry.CenterFit,u64)> {
+    let .Some(shared) = visit_shared_count(rows,ids,winner,tolerance) else { return .None }
+    let current = ids.to_vec()
+    for _ in 0..4u64 {
+        let .Some(fit) = visit_fit(rows,current) else { return .None }
+        let next = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+        let .Some(count) = visit_shared_count(rows,next,winner,tolerance) else { return .None }
+        let (votes,distinct) = visit_conflict(rows,winner,fit,tolerance,controls)
+        if !distinct { return .Some((fit,votes)) }
+        if count <= shared { return .None }
+        current = move next
+        shared = count
+    }
+    .None
+}
+
+// Checks may veto but never move the winning fit. A failed refit leaves
+// uncertainty, not proof that a second placement is stable.
+priv fn visit_challenge(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                        tolerance: f64, controls: u64, mut continuations: Vec<VisitContinuation>)
+    -> (VisitVerdict,spatial.geometry.CenterFit,u64) {
+    let fit = other
+    let (votes,conflict) = visit_conflict(rows,winner,fit,tolerance,controls)
+    if !conflict { return (.Clear,fit,votes) }
+    let ids = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+    let verdict: VisitVerdict = .Unstable
+    for _ in 0..8u64 {
+        let .Some(refit) = visit_fit(rows,ids) else { verdict = .Degenerate; break }
+        fit = refit
+        let (support,distinct) = visit_conflict(rows,winner,fit,tolerance,controls)
+        votes = support
+        if !distinct { return (.Clear,fit,votes) }
+        let next = [i for i in 0..rows.len if visit_distance(fit,rows[i]) <= tolerance]
+        if next == ids { verdict = .Stable; break }
+        ids = move next
+    }
+    // A refit can acquire more conflicts. Test the final support even when
+    // the next refit failed or the iteration budget ran out.
+    if !visit_rival_baseline(rows,ids,winner,fit,tolerance) { return (.Clear,fit,0) }
+    if verdict == .Unstable {
+        // With a fixed winner and tolerance the ordered support determines
+        // every subsequent fit. Many different seeds reach the same set.
+        for saved in continuations {
+            if saved.ids != ids { continue }
+            if saved.cleared is .Some((resolved,remaining)) { return (.Clear,resolved,remaining) }
+            return (.Unstable,fit,votes)
+        }
+        // At most 64 extra fits across the entire search.
+        if continuations.len() < 16 {
+            let cleared = visit_converging(rows,winner,ids,tolerance,controls)
+            continuations.push(VisitContinuation { ids:move ids,cleared })
+            if cleared is .Some((resolved,remaining)) { return (.Clear,resolved,remaining) }
+        }
+    } else if verdict == .Stable && votes <= 4 {
+        verdict = visit_edge_conflict(rows,ids,winner,fit,tolerance)
+    }
+    (verdict,fit,votes)
+}
+
+// Both support counts cover every sampled pair, including held-out and
+// extra pairs. Compare predictions at the same separated winner checks.
+priv fn visit_ambiguity(rows: [VisitMatch], winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit,
+                        result: VisitConsensus, reason: str) -> str {
+    let tolerance = result.tolerance
+    let leading = 0u64
+    let shared = 0u64
+    let conflicts = 0u64
+    let near = 0u64
+    let conflict_gap = 0.0f64
+    for p in rows {
+        let hit = visit_distance(winner,p) <= tolerance
+        if hit { leading += 1 }
+        let q = other.apply(p.x)
+        if q.sub(p.y).norm() <= tolerance {
+            let gap = q.sub(winner.apply(p.x)).norm()
+            if gap > 2.0*tolerance {
+                conflicts += 1
+                conflict_gap = conflict_gap.max(gap)
+            } else if hit { shared += 1 }
+            else { near += 1 }
+        }
+    }
+    let rival = shared+conflicts+near
+    let check_gap = 0.0f64
+    for i in result.checks {
+        let x = rows[i].x
+        check_gap = check_gap.max(winner.apply(x).sub(other.apply(x)).norm())
+    }
+    let pool = std.num.min(rows.len,VISIT_LIMIT)-result.tested
+    let message = "Ambiguous visit alignment with competing placements. Leading fit supports $leading/${rows.len} pairs"
+    message.push(" (${result.controls.len()}/$pool controls, ${result.checks.len()}/${result.tested} separated checks).")
+    message.push(" $reason has $rival pairs ($shared shared, $conflicts conflicts, $near unshared near-boundary).")
+    message.push(" Maximum prediction gaps on conflicting pairs $conflict_gap and leading checks $check_gap,")
+    message.push(" tolerance $tolerance, all in reference units. Noise can trigger a veto. A veto cannot confirm another room.")
+    message.push(" Use --template with widely spaced landmarks and independent checks for drift.")
+    message
+}
+
+// Carry the exact diagnostic trial to the caller. A later stable veto
+// supersedes the first unresolved one for both the message and the review.
+priv struct VisitAmbiguity {
+    message: str, winner: spatial.geometry.CenterFit, other: spatial.geometry.CenterFit, tolerance: f64
+}
+
+priv fn visit_rival(rows: [VisitMatch], trials: [spatial.geometry.CenterFit], winner: spatial.geometry.CenterFit,
+                    result: VisitConsensus) -> u64 fails { VisitAmbiguity } {
+    let rival = 0u64
+    let unresolved: Option<VisitAmbiguity> = .None
+    let continuations = Vec.new<VisitContinuation>()
+    for other in trials {
+        let (verdict,fit,votes) = visit_challenge(rows,winner,other,result.tolerance,result.controls.len(),mut continuations)
+        rival = std.num.max(rival,votes)
+        let reason = match verdict {
+            .Clear => continue,
+            .Stable => "First stable veto",
+            .Unstable => "Unresolved rival (refit limit)",
+            .Degenerate => "Unresolved rival (degenerate fit)"
+        }
+        // Prefer the first stable veto. An unresolved trial still blocks
+        // publication even if every later trial is dismissed.
+        if verdict != .Stable && unresolved.is_some() { continue }
+        let veto = VisitAmbiguity { message:visit_ambiguity(rows,winner,fit,result,reason),
+                                    winner,other:fit,tolerance:result.tolerance }
+        if verdict == .Stable { fail move veto }
+        unresolved = .Some(move veto)
+    }
+    if unresolved is .Some(veto) { fail move veto }
+    rival
+}
+
+/// Indices retain matcher order. Hold out one match per complete group of
+/// three ranks before searching for a current-to-reference similarity.
+/// Checks only veto the result. Sampling can miss rare competing groups.
+priv fn visit_consensus(rows: [VisitMatch]) -> VisitConsensus fails { spatial.storage.Invalid, VisitAmbiguity } {
+    spatial.storage.require(rows.len >= 9 && rows.len <= 2*VISIT_LIMIT,"Invalid number of matched visit landmarks")?
+    let pool = Vec.new<u64>()
+    let held = Vec.new<u64>()
+    let rng = std.rand.seeded(83)
+    let n = std.num.min(rows.len,VISIT_LIMIT)
+    let skip = n
+    for i in 0..rows.len {
+        let p = rows[i]
+        spatial.storage.require(p.x.finite() && p.y.finite(),"Nonfinite visit landmark")?
+        for j in 0..i {
+            let q = rows[j]
+            spatial.storage.require(p.current != q.current && p.reference != q.reference &&
+                                    p.x.sub(q.x).norm() > 0.0 && p.y.sub(q.y).norm() > 0.0,
+                                    "Visit landmarks must be distinct in both scenes")?
+        }
+        if i >= n { continue }
+        if i%3 == 0 && i+3 <= n { skip = i+rng.below(3) }
+        if i == skip { held.push(i) } else { pool.push(i) }
+    }
+    let initial = visit_tolerance(rows,pool)
+    spatial.storage.require(initial.is_finite() && initial > 0.0,"Invalid visit extent")?
+    let trials = visit_trials(rows,pool,initial)
+    let (fit,controls,tolerance) = visit_refined_winner(rows,pool,trials,initial)?
+    let checks = Vec.new<u64>()
+    for i in held {
+        if visit_distance(fit,rows[i]) <= tolerance && visit_separate(rows[i],rows,controls,fit.scale,tolerance) &&
+           visit_separate(rows[i],rows,checks,fit.scale,tolerance) { checks.push(i) }
+    }
+    spatial.storage.require(checks.len() >= 3 && 3*checks.len() >= held.len(),"Weak independent visit checks")?
+    spatial.storage.require(visit_coverage(rows,controls,fit.scale,tolerance) &&
+                            visit_coverage(rows,checks,fit.scale,tolerance),
+                            "Visit controls and checks must each span a patch in both scenes")?
+    // Every mismatch can reveal a second placement, including failed
+    // checks and matches below the fitting cutoff. Never publish that fit.
+    let errors = [visit_distance(fit,p) for p in rows]
+    for d in errors { spatial.storage.require(d.is_finite(),"Nonfinite visit residual")? }
+    let rejected = [i for i in 0..rows.len if errors[i] > tolerance]
+    rejected.sort_by { i,j => if errors[i] == errors[j] { i.cmp(j) } else { errors[j].cmp(errors[i]) } }
+    let limited = false
+    let complete = true
+    if rejected.len() >= 2 {
+        let shared = [i for i in 0..rows.len if errors[i] <= tolerance]
+        limited = visit_edge_trials(mut trials,rows,rejected,shared,tolerance)
+        complete = visit_rejected_trials(mut trials,rows,rejected,tolerance)
+    }
+    let result = VisitConsensus { controls:move controls,checks:move checks,tested:held.len(),rival:0,
+                                  tolerance,scale:fit.scale,rival_limit:limited }
+    result.rival = visit_rival(rows,trials,fit,result)?
+    spatial.storage.require(complete,"Too many unresolved competing visit placements. Select manual landmarks.")?
+    spatial.storage.require(!visit_far_patch(rows,result.controls,errors,fit,tolerance),
+        "Three landmarks in an isolated patch agree on a displacement over three times the visit tolerance. Check for changes, repeated areas or drift.")?
+    move result
+}
