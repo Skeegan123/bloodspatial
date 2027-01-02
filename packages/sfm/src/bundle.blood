@@ -3,17 +3,44 @@ namespace spatial.sfm
 // A measured pixel contributes two residuals with one shared Huber weight.
 priv const HUBER_PX: f64 = 1.5
 
-priv fn bundle_cost(frames: [Frame], tracks: [Track], points: [spatial.geometry.V3],
+// Flat CSR + SoA observation layout kept across LM iterations so cost and
+// Jacobian sweeps read contiguous columns instead of per-track Vec pointers.
+priv struct FlatBundle {
+    xyz: Vec<spatial.geometry.V3>
+    offsets: Vec<u64>
+    obs: Observation.SoA
+}
+
+priv fn flatten_tracks(tracks: [Track]) -> FlatBundle {
+    let total: u64 = 0
+    for t in tracks { total += t.obs.len() }
+    let xyz = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
+    let offsets = Vec.with_capacity<u64>(tracks.len()+1)
+    let obs = Observation.SoA.with_capacity(total)
+    offsets.push(0)
+    for t in tracks {
+        xyz.push(t.xyz)
+        for o in t.obs { obs.push(o) }
+        offsets.push(obs.len())
+    }
+    FlatBundle { xyz: move xyz, offsets: move offsets, obs: move obs }
+}
+
+priv fn bundle_cost(frames: [Frame], flat: FlatBundle, points: [spatial.geometry.V3],
                     k: spatial.camera.Pinhole) -> f64 {
     let cost: f64 = 0.0
-    for i in 0..tracks.len() {
-        for obs in tracks[i].obs {
-            if obs.view_id >= frames.len() { return std.f64.INFINITY }
-            let frame = frames[obs.view_id]
+    let v = flat.obs.view_of()
+    for i in 0..flat.xyz.len() {
+        let pt = points[i]
+        for j in flat.offsets[i]..flat.offsets[i+1] {
+            let vid = v.view_id[j]
+            if vid >= frames.len() { return std.f64.INFINITY }
+            let frame = frames[vid]
             if !frame.registered { continue }
-            let .Some(p) = k.project(frame.pose.apply(points[i])) else { return std.f64.INFINITY }
-            let dx = obs.pixel.x - p.x
-            let dy = obs.pixel.y - p.y
+            let .Some(p) = k.project(frame.pose.apply(pt)) else { return std.f64.INFINITY }
+            let px = v.pixel[j]
+            let dx = px.x - p.x
+            let dy = px.y - p.y
             let d2 = dx*dx + dy*dy
             cost += if d2 <= HUBER_PX*HUBER_PX { d2 } else { HUBER_PX*(2.0*d2.sqrt()-HUBER_PX) }
         }
@@ -172,27 +199,29 @@ priv fn recover_points(sys: NormalSystem, dc: [f64], mut delta: [spatial.geometr
     }
 }
 
-priv fn bundle_step(frames: [Frame], tracks: [Track], k: spatial.camera.Pinhole,
+priv fn bundle_step(frames: [Frame], flat: FlatBundle, k: spatial.camera.Pinhole,
                     anchor: u64, lambda: f64, mut dc: [f64], mut points: [spatial.geometry.V3]) -> bool {
-    let count: u64 = 0
-    for track in tracks { count += track.obs.len() }
-    let sys = normal_system(dc.len(),anchor,lambda,count,tracks.len())
+    let sys = normal_system(dc.len(),anchor,lambda,flat.obs.len(),flat.xyz.len())
     let zero = spatial.geometry.v(0.0, 0.0, 0.0)
-    for track in tracks {
+    let v = flat.obs.view_of()
+    for i in 0..flat.xyz.len() {
         let start = sys.rows.len()
         let c = spatial.geometry.M3 { x: zero, y: zero, z: zero }
         let rhs = zero
-        for obs in track.obs {
-            let frame = frames[obs.view_id]
+        let pt = flat.xyz[i]
+        for j in flat.offsets[i]..flat.offsets[i+1] {
+            let vid = v.view_id[j]
+            let frame = frames[vid]
             if !frame.registered { continue }
-            let q = frame.pose.apply(track.xyz)
+            let q = frame.pose.apply(pt)
             let .Some(pixel) = k.project(q) else { return false }
-            let dx = obs.pixel.x - pixel.x
-            let dy = obs.pixel.y - pixel.y
+            let px = v.pixel[j]
+            let dx = px.x - pixel.x
+            let dy = px.y - pixel.y
             let d = (dx*dx + dy*dy).sqrt()
             let weight = if d <= HUBER_PX { 1.0 } else { HUBER_PX/d }
-            let (u, v) = projection_rows(k, q, frame.pose.r)
-            accumulate(mut sys, mut dc, mut c, mut rhs, obs.view_id, u, v, dx, dy, weight)
+            let (u, v_row) = projection_rows(k, q, frame.pose.r)
+            accumulate(mut sys, mut dc, mut c, mut rhs, vid, u, v_row, dx, dy, weight)
         }
         if !eliminate(mut sys, mut dc, start, mut c, rhs) { return false }
     }
@@ -203,7 +232,7 @@ priv fn bundle_step(frames: [Frame], tracks: [Track], k: spatial.camera.Pinhole,
         }
     }
     if !solve_normal(mut sys, mut dc, mut points, []) { return false }
-    for i in 0..tracks.len() { points[i] = tracks[i].xyz.add(points[i]) }
+    for i in 0..flat.xyz.len() { points[i] = flat.xyz[i].add(points[i]) }
     true
 }
 
@@ -224,15 +253,15 @@ pub fn refine(mut frames: Vec<Frame>, mut tracks: Vec<Track>, k: spatial.camera.
     let origin = frames[anchor].pose.center()
     let baseline = frames[second].pose.center().sub(origin).norm()
     if !baseline.is_finite() || baseline <= 0.0 { return false }
-    let points = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
-    for track in tracks { points.push(track.xyz) }
-    let cost = bundle_cost(frames, tracks, points, k)
+    let flat = flatten_tracks(tracks)
+    let points = flat.xyz.clone()
+    let cost = bundle_cost(frames, flat, points, k)
     if !cost.is_finite() { return false }
     let lambda: f64 = 1e-3
     let accepted = false
     for iteration in 0..24u64 {
         let dc = Vec.filled(6*frames.len(), 0.0f64)
-        if !bundle_step(frames, tracks, k, anchor, lambda, mut dc, mut points) { return accepted }
+        if !bundle_step(frames, flat, k, anchor, lambda, mut dc, mut points) { return accepted }
         let trial = frames.clone()
         for i in 0..frames.len() {
             if i == anchor || !frames[i].registered { continue }
@@ -248,13 +277,16 @@ pub fn refine(mut frames: Vec<Frame>, mut tracks: Vec<Track>, k: spatial.camera.
             trial[i].pose.t = pose.t.scale(scale).add(pose.r.apply(origin).scale(scale-1.0))
         }
         for p in mut points { p = origin.add(p.sub(origin).scale(scale)) }
-        let next = bundle_cost(trial, tracks, points, k)
+        let next = bundle_cost(trial, flat, points, k)
         if next > cost {
             lambda *= 10.0
             continue
         }
         frames = move trial
-        for i in 0..tracks.len() { tracks[i].xyz = points[i] }
+        for i in 0..tracks.len() {
+            flat.xyz[i] = points[i]
+            tracks[i].xyz = points[i]
+        }
         accepted = true
         if cost-next <= 1e-9*(1.0+cost) { break }
         cost = next
