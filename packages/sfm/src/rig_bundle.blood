@@ -1,14 +1,42 @@
 namespace spatial.sfm
 
+// Flat CSR + SoA observation layout kept across LM iterations inside
+// refine_counted so cost, band planning and Jacobian sweeps avoid
+// per-track Vec pointer chasing.
+@derive(Copy, std.SoA)
+priv struct RigObs { a: u64, b: u64 }
+
+priv struct FlatRigTracks {
+    xyz: Vec<spatial.geometry.V3>
+    offsets: Vec<u64>
+    obs: RigObs.SoA
+}
+
+priv fn flatten_rig_tracks(tracks: [RigTrack]) -> FlatRigTracks {
+    let total: u64 = 0
+    for t in tracks { total += t.obs.len() }
+    let xyz = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
+    let offsets = Vec.with_capacity<u64>(tracks.len()+1)
+    let obs = RigObs.SoA.with_capacity(total)
+    offsets.push(0)
+    for t in tracks {
+        xyz.push(t.xyz)
+        for l in t.obs { obs.push(RigObs { a: l.a, b: l.b }) }
+        offsets.push(obs.len())
+    }
+    FlatRigTracks { xyz: move xyz, offsets: move offsets, obs: move obs }
+}
+
 // Reduce in the same fixed blocks even with a single worker. Changing the
 // summation order with worker count could change an LM acceptance decision.
-priv fn bearing_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+priv fn bearing_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], flat: FlatRigTracks,
                      xyz: [spatial.geometry.V3], width: f64, quality: [Vec<u8>]) -> f64 needs { std.tasks.Tasks } {
-    if tracks.len() < 4096 { return block_cost(frames,rays,tracks,xyz,width,quality) }
-    let starts = [i*1024 for i in 0..((tracks.len()+1023)/1024)]
+    let n = flat.xyz.len()
+    if n < 4096 { return block_cost(frames,rays,flat,xyz,0,n,width,quality) }
+    let starts = [i*1024 for i in 0..((n+1023)/1024)]
     let costs = std.tasks.par_map_dynamic(starts,1) { i =>
-        let end = std.num.min(i+1024,tracks.len())
-        block_cost(frames,rays,tracks[i..end],xyz[i..end],width,quality)
+        let end = std.num.min(i+1024,n)
+        block_cost(frames,rays,flat,xyz,i,end,width,quality)
     }
     let sum = 0.0
     for cost in costs { sum += cost }
@@ -17,13 +45,17 @@ priv fn bearing_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks:
 
 // Project the predicted unit vector onto the tangent plane of the measured
 // bearing. Its length is sin(angle). Reject reversed rays separately.
-priv fn block_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
-                   xyz: [spatial.geometry.V3], width: f64, quality: [Vec<u8>]) -> f64 {
+priv fn block_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], flat: FlatRigTracks,
+                   xyz: [spatial.geometry.V3], first: u64, end: u64, width: f64, quality: [Vec<u8>]) -> f64 {
     let cost = 0.0
-    for i in 0..tracks.len() {
-        for l in tracks[i].obs {
-            let e = ray_error(rays[l.a][l.b], frames[l.a].pose.apply(xyz[i]))
-            let weight = measurement_weight(quality,l)
+    let v = flat.obs.view_of()
+    for i in first..end {
+        let pt = xyz[i]
+        for j in flat.offsets[i]..flat.offsets[i+1] {
+            let a = v.a[j]
+            let b = v.b[j]
+            let e = ray_error(rays[a][b], frames[a].pose.apply(pt))
+            let weight = measurement_weight(quality,spatial.vision.Link { a, b })
             cost += weight*(if e < width { e*e } else { width*(2.0*e-width) })
         }
     }
@@ -31,32 +63,39 @@ priv fn block_cost(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [
 }
 
 priv fn add_bearing(mut sys: NormalSystem, mut dc: [f64], frames: [Frame], rays: [Vec<spatial.geometry.Ray>],
-                    track: RigTrack, width: f64, quality: [Vec<u8>], slots: [u64]) -> bool {
+                    flat: FlatRigTracks, track: u64, width: f64, quality: [Vec<u8>], slots: [u64]) -> bool {
     let zero = spatial.geometry.v(0.0,0.0,0.0)
     let start = sys.rows.len()
     let c = spatial.geometry.M3 { x: zero, y: zero, z: zero }
     let rhs = zero
-    for l in track.obs {
-        let ray = rays[l.a][l.b]
-        let f = frames[l.a].pose
-        let q = f.apply(track.xyz)
-        let v = q.sub(ray.origin)
-        if v.dot(ray.direction) <= 0.0 { return false }
-        let inv = 1.0/v.norm()
-        let d = v.scale(inv)
+    let pt = flat.xyz[track]
+    let begin = flat.offsets[track]
+    let stop = flat.offsets[track+1]
+    if begin == stop { return false }
+    let v = flat.obs.view_of()
+    for j in begin..stop {
+        let a_idx = v.a[j]
+        let b_idx = v.b[j]
+        let ray = rays[a_idx][b_idx]
+        let f = frames[a_idx].pose
+        let q = f.apply(pt)
+        let diff = q.sub(ray.origin)
+        if diff.dot(ray.direction) <= 0.0 { return false }
+        let inv = 1.0/diff.norm()
+        let d = diff.scale(inv)
         let (x,y) = tangent_rows(ray.direction)
         let u = x.dot(d)
         let w = y.dot(d)
         let error = (u*u+w*w).sqrt()
         let weight = if error <= width { 1.0 } else { width/error }
-        weight *= measurement_weight(quality,l)
+        weight *= measurement_weight(quality,spatial.vision.Link { a: a_idx, b: b_idx })
         // D(v/|v|) = (I - ddᵀ)/|v|. Rotation acts on q, not q-origin.
         let rt = f.r.transpose()
         let a = derivative(q, rt, x.sub(d.scale(u)).scale(inv))
         let b = derivative(q, rt, y.sub(d.scale(w)).scale(inv))
         // Fixed observations constrain the point, omitting only the
         // camera terms, just as for the original single anchor.
-        let slot = slots[l.a]
+        let slot = slots[a_idx]
         accumulate(mut sys, mut dc, mut c, mut rhs, slot, a, b, -u, -w, weight)
     }
     // A landmark can recede until its depth becomes unobservable. Retain
@@ -65,9 +104,10 @@ priv fn add_bearing(mut sys: NormalSystem, mut dc: [f64], frames: [Frame], rays:
     // separate parallax gate still rejects such depths from the cloud.
     let trace = c.x.x+c.y.y+c.z.z
     if c.x.dot(c.y.cross(c.z)) <= 1e-15*trace*trace*trace {
-        let first = track.obs[0]
-        let center = world_ray(frames[first.a].pose,rays[first.a][first.b]).origin
-        let d = track.xyz.sub(center)
+        let fa = v.a[begin]
+        let fb = v.b[begin]
+        let center = world_ray(frames[fa].pose,rays[fa][fb]).origin
+        let d = pt.sub(center)
         let norm2 = d.dot(d)
         if !(norm2 > 0.0 && norm2.is_finite() && trace > 0.0) { return false }
         let w = d.scale(trace/norm2)
@@ -81,19 +121,17 @@ priv fn add_bearing(mut sys: NormalSystem, mut dc: [f64], frames: [Frame], rays:
 @derive(Copy)
 priv enum LinearStep { Solved, Unobservable { track: u64 }, Failed }
 
-priv fn bearing_step(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], tracks: [RigTrack],
+priv fn bearing_step(frames: [Frame], rays: [Vec<spatial.geometry.Ray>], flat: FlatRigTracks,
                      width: f64, quality: [Vec<u8>], slots: [u64], pattern: [CameraRow], lambda: f64,
                      factors: [GyroFactor], mut dc: [f64], mut xyz: [spatial.geometry.V3]) -> LinearStep {
-    let count: u64 = 0
-    for track in tracks { count += track.obs.len() }
-    let sys = normal_system(dc.len(),std.u64.MAX,lambda,count,tracks.len())
+    let sys = normal_system(dc.len(),std.u64.MAX,lambda,flat.obs.len(),flat.xyz.len())
     sys.upper = !pattern.is_empty()
-    for i in 0..tracks.len() {
-        if !add_bearing(mut sys,mut dc,frames,rays,tracks[i],width,quality,slots) { return .Unobservable { track: i } }
+    for i in 0..flat.xyz.len() {
+        if !add_bearing(mut sys,mut dc,frames,rays,flat,i,width,quality,slots) { return .Unobservable { track: i } }
     }
     add_gyro(mut sys.h,mut dc,frames,slots,factors,lambda)
     if !solve_normal(mut sys, mut dc, mut xyz, pattern) { return .Failed }
-    for i in 0..tracks.len() { xyz[i] = tracks[i].xyz.add(xyz[i]) }
+    for i in 0..flat.xyz.len() { xyz[i] = flat.xyz[i].add(xyz[i]) }
     .Solved
 }
 
@@ -124,15 +162,19 @@ priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
     effort = BearingEffort { limit:steps }
     preview(.Adjustment { anchor },frames,tracks,[])
     if tracks.len() < 8 { return false }
-    let xyz = Vec.with_capacity<spatial.geometry.V3>(tracks.len())
-    let first = tracks[0].obs[0]
-    let origin = rays[first.a][first.b].origin
+    let flat = flatten_rig_tracks(tracks)
+    if flat.obs.is_empty() { return false }
+    let xyz = flat.xyz.clone()
+    let v = flat.obs.view_of()
+    let origin = rays[v.a[0]][v.b[0]].origin
     // Multiple fixed poses already set the scale, even for central rigs.
     let central = fixed.is_empty()
-    for track in tracks {
-        xyz.push(track.xyz)
-        for l in track.obs {
-            if origin.sub(rays[l.a][l.b].origin).norm() > 1e-10 { central = false }
+    if central {
+        for j in 0..flat.obs.len() {
+            if origin.sub(rays[v.a[j]][v.b[j]].origin).norm() > 1e-10 {
+                central = false
+                break
+            }
         }
     }
     // Fixed and unregistered cameras have no unknowns. Their identity
@@ -145,12 +187,12 @@ priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
         slots[i] = free
         free += 1
     }
-    let pattern = camera_rows(mut slots,free,tracks)
-    let bands = plan_bands(tracks,slots,free,std.tasks.Tasks.width())
+    let pattern = camera_rows_flat(mut slots,free,flat)
+    let bands = plan_bands(flat,slots,free,std.tasks.Tasks.width())
     let work = band_workspace(bands,6*free)
     let h = Vec.with_capacity<f64>(if bands.is_empty() { 0 } else { 36*free*free })
     let baseline = if central { frames[second].pose.apply(origin).sub(origin).norm() } else { 0.0 }
-    let cost = bearing_cost(frames,rays,tracks,xyz,width,quality)+gyro_cost(frames,factors)
+    let cost = bearing_cost(frames,rays,flat,xyz,width,quality)+gyro_cost(frames,factors)
     if !cost.is_finite() { return false }
     // The second adjustment starts at an already optimized solution.
     let lambda = if quality.is_empty() { 1e-3 } else { 1e-4 }
@@ -164,9 +206,9 @@ priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
         effort.attempted += 1
         let dc = Vec.filled(6*free,0.0f64)
         let ok = if bands.is_empty() {
-            bearing_step(frames,rays,tracks,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
+            bearing_step(frames,rays,flat,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
         } else {
-            solve_bands(bands,mut work,mut h,frames,rays,tracks,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
+            solve_bands(bands,mut work,mut h,frames,rays,flat,width,quality,slots,pattern,lambda,factors,mut dc,mut xyz)
         }
         match ok {
             .Unobservable { track } => {
@@ -192,7 +234,7 @@ priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
             }
             for p in mut xyz { p = origin.add(p.sub(origin).scale(scale)) }
         }
-        let next = bearing_cost(trial,rays,tracks,xyz,width,quality)+gyro_cost(trial,factors)
+        let next = bearing_cost(trial,rays,flat,xyz,width,quality)+gyro_cost(trial,factors)
         observe(RigEvent.Adjustment { free, points: tracks.len(), step, damping: lambda, cost, trial: next })
         if !next.is_finite() || next > cost {
             lambda *= 10.0
@@ -201,7 +243,10 @@ priv fn refine_counted(mut frames: Vec<Frame>, rays: [Vec<spatial.geometry.Ray>]
         effort.accepted += 1
         if cost > 0.0 { effort.gain = .Some((cost-next)/cost) }
         frames = move trial
-        for i in 0..tracks.len() { tracks[i].xyz = xyz[i] }
+        for i in 0..tracks.len() {
+            flat.xyz[i] = xyz[i]
+            tracks[i].xyz = xyz[i]
+        }
         preview(.Adjustment { anchor },frames,tracks,[])
         if cost-next <= 1e-12+tolerance*cost { effort.converged = true; break }
         if transfer_from > 0 {

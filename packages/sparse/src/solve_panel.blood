@@ -14,35 +14,57 @@ priv struct Cholesky {
     fill: u64
 }
 
-@derive(Copy)
-priv struct Entry { column: u64, value: f64 }
+priv struct Permuted {
+    offsets: Vec<u64>,
+    columns: Vec<u64>,
+    values: Vec<f64>
+}
 
-priv fn permute(a: Csr, order: [u64], scale: [f64]) -> Vec<Vec<Entry>> {
+priv fn permute(a: Csr, order: [u64], scale: [f64]) -> Permuted {
     let rank = Vec.filled(a.n,0u64)
     for i in 0..a.n { rank[order[i]] = i }
-    let input: Vec<Vec<Entry>> = [[] for i in 0..a.n]
+    let offsets = Vec.filled(a.n+1,0u64)
     for i in 0..a.n {
         let u = rank[i]
         for k in a.offsets[i]..a.offsets[i+1] {
-            let j = a.columns[k]
-            let v = rank[j]
-            input[std.num.max(u,v)].push(Entry { column: std.num.min(u,v), value: a.values[k]*scale[i]*scale[j] })
+            let v = rank[a.columns[k]]
+            offsets[std.num.max(u,v)+1] += 1
         }
     }
-    move input
+    let cursor = Vec.filled(a.n,0u64)
+    for i in 1..(a.n+1) {
+        offsets[i] += offsets[i-1]
+        cursor[i-1] = offsets[i-1]
+    }
+    let total = offsets[a.n]
+    let columns = Vec.filled(total,0u64)
+    let values = Vec.filled(total,0.0f64)
+    for i in 0..a.n {
+        let u = rank[i]
+        let si = scale[i]
+        for k in a.offsets[i]..a.offsets[i+1] {
+            let j = a.columns[k]
+            let v = rank[j]
+            let row = std.num.max(u,v)
+            let slot = cursor[row]
+            cursor[row] = slot+1
+            columns[slot] = std.num.min(u,v)
+            values[slot] = a.values[k]*si*scale[j]
+        }
+    }
+    Permuted { offsets: move offsets, columns: move columns, values: move values }
 }
 
 // Walk the elimination tree from each input edge up to the current
 // row. The first row below a column's diagonal is its parent. Visiting
 // a shared ancestor once per row enumerates exactly the fill of L.
-priv fn structure(input: [Vec<Entry>], mut owner: [u64]) -> Cholesky {
-    let n = input.len()
+priv fn structure(input: Permuted, n: u64, mut owner: [u64]) -> Cholesky {
     let seen = Vec.filled(n,n)
     let parent = Vec.filled(n,n)
     let counts = Vec.filled(n,1u64)
     for i in 0..n {
-        for e in input[i] {
-            let j = e.column
+        for k in input.offsets[i]..input.offsets[i+1] {
+            let j = input.columns[k]
             while j < i && seen[j] != i {
                 seen[j] = i
                 counts[j] += 1
@@ -76,12 +98,12 @@ priv fn structure(input: [Vec<Entry>], mut owner: [u64]) -> Cholesky {
     // a single shared row list, with no per-column copies of the tail.
     for i in 0..n { seen[i] = n }
     for i in 0..n {
-        for e in input[i] {
-            let j = e.column
+        for k in input.offsets[i]..input.offsets[i+1] {
+            let j = input.columns[k]
             while j < i && seen[j] != i {
                 seen[j] = i
-                let k = owner[j]
-                if panels[k].first == j { panels[k].rows.push(i) }
+                let p = owner[j]
+                if panels[p].first == j { panels[p].rows.push(i) }
                 j = parent[j]
             }
         }
@@ -89,19 +111,20 @@ priv fn structure(input: [Vec<Entry>], mut owner: [u64]) -> Cholesky {
     Cholesky { panels: move panels, fill }
 }
 
-priv fn scatter(mut p: Panel, e: Entry, row: u64, mut cursor: u64) {
+priv fn scatter(mut p: Panel, col: u64, value: f64, row: u64, mut cursor: u64) {
     while p.rows[cursor] < row { cursor += 1 }
-    p.values[(e.column-p.first)*p.rows.len()+cursor] = e.value
+    p.values[(col-p.first)*p.rows.len()+cursor] = value
 }
 
 priv fn assemble(a: Csr, order: [u64], scale: [f64], mut owner: [u64]) -> Cholesky {
     let input = permute(a,order,scale)
-    let f = structure(input,mut owner)
+    let f = structure(input,a.n,mut owner)
     let cursor = Vec.filled(f.panels.len(),0u64)
     for i in 0..a.n {
-        for e in input[i] {
-            let p = owner[e.column]
-            scatter(mut f.panels[p],e,i,mut cursor[p])
+        for k in input.offsets[i]..input.offsets[i+1] {
+            let col = input.columns[k]
+            let p = owner[col]
+            scatter(mut f.panels[p],col,input.values[k],i,mut cursor[p])
         }
     }
     move f
@@ -218,24 +241,42 @@ priv fn diagonal_block(mut p: Panel, a: Csr, order: [u64], scale: [f64]) -> bool
 priv fn factor(a: Csr, order: [u64], scale: [f64]) -> Option<Cholesky> {
     let owner = Vec.filled(a.n,0u64)
     let f = assemble(a,order,scale,mut owner)
+    let np = f.panels.len()
     let cursor = [p.width for p in f.panels]
-    let pending: Vec<Vec<u64>> = [[] for i in 0..f.panels.len()]
+    // Each panel awaits at most one later target at a time. An intrusive
+    // FIFO queue preserves exact contribution order without per-panel Vecs.
+    let head = Vec.filled(np,np)
+    let tail = Vec.filled(np,np)
+    let next = Vec.filled(np,np)
     let pos = Vec.filled(a.n,0u64)
-    for i in 0..f.panels.len() {
+    for i in 0..np {
         let target = std.mem.replace(mut f.panels[i],Panel { first: 0, width: 0, rows: [], values: [] })
         for k in 0..target.rows.len() { pos[target.rows[k]] = k }
-        let prior = std.mem.take(mut pending[i])
-        for j in prior {
+        let j = head[i]
+        head[i] = np
+        tail[i] = np
+        while j < np {
+            let after = next[j]
+            next[j] = np
             let source = f.panels[j]
             let first = cursor[j]
             let end = first+1
             while end < source.rows.len() && owner[source.rows[end]] == i { end += 1 }
             contribute(mut target,source,first,end,pos)
             cursor[j] = end
-            if end < source.rows.len() { pending[owner[source.rows[end]]].push(j) }
+            if end < source.rows.len() {
+                let dst = owner[source.rows[end]]
+                if head[dst] == np { head[dst] = j } else { next[tail[dst]] = j }
+                tail[dst] = j
+            }
+            j = after
         }
         if !diagonal_block(mut target,a,order,scale) { return .None }
-        if target.width < target.rows.len() { pending[owner[target.rows[target.width]]].push(i) }
+        if target.width < target.rows.len() {
+            let dst = owner[target.rows[target.width]]
+            if head[dst] == np { head[dst] = i } else { next[tail[dst]] = i }
+            tail[dst] = i
+        }
         f.panels[i] = move target
     }
     .Some(move f)
